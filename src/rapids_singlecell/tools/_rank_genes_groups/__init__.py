@@ -113,11 +113,13 @@ def rank_genes_groups(
     bin correctly.)
 
     .. note::
+    .. note::
         **Dask support:** All methods accept dense or CSR chunks along cells;
         the t-tests and binned Wilcoxon also accept CSC chunks along genes.
-        Exact `'wilcoxon'` ranks dense and sparse inputs in full-height gene
-        batches sized by Dask's ``array.chunk-size``. A distributed client
-        processes one batch per worker at a time.
+        Exact `'wilcoxon'` ranks dense and sparse inputs in bounded gene
+        windows. Distributed GPU batches default to a quarter of each worker's
+        device memory. A distributed client processes one batch per worker at a
+        time.
 
     .. note::
         **Exact Wilcoxon ranking precision:** `'wilcoxon'`
