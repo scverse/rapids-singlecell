@@ -115,8 +115,9 @@ def rank_genes_groups(
     .. note::
         **Dask support:** All methods accept dense or CSR chunks along cells;
         the t-tests and binned Wilcoxon also accept CSC chunks along genes.
-        Exact `'wilcoxon'` can stream row-chunked float32 GPU CSR in one pass
-        or rank full-height gene batches sized by Dask's ``array.chunk-size``.
+        Exact `'wilcoxon'` ranks dense and sparse inputs in full-height gene
+        batches sized by Dask's ``array.chunk-size``. A distributed client
+        processes one batch per worker at a time.
 
     .. note::
         **Exact Wilcoxon ranking precision:** `'wilcoxon'`
