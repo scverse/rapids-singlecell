@@ -279,6 +279,17 @@ For Dask inputs, {func}`~.pp.normalize_total` does not support
 `covariance_eigh` solver by default; `chunked=True`, `lanczos`, and `randomized` are not
 supported.
 
+### Splitting a large Scrublet capture
+
+If a capture exceeds one GPU’s memory, {func}`~.pp.scrublet_split_batches` can randomly partition its cells into smaller scoring groups.
+Each group selects its own variable genes, simulates doublets, fits PCA, and estimates a threshold. Doublet calls can therefore differ from whole-capture scoring.
+Store the group labels alongside the original capture annotation to inspect the per-group results.
+
+```python
+adata.obs["scrublet_batch"] = rsc.pp.scrublet_split_batches(adata.obs["library"], max_size=100_000, rng=42)
+rsc.pp.scrublet(adata, batch="obs.scrublet_batch", rng=20261128)
+```
+
 ## Troubleshooting
 
 - CUDA OOM while running: reduce chunk size, enable RMM managed memory, or filter earlier.

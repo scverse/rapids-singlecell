@@ -31,6 +31,7 @@ from .preprocessing import (
     scale,
     scrublet,
     scrublet_simulate_doublets,
+    scrublet_split_batches,
     sqrt,
     wnn,
 )
@@ -72,6 +73,7 @@ __all__ = [
     "scale",
     "scrublet",
     "scrublet_simulate_doublets",
+    "scrublet_split_batches",
     "sqrt",
     "wnn",
 ]

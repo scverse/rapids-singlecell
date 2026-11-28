@@ -17,7 +17,7 @@ from ._pca import PcaOut, PcaResult, pca
 from ._qc import QcMetricsOut, QcMetricsResult, calculate_qc_metrics
 from ._regress_out import regress_out
 from ._scale import ScaleOut, ScaleResult, scale
-from ._scrublet import ScrubletOut, ScrubletResult, scrublet, scrublet_simulate_doublets
+from ._scrublet import ScrubletOut, ScrubletResult, scrublet, scrublet_simulate_doublets, scrublet_split_batches
 from ._simple import (
     filter_cells,
     filter_genes,

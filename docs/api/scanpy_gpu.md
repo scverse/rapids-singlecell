@@ -57,6 +57,7 @@ Other than `tools`, preprocessing steps usually don’t return an easily interpr
 
    pp.scrublet
    pp.scrublet_simulate_doublets
+   pp.scrublet_split_batches
 ```
 
 ### Neighbors
