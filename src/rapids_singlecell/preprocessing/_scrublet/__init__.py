@@ -80,19 +80,21 @@ def scrublet_split_batches(capture: pd.Series, *, max_size: int, rng: SeedLike |
     max_size = int(max_size)
     rng = np.random.default_rng(rng)
     codes = np.empty(len(capture), dtype=np.intp)
-    n_groups = 0
-    for rows in capture.groupby(capture, observed=True, sort=False).indices.values():
+    # Scrublet spawns RNGs in sorted label order. Reserve each capture's original slot.
+    captures = capture.groupby(capture.to_numpy(), sort=True).indices
+    n_groups = len(captures)
+    for capture_id, rows in enumerate(captures.values()):
+        codes[rows] = capture_id
         if len(rows) <= max_size:
-            codes[rows] = n_groups
-            n_groups += 1
             continue
         cuts = np.arange(max_size, len(rows), max_size)
         if 2 * (len(rows) - cuts[-1]) < max_size:
             cuts[-1] = (cuts[-1] - max_size + len(rows)) // 2
-        for group in np.split(rng.permutation(rows), cuts):
+        for group in np.split(rng.permutation(rows), cuts)[1:]:
             codes[group] = n_groups
             n_groups += 1
-    labels = pd.Categorical.from_codes(codes, categories=pd.RangeIndex(n_groups).astype(str))
+    categories = pd.RangeIndex(n_groups).astype(str).str.zfill(len(str(n_groups - 1)))
+    labels = pd.Categorical.from_codes(codes, categories=categories)
     return pd.Series(labels, index=capture.index, name="scrublet_batch")
 
 
