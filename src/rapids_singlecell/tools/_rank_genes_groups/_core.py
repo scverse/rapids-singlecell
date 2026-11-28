@@ -451,7 +451,7 @@ class _RankGenes:
         cp.put_along_axis(corrected, order, corrected_sorted, axis=1)
         return corrected
 
-    def _logfoldchanges_into(self, arrays: dict, group_indices: np.ndarray, top_idx: np.ndarray) -> None:
+    def _logfoldchanges(self, group_indices: np.ndarray) -> np.ndarray:
         mean_group = self.means[group_indices]
         if self.ireference is None:
             mean_rest = self.means_rest[group_indices]
@@ -462,7 +462,10 @@ class _RankGenes:
             if self.mean_in_log_space
             else (mean_group + EPS) / (mean_rest + EPS)
         )
-        logfoldchanges = np.log2(foldchanges)
+        return np.log2(foldchanges)
+
+    def _logfoldchanges_into(self, arrays: dict, group_indices: np.ndarray, top_idx: np.ndarray) -> None:
+        logfoldchanges = self._logfoldchanges(group_indices)
         arrays["logfoldchanges"] = np.take_along_axis(logfoldchanges, top_idx, axis=1).astype(np.float32, copy=False)
 
     def _compute_statistics_arrays(

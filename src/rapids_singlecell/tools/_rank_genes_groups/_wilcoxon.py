@@ -217,15 +217,14 @@ def _rank_dask_batch(rows, template, fmt, options):
             if not X.has_canonical_format:
                 X = _canonicalize_sparse(X.copy())
         rg.X = X
-        _, scores, pvals, lfc = _run_sharded_wilcoxon(rg, **options)
+        groups, scores, pvals, lfc = _run_sharded_wilcoxon(rg, **options)
         # Keep expression summaries in the input's native precision.
         stats = {"scores": cp.asnumpy(scores), "pvals": cp.asnumpy(pvals)}
         if exact is not None:
             for field in stats:
                 stats[field][positions] = exact[field]
-        if lfc is not None:
-            stats["logfoldchanges"] = cp.asnumpy(lfc)
-        return stats | {k: v for k in ("means", "means_rest", "pts", "pts_rest") if (v := getattr(rg, k)) is not None}
+        stats["logfoldchanges"] = rg._logfoldchanges(groups) if lfc is None else cp.asnumpy(lfc)
+        return stats | {k: v for k in ("pts", "pts_rest") if (v := getattr(rg, k)) is not None}
 
 
 def _rank_dask_window(window, width, template, options, *, client, workers, compute_kw):
@@ -342,9 +341,8 @@ def _run_dask_wilcoxon(rg, **options):
                 if name not in stats:
                     stats[name] = np.empty((values.shape[0], X.shape[1]), dtype=values.dtype)
                 stats[name][:, offset : offset + values.shape[1]] = values
-    rg.means, rg.means_rest = stats.get("means"), stats.get("means_rest")
     rg.pts, rg.pts_rest = stats.get("pts"), stats.get("pts_rest")
-    return groups, stats["scores"], stats["pvals"], stats.get("logfoldchanges")
+    return groups, stats["scores"], stats["pvals"], stats["logfoldchanges"]
 
 
 def _run_wilcoxon_shard(
