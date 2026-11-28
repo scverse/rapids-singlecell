@@ -111,3 +111,43 @@ def test_scrublet_dask_unsupported_inputs(client):
     adata.obs.loc["0", "capture"] = None
     with pytest.raises(ValueError, match="batch"):
         rsc.pp.scrublet(adata, batch="obs.capture")
+
+
+def test_scrublet_split_batches(client):
+    eager, lazy = _batch_inputs(interleaved=True)
+    for adata in (eager, lazy):
+        adata.obs["group"] = rsc.pp.scrublet_split_batches(adata.obs["capture"], max_size=40, rng=42)
+    groups = lazy.obs.groupby("group", observed=True)
+    assert sorted(groups.size()) == [20, 20, 40, 40]
+    assert groups["capture"].nunique().eq(1).all()
+    kwargs = {"batch": "obs.group", "n_prin_comps": 3, "threshold": 0.04, "rng": 17}
+    rsc.pp.scrublet(eager, **kwargs)
+    rsc.pp.scrublet(lazy, use="layers.counts", **kwargs)
+    pd.testing.assert_frame_equal(lazy.obs, eager.obs)
+    np.testing.assert_equal(lazy.uns["scrublet"], eager.uns["scrublet"])
+    assert lazy.uns["scrublet"]["batches"].keys() == set(lazy.obs["group"])
+
+
+def test_scrublet_split_sizes_and_seed():
+    capture = pd.Series(["small", *["large"] * 21, "small"], index=np.arange(23)[::-1])
+    groups = rsc.pp.scrublet_split_batches(capture, max_size=np.uint64(10), rng=42)
+    pd.testing.assert_index_equal(groups.index, capture.index)
+    assert groups[capture == "small"].nunique() == 1
+    large = groups[capture == "large"].to_numpy()
+    expected = np.empty(21, dtype=int)
+    expected[np.random.default_rng(42).permutation(21)] = np.repeat([0, 2, 3], [10, 5, 6])
+    np.testing.assert_array_equal(large, expected.astype(str))
+    with pytest.raises(ValueError, match="capture label"):
+        rsc.pp.scrublet_split_batches(pd.Series(["a", None]), max_size=10)
+    for invalid in (0, -1, True, 2.5):
+        with pytest.raises(ValueError, match="positive integer"):
+            rsc.pp.scrublet_split_batches(capture, max_size=invalid)
+
+
+def test_scrublet_split_keeps_rng_order_for_intact_captures():
+    labels = [f"capture-{i:02}" for i in range(12)]
+    capture = pd.Series(pd.Categorical(labels[::-1] + [labels[0]] * 9, categories=labels[::-1]))
+    groups = rsc.pp.scrublet_split_batches(capture, max_size=6, rng=42)
+    # Scrublet sorts string labels before spawning one stream per scoring group.
+    streams = {group: i for i, group in enumerate(sorted(groups.unique()))}
+    assert [streams[group] for group in groups.iloc[:11]] == list(range(11, 0, -1))

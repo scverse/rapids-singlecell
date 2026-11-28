@@ -53,6 +53,51 @@ class ScrubletOut(TypedDict, total=False):
     predicted_doublet: AdRef | str
 
 
+def scrublet_split_batches(capture: pd.Series, *, max_size: int, rng: SeedLike | RNGLike | None = None) -> pd.Series:
+    """Assign cells within each capture to random groups of at most `max_size` for Scrublet.
+
+    Parameters
+    ----------
+    capture
+        Per-cell capture library labels, for example `adata.obs["library"]`.
+    max_size
+        Maximum cells per scoring group. Smaller captures stay together. If the final
+        group would contain fewer than half this many cells, balance the last two groups.
+    rng
+        Seed or generator for assigning cells to groups, independent of the Scrublet RNG.
+
+    Returns
+    -------
+    A categorical Series with the input index and unique group IDs across captures.
+    Save it in `.obs` and pass that column to :func:`scrublet` as `batch`. Each group
+    fits its own model and threshold, so splitting can change doublet calls.
+    """
+    if isinstance(max_size, bool) or not isinstance(max_size, int | np.integer) or max_size < 1:
+        raise ValueError("max_size must be a positive integer.")
+    if capture.isna().any():
+        raise ValueError("Every cell must have a capture label.")
+
+    max_size = int(max_size)
+    rng = np.random.default_rng(rng)
+    codes = np.empty(len(capture), dtype=np.intp)
+    # Scrublet spawns RNGs in sorted label order. Reserve each capture's original slot.
+    captures = capture.groupby(capture.to_numpy(), sort=True).indices
+    n_groups = len(captures)
+    for capture_id, rows in enumerate(captures.values()):
+        codes[rows] = capture_id
+        if len(rows) <= max_size:
+            continue
+        cuts = np.arange(max_size, len(rows), max_size)
+        if 2 * (len(rows) - cuts[-1]) < max_size:
+            cuts[-1] = (cuts[-1] - max_size + len(rows)) // 2
+        for group in np.split(rng.permutation(rows), cuts)[1:]:
+            codes[group] = n_groups
+            n_groups += 1
+    categories = pd.RangeIndex(n_groups).astype(str).str.zfill(len(str(n_groups - 1)))
+    labels = pd.Categorical.from_codes(codes, categories=categories)
+    return pd.Series(labels, index=capture.index, name="scrublet_batch")
+
+
 @_accepts_legacy_random_state(0)
 @deprecated_arg("batch_key", DEPR_BATCH_KEY)
 @deprecated_copy
