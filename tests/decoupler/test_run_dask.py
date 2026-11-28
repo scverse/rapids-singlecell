@@ -2,8 +2,38 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
+from scipy import sparse
 
 import rapids_singlecell.decoupler_gpu as dc
+from rapids_singlecell.get import X_to_GPU
+
+
+@pytest.mark.parametrize(
+    ("method", "kwargs"),
+    [
+        ("aucell", {}),
+        ("gsea", {"times": 31}),
+        ("gsva", {}),
+        ("mlm", {}),
+        ("ora", {}),
+        ("ulm", {}),
+        ("viper", {}),
+        ("waggr", {"times": 0}),
+        ("zscore", {}),
+    ],
+)
+def test_gene_chunked_csc_matches_row_chunked_csr(adata, net, method, kwargs):
+    import dask.array as da
+
+    baseline = adata.copy()
+    baseline.X = X_to_GPU(da.from_array(sparse.csr_matrix(baseline.X), chunks=(9, -1)))
+    adata.X = X_to_GPU(da.from_array(sparse.csc_matrix(adata.X), chunks=(-1, 7)))
+    for data in (baseline, adata):
+        getattr(dc, method)(data, net, tmin=0, bsize=9, **kwargs)
+    for key in (f"score_{method}", f"padj_{method}"):
+        if key in baseline.obsm:
+            pd.testing.assert_frame_equal(adata.obsm[key], baseline.obsm[key], rtol=2e-5, atol=1e-6)
 
 
 class TestDask:

@@ -3,9 +3,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import cupy as cp
+import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
+from cupyx.scipy import sparse as cusparse
 from scipy.sparse import random as sp_random
 
 import rapids_singlecell as rsc
@@ -25,6 +27,49 @@ def _make_adata(n_obs=1000, n_genes=100, density=0.6, dtype="float32"):
     adata.obs["n_counts"] = np.array(X.sum(axis=1)).ravel()
     adata.obs["batch"] = pd.Categorical(rng.choice(["a", "b", "c"], size=n_obs))
     return adata
+
+
+@pytest.mark.parametrize("row_chunks", [(12,), (5, 7)])
+@pytest.mark.parametrize("covariates", [["batch"], ["n_counts", "percent_mito"]])
+def test_regress_out_csc(client, row_chunks, covariates):
+    adata = _make_adata(n_obs=12, n_genes=7)
+    x = cp.array(adata.X.toarray())
+    adata.X = x
+    expected = rsc.pp.regress_out(adata, covariates, out=True)
+    source = cusparse.csc_matrix(x)
+    # Split each value across duplicate entries to exercise block densification.
+    source = cusparse.csc_matrix(
+        (cp.repeat(source.data / 2, 2), cp.repeat(source.indices, 2), source.indptr * 2), shape=x.shape
+    )
+    adata.X = da.from_array(source, chunks=(row_chunks, (2, 4, 1)), asarray=False)
+
+    result = rsc.pp.regress_out(adata, covariates, out=True)
+    assert result.chunks == adata.X.chunks
+    assert isinstance(result._meta, cp.ndarray)
+    cp.testing.assert_allclose(result.compute(), expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("use_csc", [True, False], ids=["csc", "dense"])
+def test_regress_scale_pca_tiled(client, use_csc):
+    adata = _make_adata(n_obs=13, n_genes=7, dtype="float64")
+    x = cp.asarray(adata.X.toarray())
+    adata.X = x
+    expected = rsc.pp.regress_out(adata, "percent_mito", out=True).get()
+    expected = (expected - expected.mean(axis=0)) / expected.std(axis=0, ddof=1)
+
+    chunks = ((5, 8), (2, 4, 1))
+    adata.X = da.from_array(cusparse.csc_matrix(x) if use_csc else x, chunks=chunks, asarray=False)
+    rsc.pp.regress_out(adata, "percent_mito")
+    rsc.pp.scale(adata, zero_center=True)
+    assert adata.X.chunks == chunks
+    cp.testing.assert_allclose(adata.X.compute(), expected, atol=1e-10)
+
+    scores = rsc.pp.pca(adata.X, n_comps=2, dtype="float64")
+    assert scores.chunks == (chunks[0], (2,))
+    u, s, _ = np.linalg.svd(expected, full_matrices=False)
+    reference = u[:, :2] * s[:2]
+    scores = scores.compute().get()
+    np.testing.assert_allclose(scores @ scores.T, reference @ reference.T, atol=1e-10)
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

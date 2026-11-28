@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
 import numpy as np
+import pandas as pd
 import pytest
+from anndata import AnnData
 from scanpy.datasets import pbmc3k_processed, pbmc68k_reduced
+from scipy import sparse
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
@@ -16,6 +20,38 @@ from testing.rapids_singlecell._helper import (
 A = pytest.importorskip("anndata.acc").A
 
 pytestmark = pytest.mark.filterwarnings("ignore:invalid value encountered in log2:RuntimeWarning")
+
+
+@pytest.mark.parametrize("method", ["t-test", "t-test_overestim_var"])
+@pytest.mark.parametrize("mean_in_log_space", [True, False])
+@pytest.mark.parametrize("chunks", [(-1, 4), (7, 4)])
+def test_ttest_csc(client, method, mean_in_log_space, chunks):
+    rng = np.random.default_rng(23)
+    values = np.log1p(rng.random((34, 17)) * (rng.random((34, 17)) > 0.6))
+    adata = AnnData(sparse.csc_matrix(values))
+    adata.obs["group"] = pd.Categorical(np.arange(adata.n_obs) % 3).rename_categories(["a", "b", "c"])
+    # Duplicate coordinates still represent one expression value before undoing log1p.
+    x = adata.X
+    duplicated = sparse.csc_matrix((np.repeat(x.data / 2, 2), np.repeat(x.indices, 2), x.indptr * 2), shape=x.shape)
+    lazy = AnnData(da.from_array(duplicated, chunks=chunks), obs=adata.obs.copy())
+    adata.X = cp.asarray(values)
+    kwargs = {
+        "groupby": "group",
+        "mask": np.arange(adata.n_vars) % 3 != 0,
+        "groups": ["a", "b"],
+        "method": method,
+        "mean_in_log_space": mean_in_log_space,
+        "pts": True,
+        "out": True,
+    }
+    expected = rsc.tl.rank_genes_groups(adata, **kwargs)
+    actual = rsc.tl.rank_genes_groups(lazy, **kwargs)
+    for group in expected["names"].dtype.names:
+        np.testing.assert_array_equal(actual["names"][group], expected["names"][group])
+        for key in ("scores", "pvals", "pvals_adj", "logfoldchanges"):
+            np.testing.assert_allclose(actual[key][group], expected[key][group], atol=1e-7)
+    for key in ("pts", "pts_rest"):
+        pd.testing.assert_frame_equal(actual[key], expected[key])
 
 
 def _compare_top_genes(result1, result2, top_n=10, min_overlap=9):

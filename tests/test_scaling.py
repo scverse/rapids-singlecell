@@ -121,6 +121,12 @@ def test_scale_promotes_dense_integers(dtype):
     cp.testing.assert_allclose(adata.X, X_centered_original)
 
 
+def test_scale_csc_clips_duplicate_entries():
+    X = csc_matrix(([1.0, 1.0], [0, 0], [0, 2]), shape=(3, 1))
+    result = rsc.pp.scale(rsc.get.X_to_GPU(X), zero_center=False, max_value=1)
+    cp.testing.assert_allclose(result.toarray(), [[1], [0], [0]])
+
+
 def test_scale_obsm_does_not_write_var_statistics():
     adata = AnnData(cp.ones((3, 4), dtype=cp.float32))
     adata.obsm["X_embedding"] = cp.array([[1, 2], [2, 4], [3, 6]], dtype=cp.float32)

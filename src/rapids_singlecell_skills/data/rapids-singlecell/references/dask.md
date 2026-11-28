@@ -39,9 +39,12 @@ adata = ad.AnnData(
 rsc.get.anndata_to_GPU(adata)
 ```
 
+For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocessing, gene and cell-cycle scoring, grouped aggregation, differential expression and decoupler accept CSC chunks. Logistic regression and batched decoupler methods gather all genes per row batch.
+
 ## Supported steps
 
-- Dask-capable: `calculate_qc_metrics`, `filter_cells`, `filter_genes`, `normalize_total` (without `exclude_highly_expressed`), `log1p`, `highly_variable_genes` (not `pearson_residuals`), `scale`, `pca` (`covariance_eigh` only), `score_genes`, `rank_genes_groups` (`wilcoxon_binned` or t-test, not exact `wilcoxon`), `rsc.get.aggregate` and every `rsc.dcg` method except `gsva`, which computes Dask input into memory.
+- Preprocess with `calculate_qc_metrics`, `filter_cells`, `filter_genes`, `normalize_total` (`exclude_highly_expressed=False`), `normalize_shifted_clr`, `log1p`, `sqrt`, `scale`, `regress_out` and `pca` (default solver `covariance_eigh`). Supported HVG flavors are `seurat`, `cell_ranger`, `seurat_v3`, `seurat_v3_paper` and `poisson_gene_selection`.
+- Use `score_genes`, `score_genes_cell_cycle` and `rsc.get.aggregate` on Dask input. For `rank_genes_groups`, choose `logreg`, `t-test`, `t-test_overestim_var` or `wilcoxon_binned`. The decoupler methods accept Dask input. GSVA gathers the full matrix before scoring.
 - `rsc.tl.leiden(..., use_dask=True)` distributes clustering, but it only pays off above about 10 million cells.
 - After PCA the embedding is small: `.compute()` it if `obsm["X_pca"]` is a Dask array, then run neighbors, Leiden and UMAP in memory.
 - Stop and reduce the data for steps without Dask support.

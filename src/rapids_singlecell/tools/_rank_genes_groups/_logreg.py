@@ -50,6 +50,9 @@ def logreg(rg: _RankGenes, **kwds) -> list[tuple[int, NDArray, None]]:
         import dask.array as da
         from cuml.dask.linear_model import LogisticRegression
 
+        if X.numblocks[1] > 1:
+            # cuML needs all genes per partition. Dask's peer-to-peer shuffle assumes dense blocks.
+            X = X.rechunk({0: "auto", 1: -1}, method="tasks")
         grouping_logreg = da.from_array(
             grouping_logreg,
             chunks=(X.chunks[0]),

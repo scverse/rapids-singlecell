@@ -1,18 +1,48 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
 from anndata import AnnData
 from cupyx.scipy import sparse as cusparse
 from scanpy.datasets import pbmc3k_processed
+from scipy import sparse
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
+
+
+@pytest.mark.parametrize("axis", ["obs", "var"])
+@pytest.mark.parametrize("chunks", [(3, -1), (-1, 2), (3, 2)])
+def test_dask_csc_aggregate(client, axis, chunks):
+    values = np.arange(56, dtype=np.float32).reshape(8, 7) % 5
+    X = sparse.csc_matrix(values)
+    adata = AnnData(rsc.get.X_to_GPU(da.from_array(X, chunks=chunks)))
+    reference = AnnData(rsc.get.X_to_GPU(X))
+    for data in (adata, reference):
+        frame = getattr(data, axis)
+        frame["group"] = pd.Categorical(np.arange(len(frame)) % 2)
+        frame["selected"] = np.arange(len(frame)) % 3 != 0
+    opts = {"by": "group", "axis": axis, "func": ["sum", "sq_sum", "count_nonzero", "mean", "var"], "mask": "selected"}
+    result = rsc.get.aggregate(adata, **opts, dof=0, split_every=3)
+    expected = rsc.get.aggregate(reference, **opts, dof=0)
+    for name in opts["func"]:
+        cp.testing.assert_allclose(result.layers[name], expected.layers[name])
+
+
+def test_dask_csc_aggregate_duplicates_and_zeros(client):
+    X = sparse.csc_matrix(([1.0, 2.0, -2.0, 3.0, 4.0, 0.0], [0, 1, 1, 1, 3, 2], [0, 3, 6]), shape=(4, 2))
+    for matrix in (X, da.from_array(X, chunks=(2, 1))):
+        data = AnnData(rsc.get.X_to_GPU(matrix))
+        data.obs["group"] = pd.Categorical(["a", "a", "a", "a"])
+        result = rsc.get.aggregate(data, "group", ["count_nonzero", "sq_sum"])
+        cp.testing.assert_array_equal(result.layers["count_nonzero"], [[1, 2]])
+        cp.testing.assert_array_equal(result.layers["sq_sum"], [[1, 25]])
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

@@ -14,6 +14,21 @@ from testing.rapids_singlecell._helper import (
 from ..test_shifted_clr import _counts, _scanpy_shifted_clr, needs_scanpy_shifted_clr  # noqa: TID252
 
 
+@pytest.mark.parametrize("alpha", [None, 0.3], ids=["estimated", "explicit"])
+def test_shifted_clr_csc(client, alpha):
+    import dask.array as da
+    from cupyx.scipy.sparse import csc_matrix
+
+    x = cp.array(_counts())
+    source = da.from_array(csc_matrix(x), chunks=(17, 11), asarray=False)
+    with pytest.warns(UserWarning, match="zero counts"):
+        expected = rsc.pp.normalize_shifted_clr(AnnData(x), alpha=alpha, out=True)
+    result = rsc.pp.normalize_shifted_clr(AnnData(source), alpha=alpha, out=True)
+    assert result.chunks == source.chunks
+    assert isinstance(result._meta, cp.ndarray)
+    cp.testing.assert_allclose(result.compute(), expected, rtol=1e-12, atol=1e-12)
+
+
 @needs_scanpy_shifted_clr
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])
 @pytest.mark.parametrize("alpha", [None, 0.3], ids=["estimated", "explicit"])

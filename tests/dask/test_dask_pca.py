@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
 import numpy as np
 import pytest
 from cupyx.scipy import sparse as cusparse
@@ -12,6 +13,43 @@ from testing.rapids_singlecell._helper import (
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
+
+
+@pytest.mark.parametrize("zero_center", [True, False])
+@pytest.mark.parametrize("chunks", [(-1, 2), (3, 2), (3, -1)], ids=["columns", "tiled", "rows"])
+def test_pca_dask_csc(client, zero_center, chunks):
+    counts = np.random.default_rng(7).poisson(0.6, size=(13, 7)).astype(np.float64)
+    counts[:3, :2] = 0
+    source = cusparse.csc_matrix(cp.asarray(counts))
+    X = da.from_array(source, chunks=chunks, asarray=False)
+    kwargs = {"n_comps": 3, "zero_center": zero_center, "dtype": "float64", "return_info": True}
+    embedding, components, ratio, variance = rsc.pp.pca(X, **kwargs)
+    reference, ref_components, ref_ratio, ref_variance = rsc.pp.pca(source, **kwargs)
+
+    assert embedding.chunks == (X.chunks[0], (3,))
+    sign = np.sign((components * ref_components).sum(axis=1))
+    np.testing.assert_allclose(embedding.compute().get() * sign, reference, atol=1e-10)
+    np.testing.assert_allclose(components * sign[:, None], ref_components, atol=1e-10)
+    np.testing.assert_allclose(ratio, ref_ratio)
+    np.testing.assert_allclose(variance, ref_variance)
+
+
+@pytest.mark.parametrize("solver", ["covariance_eigh", "full"])
+def test_pca_after_scaling_column_chunked_csc(dist_client, solver):
+    counts = np.random.default_rng(102).poisson(1, size=(17, 7)).astype(np.float64)
+    mask = np.array([True, False, True, True, False, True, True])
+    source = cusparse.csc_matrix(cp.asarray(counts))
+    X = da.from_array(source, chunks=(-1, 2), asarray=False)
+    scaled = rsc.pp.scale(X, zero_center=True)
+    assert scaled.chunks == X.chunks
+
+    embedding, components, _, _ = rsc.pp.pca(
+        scaled, n_comps=3, mask=mask, svd_solver=solver, dtype="float64", return_info=True
+    )
+    standard = (counts - counts.mean(axis=0)) / counts.std(axis=0, ddof=1)
+    u, s, vt = np.linalg.svd(standard[:, mask], full_matrices=False)
+    sign = np.sign((cp.asnumpy(components) * vt[:3]).sum(axis=1))
+    np.testing.assert_allclose(embedding.compute().get() * sign, u[:, :3] * s[:3], atol=1e-10)
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

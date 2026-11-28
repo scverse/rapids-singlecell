@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import cupy as cp
+import numpy as np
 import pytest
+from cupyx.scipy import sparse as cusparse
 from scanpy.datasets import pbmc3k, pbmc68k_reduced
 
 import rapids_singlecell as rsc
@@ -38,6 +40,45 @@ def test_mean_var(client, data_kind, axis, dtype, correction):
 
     cp.testing.assert_allclose(mean, dask_mean)
     cp.testing.assert_allclose(var, dask_var)
+
+
+@pytest.mark.parametrize("chunks", [(-1, 2), (3, -1), (3, 2)], ids=["columns", "rows", "tiled"])
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("correction", [0, 1])
+def test_mean_var_csc(client, chunks, axis, correction):
+    import dask
+    import dask.array as da
+
+    x = np.array([[0, 0, 0, 0, 0], [2, 0, 1, 5, 0], [0, 4, 0, 0, 0], [1, 0, 0, 0, 0]], dtype=np.float32)
+    X = da.from_array(cusparse.csc_matrix(cp.asarray(x)), chunks=chunks, asarray=False)
+
+    def fail_on_compute(*args, **kwargs):
+        pytest.fail("_get_mean_var computed a Dask array")
+
+    with dask.config.set(scheduler=fail_on_compute):
+        mean, var = _get_mean_var(X, axis=axis, correction=correction)
+    assert mean.chunks == var.chunks == (X.chunks[1 - axis],)
+    assert mean.dtype == var.dtype == np.float64
+    mean, var = dask.compute(mean, var)
+    cp.testing.assert_allclose(mean, x.mean(axis=axis, dtype=np.float64))
+    cp.testing.assert_allclose(var, x.var(axis=axis, ddof=correction, dtype=np.float64))
+
+
+def test_mean_var_csc_duplicate_entries(client):
+    import dask
+    import dask.array as da
+
+    data = cp.array([1.5, 2.0, -0.5, 4.0], dtype=cp.float64)
+    indices = cp.array([0, 0, 2, 1], dtype=cp.int32)
+    indptr = cp.array([0, 3, 4], dtype=cp.int32)
+    block = cusparse.csc_matrix((data, indices, indptr), shape=(3, 2))
+    X = da.from_array(block, chunks=block.shape, asarray=False)
+
+    mean, var = dask.compute(*_get_mean_var(X))
+    expected = np.array([[3.5, 0], [0, 4], [-0.5, 0]])
+    cp.testing.assert_allclose(mean, expected.mean(axis=0))
+    cp.testing.assert_allclose(var, expected.var(axis=0, ddof=1))
+    assert block.nnz == 4
 
 
 @pytest.mark.parametrize("array_type", ["csr", "dense"])

@@ -30,10 +30,11 @@ _RANK_SORT_MAX_WORKERS = 64
 def _apply_expm1_preserving_sparsity(X, scale: float):
     """Apply the inverse log1p transform without densifying sparse arrays."""
     if isinstance(X, DaskArray):
-        dtype = np.result_type(X.dtype, np.float32)
-        return X.map_blocks(_apply_expm1_preserving_sparsity, scale, dtype=dtype)
+        return X.map_blocks(
+            _apply_expm1_preserving_sparsity, scale, meta=_apply_expm1_preserving_sparsity(X._meta, scale)
+        )
     if sp.issparse(X) or cpsp.issparse(X):
-        result = X.copy()
+        result = _canonicalize_sparse(X.copy())
         xp = np if sp.issparse(result) else cp
         result.data = xp.expm1(result.data * scale)
         return result

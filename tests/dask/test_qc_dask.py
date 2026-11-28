@@ -1,16 +1,36 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
 import numpy as np
+import pandas as pd
 import pytest
+from anndata import AnnData
 from cupyx.scipy import sparse as cusparse
 from scanpy.datasets import pbmc3k
+from scipy import sparse
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
+
+
+@pytest.mark.parametrize("chunks", [(-1, 2), (2, 2)])
+def test_csc_qc_and_filters(client, chunks):
+    counts = sparse.csc_matrix([[0, 0, 0, 0, 0], [2, 0, 0, 0, 1], [1, 0, 4, 2, 0]], dtype=np.float32)
+    adata = AnnData(rsc.get.X_to_GPU(da.from_array(counts, chunks=chunks)))
+    reference = AnnData(rsc.get.X_to_GPU(counts))
+    for data in (adata, reference):
+        data.var["selected"] = [True, False, False, True, True]
+        rsc.pp.calculate_qc_metrics(data, qc_vars="selected", out=False)
+        rsc.pp.filter_cells(data, min_genes=2)
+        rsc.pp.filter_genes(data, min_cells=1)
+
+    pd.testing.assert_frame_equal(adata.obs, reference.obs)
+    pd.testing.assert_frame_equal(adata.var, reference.var)
+    np.testing.assert_array_equal(rsc.get.X_to_CPU(adata.X).compute().toarray(), reference.X.get().toarray())
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

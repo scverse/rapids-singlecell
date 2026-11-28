@@ -83,11 +83,6 @@ def _run_dask_adj(
             return np.hstack([es, pv])
         return es
 
-    # Create delayed tasks for each row block
-    # Rechunk to ensure all features are in one chunk per row block
-    if len(mat.chunks[1]) > 1:
-        mat = mat.rechunk({1: -1})
-
     tasks = []
     for i in range(len(mat.chunks[0])):
         block = mat.blocks[i, 0]
@@ -140,11 +135,6 @@ def _run_dask_idx(
         del chunk_gpu, cnct_gpu, starts_gpu, offsets_gpu
         cp.get_default_memory_pool().free_all_blocks()
         return es, pv
-
-    # Create delayed tasks for each row block
-    # Rechunk to ensure all features are in one chunk per row block
-    if len(mat.chunks[1]) > 1:
-        mat = mat.rechunk({1: -1})
 
     tasks = []
     for i in range(len(mat.chunks[0])):

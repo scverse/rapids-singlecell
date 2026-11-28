@@ -55,7 +55,7 @@ client = Client(cluster)
 
 ## Loading AnnData lazily from Zarr (from the multi-GPU notebook)
 
-Load `AnnData` from a Zarr store with dense or CSR-encoded `X` as a Dask array, and `obs/var` read eagerly. Chunk by rows, keeping all genes in each chunk.
+Read `X` as a Dask array and load `obs` and `var` eagerly. For dense or CSR-encoded `X`, chunk by cells and keep all genes in each chunk.
 
 ```python
 import anndata as ad
@@ -74,6 +74,9 @@ adata = ad.AnnData(
     var=ad.io.read_elem(f["var"]),
 )
 ```
+
+For CSC-encoded `X`, set the chunk size along genes, e.g. `chunks=(-1, 128)`.
+{func}`~.get.anndata_to_GPU` preserves the CSC format and chunk layout. The preprocessing pipeline below works with these gene chunks.
 
 ## Example: out-of-core preprocessing pipeline
 
@@ -133,6 +136,7 @@ The functions below are implemented to run on Dask‑backed `AnnData` with GPU a
 - {func}`~.pp.filter_cells`
 - {func}`~.pp.filter_genes`
 - {func}`~.pp.normalize_total`
+- {func}`~.pp.normalize_shifted_clr`
 - {func}`~.pp.log1p`
 - {func}`~.pp.sqrt`
 - {func}`~.pp.highly_variable_genes` (flavors: `seurat`, `cell_ranger`, `seurat_v3`, `seurat_v3_paper`, `poisson_gene_selection`)
@@ -145,8 +149,14 @@ The functions below are implemented to run on Dask‑backed `AnnData` with GPU a
 - {func}`~.tl.leiden` (set `use_dask=True` to distribute graph clustering)
 - {func}`~.tl.rank_genes_groups` (methods: `logreg`, `t-test`, `t-test_overestim_var`, `wilcoxon_binned`; not exact `wilcoxon`)
 - {func}`~rapids_singlecell.get.aggregate`
-- {func}`~rapids_singlecell.dcg.aucell`, {func}`~rapids_singlecell.dcg.gsea`, {func}`~rapids_singlecell.dcg.mlm`, {func}`~rapids_singlecell.dcg.ora`, {func}`~rapids_singlecell.dcg.ulm`, {func}`~rapids_singlecell.dcg.waggr` and {func}`~rapids_singlecell.dcg.zscore`
+- {func}`~rapids_singlecell.dcg.aucell`, {func}`~rapids_singlecell.dcg.gsea`, {func}`~rapids_singlecell.dcg.mlm`, {func}`~rapids_singlecell.dcg.ora`, {func}`~rapids_singlecell.dcg.ulm`, {func}`~rapids_singlecell.dcg.viper`, {func}`~rapids_singlecell.dcg.waggr` and {func}`~rapids_singlecell.dcg.zscore`
 - {func}`~rapids_singlecell.dcg.gsva` (computes Dask input into memory first)
+
+The expression-matrix functions listed above accept CuPy CSC chunks along cells, genes, or both.
+Grouped aggregation, t-tests, and binned Wilcoxon reduce gene chunks directly. As with CSR, binned Wilcoxon requires nonnegative sparse data.
+Logistic regression rechunks feature-split input into full-gene row partitions for cuML. Each worker must fit its assigned partitions in GPU memory.
+The batched decoupler methods also need all genes per batch. Use `bsize` to limit how many cells they gather at once from gene-chunked CSC.
+Centered scaling, shifted CLR normalization, and regression produce dense chunks. Covariance PCA keeps the gene-by-gene covariance matrix on one GPU.
 
 For Dask inputs, {func}`~.pp.normalize_total` does not support
 `exclude_highly_expressed=True`. {func}`~.pp.pca` uses the

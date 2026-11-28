@@ -52,7 +52,51 @@ def _norm_factor_case(data_kind, target_sum):
 
 
 def _fail_on_compute(*args, **kwargs):
-    raise AssertionError("normalize_total computed a Dask array")
+    raise AssertionError("Unexpected Dask computation")
+
+
+@pytest.mark.parametrize(("target_sum", "dtype"), [(None, cp.float32), (10, cp.float64)])
+def test_normalize_total_csc(client, target_sum, dtype):
+    import dask
+    import dask.array as da
+
+    x = cp.array([[0, 0, 0, 0, 0], [1, 0, 0, 1, 0], [0, 2, 6, 0, 0], [0, 0, 4, 0, 0], [0, 0, 1, 2, 3]], dtype=dtype)
+    chunks = ((3, 2), (2, 3))
+    source = da.from_array(cusparse.csc_matrix(x), chunks=chunks, asarray=False).persist()
+    adata = sc.AnnData(source)
+
+    with dask.config.set(scheduler="synchronous" if target_sum is None else _fail_on_compute):
+        normalized, factor = rsc.pp.normalize_total(adata, target_sum=target_sum, out=True)
+    assert normalized.chunks == chunks
+    assert factor.chunks == (chunks[0],)
+    assert normalized.dtype == factor.dtype == x.dtype
+    assert cusparse.isspmatrix_csc(normalized._meta)
+    normalized, factor, block = dask.compute(normalized, factor, normalized.blocks[0, 1])
+    assert cusparse.isspmatrix_csc(block)
+
+    expected_factor = cp.array([0, 2, 8, 4, 6], dtype=x.dtype) / (5 if target_sum is None else target_sum)
+    cp.testing.assert_allclose(factor, expected_factor)
+    cp.testing.assert_allclose(normalized.toarray(), x / cp.where(expected_factor == 0, 1, expected_factor)[:, None])
+    cp.testing.assert_array_equal(adata.X.compute().toarray(), x)
+
+
+def test_log1p_sqrt_csc(client):
+    import dask
+    import dask.array as da
+
+    values = cp.array([[0, 3, 0, 15, 1], [7, 0, 0, 0, 0]], dtype=cp.float32)
+    source = da.from_array(cusparse.csc_matrix(values), chunks=(-1, 2), asarray=False)
+    adata = sc.AnnData(source)
+    with dask.config.set(scheduler=_fail_on_compute):
+        rsc.pp.log1p(adata, base=2)
+        result = rsc.pp.sqrt(adata.X)
+    assert adata.uns["log1p"]["base"] == 2
+    for array in (adata.X, result):
+        assert array.chunks == source.chunks
+        assert cusparse.isspmatrix_csc(array._meta)
+    computed = result.compute()
+    assert cusparse.isspmatrix_csc(computed)
+    cp.testing.assert_allclose(computed.toarray(), cp.sqrt(cp.log2(1 + values)))
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

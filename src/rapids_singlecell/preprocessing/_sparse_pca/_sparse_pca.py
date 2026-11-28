@@ -6,14 +6,15 @@ from typing import Literal, Self, overload
 
 import cupy as cp
 import dask
-from cupyx.scipy.sparse import csr_matrix, spmatrix
+import dask.array as da
+from cupyx.scipy.sparse import csc_matrix, csr_matrix, spmatrix
 
 from rapids_singlecell._compat import (
     DaskArray,
     _meta_dense,
 )
 from rapids_singlecell._cuda import _spca_cuda as _spca
-from rapids_singlecell.preprocessing._utils import _get_mean_var
+from rapids_singlecell.preprocessing._utils import _canonicalize_sparse_block, _get_mean_var, _sum_dask_partials
 
 from ._helper import _check_matrix_for_zero_genes, _compute_cov, _copy_gram
 
@@ -90,31 +91,19 @@ class PCA_sparse:
         return X_transformed.get()
 
     def _transform_dask(self, X: DaskArray) -> DaskArray:
+        def project(block, components):
+            return (block @ components.T).T
+
+        components = da.from_array(self.components_, chunks=(-1, X.chunks[1]))
+        scores = _sum_dask_partials(X, 1, project, components, n_sums=components.shape[0], dtype=X.dtype).T
         if self.zero_center:
-
-            def _transform(X_part, mean_, components_):
-                pre_mean = mean_ @ components_.T
-                mean_impact = cp.ones((X_part.shape[0], 1), dtype=X_part.dtype) @ pre_mean.reshape(1, -1)
-                X_transformed = X_part.dot(components_.T) - mean_impact
-                return X_transformed
-        else:
-
-            def _transform(X_part, mean_, components_):
-                X_transformed = X_part.dot(components_.T)
-                return X_transformed
-
-        X_pca = X.map_blocks(
-            _transform,
-            mean_=self.mean_,
-            components_=self.components_,
-            dtype=X.dtype,
-            chunks=(X.chunks[0], self.n_components_),
-            meta=_meta_dense(X.dtype),
-        )
-
-        return X_pca
+            scores -= self.mean_ @ self.components_.T
+        return scores
 
     def fit_transform(self, X, y=None):
+        if isinstance(X, DaskArray) and isinstance(X._meta, csc_matrix):
+            # Sparse dot products sum duplicates in place on their operands.
+            X = X.map_blocks(_canonicalize_sparse_block, meta=X._meta)
         return self.fit(X).transform(X)
 
 
@@ -194,36 +183,36 @@ def _create_gram_matrix(x):
             stream=cp.cuda.get_current_stream().ptr,
         )
     elif isinstance(x, DaskArray):
-        n_cols = x.shape[1]
         if isinstance(x._meta, csr_matrix):
-            # Gram matrix for CSR matrix
-            def __gram_block(x_part):
-                gram_matrix = cp.zeros((n_cols, n_cols), dtype=x.dtype)
+            # Row-chunked CSR uses the same upper-triangle kernel as eager CSR.
+            def gram_block(block):
+                return _create_gram_matrix(block)[None, :, :]
 
-                _spca.gram_csr_upper(
-                    x_part.indptr,
-                    x_part.indices,
-                    x_part.data,
-                    nrows=x_part.shape[0],
-                    ncols=n_cols,
-                    out=gram_matrix,
-                    stream=cp.cuda.get_current_stream().ptr,
-                )
-                return gram_matrix[None, ...]  # need new axis for summing
+            partials = x.map_blocks(
+                gram_block,
+                new_axis=1,
+                chunks=((1,) * x.numblocks[0], (x.shape[1],), (x.shape[1],)),
+                meta=_meta_dense(x.dtype),
+            )
         else:
-            # Gram matrix for DaskArray of CuPy NDArray
-            def __gram_block(x_part):
-                gram_matrix = x_part.T.dot(x_part)
-                return gram_matrix[None, ...]
+            # A pair of gene chunks contributes one tile of the Gram matrix.
+            def gram_tile(left, right):
+                gram = left.T @ right
+                if isinstance(gram, spmatrix):
+                    gram = gram.toarray(order="C")
+                return gram[None, :, :]
 
-        n_blocks = x.blocks.size
-        gram_matrix = x.map_blocks(
-            __gram_block,
-            new_axis=(1,),
-            chunks=((1,) * n_blocks, (x.shape[1],), (x.shape[1],)),
-            meta=cp.array([]),
-            dtype=x.dtype,
-        ).sum(axis=0)
+            partials = da.blockwise(
+                gram_tile,
+                "ijk",
+                x,
+                "ij",
+                x,
+                "ik",
+                adjust_chunks={"i": 1},
+                meta=_meta_dense(x.dtype),
+            )
+        gram_matrix = partials.sum(axis=0) if x.numblocks[0] > 1 else partials[0, :, :]
     else:
         raise ValueError(f"Unsupported matrix type: {type(x)}")
     return gram_matrix

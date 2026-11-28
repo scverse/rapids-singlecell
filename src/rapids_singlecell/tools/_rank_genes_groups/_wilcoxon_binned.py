@@ -90,29 +90,29 @@ def _densified_gene_bytes(X, n_cells: int) -> int:
 def _fill_sparse_zero_bin(hist: cp.ndarray, group_counts: cp.ndarray) -> None:
     """Fill sparse histogram bin 0 from group size minus nonzero-bin counts."""
     nonzero_per_group = hist.sum(axis=2)  # (n_genes, n_groups)
-    hist[:, :, 0] = group_counts[None, :].astype(cp.uint32) - nonzero_per_group
+    hist[:, :, 0] = group_counts[None, :].astype(hist.dtype) - nonzero_per_group
 
 
 def _data_range(X) -> tuple[float, float]:
     """Compute (min, max) of the data, including implicit zeros for sparse."""
     if isinstance(X, DaskArray):
-        if cpsp.issparse(X._meta):
-            # Dask sparse: min is 0 (structural zeros).
-            # Compute max per block, then global max.
-            def _block_max(block, block_info=None):
-                if block.nnz > 0:
-                    return block.data.max().reshape(1)
-                return cp.zeros(1, dtype=block.dtype)
-
-            maxes = X.map_blocks(
-                _block_max,
-                dtype=X.dtype,
-                drop_axis=1,
-                chunks=((1,) * len(X.chunks[0]),),
-            )
-            return 0.0, float(maxes.max().compute())
         import dask
 
+        if cpsp.issparse(X._meta):
+
+            def block_range(block):
+                if block.nnz == 0:
+                    return cp.zeros((2, 1, 1), dtype=block.dtype)
+                return cp.stack((block.data.min(), block.data.max()))[:, None, None]
+
+            ranges = X.map_blocks(
+                block_range,
+                new_axis=0,
+                chunks=((2,), (1,) * X.numblocks[0], (1,) * X.numblocks[1]),
+                meta=cp.empty((0, 0, 0), dtype=X.dtype),
+            )
+            lo, hi = dask.compute(ranges[0].min(), ranges[1].max())
+            return min(0.0, float(lo)), max(0.0, float(hi))
         lo, hi = dask.compute(X.min(), X.max())
         return float(lo), float(hi)
     if cpsp.issparse(X) or sp.issparse(X):
@@ -151,24 +151,10 @@ def wilcoxon_binned(
 
     # Dask sparse cannot bin negatives correctly because implicit zeros use bin 0.
     # Refuse instead of silently mis-ranking; in-memory sparse uses dense fallback.
+    data_range = None
     if isinstance(X, DaskArray) and cpsp.issparse(X._meta):
-
-        def _block_data_min(block):
-            if block.nnz > 0:
-                return block.data.min().reshape(1)
-            return cp.zeros(1, dtype=block.dtype)
-
-        data_min = float(
-            X.map_blocks(
-                _block_data_min,
-                dtype=X.dtype,
-                drop_axis=1,
-                chunks=((1,) * len(X.chunks[0]),),
-            )
-            .min()
-            .compute()
-        )
-        if data_min < 0:
+        data_range = _data_range(X)
+        if data_range[0] < 0:
             raise ValueError(
                 "wilcoxon_binned does not support negative values in Dask "
                 "sparse input; the binned approximation mis-ranks implicit "
@@ -184,6 +170,8 @@ def wilcoxon_binned(
     # Dask keeps rows but kernels skip sentinels, avoiding dummy-group atomics.
     if ireference is not None and has_unselected:
         if isinstance(X, DaskArray):
+            if bin_range == "auto":
+                data_range = _data_range(X[group_codes_np != n_groups, :])
             has_unselected = False
         else:
             selected = group_codes_np != n_groups
@@ -239,7 +227,7 @@ def wilcoxon_binned(
 
     # Prepare GPU arrays and bin arithmetic
     if bin_range == "auto":
-        bin_low, bin_high = _data_range(X)
+        bin_low, bin_high = _data_range(X) if data_range is None else data_range
     else:
         bin_low, bin_high = _LOG1P_RANGE
     n_bins_total = n_bins + 1
@@ -258,7 +246,6 @@ def wilcoxon_binned(
         "n_bins": n_bins,
         "bin_low": bin_low,
         "inv_bin_width": inv_bin_width,
-        "n_bins_total": n_bins_total,
         "n_cells_per_group": n_cells_per_group,
         "n_cells_total": n_cells,
         "n_cells_per_group_hist": n_cells_per_group_hist_gpu,
@@ -386,7 +373,6 @@ def process_gene_batch(
     n_bins: int,
     bin_low: float,
     inv_bin_width: float,
-    n_bins_total: int,
     n_cells_per_group: cp.ndarray,
     n_cells_total: int,
     n_cells_per_group_hist: cp.ndarray,
@@ -404,7 +390,6 @@ def process_gene_batch(
     (+ ``group_nnz``) on the streamed window (fused means, no ``_basic_stats``).
     """
     n_hist_groups = n_cells_per_group_hist.shape[0]
-    n_genes_batch = stop - start
 
     is_sparse = False
     if force_dense and (cpsp.issparse(X) or sp.issparse(X)):
@@ -467,11 +452,9 @@ def process_gene_batch(
             stop=stop,
             group_codes=group_codes,
             n_hist_groups=n_hist_groups,
-            n_genes_batch=n_genes_batch,
             n_bins=n_bins,
             bin_low=bin_low,
             inv_bin_width=inv_bin_width,
-            n_bins_total=n_bins_total,
         )
         is_sparse = cpsp.issparse(X._meta)
     elif isinstance(X, cpsp.csc_matrix):
@@ -905,78 +888,39 @@ def _process_dask(
     stop: int,
     group_codes: cp.ndarray,
     n_hist_groups: int,
-    n_genes_batch: int,
     n_bins: int,
     bin_low: float,
     inv_bin_width: float,
-    n_bins_total: int,
 ) -> cp.ndarray:
-    """Build a column-range histogram from an unsliced Dask array."""
+    """Reduce row-block histograms within each gene partition overlapping the window."""
     import dask.array as da
 
-    if cpsp.isspmatrix_csr(X._meta):
+    def hist_block(block, codes, *, gene_start, gene_stop):
+        codes = codes.ravel()
+        kwargs = {"n_bins": n_bins, "bin_low": bin_low, "inv_bin_width": inv_bin_width}
+        if cpsp.issparse(block):
+            launch = _launch_csc if cpsp.isspmatrix_csc(block) else _launch_csr
+            hist = launch(block, codes, n_hist_groups, start=gene_start, stop=gene_stop, **kwargs)
+        else:
+            hist = _launch_dense(block[:, gene_start:gene_stop], codes, n_hist_groups, **kwargs)
+        return hist[None, ...]
 
-        def _hist_block(block, block_info=None):
-            if block_info is None or block_info == []:
-                return cp.zeros((1, n_genes_batch, n_hist_groups, n_bins_total), dtype=cp.uint32)
-            row_start = block_info[0]["array-location"][0][0]
-            row_stop = block_info[0]["array-location"][0][1]
-            codes_chunk = group_codes[row_start:row_stop]
-            hist = cp.zeros((n_genes_batch, n_hist_groups, n_bins_total), dtype=cp.uint32)
-            _wb.csr_hist(
-                block.data,
-                block.indices,
-                block.indptr,
-                codes_chunk,
-                hist,
-                n_cells=block.shape[0],
-                n_genes=n_genes_batch,
-                n_groups=n_hist_groups,
-                n_bins=n_bins,
-                bin_low=float(bin_low),
-                inv_bin_width=float(inv_bin_width),
-                gene_start=start,
-                stream=cp.cuda.get_current_stream().ptr,
-            )
-            return hist[None, ...]
-
-    elif isinstance(X._meta, cp.ndarray):
-
-        def _hist_block(block, block_info=None):
-            if block_info is None or block_info == []:
-                return cp.zeros((1, n_genes_batch, n_hist_groups, n_bins_total), dtype=cp.uint32)
-            row_start = block_info[0]["array-location"][0][0]
-            row_stop = block_info[0]["array-location"][0][1]
-            codes_chunk = group_codes[row_start:row_stop]
-
-            blk = cp.asfortranarray(cp.asarray(block[:, start:stop]))
-            hist = cp.zeros((n_genes_batch, n_hist_groups, n_bins_total), dtype=cp.uint32)
-            _wb.dense_hist(
-                blk,
-                codes_chunk,
-                hist,
-                n_cells=blk.shape[0],
-                n_genes=n_genes_batch,
-                n_groups=n_hist_groups,
-                n_bins=n_bins,
-                bin_low=float(bin_low),
-                inv_bin_width=float(inv_bin_width),
-                stream=cp.cuda.get_current_stream().ptr,
-            )
-            return hist[None, ...]
-
-    partial_hists = da.map_blocks(
-        _hist_block,
-        X,
-        dtype=cp.uint32,
-        meta=cp.empty((), dtype=cp.uint32),
-        drop_axis=1,
-        new_axis=[1, 2, 3],
-        chunks=(
-            tuple(1 for _ in X.chunks[0]),
-            (n_genes_batch,),
-            (n_hist_groups,),
-            (n_bins_total,),
-        ),
-    )
-    return partial_hists.sum(axis=0).compute()
+    codes = da.from_array(group_codes, chunks=(X.chunks[0],))[:, None]
+    boundaries = np.cumsum((0, *X.chunks[1]))
+    first = np.searchsorted(boundaries, start, side="right") - 1
+    last = np.searchsorted(boundaries, stop, side="left")
+    histograms = []
+    for j in range(first, last):
+        lo = max(start - boundaries[j], 0)
+        hi = min(stop - boundaries[j], X.chunks[1][j])
+        partials = X.blocks[:, j].map_blocks(
+            hist_block,
+            codes,
+            gene_start=lo,
+            gene_stop=hi,
+            new_axis=(2, 3),
+            chunks=((1,) * X.numblocks[0], (hi - lo,), (n_hist_groups,), (n_bins + 1,)),
+            meta=cp.empty((0, 0, 0, 0), dtype=cp.uint32),
+        )
+        histograms.append(partials.sum(axis=0) if X.numblocks[0] > 1 else partials[0])
+    return da.concatenate(histograms, axis=0).compute()

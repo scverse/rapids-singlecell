@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask
+import dask.array as da
+import numpy as np
+import pandas as pd
 import pytest
+from anndata import AnnData
 from scanpy.datasets import pbmc3k_processed, pbmc68k_reduced
+from scipy import sparse
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
@@ -11,6 +17,38 @@ from testing.rapids_singlecell._helper import (
 )
 
 A = pytest.importorskip("anndata.acc").A
+
+
+@pytest.mark.parametrize("chunks", [(11, -1), (-1, 3), (11, 3)], ids=["rows", "columns", "tiled"])
+def test_logreg_dask_csc(dist_client, chunks, monkeypatch):
+    from cuml.dask.linear_model import LogisticRegression
+
+    groups = np.arange(68) % 4
+    counts = np.random.default_rng(15).poisson(0.8, size=(len(groups), 13)).astype(np.float64)
+    counts[np.arange(len(groups)), groups] += 3
+    group_order = ["2", "0", "3"]
+    mask = np.arange(counts.shape[1]) % 4 != 1
+    fit = LogisticRegression.fit
+
+    def check_partitions(model, X, y):
+        assert X.numblocks[0] > 1 and X.numblocks[1] == 1
+        assert X.chunks[0] == y.chunks[0]
+        return fit(model, X, y)
+
+    monkeypatch.setattr(LogisticRegression, "fit", check_partitions)
+    results = []
+    for source, layout in [(sparse.csr_matrix(counts), (11, -1)), (sparse.csc_matrix(counts), chunks)]:
+        adata = AnnData(rsc.get.X_to_GPU(da.from_array(source, chunks=layout)))
+        adata.obs["group"] = pd.Categorical(groups.astype(str))
+        with dask.config.set({"array.chunk-size": "768 B"}):
+            rsc.tl.rank_genes_groups(adata, "group", groups=group_order, method="logreg", mask=mask, tol=1e-8)
+        results.append(adata.uns["rank_genes_groups"])
+
+    expected, actual = results
+    assert actual["names"].dtype.names == tuple(group_order)
+    for group in group_order:
+        np.testing.assert_array_equal(actual["names"][group], expected["names"][group])
+        np.testing.assert_allclose(actual["scores"][group], expected["scores"][group], atol=1e-4, rtol=1e-5)
 
 
 def _compare_top_genes(result1, result2, top_n=10, min_overlap=9):

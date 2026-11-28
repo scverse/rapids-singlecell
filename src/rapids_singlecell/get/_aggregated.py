@@ -17,7 +17,7 @@ from scverse_misc import deprecated_arg
 from rapids_singlecell._compat import DaskArray, _meta_dense
 from rapids_singlecell._cuda import _aggr_cuda
 from rapids_singlecell._settings import Preset, settings
-from rapids_singlecell.preprocessing._utils import _check_gpu_X
+from rapids_singlecell.preprocessing._utils import _canonicalize_sparse_block, _check_gpu_X
 
 from ._out import DEPR_USE
 from ._utils import (
@@ -95,8 +95,10 @@ class Aggregate:
             else cp.zeros(len(groupby.categories), dtype=cp.int64)
         )
         self.n_cells = counts.astype(cp.float64, copy=False).reshape(-1, 1)
-        if data.dtype.kind != "f" and not isinstance(data, DaskArray):
+        if data.dtype.kind != "f":
             data = data.astype(cp.float32, copy=False)
+        if cp_sparse.issparse(data):
+            data = _canonicalize_sparse_block(data)
         self.data = data
 
     groupby: cp.ndarray
@@ -224,18 +226,21 @@ class Aggregate:
         i_count = plane_order.index("count") if need_count else None
         i_sqsum = plane_order.index("sqsum") if need_sqsum else None
 
-        is_sparse = not isinstance(self.data._meta, cp.ndarray)
         n_groups = self.n_cells.shape[0]
 
         def __aggregate_dask(X_part, mask_part, groupby_part):
-            out = cp.zeros((1, n_planes, n_groups, self.data.shape[1]), dtype=cp.float64)
+            out = cp.zeros((1, n_planes, n_groups, X_part.shape[1]), dtype=cp.float64)
+            if 0 in X_part.shape:
+                return out
             gb = groupby_part.ravel()
             mk = mask_part.ravel()
             out_sum = out[0, i_sum] if need_sum else None
             out_count = out[0, i_count] if need_count else None
             out_sqsum = out[0, i_sqsum] if need_sqsum else None
 
-            if is_sparse:
+            if cp_sparse.issparse(X_part):
+                if need_sqsum or need_count:
+                    X_part = _canonicalize_sparse_block(X_part)
                 _aggr_cuda.sparse_aggr(
                     X_part.indptr,
                     X_part.indices,
@@ -247,10 +252,12 @@ class Aggregate:
                     mask=mk,
                     n_cells=X_part.shape[0],
                     n_genes=X_part.shape[1],
-                    is_csc=False,
+                    is_csc=cp_sparse.isspmatrix_csc(X_part),
                     stream=cp.cuda.get_current_stream().ptr,
                 )
             else:
+                if not (X_part.flags.c_contiguous or X_part.flags.f_contiguous):
+                    X_part = cp.ascontiguousarray(X_part)
                 _aggr_cuda.dense_aggr(
                     X_part,
                     out_sum=out_sum,
@@ -284,10 +291,10 @@ class Aggregate:
             dtype=cp.float64,
             new_axis=(1, 2),
             chunks=(
-                (1,) * self.data.blocks.size,
+                (1,) * self.data.numblocks[0],
                 (n_planes,),
                 (n_groups,),
-                (self.data.shape[1],),
+                self.data.chunks[1],
             ),
         )
 
@@ -654,7 +661,7 @@ def aggregate(
         data = X_to_GPU(data)
         is_host = False
     if not is_host:
-        _check_gpu_X(data, allow_dask=True)
+        _check_gpu_X(data._meta if isinstance(data, DaskArray) else data)
 
     values = _get_vec(adata, by_refs, dim=axis_name)
     dim_df = pd.DataFrame(

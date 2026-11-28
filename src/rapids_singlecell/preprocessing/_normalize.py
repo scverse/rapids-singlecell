@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import math
 import warnings
-from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, Union
 
 import cupy as cp
 from anndata import AnnData
 from cupyx.scipy import sparse
-from cupyx.scipy.sparse import csr_matrix
 from scanpy._utils import view_to_actual
 from scverse_misc import deprecated_arg
 
@@ -32,7 +30,13 @@ from rapids_singlecell.get._out import (
     deprecated_copy,
 )
 
-from ._utils import _check_gpu_X, _check_nonnegative_integers, _get_mean_var
+from ._utils import (
+    _canonicalize_sparse_block,
+    _check_gpu_X,
+    _check_nonnegative_integers,
+    _get_mean_var,
+    _sum_dask_partials,
+)
 
 if TYPE_CHECKING:
     from cupyx.scipy.sparse import spmatrix
@@ -319,7 +323,22 @@ def _normalize_total_dask(X: DaskArray, target_sum: float | None, *, copy: bool)
     if target_sum is None:
         target_sum = _get_target_sum_dask(X)
 
-    if isinstance(X._meta, sparse.csr_matrix):
+    if isinstance(X._meta, sparse.csc_matrix):
+        counts = _row_sums(X)
+
+        def row_scales(counts):
+            scales = _counts_to_scales(counts, target_sum)
+            # Match the fused CSR and dense kernels, which skip nonpositive scales.
+            return cp.where(scales > 0, scales, 1)
+
+        def scale_csc(X_part, scales):
+            X_part = X_part.copy()
+            X_part.data *= scales.ravel()[X_part.indices]
+            return X_part
+
+        scales = counts.map_blocks(row_scales, meta=counts._meta)
+        X = X.map_blocks(scale_csc, scales[:, None], meta=X._meta)
+    elif isinstance(X._meta, sparse.csr_matrix):
         from rapids_singlecell._cuda import _norm_cuda as _nc
 
         def __mul(X_part):
@@ -360,6 +379,14 @@ def _row_sums(X: ArrayTypesDask) -> cp.ndarray | DaskArray:
     """Row sums, lazy for Dask arrays (whose sparse blocks `X.sum` can't reduce)."""
     if not isinstance(X, DaskArray):
         return X.sum(axis=1).ravel()
+    if isinstance(X._meta, sparse.csc_matrix):
+
+        def sum_csc(X_part):
+            counts = cp.zeros(X_part.shape[0], dtype=X_part.dtype)
+            cp.add.at(counts, X_part.indices, X_part.data)
+            return counts[None, :]
+
+        return _sum_dask_partials(X, 1, sum_csc, n_sums=1, dtype=X.dtype)[0]
     if isinstance(X._meta, sparse.csr_matrix):
         from rapids_singlecell._cuda import _norm_cuda as _nc
 
@@ -389,17 +416,15 @@ def _row_sums(X: ArrayTypesDask) -> cp.ndarray | DaskArray:
     )
 
 
-def _get_target_sum_dask(X: DaskArray) -> int:
+def _get_target_sum_dask(X: DaskArray) -> float:
     counts_per_cell = _row_sums(X).compute()
     counts_per_cell = counts_per_cell[counts_per_cell > 0]
-    target_sum = cp.median(counts_per_cell)
-    return target_sum
+    return float(cp.median(counts_per_cell))
 
 
 def _calc_log1p(X: ArrayTypesDask, base: float | None = None) -> ArrayTypesDask:
     if isinstance(X, DaskArray):
-        meta = _meta_sparse if isinstance(X._meta, csr_matrix) else _meta_dense
-        X = X.map_blocks(partial(_calc_log1p, base=base), meta=meta(X.dtype))
+        X = X.map_blocks(_calc_log1p, base=base, meta=_calc_log1p(X._meta, base=base))
     else:
         X = X.copy()
         if sparse.issparse(X):
@@ -480,8 +505,7 @@ def log1p(
 
 def _calc_sqrt(X: ArrayTypesDask) -> ArrayTypesDask:
     if isinstance(X, DaskArray):
-        meta = _meta_sparse if isinstance(X._meta, csr_matrix) else _meta_dense
-        X = X.map_blocks(_calc_sqrt, meta=meta(X.dtype))
+        X = X.map_blocks(_calc_sqrt, meta=_calc_sqrt(X._meta))
     else:
         X = X.copy()
         if sparse.issparse(X):
@@ -819,9 +843,18 @@ def normalize_shifted_clr(
     scale = 4.0 * float(alpha)
 
     if isinstance(X, DaskArray):
-        if len(X.chunks[1]) > 1:
-            raise ValueError("Dask arrays must be chunked along the first axis only.")
-        X = X.map_blocks(_shifted_clr, scale, meta=_meta_dense(X.dtype), dtype=X.dtype)
+        if sparse.isspmatrix_csc(X._meta):
+
+            def log_counts(block):
+                return (_canonicalize_sparse_block(block) * scale).log1p()
+
+            logged = X.map_blocks(log_counts, meta=X._meta)
+            offsets = (_row_sums(logged.astype(cp.float64)) / X.shape[1]).astype(X.dtype)
+            X = logged.map_blocks(
+                lambda block, offset: block.toarray() - offset, offsets[:, None], meta=_meta_dense(X.dtype)
+            )
+        else:
+            X = X.map_blocks(_shifted_clr, scale, meta=_meta_dense(X.dtype), dtype=X.dtype)
     else:
         cell_depths = X.sum(axis=1)
         if not bool((cell_depths > 0).all()):

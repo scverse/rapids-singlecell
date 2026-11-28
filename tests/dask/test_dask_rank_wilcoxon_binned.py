@@ -190,7 +190,59 @@ def test_wilcoxon_binned_dask_reference_subset(client, data_kind):
     _compare_scores(adata.uns["rank_genes_groups"], dask_data.uns["rank_genes_groups"])
 
 
-def test_wilcoxon_binned_dask_negative_sparse_raises(client):
+@pytest.mark.parametrize("chunks", [(-1, 3), (11, 3)], ids=["columns", "tiled"])
+@pytest.mark.parametrize("reference", ["rest", "b"])
+def test_wilcoxon_binned_csc(client, chunks, reference, monkeypatch):
+    import cupy as cp
+    import dask.array as da
+    import pandas as pd
+    from anndata import AnnData
+    from cupyx.scipy.sparse import csc_matrix
+
+    from rapids_singlecell.tools._rank_genes_groups import _wilcoxon_binned
+
+    counts = np.random.default_rng(127).poisson(0.7, size=(38, 8))
+    counts[:11, :3] = 0
+    counts[:, 0] = 0
+    counts[-2, 7] = 200  # in the excluded group for the a-vs-b comparison
+    x = csc_matrix(cp.asarray(np.log1p(counts), dtype=cp.float32))
+    labels = pd.Categorical(np.resize(["c", "a", "b"], counts.shape[0]))
+    adata = AnnData(x)
+    adata.obs["group"] = labels
+    kwargs = {
+        "method": "wilcoxon_binned",
+        "groups": ["a"],
+        "reference": reference,
+        "pts": True,
+        "tie_correct": True,
+        "bin_range": "auto",
+        "n_bins": 8,
+        "out": True,
+        "use": A.X,
+        "mean_in_log_space": False,
+    }
+    expected = rsc.tl.rank_genes_groups(adata, "group", **kwargs)
+    # A negative stored component of a positive coordinate must be summed before the sign check.
+    values = cp.repeat(x.data, 2)
+    values[::2] += 0.25
+    values[1::2] = -0.25
+    source = csc_matrix((values, cp.repeat(x.indices, 2), 2 * x.indptr), shape=x.shape)
+    adata.X = da.from_array(source, chunks=chunks, asarray=False)
+    monkeypatch.setattr(_wilcoxon_binned, "_auto_chunk_width", lambda *args, **kwargs: 2)
+    result = rsc.tl.rank_genes_groups(adata, "group", **kwargs)
+
+    order = np.argsort(result["names"]["a"])
+    ref_order = np.argsort(expected["names"]["a"])
+    np.testing.assert_array_equal(result["names"]["a"][order], expected["names"]["a"][ref_order])
+    for key in ("scores", "pvals", "pvals_adj", "logfoldchanges"):
+        np.testing.assert_allclose(result[key]["a"][order], expected[key]["a"][ref_order], atol=1e-6)
+    pd.testing.assert_frame_equal(result["pts"], expected["pts"])
+    if reference == "rest":
+        pd.testing.assert_frame_equal(result["pts_rest"], expected["pts_rest"])
+
+
+@pytest.mark.parametrize("storage", ["csr", "csc"])
+def test_wilcoxon_binned_dask_negative_sparse_raises(client, storage):
     """Dask sparse input with a stored negative is refused (the binned histogram
     cannot place implicit zeros correctly for signed data)."""
     import anndata as ad_mod
@@ -200,11 +252,17 @@ def test_wilcoxon_binned_dask_negative_sparse_raises(client):
     rng = np.random.default_rng(0)
     X = np.abs(rng.standard_normal((60, 8))).astype(np.float32)
     X[X < 0.5] = 0.0
-    X[0, 0] = -1.0  # one stored negative
+    X[-1, -1] = -1.0  # one stored negative in the last tile
     obs = pd.DataFrame({"g": pd.Categorical([f"{i % 3}" for i in range(60)])}, index=[str(i) for i in range(60)])
     var = pd.DataFrame(index=[f"v{i}" for i in range(8)])
     adata = ad_mod.AnnData(X=sp.csr_matrix(X), obs=obs, var=var)
-    adata.X = as_sparse_cupy_dask_array(adata.X).persist()
+    if storage == "csc":
+        import dask.array as da
+        from cupyx.scipy.sparse import csc_matrix
+
+        adata.X = da.from_array(csc_matrix(adata.X.tocsc()), chunks=(11, 3), asarray=False)
+    else:
+        adata.X = as_sparse_cupy_dask_array(adata.X).persist()
 
     with pytest.raises(ValueError, match="negative values in Dask sparse"):
         rsc.tl.rank_genes_groups(

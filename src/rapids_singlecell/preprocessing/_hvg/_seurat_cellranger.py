@@ -6,9 +6,9 @@ from typing import TYPE_CHECKING, Literal
 import cupy as cp
 import numpy as np
 import pandas as pd
-from cupyx.scipy.sparse import csr_matrix, issparse
+from cupyx.scipy.sparse import issparse
 
-from rapids_singlecell._compat import DaskArray, _meta_dense, _meta_sparse
+from rapids_singlecell._compat import DaskArray
 from rapids_singlecell.get import _get_obs_rep
 from rapids_singlecell.preprocessing._qc import _basic_qc
 from rapids_singlecell.preprocessing._utils import (
@@ -26,8 +26,7 @@ if TYPE_CHECKING:
 
 def _hvg_expm1(X):
     if isinstance(X, DaskArray):
-        meta = _meta_sparse if isinstance(X._meta, csr_matrix) else _meta_dense
-        X = X.map_blocks(_hvg_expm1, meta=meta(X.dtype))
+        X = X.map_blocks(_hvg_expm1, meta=X._meta)
     else:
         X = X.copy()
         if issparse(X):

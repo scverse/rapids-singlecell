@@ -267,8 +267,16 @@ def extract(
     mat, row, col = _extract(data, layer=layer, raw=raw, pre_load=pre_load)
     # Global transforms must validate and filter before shuffling features,
     # just as for an equivalent in-memory matrix.
-    if materialize and isinstance(mat, DaskArray):
-        mat = mat.compute()
+    if isinstance(mat, DaskArray):
+        if materialize:
+            mat = mat.compute()
+        elif mat.numblocks[1] > 1:
+            # Score complete feature sets per batch. Bound CSC row batches before
+            # combining gene chunks or shuffling features to break ties.
+            rows = mat.chunks[0]
+            if getattr(mat._meta, "format", None) == "csc" and max(rows) > bsize:
+                rows = int(bsize)
+            mat = mat.rechunk((rows, -1), method="tasks")
     # Validate
     if not pd.Index(col).is_unique:
         raise ValueError("mat contains repeated feature names, please make them unique")

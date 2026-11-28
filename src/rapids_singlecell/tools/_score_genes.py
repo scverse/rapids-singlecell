@@ -3,7 +3,6 @@ from __future__ import annotations
 import warnings
 from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
-import cupy as cp
 import dask
 import numpy as np
 import pandas as pd
@@ -112,7 +111,7 @@ def score_genes(
     use_raw = _check_use_raw(adata, src.get("layer", use), use_raw=use_raw)
     X = _get_arr(adata, use_raw=use_raw, **src)
     X = X_to_GPU(X)
-    _check_gpu_X(X, allow_dask=True)
+    _check_gpu_X(X._meta if isinstance(X, DaskArray) else X)
     rng = np.random.default_rng(rng)
     rng = _if_legacy_apply_global(rng)
 
@@ -137,11 +136,8 @@ def score_genes(
         if ctrl_as_ref:
             msg += " Try setting `ctrl_as_ref=False`."
         raise RuntimeError(msg)
-    gene_array = cp.array(var_names.isin(gene_list), dtype=cp.bool_)
-    control_array = cp.array(var_names.isin(control_genes), dtype=cp.bool_)
-    # count masked columns, not names: duplicated var_names select several columns
-    means_list = _nan_mean(X, axis=1, mask=gene_array, n_features=int(gene_array.sum()))
-    means_control = _nan_mean(X, axis=1, mask=control_array, n_features=int(control_array.sum()))
+    means_list = _nan_mean(X, axis=1, mask=var_names.isin(gene_list))
+    means_control = _nan_mean(X, axis=1, mask=var_names.isin(control_genes))
     if isinstance(X, DaskArray):
         means_list, means_control = dask.compute(means_list, means_control)
 
@@ -190,12 +186,14 @@ def _score_genes_bins(
     rng: np.random.Generator,
 ) -> Generator[pd.Index[str]]:
     # average expression of genes
-    idx = cp.array(var_names.isin(gene_pool), dtype=cp.bool_)
-    nanmeans = _nan_mean(X, axis=0, mask=idx, n_features=len(gene_pool))
+    idx = var_names.isin(gene_pool)
+    nanmeans = _nan_mean(X, axis=0, mask=None if idx.all() else idx)
     if isinstance(X, DaskArray):
         nanmeans = nanmeans.compute()
     nanmeans = nanmeans.get()
-    obs_avg = pd.Series(nanmeans, index=gene_pool)
+    obs_avg = pd.Series(nanmeans, index=var_names[idx].astype("string"))
+    if not obs_avg.index.equals(gene_pool):
+        obs_avg = obs_avg.loc[gene_pool]
     # Sometimes (and I don’t know how) missing data may be there, with NaNs for missing entries
     obs_avg = obs_avg[np.isfinite(obs_avg)]
 

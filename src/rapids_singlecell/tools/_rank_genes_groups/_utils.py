@@ -11,6 +11,9 @@ import cupyx.scipy.sparse as cpsp
 import numpy as np
 import scipy.sparse as sp
 
+from rapids_singlecell._compat import DaskArray
+from rapids_singlecell.preprocessing._utils import _canonicalize_sparse_block
+
 if TYPE_CHECKING:
     import pandas as pd
     from numpy.typing import NDArray
@@ -80,6 +83,8 @@ def _canonicalize_sparse(X):
 
     Fast Wilcoxon ranks stored nnz once, so it expects scanpy's summed view.
     """
+    if isinstance(X, DaskArray) and getattr(X._meta, "format", None) in {"csr", "csc"}:
+        return X.map_blocks(_canonicalize_sparse_block, meta=X._meta)
     if not (sp.issparse(X) or cpsp.issparse(X)) or getattr(X, "format", None) not in {"csr", "csc"}:
         return X
     # scipy scans for the flag on one thread (seconds on large matrices) and
