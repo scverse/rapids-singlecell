@@ -5,7 +5,6 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import partial
-from operator import getitem
 from types import SimpleNamespace
 
 import cupy as cp
@@ -14,17 +13,12 @@ import numpy as np
 from ._wilcoxon_records import _on_device, csc_records, pack_records, range_base, rank_records
 
 
-def _pack_row(x, codes, *, edges, on_host, short_from, block_id=None):
+def _pack_row(x, codes, *, edges, short_from, block_id=None):
     if short_from is not None and block_id[0] >= short_from:
         edges = edges[: len(edges) // 2 + 1]
     parts = pack_records(x, codes[:, 0], edges)
     if parts is None:
         parts = [None] * (len(edges) - 1)
-    elif on_host and parts[0][3]:
-        # Each gene shard uses the same immutable dictionary from this CSR row chunk.
-        lookup = parts[0][2]
-        table = lookup.get(out=np.empty(lookup.shape, lookup.dtype))
-        parts = [(ptr, words, table, bits) for ptr, words, _, bits in parts]
     block = np.empty((1, 1), dtype=object)
     block[0, 0] = parts
     return block
@@ -54,6 +48,17 @@ def _host_part(part):
 
 def _record_sizes(parts, *_drained):
     return None if parts[0] is None else [sum(a.nbytes for a in part[:3]) for part in parts]
+
+
+def _reserve(parts, remaining):
+    remaining = remaining.copy()
+    if (sizes := _record_sizes(parts)) is not None:
+        remaining[: len(sizes)] -= sizes
+    return remaining
+
+
+def _piece(parts, index, remaining):
+    return parts[index] if remaining is None or remaining.min() >= 0 else None
 
 
 def _gene_bytes(x, labels):
@@ -146,7 +151,11 @@ def _project_window(
     retained = np.zeros(len(columns), np.int64)
     sources = list(dict.fromkeys(workers)) if on_host or isinstance(X._meta, cp.ndarray) else []
 
-    pack = partial(_pack_row, edges=edges, on_host=on_host, short_from=short_from)
+    # A speculative projection can give one physical owner multiple shards.
+    if on_host:
+        budget //= max(workers.count(w) for w in workers)
+    remaining = np.full(len(columns), budget, np.int64) if on_host else None
+    pack = partial(_pack_row, edges=edges, short_from=short_from)
     packed = X.map_blocks(pack, codes, chunks=(1, 1), meta=np.empty((0, 0), object))
     (packed,) = dask.optimize(packed)
     rows = range(X.numblocks[0]) if selected is None else selected
@@ -159,6 +168,7 @@ def _project_window(
     wave = on_host and getattr(X._meta, "format", None) == "csr"
 
     def submit(slots):
+        nonlocal remaining
         batch = []
         for i in slots:
             if (row := next(lanes[i], None)) is None:
@@ -170,10 +180,12 @@ def _project_window(
             # Peer transfers must not overlap the full-width sparse read or log1p on any owner.
             wait([task for *_, task in batch])
         for i, row, source, task in batch:
+            if on_host:
+                remaining = client.submit(_reserve, task, remaining, workers=source)
             short = short_from is not None and row >= short_from
             parts, arrived, drained = [], [], []
             for j, owner in enumerate(workers[: len(columns) // 2 if short else len(columns)]):
-                piece = client.submit(getitem, task, j, workers=source)
+                piece = client.submit(_piece, task, j, remaining, workers=source)
                 remote = not source or owner != source[0]
                 if remote:
                     piece = client.submit(identity, piece, workers=[owner], pure=False)
@@ -262,7 +274,7 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget):
         edges = np.r_[left, right[1:]]
         with suppress(MemoryError):
             if host_budget:
-                saved, _ = project(edges, workers=workers * 2, budget=reserve, short_from=reread[0])
+                saved, _ = project(edges, workers=workers * 2, budget=host_budget, short_from=reread[0])
                 if saved:
                     width = split
                     first, saved = saved[: len(workers)], saved[len(workers) :]

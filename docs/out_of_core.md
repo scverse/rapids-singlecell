@@ -84,8 +84,6 @@ rsc.get.anndata_to_GPU(adata)
 # Normalize and transform
 rsc.pp.normalize_total(adata, target_sum=10_000)
 rsc.pp.log1p(adata)
-
-# Rank all genes for each cell type against the remaining cells
 rsc.tl.rank_genes_groups(adata, "cell_type", method="wilcoxon", use="X", tie_correct=True, pts=True)
 
 # HVG selection
@@ -159,12 +157,11 @@ supported.
 (out-of-core-wilcoxon)=
 ## Exact Wilcoxon on log-normalized dense or CSR data
 
-Use row chunks such as `chunks=(100_000, -1)`. The example above runs `normalize_total` with a fixed target and then `log1p`. Skip these calls if the input is already log-normalized. For local sharded Zstd stores, import `zarr_kvikio.dask`, set `zarr.config.set({"kvikio.fetch": "kvikio", "kvikio.decoders": 2, "kvikio.max_decode_bytes": 2**30})` and call `zarr_kvikio.dask.enable(client)` before reading.
-Calling `rank_genes_groups` computes the lazy reads and any normalization in the input graph. Dask `map_blocks` collects expression values and group labels for a bounded set of genes. The GPU ranks each gene across the cells in the comparison, including implicit CSR zeros, and gives equal values their average rank. CSR chunks can store repeated values once in a lossless lookup table. When host RAM permits, workers keep packed records for later genes to avoid rereading most chunks. If the first four full-width chunks predict that the records would exceed the host budget, workers switch to smaller gene windows. With host buffering, each worker packs one CSR chunk at a time and waits for peer transfers to finish before reading the next. Choose a row chunk whose read and normalization temporaries fit in a single worker’s GPU pool. AnnData 0.13.4 can make an extra copy of a full-width CSR block during a Zarr read. The Replogle benchmark with 100,000-cell chunks and 10 GB pools used the [AnnData reader fix](https://github.com/scverse/anndata/pull/2676).
-P-values use the two-sided normal approximation. Set `return_u_values=True` for Mann–Whitney U in `scores` and `pts=True` for expression fractions. The client holds the cell labels and the group-by-gene results in `adata.uns["rank_genes_groups"]`. Inputs must have fewer than `2**31` cells. Float64 U can round half-integers above `2**52`.
+Start from raw counts as above, or skip both transformations for log-normalized data. Use row chunks such as `chunks=(100_000, -1)` whose reads and normalization temporaries fit on one GPU. For sharded Zstd stores, import `zarr_kvikio.dask`, set `zarr.config.set({"kvikio.fetch": "kvikio", "kvikio.decoders": 2, "kvikio.max_decode_bytes": 2**30})` and call `zarr_kvikio.dask.enable(client)` before reading. The Replogle CSR benchmark at 100,000 rows and 10 GB per GPU used [AnnData’s full-width CSR reader fix](https://github.com/scverse/anndata/pull/2676).
 
-For a 10 GB pool per GPU, set `rmm_pool_size="10 GB"` and `rmm_maximum_pool_size="10 GB"` on `LocalCUDACluster`, with CuPy using RMM. The automatic GPU sort budget is the smaller of 25% of device memory and 30% of the pool maximum (up to 3 GB here). CUDA and I/O can allocate outside the pool. When space permits, workers can keep packed records in host RAM, using up to a quarter of each worker’s host memory allowance subject to available node RAM.
-The 11.44-million-cell atlas used two workers with `protocol="ucx"`, `threads_per_worker=7` and 82 GiB per pool. To tune the automatic budgets, set `rapids-singlecell.wilcoxon.batch-size` for GPU sorting or `rapids-singlecell.wilcoxon.host-batch-size` for host records (`0` keeps them on the GPU). Host arrays and local schedulers use `array.chunk-size`.
+`rank_genes_groups` evaluates the lazy input in row chunks. Dask `map_blocks` collects values and group labels for a window of genes. Workers check the packed size before copying records to host RAM. Smaller windows can require additional reads. The GPU ranks each gene across all cells in its comparison, including implicit CSR zeros, and assigns ties their average rank. P-values use the two-sided normal approximation. Set `return_u_values=True` to get Mann–Whitney U in `scores` and `pts=True` for expression fractions. The cell labels and group-by-gene results must fit on the client. Inputs must have fewer than `2**31` cells. Float64 U can round half-integers above `2**52`.
+
+To cap each RMM pool at 10 GB, set `rmm_pool_size="10 GB"` and `rmm_maximum_pool_size="10 GB"` on `LocalCUDACluster`, with CuPy using RMM. Wilcoxon allows up to 30% of the pool and 25% of device memory for sorting, and up to a quarter of each worker’s host memory allowance for records, subject to available node RAM. CUDA and I/O can allocate outside the pool. The 11.44-million-cell atlas used two workers, `protocol="ucx"`, `threads_per_worker=7` and 82 GiB per GPU. Override the automatic budgets with `rapids-singlecell.wilcoxon.batch-size` for GPU sorting and `rapids-singlecell.wilcoxon.host-batch-size` for host records (`0` keeps records on the GPU). Host arrays and local schedulers use `array.chunk-size`.
 
 ## Troubleshooting
 

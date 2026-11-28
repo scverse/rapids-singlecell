@@ -113,16 +113,18 @@ def rank_genes_groups(
     bin correctly.)
 
     .. note::
-        All methods support Dask arrays. For exact ranks on lazy dense or CSR data,
-        see :ref:`out-of-core-wilcoxon` for an example and per-worker memory settings.
+        **Dask support:** `'t-test'`, `'t-test_overestim_var'`,
+        `'wilcoxon_binned'`, and `'logreg'` support Dask arrays. The
+        `'wilcoxon'` method ranks lazy dense or CSR windows across workers (see :ref:`out-of-core-wilcoxon`).
 
     .. note::
-        **Wilcoxon ranking precision:** The exact Wilcoxon kernels
+        **Wilcoxon ranking precision:** `'wilcoxon'` and `'wilcoxon_binned'`
         rank values in float32 on every code path, while means and log fold
         changes are computed in float64. Distinct float64 values can tie when
         **preprocessing itself ran in float64** — i.e. normalization/log1p
-        produced values carrying sub-float32 precision. Ties receive their
-        average rank. Two-sided p-values use the normal approximation.
+        produced values carrying sub-float32 precision. If preprocessing was
+        done in float32 (the common case), the values are float32-exact and
+        retain their ranks when stored as float64.
 
     Parameters
     ----------
@@ -197,8 +199,7 @@ def rank_genes_groups(
         columns, and results are gathered on the current device. Device-resident
         t-test/binned input runs on its owning GPU. On small host inputs the
         sharding overhead can make multi-GPU slower than a single GPU.
-        Exact Wilcoxon on Dask uses each worker's GPU by default.
-        Explicit device selections apply within each worker.
+        For exact Wilcoxon on Dask, device selection applies within each worker.
     n_bins
         Number of histogram bins for `'wilcoxon_binned'`. Higher values give
         a better approximation at slightly increased cost. Default is 1000
