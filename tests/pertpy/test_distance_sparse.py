@@ -109,6 +109,26 @@ def test_pairwise_preserves_singleton_distances(values, sparse, monkeypatch) -> 
     np.testing.assert_allclose(got, 2 * cdist(values, values), rtol=2e-6, atol=0)
 
 
+@pytest.mark.parametrize("layout", ["dense", "csr", "duplicates"])
+@pytest.mark.parametrize(
+    ("dtype", "precision", "offset"), [(np.float32, "auto", 2**16), (np.float64, "float32", 2**40)]
+)
+def test_float32_tight_groups_far_from_center(layout, dtype, precision, offset) -> None:
+    X = np.zeros((6, 65), dtype=dtype)
+    X[:, 0] = X[:, -1] = [offset, offset + 1, offset + 4, offset + 5, -2 * offset - 5, -2 * offset - 5]
+    X[0, 1], X[1, 63] = 1, -1  # The two sparse rows also have columns that occur in only one of them.
+    obs = pd.DataFrame({"group": pd.Categorical(["a", "a", "b", "b", "c", "c"])}).rename(str)
+    data = X if layout == "dense" else csr_matrix(X)
+    adata = AnnData(_halves(data) if layout == "duplicates" else data, obs=obs)
+    a, b = np.split(X[:4].astype(np.float64), 2)
+    expected = 2 * cdist(a, b).mean() - cdist(a, a)[0, 1] - cdist(b, b)[0, 1]
+
+    distance = Distance(layer_key="X", precision=precision)
+    pairwise = distance.pairwise(adata, groupby="group", multi_gpu=False)
+    onesided = distance.onesided_distances(adata, groupby="group", selected_group="a", multi_gpu=False)
+    np.testing.assert_allclose([pairwise.loc["a", "b"], onesided.loc["b"]], expected, rtol=2e-6)
+
+
 @pytest.mark.parametrize("precision", ["float32", "float64", "float16"])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_sparse_equals_dense_bitwise(precision, dtype) -> None:
