@@ -218,7 +218,10 @@ def test_multiplex_restrict_to(layers):
 def test_multiplex_large_layer_indices(layers, monkeypatch):
     # Exercise both index-width paths using small CSR arrays.
     monkeypatch.setattr(_leiden_multiplex_moves, "_INT32_MAX", 3)
-    adata = AnnData(shape=(4, 0), obsp=dict(zip(("a", "b"), layers, strict=True)))
+    monkeypatch.setattr(_leiden, "_COMPACTION_CHUNK", 3)
+    rna, atac = layers
+    rna.setdiag(100)
+    adata = AnnData(shape=(4, 0), obsp={"a": gpu_sparse.csr_matrix(rna), "b": atac})
     use = ["obsp.a", "obsp.b"]
     np.testing.assert_array_equal(rsc.tl.leiden(adata, use=use, out=True, rng=1).codes, [0, 0, 0, 0])
     monkeypatch.setattr(_leiden_multiplex, "_CSR_NNZ_LIMIT", 3)
