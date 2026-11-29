@@ -39,9 +39,9 @@ client.cluster.close()
   It warns if a GPU is already busy (e.g. with another cluster). Every setting can be overridden,
   and the cluster stays usable for anything else you do with Dask.
   For capacity over speed, pass `rmm_managed_memory=True`; it then uses TCP, as UCX does not support managed memory.
-- {func}`~rapids_singlecell.io.read_lazy` picks the chunk size (`chunks="auto"`) and, if possible,
-  opens `X` to be read straight into GPU memory (see below). It needs no client:
-  like any Dask array, `X` is computed on the cluster you started.
+- {func}`~rapids_singlecell.io.read_lazy` preserves the AnnData object, including layers, embeddings, graphs and `raw`.
+  It loads `obs` and `var` as pandas data frames and reads dense or CSR `X` as row-chunked CuPy arrays through Dask.
+  Pass an observation count as `chunks` to set the block size yourself.
 - Persist after steps that shrink the data: without it, every later step recomputes its input from disk
   (e.g. {func}`~rapids_singlecell.pp.pca` reads it twice). After filtering cells, also call
   `adata.X.compute_chunk_sizes()` if the chunk sizes became unknown (see "Persist and chunk sizes" below).
@@ -59,58 +59,40 @@ With [zarr-kvikio](https://github.com/scverse/zarr-kvikio), [KvikIO](https://doc
 [nvCOMP](https://developer.nvidia.com/nvcomp) installed, they are read straight into GPU memory and decompressed there.
 See the {ref}`GPU I/O installation instructions <gpu-io-install>`.
 
-zarr then finds a codec pipeline that reads into GPU memory, zarr-kvikio’s `zarr_kvikio.KvikioCodecPipeline`,
-which {func}`~rapids_singlecell.io.enable` switches on. It works with any store, and the GPU decodes chunks read from
+The zarr-kvikio codec pipeline lets the GPU decode chunks read from
 local files (zarr’s `LocalStore`) that are zstd-compressed (or uncompressed), ideally small (nvCOMP decodes every chunk
-with one thread block) and in shards (few files per read). Other chunks, e.g. blosc-compressed ones like in most
+with one thread block) and in shards (few files per read). Other local chunks, e.g. blosc-compressed ones like in most
 existing stores, are decompressed on the CPU
 and copied to the GPU, with the codec pipeline zarr was configured with before (e.g. [zarrs](https://zarrs-python.readthedocs.io)),
-or else zarr’s fast fused pipeline.
-{func}`~rapids_singlecell.io.check` tells you whether a store is ready,
-and {func}`~rapids_singlecell.io.convert_zarr` rewrites it with the same content:
+or else zarr’s fast fused pipeline. Other stores, including S3 and in-memory stores, use zarr’s standard GPU-buffer pipeline.
+{func}`~rapids_singlecell.io.check` reports whether `X` supports row-wise reading and whether its layout supports local GPU decoding.
+For example, KvikIO can decode the component arrays of a converted CSC matrix, while the row-wise reader requires CSR or dense `X`.
 
 ```python
-# versions, GPUDirect Storage status, and what to change in the store
 rsc.io.check("data.zarr")
 # zstd, 256 KiB chunks in shards
 rsc.io.convert_zarr("data.zarr", "data_gpu.zarr")
 ```
 
-With AnnData 0.13.4, computing a one-row CSR chunk on a GPU worker can raise a `TypeError`.
-For example, `chunks=3` leaves one row in the last chunk of a four-row matrix. Choose a chunk size that
-avoids one-row chunks (`chunks=2` in this example), or start the cluster with `gpu_reads=False` to decode on the CPU.
-The upstream fix is in [anndata#2676](https://github.com/scverse/anndata/pull/2676).
+Automatic chunking avoids a one-row tail for CSR matrices with at least two rows and limits the size of dense blocks.
+For a single observation or an explicit chunk size, AnnData 0.13.4 can raise a `TypeError` when computing a one-row CSR chunk on the GPU.
+For example, choose `chunks=2` for four rows, or use `gpu_reads=False` to decode on the CPU. See [anndata#2676](https://github.com/scverse/anndata/pull/2676).
 
-{func}`~rapids_singlecell.dask.start_cluster` switches GPU reads on for its workers.
-With your own cluster, call `rsc.io.enable(client)`, and everything else stays plain Dask and anndata:
+{func}`~rapids_singlecell.dask.start_cluster` enables the codec on its workers when available.
+Pass `gpu_reads=True` to require it or `False` to skip activation. With your own cluster, use zarr-kvikio directly:
 
 ```python
-import anndata as ad
-import zarr
-from anndata.experimental import read_elem_lazy
-from dask_cuda import LocalCUDACluster
-from distributed import Client
+import zarr_kvikio.dask
 import rapids_singlecell as rsc
 
-cluster = LocalCUDACluster(...)
-client = Client(cluster)
-rsc.io.enable(client)  # the workers read zarr chunks into GPU memory
-
-f = zarr.open_group("data_gpu.zarr", mode="r")
-adata = ad.AnnData(
-    X=rsc.get.X_to_GPU(read_elem_lazy(f["X"], chunks=(100_000, -1))),
-    obs=ad.io.read_elem(f["obs"]),
-    var=ad.io.read_elem(f["var"]),
-)
+with zarr_kvikio.dask.enable(client):
+    adata = rsc.io.read_lazy("data_gpu.zarr", chunks=100_000)
+    first_block = adata.X.blocks[0, 0].compute()
 ```
 
-Without a cluster, `rsc.io.enable()` switches GPU reads on for this process.
-Both take effect right away; used as a context manager (`with rsc.io.enable(client): ...`),
-they are undone at the end of the block, on the workers too.
-Like [zarrs](https://zarrs-python.readthedocs.io), zarr-kvikio is set up through zarr’s config, so any code can switch it on
-with `zarr.config.set({"codec_pipeline.path": "zarr_kvikio.KvikioCodecPipeline"})` and `zarr.config.enable_gpu()`,
-and tune it with `kvikio.*` keys, e.g. `zarr.config.set({"kvikio.num_threads": 16})`
-(for a cluster, before `rsc.io.enable(client)` or {func}`~rapids_singlecell.dask.start_cluster`, which pass them on to the workers).
+For a single process, use `with zarr_kvikio.enable():` around opening and computing the array.
+`zarr_kvikio.check()` reports installed library versions and GPUDirect Storage status.
+See [zarr-kvikio](https://github.com/scverse/zarr-kvikio) for codec settings and `zarr_kvikio.release_memory()`.
 
 GPU reads work with or without [GPUDirect Storage](https://docs.nvidia.com/gpudirect-storage/) (GDS):
 without it, KvikIO reads through the page cache and a bounce buffer, which is still fast for cached data.
@@ -178,9 +160,8 @@ client = Client(cluster)
 
 ## Loading AnnData lazily from Zarr (from the multi-GPU notebook)
 
-{func}`rapids_singlecell.io.read_lazy` does this for you. To do it yourself:
-
-Load `AnnData` from a Zarr store with dense or CSR-encoded `X` as a Dask array, and `obs/var` read eagerly. Chunk by rows, keeping all genes in each chunk.
+Use {func}`rapids_singlecell.io.read_lazy` to keep the full AnnData object. For workflows that only need
+`X`, `obs`, and `var`, the equivalent manual row-chunked read of those three elements is:
 
 ```python
 import anndata as ad

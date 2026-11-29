@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from os import PathLike
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlparse
 
 import anndata as ad
 import numpy as np
 import zarr
+from zarr.storage import LocalStore, StorePath
 
 from ._check import _zarr_kvikio
 
@@ -24,8 +28,7 @@ def convert_zarr(
 ) -> None:
     """Rewrite an AnnData zarr store so it can be read fast on the GPU.
 
-    The new store has the same content, with `X` laid out for
-    :func:`~rapids_singlecell.io.read_lazy` and :func:`~rapids_singlecell.io.enable`:
+    The new store has the same AnnData content, with `X` laid out for GPU decoding by zarr-kvikio.
 
     * It is zstd-compressed (which nvCOMP decodes on the GPU), in chunks of `chunk_bytes`:
       nvCOMP decodes every chunk with a single thread block, so large chunks decode slowly.
@@ -44,7 +47,7 @@ def convert_zarr(
     src
         The AnnData zarr store to convert. Its `X` must be a CSR or CSC matrix or a dense array.
     dst
-        Where to write the new store (must not exist).
+        Where to write the new store (must not exist). Local source and destination directories must be separate.
     chunk_bytes
         Size of the (decompressed) chunks, in bytes.
     chunks_per_shard
@@ -63,6 +66,12 @@ def convert_zarr(
         if fmt not in {*_SPARSE, "array"}:
             msg = f"`X` must be a CSR or CSC matrix or a dense array, got {fmt}."
             raise ValueError(msg)
+        if isinstance(src_g.store, LocalStore) and (dst_path := _local_path(dst)) is not None:
+            src_path = (src_g.store.root / src_g.path).resolve()
+            dst_path = dst_path.resolve()
+            if src_path in dst_path.parents or dst_path in src_path.parents:
+                msg = "The source and destination Zarr directories must not contain one another."
+                raise ValueError(msg)
         dst_g = zarr.open_group(dst, mode="w-", zarr_format=3)
         dst_g.attrs.update({"encoding-type": "anndata", "encoding-version": "0.1.0"})
         opts = {
@@ -74,7 +83,21 @@ def convert_zarr(
         }
         for key in src_g:
             _copy(zk, src_g, dst_g, key, opts)
-        zarr.consolidate_metadata(dst_g.store)
+        zarr.consolidate_metadata(dst_g.store_path)
+
+
+def _local_path(store: StoreLike) -> Path | None:
+    if isinstance(store, LocalStore):
+        return store.root
+    if isinstance(store, StorePath) and isinstance(store.store, LocalStore):
+        return store.store.root / store.path
+    if isinstance(store, str):
+        url = urlparse(store)
+        if url.scheme in {"", "file"}:
+            return Path(url.path.lstrip("/") if url.scheme and url.netloc else url.path)
+    if isinstance(store, PathLike) and getattr(store, "protocol", "") in {"", "file"}:
+        return Path(store)
+    return None
 
 
 _SPARSE = {"csr_matrix", "csc_matrix"}
@@ -87,7 +110,9 @@ def _copy(zk: Any, src_g: zarr.Group, dst_g: zarr.Group, key: str, opts: dict) -
     enc = elem.attrs.get("encoding-type")
     if enc in _SPARSE and isinstance(elem, zarr.Group):
         _convert_sparse(zk, elem, dst_g.create_group(key), opts)
-    elif enc == "array" and isinstance(elem, zarr.Array) and elem.ndim == 2 and elem.dtype.kind in "biuf" and elem.size:
+    elif (
+        enc == "array" and isinstance(elem, zarr.Array) and elem.ndim == 2 and elem.dtype.kind in "biufc" and elem.size
+    ):
         zk.convert_array(elem, dst_g, key, **opts)
     elif enc in _MAPPINGS and isinstance(elem, zarr.Group):
         sub = dst_g.create_group(key)

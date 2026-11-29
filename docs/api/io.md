@@ -1,9 +1,9 @@
 # Reading data: `io`
 
-Read AnnData zarr stores lazily for out-of-core analysis, with chunks read straight into GPU memory
-and decompressed there if [zarr-kvikio](https://github.com/scverse/zarr-kvikio), KvikIO and nvCOMP are installed
+Read AnnData zarr stores lazily for out-of-core analysis. With [zarr-kvikio](https://github.com/scverse/zarr-kvikio),
+KvikIO and nvCOMP installed, eligible local chunks can be read and decompressed in GPU memory
 (see {doc}`/out_of_core`).
-The codec pipeline that does so comes from zarr-kvikio (`"zarr_kvikio.KvikioCodecPipeline"`).
+Use `zarr_kvikio.enable()` for manual activation and `zarr_kvikio.check()` for system diagnostics.
 
 ```{eval-rst}
 .. module:: rapids_singlecell.io
@@ -15,6 +15,4 @@ The codec pipeline that does so comes from zarr-kvikio (`"zarr_kvikio.KvikioCode
    io.read_lazy
    io.convert_zarr
    io.check
-   io.enable
-   io.release_memory
 ```

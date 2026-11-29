@@ -3,6 +3,7 @@ from __future__ import annotations
 import multiprocessing
 import os
 import warnings
+from contextlib import ExitStack
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Literal
 
@@ -52,8 +53,8 @@ def start_cluster(
       With CUDA managed memory (`rmm_managed_memory=True`), RMM's pool allocator is used.
     * UCX for communication between workers if available (`protocol="auto"`), else TCP.
       With CUDA managed memory (`rmm_managed_memory=True`), which UCX does not support, TCP.
-    * If zarr-kvikio, KvikIO and nvCOMP are installed (`io` extra), the workers read zarr chunks straight into
-      GPU memory (see :func:`rapids_singlecell.io.enable`). This process keeps zarr-kvikio's codec pipeline
+    * If zarr-kvikio is installed and the workers have KvikIO and nvCOMP, the workers read eligible zarr chunks
+      into GPU memory with ``zarr_kvikio.dask.enable(client)``. This process keeps zarr-kvikio's codec pipeline
       selected (for the arrays opened here), with host buffers, also after the cluster closes.
 
     Parameters
@@ -72,7 +73,9 @@ def start_cluster(
     max_pool_size
         Maximum GPU memory each worker uses, in the same units as `pool_size`.
     gpu_reads
-        Read zarr chunks straight into GPU memory on the workers. `"auto"` does if possible.
+        `"auto"` enables GPU reads when the workers support them. `True` requires the
+        GPU I/O dependencies and raises :class:`ImportError` if they are missing.
+        `False` leaves the Zarr configuration alone.
     **cluster_kwargs
         Passed on to :class:`~dask_cuda.LocalCUDACluster`.
 
@@ -96,10 +99,8 @@ def start_cluster(
         msg = "`rapids_singlecell.dask.start_cluster` needs `dask-cuda` (`pip install dask-cuda`)."
         raise ImportError(msg) from e
     from rapids_singlecell.dask import _sizeof
-    from rapids_singlecell.io._config import gpu_io_available, require_gpu_io
+    from rapids_singlecell.io._config import enable_worker_gpu_reads
 
-    if gpu_reads is True:
-        require_gpu_io()
     devices = _devices(gpus)
     _warn_if_busy(devices)
     managed = cluster_kwargs.get("rmm_managed_memory", False)
@@ -118,19 +119,15 @@ def start_cluster(
         rmm_allocator_external_lib_list=["cupy"],
         **cluster_kwargs,
     )
-    client = Client(local_cluster)
-    try:
+    with ExitStack() as cleanup:
+        cleanup.callback(local_cluster.close)
+        client = Client(local_cluster)
+        cleanup.callback(client.close)
         _wait_for_workers(client, len(local_cluster.worker_spec))
-        # import rapids_singlecell on the workers, which registers sizes Dask lacks (._sizeof)
-        client.run(_sizeof.register)
-        if gpu_reads is True or (gpu_reads == "auto" and gpu_io_available()):
-            from rapids_singlecell.io import enable
-
-            enable(client)
-    except BaseException:
-        client.close()
-        local_cluster.close()
-        raise
+        client.register_worker_callbacks(setup=_sizeof.register)
+        if gpu_reads is not False:
+            enable_worker_gpu_reads(client, required=gpu_reads is True)
+        cleanup.pop_all()  # the caller now owns the client and cluster
     return client
 
 
