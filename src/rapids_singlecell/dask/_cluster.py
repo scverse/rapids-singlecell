@@ -24,7 +24,7 @@ def start_cluster(
     threads_per_worker: int = 4,
     protocol: Literal["auto", "ucx", "tcp"] = "auto",
     pool_size: float | str = 0,
-    max_pool_size: float | str = 0.75,
+    max_pool_size: float | str | None = "auto",
     gpu_reads: bool | Literal["auto"] = "auto",
     **cluster_kwargs,
 ) -> Client:
@@ -66,12 +66,12 @@ def start_cluster(
     protocol
         Communication protocol between workers.
     pool_size
-        GPU memory each worker reserves up front: a fraction of the GPU memory (e.g. `0.2`),
-        a number of bytes, or a string like `"20GB"`. By default nothing with the asynchronous
-        allocator, which is as fast without (idle workers then leave the GPU to this process),
-        and `0.2` with RMM's pool allocator.
+        Initial reservation as a fraction of GPU memory (e.g. `0.2`), bytes, or a string
+        like `"20GB"`. A nonzero size selects RMM's pool allocator. The pool allocator
+        defaults to `0.2` and the asynchronous allocator reserves nothing up front.
     max_pool_size
-        Maximum GPU memory each worker uses, in the same units as `pool_size`.
+        Maximum pool size per worker, in the same units as `pool_size`. `"auto"` uses
+        75% of GPU memory, or no limit with managed memory. Use `0` or `None` for no limit.
     gpu_reads
         `"auto"` enables GPU reads when the workers support them. `True` requires the
         GPU I/O dependencies and raises :class:`ImportError` if they are missing.
@@ -94,6 +94,7 @@ def start_cluster(
         raise RuntimeError(msg)
     try:
         from dask_cuda import LocalCUDACluster
+        from dask_cuda.utils import parse_device_bytes
         from distributed import Client
     except ImportError as e:
         msg = "`rapids_singlecell.dask.start_cluster` needs `dask-cuda` (`pip install dask-cuda`)."
@@ -104,8 +105,15 @@ def start_cluster(
     devices = _devices(gpus)
     _warn_if_busy(devices)
     managed = cluster_kwargs.get("rmm_managed_memory", False)
+    if isinstance(pool_size, str) and parse_device_bytes(pool_size) is None:
+        pool_size = 0
     # RMM's pool allocator fragments with large chunks; managed memory needs it
-    use_async = cluster_kwargs.setdefault("rmm_async", not managed)
+    use_async = cluster_kwargs.setdefault("rmm_async", not (managed or pool_size))
+    if use_async and pool_size:
+        msg = "An initial pool_size requires rmm_async=False."
+        raise ValueError(msg)
+    if max_pool_size == "auto":
+        max_pool_size = None if managed else 0.75
     if protocol == "auto":
         # UCX does not work with CUDA managed memory
         ucx = find_spec("distributed_ucxx") is not None
@@ -114,7 +122,7 @@ def start_cluster(
         **({"CUDA_VISIBLE_DEVICES": ",".join(map(str, devices))} if devices is not None else {}),
         threads_per_worker=threads_per_worker,
         protocol=protocol,
-        rmm_pool_size=pool_size or (None if use_async else _POOL_SIZE),
+        rmm_pool_size=None if use_async else pool_size or _POOL_SIZE,
         rmm_maximum_pool_size=max_pool_size,
         rmm_allocator_external_lib_list=["cupy"],
         **cluster_kwargs,
