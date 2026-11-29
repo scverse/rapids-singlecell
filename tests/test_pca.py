@@ -126,16 +126,31 @@ def test_pca_correctness_no_center(use_sparse):
 # =============================================================================
 
 
-@pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_in_memory_sparse_covariance_reproducible(dtype):
+@pytest.mark.parametrize(
+    ("dtype", "density", "ptr_dtype", "index_dtype"),
+    [
+        (np.float32, 0.13, cp.int32, cp.int32),
+        (np.float64, 0.13, cp.int32, cp.int32),
+        # Exercise both mixed index orders on direct CSR and centered tiles.
+        (np.float64, 0.13, cp.int32, cp.int64),
+        (np.float64, 0.13, cp.int64, cp.int32),
+        (np.float64, 0.70, cp.int32, cp.int64),
+        (np.float64, 0.70, cp.int64, cp.int32),
+    ],
+)
+def test_in_memory_sparse_covariance_reproducible(dtype, density, ptr_dtype, index_dtype):
     rng = np.random.default_rng(91)
-    x = sparse.random(8193, 97, density=0.13, format="csr", dtype=dtype, random_state=rng)
+    x = sparse.random(8193, 97, density=density, format="csr", dtype=dtype, random_state=rng)
     x.data *= (1 + x.indices % 17).astype(dtype)
     x_gpu = cusparse.csr_matrix(x)
+    assert x_gpu.has_canonical_format
+    x_gpu.indptr = x_gpu.indptr.astype(ptr_dtype, copy=False)
+    x_gpu.indices = x_gpu.indices.astype(index_dtype, copy=False)
     results = [
         rsc.pp.pca(x_gpu, n_comps=9, svd_solver=solver, dtype=dtype, return_info=True)
         for solver in (None, "covariance_eigh", "covariance_eigh")
     ]
+    assert (x_gpu.indptr.dtype, x_gpu.indices.dtype) == (ptr_dtype, index_dtype)
     scores, components, ratio, variance = results[0]
     for repeated in results[1:]:
         for original, actual in zip(results[0], repeated, strict=True):
@@ -219,23 +234,42 @@ def test_tiled_pca_csr_centering():
     np.testing.assert_array_equal(tile.get(), expected.astype(x.dtype))
 
 
-@pytest.mark.parametrize("column_offset", [0, 2**31])
-def test_tiled_pca_csr_duplicates(column_offset):
-    from rapids_singlecell.preprocessing._sparse_pca._helper import _canonical_csr
+def test_unsorted_csr_without_duplicates(monkeypatch):
+    from rapids_singlecell.preprocessing._sparse_pca import _helper
 
-    # Duplicate summation must retain the unit between opposite large entries.
-    values = cp.asarray([2**30, 4, 1, 3, -(2**30), 0.125, 2**60, 0.125], dtype=cp.float32)
-    cols = cp.asarray([2, 1, 2, 0, 2, 1, 0, 1], dtype=cp.int64) + column_offset
-    ptr = cp.asarray([0, 5, 5, 8, 8])
+    monkeypatch.setattr(_helper, "_CSR_SORT_BATCH_NNZ", 8)
+    n_cols = 29  # One row exceeds the batch target.
+    indices = np.r_[np.arange(n_cols)[::-1], 4, 1, 3].astype(np.int32)
+    indptr = np.array([0, 0, n_cols, n_cols, n_cols, len(indices), len(indices)], dtype=np.int32)
+    data = -indices.astype(np.float32)  # Includes an explicitly stored zero.
+    host = sparse.csr_matrix((data, indices, indptr), shape=(6, n_cols))
+    x = cusparse.csr_matrix(host)
+    result = _helper._canonical_csr(x)
+    expected = host.sorted_indices()
+    for key in ("data", "indices", "indptr"):
+        np.testing.assert_array_equal(getattr(result, key).get(), getattr(expected, key))
+        np.testing.assert_array_equal(getattr(x, key).get(), getattr(host, key))
+    assert result.has_canonical_format
+
+
+@pytest.mark.parametrize("column_offset", [0, 2**31])
+def test_tiled_pca_csr_duplicates(column_offset, monkeypatch):
+    from rapids_singlecell.preprocessing._sparse_pca import _helper
+
+    monkeypatch.setattr(_helper, "_CSR_SORT_BATCH_NNZ", 5)
+    # Row 0 requires FP64 accumulation. Row 2 must cancel the large pair before adding 1.
+    values = cp.asarray([2**30, 4, 1, 3, -(2**30), 0.125, 2**60, 0.125, -(2**60), 1], dtype=cp.float32)
+    cols = cp.asarray([2, 1, 2, 0, 2, 1, 0, 1, 0, 0], dtype=cp.int64) + column_offset
+    ptr = cp.asarray([0, 5, 5, 10, 10])
     x = cusparse.csr_matrix((values, cols, ptr), shape=(4, column_offset + 3))
     x.indices, x.indptr = cols.astype(cp.int64), ptr.astype(cp.int64)
     for _ in range(2):
-        canonical = _canonical_csr(x)
+        canonical = _helper._canonical_csr(x)
         indptr, indices, data = canonical.indptr, canonical.indices, canonical.data
         assert indptr.dtype == indices.dtype == cp.int64
         np.testing.assert_array_equal(indptr.get(), [0, 3, 3, 5, 5])
         np.testing.assert_array_equal(indices.get(), np.array([0, 1, 2, 0, 1]) + column_offset)
-        np.testing.assert_array_equal(data.get(), [3, 4, 1, 2**60, 0.25])
+        np.testing.assert_array_equal(data.get(), [3, 4, 1, 1, 0.25])
     np.testing.assert_array_equal(x.indices.get(), cols.get())
     np.testing.assert_array_equal(x.indptr.get(), ptr.get())
 

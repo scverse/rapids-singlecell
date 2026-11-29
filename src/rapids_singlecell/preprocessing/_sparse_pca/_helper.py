@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+from copy import copy
 from typing import TYPE_CHECKING
 
 import cupy as cp
-from cupyx.scipy.sparse import csr_matrix
 
 if TYPE_CHECKING:
     from cupyx.scipy.sparse import spmatrix
@@ -56,23 +56,67 @@ _sum_csr_duplicates = cp.ElementwiseKernel(  # type: ignore[attr-defined]
     "pca_sum_csr_duplicates",
 )
 
+_CSR_SORT_BATCH_NNZ = 1 << 20
+
+
+def _canonical_csr_rows(ptr, cols, data, out_cols, out_data):
+    # Lexsort is stable, so duplicate values are summed in input order.
+    rows = cp.searchsorted(ptr[1:], cp.arange(cols.size, dtype=ptr.dtype), side="right")
+    order = cp.lexsort(cp.stack((cols, rows)))
+    sorted_cols = cols[order]
+    boundary = cp.empty(cols.size + 1, dtype=cp.bool_)
+    boundary[1:-1] = sorted_cols[1:] != sorted_cols[:-1]
+    boundary[ptr] = True
+    bounds = cp.flatnonzero(boundary)
+    count = bounds.size - 1
+    if count == cols.size:
+        out_cols[:count] = sorted_cols
+        out_data[:count] = data[order]
+        return ptr, count
+    starts = bounds[:-1]
+    out_cols[:count] = sorted_cols[starts]
+    _sum_csr_duplicates(starts, bounds[1:], order, data, out_data[:count])
+    return cp.searchsorted(starts, ptr).astype(ptr.dtype, copy=False), count
+
 
 def _canonical_csr(X):
+    if X.indices.dtype != X.indptr.dtype:
+        # The PCA kernels share a single index type for row pointers and columns.
+        index_dtype = cp.promote_types(X.indices.dtype, X.indptr.dtype)
+        X = copy(X)
+        X.indices = X.indices.astype(index_dtype, copy=False)
+        X.indptr = X.indptr.astype(index_dtype, copy=False)
     if X.has_canonical_format or not X.nnz:
         return X
-    # Stable sorting keeps repeated entries in input order. CuPy's
-    # sum_duplicates uses floating-point atomics for this reduction.
-    keys = cp.searchsorted(X.indptr[1:], cp.arange(X.nnz, dtype=X.indptr.dtype), side="right")
-    keys *= X.shape[1]
-    keys += X.indices
-    order = cp.argsort(keys, kind="stable")
-    bounds = cp.flatnonzero(cp.diff(keys[order], prepend=-1, append=-1))
-    starts = bounds[:-1]
-    data = _sum_csr_duplicates(starts, bounds[1:], order, X.data)
-    indptr = cp.searchsorted(starts, X.indptr).astype(X.indptr.dtype, copy=False)
-    indices = X.indices[order[starts]]
-    result = csr_matrix((data, indices, indptr), shape=X.shape)
-    result.indices, result.indptr = indices, indptr
+    # Bound sort scratch by processing whole rows, including any oversized row.
+    nnz = X.nnz
+    batch = min(_CSR_SORT_BATCH_NNZ, max(1 << 14, nnz // 8))
+    targets = cp.arange(batch, nnz, batch, dtype=X.indptr.dtype)
+    cuts = cp.searchsorted(X.indptr, targets, side="right") - 1
+    ends = cp.stack((cuts, X.indptr[cuts]), axis=1).get().tolist()
+    ends.append((X.shape[0], nnz))
+    result = copy(X)
+    result.indices = cp.empty(nnz, dtype=X.indices.dtype)
+    result.data = cp.empty(nnz, dtype=X.dtype)
+    result.indptr = cp.empty_like(X.indptr)
+    row = start = written = 0
+    for next_row, stop in ends:
+        if start == stop:
+            continue
+        rows = slice(row, next_row + 1)
+        ptr, count = _canonical_csr_rows(
+            X.indptr[rows] - start,
+            X.indices[start:stop],
+            X.data[start:stop],
+            result.indices[written:],
+            result.data[written:],
+        )
+        result.indptr[rows] = ptr + written
+        written += count
+        row, start = next_row, stop
+    if written < nnz:
+        result.indices = result.indices[:written].copy()
+        result.data = result.data[:written].copy()
     result.has_canonical_format = True
     return result
 
