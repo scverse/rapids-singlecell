@@ -1059,7 +1059,7 @@ def _canonicalize_host_parts(graph, parts, n, *, units):
             np.add(cp.asnumpy(result.indptr), total, dtype=np.int64, out=ip[r0 : r1 + 1])
             indices[total:end] = cp.asnumpy(result.indices)
             if result.data.dtype == np.float64 and data.dtype == np.float32:
-                wide = np.empty(end + graph.nnz - e1, dtype=np.float64)
+                wide = np.empty(end + (graph.nnz - int(e1)), dtype=np.float64)
                 wide[:total] = data[:total]
                 data = wide
             data[total:end] = cp.asnumpy(result.data)
