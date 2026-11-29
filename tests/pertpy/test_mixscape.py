@@ -140,9 +140,29 @@ def test_sparse_nn_signature_averages_controls_before_log(sparse_type):
     np.testing.assert_allclose(adata.layers["X_pert"].get(), expected, atol=1e-12)
 
 
+@pytest.mark.parametrize("sparse_type", [cp_csr_matrix, cp_csc_matrix])
+def test_copy_compressed_expression_into_output_slice(sparse_type, monkeypatch):
+    block = sparse_type((cp.array([2.0, 3.0, 7.0]), cp.array([1, 1, 0]), cp.array([0, 2, 3])), shape=(2, 2))
+    expected = np.array([[0, 5], [7, 0]])
+    if block.format == "csc":
+        expected = expected.T
+    out = cp.full((2, 4), -1.0)
+
+    def reject_coo(*args, **kwargs):
+        pytest.fail("Compressed expression chunks must be written directly from CSR or CSC")
+
+    monkeypatch.setattr(sparse_type, "tocoo", reject_coo)
+    _base._copy_expression_block(out[:, 1:3], block)
+    np.testing.assert_array_equal(out.get(), np.pad(expected, ((0, 0), (1, 1)), constant_values=-1))
+
+
 @pytest.mark.parametrize(
     "mode,feature_chunks,sparse_type",
-    [("split_by", (17,), sparse.csr_matrix), ("nn", (7, 7, 3), sparse.csc_matrix)],
+    [
+        ("split_by", (17,), sparse.csr_matrix),
+        ("nn", (7, 7, 3), sparse.csc_matrix),
+        ("split_by", (7, 7, 3), sparse.coo_matrix),
+    ],
 )
 def test_materialized_signature_reads_each_source_chunk_once(mode, feature_chunks, sparse_type, monkeypatch):
     rng = np.random.default_rng(42)

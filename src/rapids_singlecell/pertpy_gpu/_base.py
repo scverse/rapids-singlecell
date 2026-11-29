@@ -14,6 +14,7 @@ from rapids_singlecell._keys import _embedding_keys, _existing_preset_keys
 from rapids_singlecell._settings import Preset
 from rapids_singlecell.get import X_to_GPU, _get_obs_rep, _set_obs_rep
 from rapids_singlecell.get._out import own_deprecations
+from rapids_singlecell.preprocessing._utils import _sparse_to_dense
 from rapids_singlecell.tools._utils import _choose_representation
 
 if TYPE_CHECKING:
@@ -204,8 +205,6 @@ def _expression_matrix(X):
 def _to_dense_gpu(X) -> cp.ndarray:
     X = _expression_matrix(X)
     if cp_issparse(X):
-        from rapids_singlecell.preprocessing._utils import _sparse_to_dense
-
         return _sparse_to_dense(X, order="C")
     return X
 
@@ -482,13 +481,9 @@ def _copy_expression_block(dest, block):
             rows = slice(start, start + height)
             dest[rows] = cp.asarray(block[rows])
         return
-    block = X_to_GPU(block)
-    if not block.has_canonical_format:
-        block = block.copy()
-        block.sum_duplicates()
-    coo = block.tocoo(copy=False)
-    dest.fill(0)
-    dest[coo.row, coo.col] = coo.data
+    if block.format == "coo":
+        block = block.tocsr()
+    _sparse_to_dense(X_to_GPU(block), out=dest)
 
 
 def _get_marker_block(X, rows, cols, split):

@@ -658,9 +658,6 @@ def test_sparse2dense_c(dtype):
             A.indices,
             A.data,
             out=out,
-            major=N_ROWS,
-            minor=N_COLS,
-            c_switch=True,
             max_nnz=max_nnz,
             stream=_stream(),
         )
@@ -680,9 +677,6 @@ def test_sparse2dense_f(dtype):
             A.indices,
             A.data,
             out=out,
-            major=N_ROWS,
-            minor=N_COLS,
-            c_switch=False,
             max_nnz=max_nnz,
             stream=_stream(),
         )
@@ -1159,9 +1153,6 @@ def test_sparse2dense_long_long_max_nnz_not_truncated():
         A.indices,
         A.data,
         out=out_ref,
-        major=N_ROWS,
-        minor=N_COLS,
-        c_switch=True,
         max_nnz=canonical,
         stream=_stream(),
     )
@@ -1173,9 +1164,6 @@ def test_sparse2dense_long_long_max_nnz_not_truncated():
         A.indices,
         A.data,
         out=out_huge,
-        major=N_ROWS,
-        minor=N_COLS,
-        c_switch=True,
         max_nnz=1 << 33,
         stream=_stream(),
     )

@@ -15,34 +15,31 @@ if TYPE_CHECKING:
     from anndata import AnnData
 
 
-def _sparse_to_dense(X: spmatrix, order: Literal["C", "F"] | None = None) -> cp.ndarray:
-    if order is None:
-        order = "C"
+def _sparse_to_dense(
+    X: spmatrix, order: Literal["C", "F"] | None = None, *, out: cp.ndarray | None = None
+) -> cp.ndarray:
     from rapids_singlecell._cuda import _sparse2dense_cuda as _s2d
 
-    if isspmatrix_csr(X):
-        major, minor = X.shape[0], X.shape[1]
-        switcher = order == "C"
-    elif isspmatrix_csc(X):
-        major, minor = X.shape[1], X.shape[0]
-        switcher = order != "C"
-    else:
+    if not (isspmatrix_csr(X) or isspmatrix_csc(X)):
         raise ValueError("Input matrix must be a sparse `csc` or `csr` matrix")
-
-    dense = cp.zeros(X.shape, order=order, dtype=X.dtype)
+    if out is None:
+        out = cp.zeros(X.shape, order=order or "C", dtype=X.dtype)
+    else:
+        if out.shape != X.shape or out.dtype != X.dtype:
+            raise ValueError("Output must match the shape and dtype of the sparse matrix")
+        out.fill(0)
+    if not X.nnz:
+        return out
     max_nnz = int(cp.diff(X.indptr).max())
     _s2d.sparse2dense(
         X.indptr,
         X.indices,
         X.data,
-        out=dense,
-        major=major,
-        minor=minor,
-        c_switch=switcher,
+        out=out.T if isspmatrix_csc(X) else out,
         max_nnz=max_nnz,
         stream=cp.cuda.get_current_stream().ptr,
     )
-    return dense
+    return out
 
 
 def _sanitize_column(adata: AnnData, column: str):
