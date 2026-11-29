@@ -14,6 +14,7 @@ import rapids_singlecell as rsc
 from rapids_singlecell.get._utils import A
 from rapids_singlecell.tools import _leiden
 from rapids_singlecell.tools._leiden_multiplex import leiden_multiplex
+from rapids_singlecell.tools._leiden_multiplex_moves import _group_sum
 
 if find_spec("mudata") is not None:
     from mudata import MuData
@@ -156,6 +157,16 @@ def test_small_layer_retains_its_edge():
     rsc.tl.leiden(adata, use=["obsp.left", "obsp.right"], layer_weights=[1, 1e-20], resolution=[3, 1], rng=2)
     np.testing.assert_array_equal(adata.obs["leiden"].cat.codes, [1, 2, 0, 0])
     np.testing.assert_array_equal(adata.uns["leiden"]["modularity"], [-1.5, 0])
+
+
+def test_group_sum_isolates_long_groups():
+    # Neither end of the middle group aligns with a 512-entry reduction tile.
+    lengths = np.array([17, 2049, 27])
+    weights = np.array([1.0, 2.0**-75, 0.5])
+    keys = cp.asarray(np.repeat(np.arange(3), lengths))
+    unique, sums = _group_sum(keys, cp.asarray(np.repeat(weights, lengths)))
+    np.testing.assert_array_equal(unique.get(), np.arange(3))
+    np.testing.assert_array_equal(sums.get(), lengths * weights)
 
 
 def test_multiplex_batched_moves_recover_planted_groups():
