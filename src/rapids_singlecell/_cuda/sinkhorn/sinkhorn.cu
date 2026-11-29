@@ -20,6 +20,28 @@ template <typename T, typename Device>
 static void def_kernels(nb::module_& m) {
     constexpr int BLOCK = SINKHORN_BLOCK;
 
+    m.def(
+        "scale_half_inputs",
+        [](gpu_array_c<const T, Device> emb,
+           gpu_array_c<const T, Device> center,
+           gpu_array_c<const bool, Device> valid, int exponent,
+           gpu_array_c<float, Device> scaled, gpu_array_c<int, Device> overflow,
+           std::uintptr_t stream_ptr) {
+            nb_require(emb.ndim() == 2 && center.size() == emb.shape(1) &&
+                           valid.size() == emb.shape(0) &&
+                           scaled.size() == emb.size() && overflow.size() == 1,
+                       "incompatible FP16 scaling array shapes");
+            if (!emb.size()) return;
+            cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+            sinkhorn::scale_half_inputs_kernel<T>
+                <<<strided_grid(emb.size(), BLOCK), BLOCK, 0, stream>>>(
+                    emb.data(), center.data(), valid.data(), exponent,
+                    scaled.data(), overflow.data(), emb.size(), emb.shape(1));
+            CUDA_CHECK_LAST_ERROR(scale_half_inputs_kernel);
+        },
+        "emb"_a, "center"_a, "valid"_a, "exponent"_a, "scaled"_a, "overflow"_a,
+        "stream"_a = 0);
+
     // eps[b] = scale * std(cost block b), floored.
     m.def(
         "auto_eps",

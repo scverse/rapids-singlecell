@@ -684,6 +684,9 @@ class Distance:
         -------
         pd.DataFrame
             Copy of the input DataFrame with an added distance column.
+            The ``wasserstein`` column uses float64 for float64 input and
+            float32 for other supported input dtypes, including when the
+            ground costs are computed with ``precision="float64"``.
 
         Examples
         --------

@@ -15,6 +15,20 @@
 namespace sinkhorn {
 
 template <typename T>
+__global__ void scale_half_inputs_kernel(
+    const T* __restrict__ emb, const T* __restrict__ center,
+    const bool* __restrict__ valid, int exponent, float* __restrict__ scaled,
+    int* __restrict__ overflow, int64_t size, int64_t features) {
+    for (int64_t k = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; k < size;
+         k += (int64_t)gridDim.x * blockDim.x) {
+        const float value = ldexp(emb[k] - center[k % features], exponent);
+        scaled[k] = value;
+        if (fabsf(value) > 65504.f && valid[k / features])
+            atomicExch(overflow, 1);
+    }
+}
+
+template <typename T>
 __device__ __forceinline__ T sk_neg();
 template <>
 __device__ __forceinline__ float sk_neg<float>() {

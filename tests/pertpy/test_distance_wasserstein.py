@@ -191,13 +191,14 @@ def test_ragged_sinkhorn_auto_epsilon_uses_std() -> None:
     np.testing.assert_allclose(float(auto_val[0]), float(fixed_val[0]), rtol=1e-10)
 
 
-def test_tensor_core_cost_ragged_tiles() -> None:
+@pytest.mark.parametrize("n_features", [73, 257])
+def test_tensor_core_cost_ragged_tiles(n_features) -> None:
     rng = np.random.default_rng(3)
     pairs = []
     expected = []
     for n, m, offset in [(31, 37, 0), (19, 47, 2**16)]:
-        x = (rng.normal(size=(n, 73)) + offset).astype(np.float32)
-        y = (rng.normal(size=(m, 73)) + offset).astype(np.float32)
+        x = (rng.normal(size=(n, n_features)) + offset).astype(np.float32)
+        y = (rng.normal(size=(m, n_features)) + offset).astype(np.float32)
         y[0] = x[0]
         pairs.append((x, y))
         expected.append(((x.astype(np.float64)[:, None] - y) ** 2).sum(axis=2).ravel())
