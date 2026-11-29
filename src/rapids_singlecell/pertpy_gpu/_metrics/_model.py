@@ -7,18 +7,41 @@ from cupyx.scipy.special import digamma, gammaln  # type: ignore[import-not-foun
 
 from rapids_singlecell.get import X_to_GPU
 
-from ._base_metric import BaseMetric
+from ._base_metric import BaseMetric, _is_sparse
 from ._group_metric import GroupMetric
+
+_NB_BLOCK_ELEMENTS = 1 << 20
 
 
 class NegativeBinomialDistance(GroupMetric):
     """Negative log-likelihood of Y under per-gene negative binomials fitted to X."""
+
+    supports_sparse = True
 
     def __init__(self, *, epsilon: float = 1e-8, **kwargs):
         super().__init__(**kwargs)
         self.epsilon = epsilon
 
     def _compute(self, X, Y):
+        sparse_x, sparse_y = _is_sparse(X), _is_sparse(Y)
+        if sparse_x or sparse_y:
+            # Each gene is fitted independently. Slice by column before densifying counts.
+            X = X.tocsc() if sparse_x else X
+            Y = Y.tocsc() if sparse_y else Y
+            width = max(1, _NB_BLOCK_ELEMENTS // max(X.shape[0], Y.shape[0]))
+            log_likelihood = cp.empty(X.shape[1], dtype=cp.float64)
+            for start in range(0, X.shape[1], width):
+                genes = slice(start, start + width)
+                x, y = X[:, genes], Y[:, genes]
+                log_likelihood[genes] = self._fit_genes(x.toarray() if sparse_x else x, y.toarray() if sparse_y else y)
+        else:
+            log_likelihood = self._fit_genes(X, Y)
+        skipped = int(cp.isnan(log_likelihood).sum())
+        if skipped > len(log_likelihood) / 2:
+            raise AttributeError(f"{skipped} genes could not be fit, which is over half.")
+        return -cp.nanmean(log_likelihood)
+
+    def _fit_genes(self, X, Y):
         for counts in (X, Y):
             if not cp.all((counts >= 0) & (cp.abs(counts - cp.rint(counts)) < 1e-6)):
                 raise ValueError("nb_ll requires nonnegative raw counts.")
@@ -48,10 +71,7 @@ class NegativeBinomialDistance(GroupMetric):
                 - gammaln(y.astype(cp.float64, copy=False) + 1)
             ).mean(axis=0)
 
-        skipped = int(cp.isnan(log_likelihood).sum())
-        if skipped > len(means) / 2:
-            raise AttributeError(f"{skipped} genes could not be fit, which is over half.")
-        return -cp.nanmean(log_likelihood)
+        return log_likelihood
 
 
 class ClassifierProbaDistance(GroupMetric):

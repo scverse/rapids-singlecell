@@ -167,3 +167,54 @@ def test_grouped_bootstrap_sparse(sparse_groups):
     for frame, series, expected in zip(pairwise, onesided, (mu, var), strict=True):
         np.testing.assert_allclose(frame.loc["c", "a"], expected)
         pd.testing.assert_series_equal(series, frame["a"])
+
+
+def test_sparse_group_scoring_densifies_only_the_active_pair(sparse_groups, monkeypatch):
+    from weakref import ref
+
+    adata, _ = sparse_groups
+    distance = Distance("ks_test", layer_key="counts")
+    dense_groups = []
+    toarray = cpsp.csr_matrix.toarray
+
+    def track(group, *args, **kwargs):
+        result = toarray(group, *args, **kwargs)
+        dense_groups.append(ref(result))
+        assert sum(item() is not None for item in dense_groups) <= 2
+        return result
+
+    monkeypatch.setattr(cpsp.csr_matrix, "toarray", track)
+    options = {"bootstrap": True, "n_bootstrap": 3, "random_state": 123}
+    observed = distance.pairwise(adata, "group", **options)
+    expected = Distance("ks_test", layer_key="X").pairwise(adata, "group", **options)
+    for actual, reference in zip(observed, expected, strict=True):
+        pd.testing.assert_frame_equal(actual, reference)
+    distance.onesided_distances(adata, "group", "a")
+    distance.contrast_distances(adata, Distance.create_contrasts(adata, "group", "a", split_by="batch"))
+    assert dense_groups
+
+
+@pytest.mark.parametrize("metric,kwargs", [("mmd", {}), ("mmd", {"kernel": "rbf"}), ("mean_pairwise", {})])
+def test_sparse_cell_distances_only_densify_tiles(metric, kwargs, monkeypatch):
+    rng = np.random.default_rng(224)
+    X, Y = (rng.poisson(1, (n, 5)).astype(np.float32) for n in (1033, 25))
+    if metric == "mmd" and not kwargs:
+        X += 2**23
+        Y += 2**23
+    distance = Distance(metric, **kwargs)
+    expected = distance(X, Y)
+    toarray = cpsp.csr_matrix.toarray
+
+    def check_size(group, *args, **options):
+        assert metric == "mean_pairwise" or kwargs.get("kernel") == "rbf"
+        assert group.shape[0] <= 1024
+        return toarray(group, *args, **options)
+
+    monkeypatch.setattr(cpsp.csr_matrix, "toarray", check_size)
+    assert distance(sparse.csr_matrix(X), sparse.csr_matrix(Y)) == pytest.approx(expected)
+
+
+def test_linear_mmd_duplicate_entries_match_dense_cells():
+    X = sparse.csr_matrix((np.array([2**24, 1], dtype=np.float32), [0, 0], [0, 2, 2]), shape=(2, 1))
+    assert Distance("mmd")(X, X.toarray()) == 0
+    assert X.nnz == 2

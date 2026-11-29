@@ -39,6 +39,31 @@ def test_negative_binomial_invalid_counts_and_failed_fits():
         distance(np.ones((5, 2)), np.ones((4, 2)))
 
 
+def test_sparse_negative_binomial_fits_in_gene_blocks(monkeypatch):
+    from cupyx.scipy.sparse import csc_matrix
+
+    from rapids_singlecell.pertpy_gpu._metrics import _model
+
+    rng = np.random.default_rng(14)
+    X = rng.negative_binomial(2, 0.25, size=(90, 7))
+    Y = rng.poisson(3, size=(65, 7))
+    X[:, :2] = 1  # A whole block fails the fit, but most genes across blocks fit.
+    distance = Distance("nb_ll")
+    expected = distance(X, Y)
+    monkeypatch.setattr(_model, "_NB_BLOCK_ELEMENTS", 2 * len(X))
+    toarray = csc_matrix.toarray
+    widths = []
+
+    def record(block, *args, **kwargs):
+        widths.append(block.shape[1])
+        return toarray(block, *args, **kwargs)
+
+    monkeypatch.setattr(csc_matrix, "toarray", record)
+    assert distance(csr_matrix(X), csr_matrix(Y)) == pytest.approx(expected, abs=1e-12)
+    assert max(widths) <= 2
+    assert sum(widths) == 2 * X.shape[1]
+
+
 def test_classifier_proba_scores_held_out_second_group():
     rng = np.random.default_rng(1)
     X, Y = rng.normal(size=(24, 4)), rng.normal(1, size=(17, 4))
