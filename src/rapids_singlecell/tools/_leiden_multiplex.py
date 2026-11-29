@@ -50,7 +50,7 @@ def _layer(adjacency, use_weights):
             raise ValueError("Multiplex layers with 2**31 or more stored edges require CuPy 14.1 or later.")
         if info["nnz_counted"]:
             if info["nnz_counted"] < graph.indices.size:
-                graph = _drop_ignored_entries(graph)
+                graph = _drop_ignored_entries(graph, info["nnz_counted"])
             data = (
                 graph.data.astype(cp.float64, copy=False) if weighted else cp.ones(graph.indices.size, dtype=cp.float64)
             )

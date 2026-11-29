@@ -5,13 +5,13 @@ import numpy as np
 
 from rapids_singlecell._cuda import _leiden_cuda as _ld
 
-_INT32_MAX = np.iinfo(np.int32).max
+from . import _leiden
 
 
 def _selection(mask):
     # CuPy boolean indexing stores the number selected in a C int. Integer
     # positions from flatnonzero use 64-bit offsets on the same arrays.
-    return cp.flatnonzero(mask) if mask.size > _INT32_MAX else mask
+    return cp.flatnonzero(mask) if mask.size > _leiden._MAX_MASK_SIZE else mask
 
 
 def _group_sum(keys, values):

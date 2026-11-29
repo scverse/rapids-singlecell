@@ -12,7 +12,7 @@ from scipy import sparse
 
 import rapids_singlecell as rsc
 from rapids_singlecell.get._utils import A
-from rapids_singlecell.tools import _leiden, _leiden_multiplex, _leiden_multiplex_moves
+from rapids_singlecell.tools import _leiden, _leiden_multiplex
 from rapids_singlecell.tools._leiden_multiplex import leiden_multiplex
 from rapids_singlecell.tools._leiden_multiplex_moves import _group_sum
 
@@ -217,8 +217,7 @@ def test_multiplex_restrict_to(layers):
 
 def test_multiplex_large_layer_indices(layers, monkeypatch):
     # Exercise both index-width paths using small CSR arrays.
-    monkeypatch.setattr(_leiden_multiplex_moves, "_INT32_MAX", 3)
-    monkeypatch.setattr(_leiden, "_COMPACTION_CHUNK", 3)
+    monkeypatch.setattr(_leiden, "_MAX_MASK_SIZE", 3)
     rna, atac = layers
     rna.setdiag(100)
     adata = AnnData(shape=(4, 0), obsp={"a": gpu_sparse.csr_matrix(rna), "b": atac})

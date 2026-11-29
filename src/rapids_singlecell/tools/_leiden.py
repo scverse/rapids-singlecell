@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 # copied to the device in chunks through pinned buffers.
 _HOST_ZERO_COPY = True
 _H2D_CHUNK_BYTES = 1 << 23
-_COMPACTION_CHUNK = 1 << 20
+_MAX_MASK_SIZE = np.iinfo(np.int32).max  # CuPy's boolean indexing counts positions in int32
 _WORKSPACE_CACHE_BYTES = 1 << 31  # see `_WORKSPACE_CACHE`; 0 disables it
 _N_ITER_WARN = 20  # above this: warn and run the -1 rule
 _MAX_RESOLUTION = 2.0**20  # bound of the integer no-overflow proof
@@ -748,7 +748,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
         if problem is None:
             counted = info["nnz_counted"]
             if 0 < counted < graph.nnz and _ld.n_replicas(graph.nnz, n) < _ld.n_replicas(counted, n):
-                graph = _drop_ignored_entries(graph)
+                graph = _drop_ignored_entries(graph, counted)
                 continue
             return graph, info, use_weights
         if problem in fixed:  # each fix-up runs at most once
@@ -770,18 +770,21 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
             graph = _symmetrize(graph, n, max_weight)
 
 
-def _drop_ignored_entries(graph: SimpleNamespace) -> SimpleNamespace:
+def _drop_ignored_entries(graph: SimpleNamespace, counted: int) -> SimpleNamespace:
     """Keep replica selection independent of padding without copying the padding into each replica."""
     xp = np if graph.host else cp
 
-    # The graph is canonical, so at most nnz_counted + n entries are nonzero.
-    # Bound the temporary scan of the original (possibly much larger) data.
-    def kept_indices(start):
-        positions = xp.flatnonzero(graph.data[start : start + _COMPACTION_CHUNK]) + start
+    def off_diagonal(positions):
         rows = xp.searchsorted(graph.indptr, positions, side="right") - 1
         return positions[graph.indices[positions] != rows]
 
-    keep = xp.concatenate([kept_indices(i) for i in range(0, graph.nnz, _COMPACTION_CHUNK)])
+    step = min(1 << 20, _MAX_MASK_SIZE)
+    chunks = (xp.flatnonzero(graph.data[i : i + step]) + i for i in range(0, graph.nnz, step))
+    # The canonical graph has at most one additional nonzero loop per row.
+    if graph.host or min(graph.nnz, counted + graph.indptr.size - 1) <= _MAX_MASK_SIZE:
+        keep = off_diagonal(xp.concatenate(list(chunks)))
+    else:
+        keep = xp.concatenate([off_diagonal(positions) for positions in chunks])
     return SimpleNamespace(
         indptr=xp.searchsorted(keep, graph.indptr).astype(graph.indptr.dtype, copy=False),
         indices=graph.indices[keep],
