@@ -809,12 +809,22 @@ def test_asymmetric_input_warns(adata_neighbors, unpatched_warn):
 
 @needs_native
 @pytest.mark.parametrize("reverse", [False, True])
-def test_directed_orientation(reverse):
+def test_directed_orientation(reverse, monkeypatch):
     # Reversing two of these arcs leaves an identical undirected cycle.
     rows, cols = ([0, 0, 3, 2], [1, 2, 1, 3]) if reverse else ([0, 0, 1, 3], [1, 2, 3, 2])
     a = sparse.csr_matrix((np.ones(4), (rows, cols)), shape=(4, 4))
+    a.setdiag(2)
+    monkeypatch.setattr(_leiden, "_COMPACTION_CHUNK", 3)
+    searchsorted = cp.searchsorted
+
+    def bounded_row_lookup(indptr, positions, side="left"):
+        if side == "right":  # the following boolean gather uses a 32-bit count on CuPy
+            assert positions.size <= _leiden._COMPACTION_CHUNK
+        return searchsorted(indptr, positions, side=side)
+
+    monkeypatch.setattr(cp, "searchsorted", bounded_row_lookup)
     adata = AnnData(shape=(4, 0))
-    adata.obsp["connectivities"] = a
+    adata.obsp["connectivities"] = cpx_sparse.csr_matrix(a)
     adata.uns["neighbors"] = {"connectivities_key": "connectivities", "params": {}}
     rsc.tl.leiden(adata, directed=True, rng=0)
     expected = [0, 1, 0, 1] if reverse else [0, 0, 1, 1]
