@@ -47,17 +47,6 @@ MIN_RELAXATION = 1.0
 MAX_RELAXATION = 2.0
 
 
-_scale_half_inputs = cp.ElementwiseKernel(
-    "T x, T center, bool valid_row, int32 exponent",
-    "float32 scaled, raw int32 overflow",
-    """
-    scaled = ldexp(x - center, exponent);
-    if (valid_row && fabsf(scaled) > 65504.f) atomicExch(&overflow[0], 1);
-    """,
-    "sinkhorn_scale_half_inputs",
-)
-
-
 def _result_dtype(dtype):
     if dtype.kind not in "biuf":
         raise ValueError(f"Unsupported dtype {dtype}")
@@ -74,8 +63,10 @@ def _cost_embedding(embedding, precision):
     _, features = embedding.shape
     if not features:
         return cp.ascontiguousarray(embedding, dtype=cp.float32), 0
-    if embedding.dtype.kind != "f" or embedding.dtype == cp.float16:
-        embedding = embedding.astype(cp.float64 if embedding.dtype.itemsize >= 4 else cp.float32)
+    input_dtype = embedding.dtype
+    if input_dtype.kind != "f" or input_dtype == cp.float16:
+        input_dtype = cp.float64 if input_dtype.itemsize >= 4 else cp.float32
+    embedding = cp.ascontiguousarray(embedding, dtype=input_dtype)
     # A cell with a missing coordinate has no defined Euclidean ground cost.
     # Exclude it from the shared scaling statistics and range check.
     valid = ~cp.isnan(embedding).any(axis=1)
@@ -90,7 +81,9 @@ def _cost_embedding(embedding, precision):
     exponent = 11 - int(np.frexp(radius)[1]) if np.isfinite(radius) and radius > 0 else 0
     scaled = cp.empty(embedding.shape, dtype=cp.float32)
     overflow = cp.zeros(1, dtype=cp.int32)
-    _scale_half_inputs(embedding, center, valid[:, None], np.int32(exponent), scaled, overflow)
+    _sk.scale_half_inputs(
+        embedding, cp.ascontiguousarray(center), valid, exponent, scaled, overflow, cp.cuda.get_current_stream().ptr
+    )
     if bool(overflow[0]):
         raise ValueError("Cells exceed the float16 range after centering and scaling; use precision='float32'.")
     return scaled, exponent
