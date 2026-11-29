@@ -13,23 +13,15 @@ from pandas.api.types import infer_dtype
 from scipy import stats
 from scipy.sparse import issparse, spmatrix
 
+if TYPE_CHECKING:
+    from threading import Event
 
-def _check_precision_issues(score: np.ndarray, dtype: np.dtype) -> None:
-    """Check for numerical issues in autocorrelation scores.
 
-    Parameters
-    ----------
-    score
-        The computed autocorrelation scores.
-    dtype
-        The data type used for computation.
-
-    Raises
-    ------
-    ValueError
-        If nan/inf values are detected.
-    """
+def _check_precision_issues(score: np.ndarray, dtype: np.dtype, invalid_score: Event) -> None:
+    """Stop all scoring workers when a completed block contains a non-finite score."""
     if not np.isfinite(score).all():
+        invalid_score.set()
+    if invalid_score.is_set():
         if dtype == np.float32:
             raise ValueError(
                 "Detected nan/inf values in results with float32 precision. "

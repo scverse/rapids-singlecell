@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from itertools import batched
+from threading import Event
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -496,6 +497,7 @@ def spatial_autocorr(
     del adj
 
     results = np.empty((1 if keys is None else 4, n_genes), dtype=np.float64)
+    invalid_score = Event()
 
     def run(index: int, device_id: int):
         draws = keys
@@ -534,6 +536,7 @@ def spatial_autocorr(
                     stream=cp.cuda.get_current_stream().ptr,
                 )
                 partial[0, slots] = out.get()
+                _check_precision_issues(partial[0, slots], compute_dtype, invalid_score)
                 return partial
             c = _copy_to_device(col, device_id)
             k = None if draws is None else cp.asarray(draws)
@@ -583,6 +586,7 @@ def spatial_autocorr(
                             change.var(axis=0),
                         )
                     ).get()
+                _check_precision_issues(partial[0, slots], compute_dtype, invalid_score)
             if single:
                 slots = slice(mine.start * width, mine.stop * width)
                 observed, change = partial[0, slots], partial[2, slots]
@@ -614,7 +618,6 @@ def spatial_autocorr(
     elif devices:
         run(0, devices[0])
     score = results[0]
-    _check_precision_issues(score, compute_dtype)
 
     params = {"two_tailed": two_tailed}
     # Set mode-specific params

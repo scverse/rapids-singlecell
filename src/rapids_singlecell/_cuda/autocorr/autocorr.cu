@@ -248,7 +248,8 @@ void register_bindings(nb::module_& m) {
                 keys.data(), n, out.data());
             CUDA_CHECK_LAST_ERROR(autocorr_permutation_kernel);
         },
-        "keys"_a, nb::kw_only(), "out"_a, "stream"_a = 0);
+        "keys"_a.noconvert(), nb::kw_only(), "out"_a.noconvert(),
+        "stream"_a = 0);
 }
 
 NB_MODULE(_autocorr_cuda, m) {

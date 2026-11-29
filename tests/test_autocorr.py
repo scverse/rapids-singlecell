@@ -173,6 +173,21 @@ def test_autocorr_float32_nan_raises_error():
         spatial_autocorr(adata, mode="moran", copy=True, n_perms=None, dtype=np.float64)
 
 
+@pytest.mark.parametrize("mode", ["moran", "geary"])
+def test_autocorr_constant_gene_stops_after_first_block(mode):
+    from unittest.mock import patch
+
+    from rapids_singlecell._cuda import _autocorr_cuda as _ac
+
+    x = np.random.default_rng(0).random((12, 65), dtype=np.float32)
+    x[:, 0] = 0
+    adata = AnnData(x)
+    adata.obsp["spatial_connectivities"] = sparse.eye(12, format="csr")
+    with patch.object(_ac, "sums", wraps=_ac.sums) as sums, pytest.raises(ValueError, match="constant"):
+        spatial_autocorr(adata, mode=mode, n_perms=10, multi_gpu=False)
+    sums.assert_called_once()
+
+
 @pytest.mark.skipif(not MULTI_GPU_AVAILABLE, reason="Requires >= 2 GPUs")
 @pytest.mark.parametrize("mode", ["moran", "geary"])
 def test_autocorr_multi_gpu_sparse(mode):
@@ -348,6 +363,15 @@ def test_block_scores_match_reference(mode, n_perms, density):
         np.testing.assert_allclose(perms[p].get(), _reference(x, w[pi], mode), rtol=1e-10, atol=1e-12)
 
 
+@pytest.mark.parametrize(("key_dtype", "out_dtype"), [(cp.int64, cp.int32), (cp.uint32, cp.int64)])
+def test_permutation_rejects_dtype_conversion(key_dtype, out_dtype):
+    from rapids_singlecell._cuda import _autocorr_cuda as _ac
+
+    keys = cp.arange(_ac.ROUNDS, dtype=key_dtype)
+    with pytest.raises(TypeError):
+        _ac.permutation(keys, out=cp.empty(8, dtype=out_dtype))
+
+
 @pytest.mark.parametrize("mode", ["moran", "geary"])
 def test_autocorr_seed_blocks_and_dask(mode):
     """Seeded permutations are reproducible, over gene blocks and from Dask."""
@@ -519,7 +543,10 @@ def test_autocorr_large_offset(mode, stat, dtype):
 
 
 @pytest.mark.parametrize(("mode", "stat"), [("moran", "I"), ("geary", "C")])
-def test_autocorr_wide_sparse(mode, stat):
+@pytest.mark.parametrize("source", ["csr", "csc", pytest.param("gpu_csc", marks=pytest.mark.two_gpus)])
+def test_autocorr_wide_sparse(mode, stat, source, monkeypatch):
+    from rapids_singlecell._cuda import _autocorr_cuda as _ac
+
     # A sparse matrix can have dense, nearly constant columns. Within each
     # connected component gene 1 differs only in its least significant bits.
     n, n_genes = 256, 1025
@@ -531,12 +558,33 @@ def test_autocorr_wide_sparse(mode, stat):
     cells = np.arange(n)
     neighbor = (cells + 1) % (n // 2) + cells // (n // 2) * (n // 2)
     w = sparse.csr_matrix((rng.uniform(0.1, 2, n), (cells, neighbor)), shape=(n, n))
-    adata = AnnData(sparse.csr_matrix(x))
+    cols = np.arange(n_genes)
+    values = sparse.csr_matrix(x)
+    devices = [0]
+    if source != "csr":
+        values = values.tocsc()
+        cols = cols[1::3][::-1]
+    if source == "gpu_csc":
+        with cp.cuda.Device(1):
+            values = sparse_gpu.csc_matrix(values)
+        devices = [0, 1]
+    adata = AnnData(values)
     adata.obsp["spatial_connectivities"] = w
-    df = spatial_autocorr(adata, mode=mode, transformation=False, multi_gpu=False, copy=True)
+    genes = adata.var_names[cols]
+    score = _ac.sparse_observed
+    shards = {}
+
+    def record(*args, out, **kwargs):
+        shards[cp.cuda.Device().id] = out.size
+        return score(*args, out=out, **kwargs)
+
+    monkeypatch.setattr(_ac, "sparse_observed", record)
+    df = spatial_autocorr(adata, mode=mode, genes=genes, transformation=False, multi_gpu=devices, copy=True)
+    assert set(shards) == set(devices)
+    assert sum(shards.values()) == len(genes)
     x[:, 0] -= x[0, 0]
     expected = _reference(x, w, mode)
-    np.testing.assert_allclose(df.loc[adata.var_names, stat], expected, atol=1e-12, rtol=1e-10)
+    np.testing.assert_allclose(df.loc[genes, stat], expected[cols], atol=1e-12, rtol=1e-10)
     np.testing.assert_allclose(df.loc[adata.var_names[1], stat], expected[1], atol=0, rtol=1e-10)
 
 
