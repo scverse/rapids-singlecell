@@ -1,8 +1,8 @@
 """Reading data for out-of-core analysis on the GPU.
 
-With `zarr-kvikio <https://github.com/scverse/zarr-kvikio>`_, KvikIO and nvCOMP installed
-(``pip install 'zarr-kvikio[cuda13]'``, or the `io` extra), zarr chunks are read straight into GPU memory
-and decompressed there for eligible local arrays. Other stores use zarr's standard GPU-buffer pipeline.
+With `zarr-kvikio <https://github.com/scverse/zarr-kvikio>`_, KvikIO and nvCOMP installed,
+eligible local chunks are read and decompressed in GPU memory. See the :ref:`GPU I/O installation
+instructions <gpu-io-install>` for the CUDA-specific extras. Other stores use zarr's standard GPU-buffer pipeline.
 """
 
 from __future__ import annotations

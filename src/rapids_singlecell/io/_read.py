@@ -47,6 +47,8 @@ def read_lazy(path: StoreLike, *, chunks: int | Literal["auto"] = "auto") -> ad.
         ~55 chunks per GPU (Dask worker, else visible GPU; 20,000 to 200,000 observations) for GPU reads,
         20,000 observations otherwise. Dense chunks are also limited by Dask's `array.chunk-size`
         (at least one complete row). Automatic CSR chunks avoid a one-row tail when possible.
+        Explicit sizes are used as requested. With AnnData 0.13.4 and GPU decoding, choose a size
+        that gives every CSR chunk at least two observations, or use CPU decoding for a single observation.
 
     Returns
     -------
