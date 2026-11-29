@@ -202,8 +202,9 @@ def leiden(
         stored entries. Host CSR rows upload directly to their assigned GPU.
         Each GPU also holds state for every cell. The first GPU holds the
         coarser levels. For a CuPy adjacency on the first listed GPU, the
-        next GPU holds them instead. An automatic split chooses the GPU with
-        the most free memory. If contraction runs out of memory, the split
+        next GPU holds them instead. An automatic split tries the GPU with
+        the most driver-reported free memory first, then other roots if it
+        runs out of memory. If contraction runs out of memory, the split
         run retries with an extra pass that reduces temporary edge storage.
         Capacity depends on how much the graph contracts. Communication
         between GPUs adds runtime. Labels and modularity are bitwise
@@ -494,7 +495,7 @@ def _leiden_rapids(
         if n_parts > 1 and _ld.n_replicas(info["nnz_counted"], n, max_replicas) > 1:
             prepared_replica = shard and (graph.nnz < stored or (single_ingest_oom and source is not None))
             if oom is not None and not prepared_replica:
-                raise MemoryError(oom)
+                raise oom
             msg = "multi_gpu: graphs this small run as replicas, which split runs do not have; running on one GPU."
             warnings.warn(msg, UserWarning, skip_file_prefixes=_SKIP)
             if shard and not (_HOST_ZERO_COPY and _reads_host_memory(home)):
@@ -519,13 +520,6 @@ def _leiden_rapids(
 
     def run(n_parts, devices, *, oom=None):
         nonlocal single_ingest_oom
-        if n_parts > 1:
-            for device in devices:
-                _WORKSPACE_CACHE.pop(device, None)
-            if oom is not None:
-                devices = sorted(devices, key=lambda d: cp.cuda.Device(d).mem_info[0], reverse=True)
-            elif len(devices) > 1 and devices[0] == source:
-                devices = devices[1:] + devices[:1]
         locations = (source,)
         if n_parts > 1 and source is not None:
             # Use resident device rows when possible. Repairs and copies can need
@@ -579,14 +573,32 @@ def _leiden_rapids(
         )
 
     with cp.cuda.Device(home):
-        try:
+        oom = None
+        if n_parts == 1:
+            try:
+                return run(n_parts, devices)
+            except MemoryError as err:
+                if multi_gpu is not True or len(devices) == 1:
+                    raise
+                # Keep the error message without retaining the failed workspace.
+                oom = MemoryError(str(err))
+            n_parts = len(devices)
+        for device in devices:
+            _WORKSPACE_CACHE.pop(device, None)
+        if oom is None:
+            if len(devices) > 1 and devices[0] == source:
+                devices = devices[1:] + devices[:1]
             return run(n_parts, devices)
-        except MemoryError as err:
-            if multi_gpu is not True or n_parts != 1 or len(devices) == 1:
-                raise
-            oom = str(err)
-        # The failed upload or engine workspace has left scope before retrying.
-        return run(len(devices), devices, oom=oom)
+        # Driver free bytes exclude memory reserved by the caller's allocator.
+        devices = sorted(devices, key=lambda d: (cp.cuda.Device(d).mem_info[0], d != source), reverse=True)
+        last_root = devices[-1]
+        while True:
+            try:
+                return run(n_parts, devices, oom=oom)
+            except MemoryError as err:
+                if err is oom or devices[0] == last_root:  # replica-only graph, or all roots exhausted
+                    raise
+            devices = devices[1:] + devices[:1]
 
 
 @contextmanager

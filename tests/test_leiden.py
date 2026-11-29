@@ -1480,7 +1480,8 @@ def test_multi_gpu_devices(partitions, peer, monkeypatch):
 
 @needs_native
 @pytest.mark.two_gpus
-def test_multi_gpu_true_splits_out_of_memory(partitions, monkeypatch):
+@pytest.mark.parametrize("first_root_full", [False, True])
+def test_multi_gpu_true_splits_out_of_memory(partitions, monkeypatch, first_root_full):
     """multi_gpu=True splits a graph that runs out of memory on one GPU (also
     inside the native engine, which raises MemoryError), with the bits of one
     GPU; a single GPU, or a graph one GPU runs as replicas, raises."""
@@ -1489,15 +1490,30 @@ def test_multi_gpu_true_splits_out_of_memory(partitions, monkeypatch):
     expected = native(a, [0.5, 1.0])
 
     class FullGpu(_SpyLd):
+        full_root = None
+
         def leiden(self, *args, **kwargs):
             if "workspace" in kwargs:  # a run, not a sizing call
                 raise RuntimeError("leiden: graph instantiate failed: out of memory")
             return self.module.leiden(*args, **kwargs)
 
+        def leiden_mg(self, *args, **kwargs):
+            if first_root_full and kwargs["workspaces"]:
+                root = kwargs["devices"][0]
+                if self.full_root is None:
+                    self.full_root = root
+                if root == self.full_root:
+                    raise MemoryError("root pool is full")
+            return super().leiden_mg(*args, **kwargs)
+
     spy = FullGpu(_leiden._ld)
     monkeypatch.setattr(_leiden, "_ld", spy)
     assert_same(native(a, [0.5, 1.0], multi_gpu=True), expected)
     assert spy.runs == ["ok"]
+    if first_root_full:
+        assert spy.roots[0] != spy.full_root
+        with pytest.raises(MemoryError, match="root pool is full"):
+            native(a, multi_gpu=[spy.full_root, spy.roots[0]])
     for multi_gpu in (None, [0]):
         with pytest.raises(MemoryError, match="out of memory"):
             native(a, [0.5, 1.0], multi_gpu=multi_gpu)
