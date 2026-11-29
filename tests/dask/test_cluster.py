@@ -23,7 +23,6 @@ CLUSTER_KW = {
     "gpus": [0],
     "threads_per_worker": 2,
     "protocol": "tcp",
-    "pool_size": 0.003,  # fractions of the GPU memory, as by default
     "max_pool_size": "2GB",
 }
 
@@ -42,12 +41,36 @@ def test_start_cluster(client):
 
         return sizeof(cpx.random(10, 30, density=0.1, format="csr", dtype=np.float32))
 
+    assert client.cluster.rmm_async
+    assert client.cluster.rmm_pool_size is None
     assert len(client.scheduler_info()["workers"]) == 1
     # Dask itself counts 48 bytes for any cupyx sparse matrix (30 values, indices; 11 indptr)
     expected = {(30 + 30 + 11) * 4}
     assert set(client.run(sizeof_cupyx_csr).values()) == {sizeof_cupyx_csr()} == expected
     client.restart()
     assert set(client.run(sizeof_cupyx_csr).values()) == expected
+
+
+@pytest.mark.parametrize(
+    ("pool_size", "options", "expected_max"),
+    [
+        ("0 B", {}, 0.75),
+        ("1MiB", {}, 0.75),
+        ("1MiB", {"rmm_managed_memory": True}, None),
+        ("1MiB", {"rmm_managed_memory": True, "max_pool_size": "2GB"}, "2GB"),
+    ],
+)
+def test_initial_pool_size(pool_size, options, expected_max):
+    client = rsc.dask.start_cluster(gpus=[0], protocol="tcp", gpu_reads=False, pool_size=pool_size, **options)
+    with client.cluster as cluster, client:
+        assert cluster.rmm_async == (pool_size == "0 B")
+        assert cluster.rmm_pool_size == (None if cluster.rmm_async else pool_size)
+        assert cluster.rmm_maximum_pool_size == expected_max
+
+
+def test_async_with_initial_pool():
+    with pytest.raises(ValueError, match="pool_size requires rmm_async=False"):
+        rsc.dask.start_cluster(**CLUSTER_KW, pool_size="1MiB", rmm_async=True)
 
 
 @needs_zarr_kvikio
