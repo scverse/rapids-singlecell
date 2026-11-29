@@ -12,7 +12,7 @@ from scipy import sparse
 
 import rapids_singlecell as rsc
 from rapids_singlecell.get._utils import A
-from rapids_singlecell.tools import _leiden
+from rapids_singlecell.tools import _leiden, _leiden_multiplex, _leiden_multiplex_moves
 from rapids_singlecell.tools._leiden_multiplex import leiden_multiplex
 from rapids_singlecell.tools._leiden_multiplex_moves import _group_sum
 
@@ -213,3 +213,14 @@ def test_multiplex_restrict_to(layers):
     np.testing.assert_array_equal(labels[1::2], ["outside"] * 4)
     scores = [_rb_quality(g, labels[::2], r) for g, r in [(rna, 1.5), (atac, 0.5)]]
     assert adata.uns["leiden_R"]["quality"] == pytest.approx(np.dot([2, 1], scores))
+
+
+def test_multiplex_large_layer_indices(layers, monkeypatch):
+    # Exercise both index-width paths using small CSR arrays.
+    monkeypatch.setattr(_leiden_multiplex_moves, "_INT32_MAX", 3)
+    adata = AnnData(shape=(4, 0), obsp=dict(zip(("a", "b"), layers, strict=True)))
+    use = ["obsp.a", "obsp.b"]
+    np.testing.assert_array_equal(rsc.tl.leiden(adata, use=use, out=True, rng=1).codes, [0, 0, 0, 0])
+    monkeypatch.setattr(_leiden_multiplex, "_CSR_NNZ_LIMIT", 3)
+    with pytest.raises(ValueError, match="CuPy 14.1"):
+        rsc.tl.leiden(adata, use=use)

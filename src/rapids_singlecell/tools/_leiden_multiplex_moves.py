@@ -3,16 +3,33 @@ from __future__ import annotations
 import cupy as cp
 import numpy as np
 
+from rapids_singlecell._cuda import _leiden_cuda as _ld
 
-def _group_sum(keys, values, *, sorted_keys=False):
+_INT32_MAX = np.iinfo(np.int32).max
+
+
+def _selection(mask):
+    # CuPy boolean indexing stores the number selected in a C int. Integer
+    # positions from flatnonzero use 64-bit offsets on the same arrays.
+    return cp.flatnonzero(mask) if mask.size > _INT32_MAX else mask
+
+
+def _group_sum(keys, values):
     """Sum values for each integer key, in a stable order on the GPU."""
     if not keys.size:
         return keys, values
-    if not sorted_keys:
-        order = cp.argsort(keys, kind="stable")
-        keys, values = keys[order], values[order]
+    order = cp.argsort(keys, kind="stable")
+    keys, values = keys[order], values[order]
+    del order
     starts = cp.concatenate((cp.zeros(1, dtype=cp.int64), cp.flatnonzero(keys[1:] != keys[:-1]) + 1))
-    return keys[starts], cp.add.reduceat(values, starts)
+    sums = cp.empty(starts.size, dtype=cp.float64)
+    # Complete tiles can be reused by a long group without including any values from other groups.
+    tile = 512
+    tiles = values[:0]
+    if values.size - starts.size >= 2 * tile:
+        tiles = values[: values.size // tile * tile].reshape(-1, tile).sum(axis=1)
+    _ld.multiplex_segment_sum(values, starts, sums, tiles, tile, cp.cuda.get_current_stream().ptr)
+    return keys[starts], sums
 
 
 def _totals(keys, values, n):
@@ -42,12 +59,17 @@ def move(layers, labels, weights, resolutions, *, parent=None, rng):
         keep = coo.row != coo.col
         if parent is not None:
             keep &= parent[coo.row] == parent[coo.col]
+        keep = _selection(keep)
         keys.append(coo.row[keep].astype(cp.int64) * n + coo.col[keep])
         values.append(weight * coo.data[keep])
     if not keys:
         return labels
-    edges, value = _group_sum(cp.concatenate(keys), cp.concatenate(values))
+    del coo, keep
+    keys = cp.concatenate(keys)
+    values = cp.concatenate(values)
+    edges, value = _group_sum(keys, values)
     row, col = (edges // n).astype(cp.int32), (edges % n).astype(cp.int32)
+    del keys, values, edges
     priority = cp.asarray(rng.permutation(n), dtype=cp.int32)
     vertices = cp.arange(n, dtype=cp.int32)
     eps = 16 * np.finfo(np.float64).eps
@@ -59,12 +81,15 @@ def move(layers, labels, weights, resolutions, *, parent=None, rng):
         v, target = (pair // n).astype(cp.int32), (pair % n).astype(cp.int32)
         own = target == labels[v]
         stay_edges = cp.zeros(n, dtype=cp.float64)
-        stay_edges[v[own]] = observed[own]
+        owned = _selection(own)
+        stay_edges[v[owned]] = observed[owned]
         stay_null = cp.zeros_like(stay_edges)
         target_null = cp.zeros_like(observed)
-        counts = cp.bincount(labels, minlength=n)
+        counts = cp.zeros(n, dtype=cp.int32)
+        cp.add.at(counts, labels, 1)
         if parent is not None:
-            cut = _totals(labels[v[~own]], observed[~own], n)
+            outside = _selection(~own)
+            cut = _totals(labels[v[outside]], observed[outside], n)
             bound = cp.zeros_like(cut)
             representative = cp.zeros(n, dtype=cp.int32)
             cp.maximum.at(representative, labels, vertices)
@@ -84,6 +109,8 @@ def move(layers, labels, weights, resolutions, *, parent=None, rng):
         if parent is not None:
             well = cut + eps * (cut + bound) >= bound
             improving &= (counts[labels[v]] == 1) & well[labels[v]] & well[target]
+        improving = _selection(improving)
+        if parent is not None:
             charge = cp.maximum(0, observed - 2 * target_null + bound[labels[v]])[improving]
         v, target, gain = v[improving], target[improving], gain[improving]
         if parent is None:

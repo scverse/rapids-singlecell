@@ -8,6 +8,8 @@ import cupy as cp
 import numpy as np
 from cupyx.scipy import sparse
 
+from rapids_singlecell._cuda import _leiden_cuda as _ld
+
 from ._leiden import (
     _N_ITER_WARN,
     _as_csr,
@@ -18,12 +20,10 @@ from ._leiden import (
     _input_device,
     _workspace_cache_applies,
 )
-from ._leiden_multiplex_moves import _group_sum, move
+from ._leiden_multiplex_moves import _group_sum, _selection, move
 
-# An explicit non-flushing conversion keeps float32 subnormal edges in both weight modes.
-_to_float64 = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # missing from cupy-stubs
-    "float32 x", "float64 y", 'asm("cvt.f64.f32 %0, %1;" : "=d"(y) : "f"(x));', "multiplex_float64"
-)
+# CuPy 14.0 narrows CSR offsets to int32 even for arrays with wider indices.
+_CSR_NNZ_LIMIT = np.iinfo(np.int32).max if cp.__version__.startswith("14.0.") else None  # type: ignore[attr-defined]
 
 
 def _layer(adjacency, use_weights):
@@ -39,8 +39,15 @@ def _layer(adjacency, use_weights):
     if csr.nnz:
         if csr.dtype == np.float32:
             csr = copy(csr)
-            csr.data = _to_float64(csr.data) if isinstance(csr.data, cp.ndarray) else csr.data.astype(np.float64)
+            if isinstance(csr.data, cp.ndarray):
+                data = cp.empty(csr.nnz, dtype=cp.float64)
+                _ld.multiplex_widen(csr.data, data, cp.cuda.get_current_stream().ptr)
+                csr.data = data
+            else:
+                csr.data = csr.data.astype(np.float64)
         graph, info, weighted = _ingest(csr, use_weights=use_weights, host_input=False)
+        if _CSR_NNZ_LIMIT is not None and info["nnz_counted"] > _CSR_NNZ_LIMIT:
+            raise ValueError("Multiplex layers with 2**31 or more stored edges require CuPy 14.1 or later.")
         if info["nnz_counted"]:
             if info["nnz_counted"] < graph.indices.size:
                 graph = _drop_ignored_entries(graph)
@@ -67,6 +74,7 @@ def _connected(layers, labels):
     for layer in layers:
         edges = layer.tocoo(copy=False)
         keep = (edges.row < edges.col) & (labels[edges.row] == labels[edges.col])
+        keep = _selection(keep)
         sources.append(edges.row[keep])
         targets.append(edges.col[keep])
     u, v = cp.concatenate(sources), cp.concatenate(targets)
@@ -76,7 +84,7 @@ def _connected(layers, labels):
         while not cp.array_equal(roots, shortcut := roots[roots]):
             roots = shortcut
         u, v = roots[u], roots[v]
-        pending = u != v
+        pending = _selection(u != v)
         u, v = u[pending], v[pending]
     return cp.unique(roots, return_inverse=True)[1].astype(cp.int32)
 
@@ -104,7 +112,7 @@ def _modularity(layer, labels, resolution):
         return 0.0
     edges = layer.tocoo(copy=False)
     communities = labels[edges.row]
-    internal = edges.data[communities == labels[edges.col]].sum()
+    internal = edges.data[_selection(communities == labels[edges.col])].sum()
     _, strengths = _group_sum(labels, cp.asarray(layer.sum(axis=1)).ravel())
     return float(internal - resolution * (strengths @ strengths))
 
