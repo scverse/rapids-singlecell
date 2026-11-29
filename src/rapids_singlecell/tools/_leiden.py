@@ -598,7 +598,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
             graph.data = (graph.data != 0).astype(np.float32)
             use_weights = True
         if problem == "canonical":
-            graph = _canonicalize(graph, n)
+            graph = _canonicalize(graph)
         else:
             msg = "adjacency is not symmetric; clustering A + A.T instead."
             warnings.warn(msg, UserWarning, skip_file_prefixes=_SKIP)
@@ -670,31 +670,15 @@ def _copy_to_device(src: np.ndarray, dst: cp.ndarray, *, narrow_n=None) -> None:
     stream.synchronize()
 
 
-def _canonicalize(graph: SimpleNamespace, n: int) -> SimpleNamespace:
+def _canonicalize(graph: SimpleNamespace) -> SimpleNamespace:
     """Sort rows and sum duplicates (fp64, stored order) on the device."""
-    indptr = cp.empty(n + 1, dtype=cp.int64)
-    indices = cp.empty(graph.nnz, dtype=cp.int32)
-    data = cp.empty(graph.nnz, dtype=cp.float64)
-    # rows longer than the sort chunk are sorted alone and need the longest row
-    max_row_nnz = int((graph.indptr[1:] - graph.indptr[:-1]).max()) if n else 0
-    scratch = cp.empty(
-        _ld.canonicalize_scratch_bytes(n=n, nnz=graph.nnz, max_row_nnz=max_row_nnz),
-        dtype=cp.uint8,
-    )
-    nnz = _ld.canonicalize(
+    indptr, indices, data = _ld.canonicalize(
         cp.asarray(graph.indptr),
         indices=cp.asarray(graph.indices),
         data=cp.asarray(graph.data),
-        out_indptr=indptr,
-        out_indices=indices,
-        out_data=data,
-        scratch=scratch,
         stream=cp.cuda.get_current_stream().ptr,
     )
-    data = data[:nnz]
-    if graph.data.dtype == np.float32 and nnz == graph.nnz:  # nothing summed: the same fp32 values
-        data = data.astype(cp.float32)
-    return SimpleNamespace(indptr=indptr, indices=indices[:nnz], data=data, host=False)
+    return SimpleNamespace(indptr=indptr, indices=indices, data=data, host=False)
 
 
 def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float | None) -> SimpleNamespace:

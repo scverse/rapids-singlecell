@@ -109,7 +109,7 @@ This requires the `--extra-index-url` flag for the NVIDIA PyPI index:
 `````
 
 cuGraph is optional. To use ForceAtlas2 ({func}`~rapids_singlecell.tl.draw_graph`),
-{func}`~rapids_singlecell.tl.louvain`, or `tl.leiden(flavor="cugraph")`, add the `cugraph` extra:
+`tl.louvain`, or `tl.leiden(flavor="cugraph")`, add the `cugraph` extra:
 
 ```bash
 [uv] pip install 'rapids-singlecell-cu13[rapids,cugraph]' --extra-index-url=https://pypi.nvidia.com
