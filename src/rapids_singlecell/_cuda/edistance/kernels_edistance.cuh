@@ -2,6 +2,8 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <float.h>
+#include <limits.h>
 #include <stdint.h>
 
 #include <type_traits>
@@ -339,6 +341,13 @@ __device__ __forceinline__ void edistance_ld(In (&v)[N], const In* x, int n,
     }
 }
 
+// Subtract before scaling so nearby input values retain their difference.
+// For opposite double extremes, scale first if the subtraction overflowed.
+__device__ inline double edistance_scaled_delta(double a, double b, double sc) {
+    const double d = a - b;
+    return isinf(d) ? a * sc - b * sc : d * sc;
+}
+
 template <class M, typename In>
 struct EdDenseRows {
     using E = typename M::E;
@@ -351,6 +360,16 @@ struct EdDenseRows {
     W sc;
     __device__ void split(int s) {  // the rows loaded next are those of split s
         nm += (size_t)s * d, sc = scs[s];
+    }
+    __device__ __noinline__ float direct(int a, int b) const {
+        const In* x = X + (size_t)a * ldx;
+        const In* y = X + (size_t)b * ldx;
+        double sum = 0;
+        for (int c = 0; c < d; ++c) {
+            const double diff = edistance_scaled_delta(x[c], y[c], sc);
+            sum = fma(diff, diff, sum);
+        }
+        return sqrt(sum);
     }
     __device__ void load(unsigned char* s, int p, const int* rows, int r0,
                          int nr, int w) {
@@ -419,6 +438,21 @@ struct EdCsrRows {
     __device__ void split(int s) {
         nm += (size_t)s * width, sc = scs[s];
         zero += (size_t)s * width * sizeof(E) / 16;
+    }
+    __device__ __noinline__ float direct(int a, int b) const {
+        IndptrT i = indptr[a], j = indptr[b];
+        const IndptrT ie = indptr[a + 1], je = indptr[b + 1];
+        double sum = 0;
+        while (i < ie || j < je) {
+            const int col = min(i < ie ? indices[i] : INT_MAX,
+                                j < je ? indices[j] : INT_MAX);
+            In x = 0, y = 0;
+            while (i < ie && indices[i] == col) x += data[i++];
+            while (j < je && indices[j] == col) y += data[j++];
+            const double diff = edistance_scaled_delta(x, y, sc);
+            sum = fma(diff, diff, sum);
+        }
+        return sqrt(sum);
     }
     __device__ void load(unsigned char* s, int p, const int* rows, int r0,
                          int nr, int w) {
@@ -501,6 +535,10 @@ __global__ void __launch_bounds__(ED_THREADS, M::min_blocks)
         const EDistancePairTiles t = edistance_pair_tiles(
             pair_left[pair_id], pair_right[pair_id], cat_offsets);
         const int n_a = t.end_a - t.start_a, n_b = t.end_b - t.start_b;
+        // Recompute when the Gram subtraction loses half the float32 digits
+        // or its result approaches the rounding error of kp multiply-adds.
+        const float cancellation_tol =
+            fmaxf(sqrtf(FLT_EPSILON), (8 * FLT_EPSILON) * kp);
         const int pa = a_resident ? (kp + KW - 1) / KW * ED_WB + 16 : ED_PITCH;
         unsigned char* sA = smem;
         unsigned char* sB = smem + TA * pa;
@@ -537,12 +575,29 @@ __global__ void __launch_bounds__(ED_THREADS, M::min_blocks)
                 edistance_tile<M>(f, l, sA, pa, sB, s_rows, kp, a_resident, ma,
                                   mb);
                 T part[4] = {};
+                unsigned long long retry = 0;
                 M::each(f, [&](int i, int j, int k, T v) {
-                    const bool keep =
-                        i < ma && j < mb && (!diag || ia + i < jb + j);
-                    part[k & 3] +=
-                        keep ? M::dist(v, s_norm[i], s_norm[TA + j]) : T(0);
+                    if (i >= ma || j >= mb || (diag && ia + i >= jb + j))
+                        return;
+                    const T nr = s_norm[i], nc = s_norm[TA + j];
+                    if constexpr (std::is_same_v<M, EdFma<float>>) {
+                        const float norm = nr + nc;
+                        if (fmaf(-2.f, v, norm) <= cancellation_tol * norm) {
+                            retry |= 1ULL << k;
+                            return;
+                        }
+                    }
+                    part[k & 3] += M::dist(v, nr, nc);
                 });
+                if constexpr (std::is_same_v<M, EdFma<float>>) {
+                    while (retry) {
+                        const int k = __ffsll(retry) - 1;
+                        retry &= retry - 1;
+                        const int a = s_rows[M::tm() + 16 * (k / 8)];
+                        const int b = s_rows[TA + M::tn() + 16 * (k % 8)];
+                        if (a != b) part[k & 3] += l.direct(a, b);
+                    }
+                }
 #pragma unroll
                 for (int q = 0; q < 4; ++q) sum[q].add(part[q]);
             }

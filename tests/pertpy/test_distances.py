@@ -749,13 +749,12 @@ def test_contrast_distances_filtered(contrast_adata: AnnData) -> None:
     )
     np.testing.assert_allclose(result["edistance"].iloc[0], expected, atol=1e-6)
 
-    # Also verify it differs from the full (unfiltered) result
     full_result = distance.contrast_distances(contrast_adata, contrasts=contrasts)
     assert len(full_result) == 2
 
-    # The T-cell row should match between filtered and full, to float32 rounding: each call centers on its own cells
+    # Filtering out the B-cell split leaves the T cells and their center unchanged.
     full_t = full_result[full_result["celltype"] == "T"]["edistance"].iloc[0]
-    np.testing.assert_allclose(result["edistance"].iloc[0], full_t, atol=5e-6)
+    assert result["edistance"].iloc[0] == full_t
 
 
 def test_contrast_distances_two_split_by() -> None:
@@ -1605,8 +1604,8 @@ def test_pairwise_groups_parameter_values_correct(small_adata: AnnData) -> None:
     # Filtered pairwise
     filtered_result = distance.pairwise(small_adata, groupby="group", groups=["g0", "g2"])
 
-    # Values should match, to float32 rounding: each call centers on its own cells
-    np.testing.assert_allclose(filtered_result.loc["g0", "g2"], full_result.loc["g0", "g2"], atol=5e-6)
+    # Removing g1 shifts the center and changes this float32 distance by up to 4.77e-7.
+    np.testing.assert_allclose(filtered_result.loc["g0", "g2"], full_result.loc["g0", "g2"], rtol=0, atol=5e-7)
     np.testing.assert_allclose(filtered_result.loc["g0", "g0"], full_result.loc["g0", "g0"], atol=1e-10)
 
 
