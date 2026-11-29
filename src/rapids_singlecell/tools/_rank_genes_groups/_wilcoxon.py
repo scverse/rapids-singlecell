@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import warnings
 from collections import Counter
-from contextlib import suppress
 from copy import copy
 from operator import methodcaller
 from typing import TYPE_CHECKING
@@ -171,43 +170,27 @@ def wilcoxon(
     )
 
 
-def _compact_rank_groups(rg, targets):
-    """Give large targets, the reference and the remainder distinct uint16 codes."""
-    ref = rg.ireference
-    selected = targets if ref is None else np.union1d(targets, [ref])
-    codes = np.full(len(rg.group_sizes) + 1, len(selected), dtype=np.uint16)
-    codes[selected] = np.arange(len(selected), dtype=np.uint16)
-    subset = copy(rg)
-    subset.group_codes = codes[rg.group_codes]
-    subset.group_sizes = rg.group_sizes[selected]
-    subset.ireference = None if ref is None else int(codes[ref])
-    subset.comp_pts = False
-    return subset, targets if ref is None else targets - (targets > ref)
-
-
-def _rank_dask_batch(rows, template, fmt, options):
+def _rank_dask_batch(rows, template, fmt, options, *, rejected=False):
     from dask.array.dispatch import concatenate_lookup
+
+    from ._wilcoxon_dask import rank_large_groups
 
     rg = copy(template)
     with _data_device(rows[0]):
         first = rows[0]
-        exact = None
-        positions = slice(None)
-        if first.shape[1] and len(rg.group_codes) * int(rg.group_sizes.max()) > _HALF_INTEGER_LIMIT:
-            from ._wilcoxon_dask import rank_large_groups
-
-            if len(rg.group_sizes) <= _MAX_RECORD_GROUPS:
-                exact = rank_large_groups(rows, rg, options)
-                if exact is not None and first.dtype == np.float32:
-                    return exact
-            else:
-                # Under the int32 cell limit at most 1,023 targets need integer rank sums.
-                targets = np.flatnonzero(len(rg.group_codes) * rg.group_sizes > _HALF_INTEGER_LIMIT)
-                if rg.ireference is not None:
-                    targets = targets[targets != rg.ireference]
-                if targets.size:
-                    subset, positions = _compact_rank_groups(rg, targets)
-                    exact = rank_large_groups(rows, subset, options)
+        large = len(rg.group_codes) * rg.group_sizes > _HALF_INTEGER_LIMIT
+        if rg.ireference is not None:
+            large[rg.ireference] = False
+        bulk = not rejected and len(large) <= _MAX_RECORD_GROUPS and first.dtype == np.float32
+        if bulk and first.shape[1] and large.any():
+            exact, failed = rank_large_groups(rows, rg, options)
+            if exact is not None:
+                if failed.any():
+                    missing = _rank_dask_batch([row[:, failed] for row in rows], template, fmt, options, rejected=True)
+                    for field, values in missing.items():
+                        exact[field][:, failed] = values
+                return exact
+            rejected = True
         # Dask registers CuPy's spmatrix but not its newer sparse array classes.
         join = concatenate_lookup.dispatch(cpsp.spmatrix if cpsp.issparse(first) else type(first))
         X = first if len(rows) == 1 else join(rows, axis=0)
@@ -220,10 +203,14 @@ def _rank_dask_batch(rows, template, fmt, options):
         groups, scores, pvals, lfc = _run_sharded_wilcoxon(rg, **options)
         # Keep expression summaries in the input's native precision.
         stats = {"scores": cp.asnumpy(scores), "pvals": cp.asnumpy(pvals)}
-        if exact is not None:
-            for field in stats:
-                stats[field][positions] = exact[field]
         stats["logfoldchanges"] = rg._logfoldchanges(groups) if lfc is None else cp.asnumpy(lfc)
+        del X, rg.X, scores, pvals, lfc
+        if first.shape[1] and (not rejected or rg.ireference is not None):
+            for pos in np.flatnonzero(large[groups]):
+                pair, failed = rank_large_groups(rows, rg, options, target=groups[pos])
+                if pair is not None:
+                    for field in ("scores", "pvals"):
+                        stats[field][pos, ~failed] = pair[field][0, ~failed]
         return stats | {k: v for k in ("pts", "pts_rest") if (v := getattr(rg, k)) is not None}
 
 
@@ -252,6 +239,7 @@ def _rank_dask_window(window, width, template, options, *, client, workers, comp
 
 def _worker_rank_memory(dask_worker):
     import psutil
+    from distributed.comm import get_address_host
     from distributed.system import MEMORY_LIMIT
 
     _, device = cp.cuda.runtime.memGetInfo()
@@ -261,7 +249,7 @@ def _worker_rank_memory(dask_worker):
     limit = dask_worker.memory_manager.memory_limit or MEMORY_LIMIT
     remaining = max(0, limit // 2 - dask_worker.monitor.get_process_memory())
     available = min(MEMORY_LIMIT, psutil.virtual_memory().available)
-    return device, pool, dask_worker.host, min(limit // 4, remaining), available
+    return device, pool, get_address_host(dask_worker.address), min(limit // 4, remaining), available
 
 
 def _rank_budgets(memory, input_bytes):
@@ -304,7 +292,44 @@ def _run_dask_wilcoxon(rg, **options):
         (isinstance(X._meta, cp.ndarray) or cpsp.isspmatrix_csr(X._meta)) and X.numblocks[0] > 1 and X.numblocks[1] == 1
     )
     fits_records = X.dtype == np.float32 and X.shape[0] < 2**31 and len(rg.group_sizes) <= _MAX_RECORD_GROUPS
-    if workers and row_blocks and X.shape[1] > 0 and fits_records and options["multi_gpu"] in (None, False):
+    if options["multi_gpu"] is None:
+        options["multi_gpu"] = False
+    use_records = workers and row_blocks and X.shape[1] > 0 and fits_records and options["multi_gpu"] is False
+    template = None
+
+    def fallback(lo, hi):
+        nonlocal template
+        if template is None:
+            if use_records:
+                warnings.warn(f"Retrying Wilcoxon genes [{lo}, {hi}) on the windowed rank path.", stacklevel=3)
+            template = copy(rg)
+            del template.X, template.labels, template.var_names
+            if workers:
+                template = client.scatter(template, broadcast=True, hash=False)
+        n_workers = max(1, len(workers))
+        width = max(1, target_bytes // (max(1, X.shape[0]) * entry_bytes))
+        window_width = max(1, min(width * n_workers, (X.shape[1] + 1) // 2, hi - lo))
+        compute_kw = {"num_workers": 1} if scheduler is threaded.get else {}
+        start = lo
+        while True:
+            stop = min(hi, start + window_width)
+            width = (window_width + n_workers - 1) // n_workers
+            try:
+                batches = _rank_dask_window(
+                    X[:, start:stop], width, template, options, client=client, workers=workers, compute_kw=compute_kw
+                )
+            except MemoryError:
+                if stop - start <= 1:
+                    raise
+                window_width = (stop - start + 1) // 2
+                continue
+            for i, batch in enumerate(batches):
+                yield start + i * width, batch
+            if stop == hi:
+                break
+            start = stop
+
+    if use_records:
         from ._wilcoxon_dask import rank_record_windows
 
         host_config = dask.config.get("rapids-singlecell.wilcoxon.host-batch-size", default=None)
@@ -313,34 +338,17 @@ def _run_dask_wilcoxon(rg, **options):
             raise ValueError("Wilcoxon host-batch-size must be nonnegative.")
         # Concurrent full-width reads also draw from a small device pool.
         rank_workers = dict.fromkeys(workers, 1) if host_bytes and host_config is None else workers
-        with suppress(MemoryError):
-            result = rank_record_windows(rg, options, client, rank_workers, target_bytes, host_budget=host_bytes)
-            if result is not None:
-                return groups, *result
-    width = max(1, target_bytes // (max(1, X.shape[0]) * entry_bytes))
-    template = copy(rg)
-    del template.X, template.labels, template.var_names
-    if workers:
-        template = client.scatter(template, broadcast=True, hash=False)
-    if options["multi_gpu"] is None:
-        options["multi_gpu"] = False
-    compute_kw = {"num_workers": 1} if scheduler is threaded.get else {}
-    stats = {}
-    n_workers = max(1, len(workers))
-    # Even a large Dask byte target should leave the next genes on disk.
-    window_width = max(1, min(width * n_workers, (X.shape[1] + 1) // 2))
-    width = (window_width + n_workers - 1) // n_workers
-    for start in range(0, max(1, X.shape[1]), window_width):
-        window = X[:, start : start + window_width]
-        batches = _rank_dask_window(
-            window, width, template, options, client=client, workers=workers, compute_kw=compute_kw
+        batches = rank_record_windows(
+            rg, options, client, rank_workers, target_bytes, host_budget=host_bytes, fallback=fallback
         )
-        for i, batch in enumerate(batches):
-            offset = start + i * width
-            for name, values in batch.items():
-                if name not in stats:
-                    stats[name] = np.empty((values.shape[0], X.shape[1]), dtype=values.dtype)
-                stats[name][:, offset : offset + values.shape[1]] = values
+    else:
+        batches = fallback(0, X.shape[1])
+    stats = {}
+    for start, batch in batches:
+        for name, values in batch.items():
+            if name not in stats:
+                stats[name] = np.empty((values.shape[0], X.shape[1]), dtype=values.dtype)
+            stats[name][:, start : start + values.shape[1]] = values
     rg.pts, rg.pts_rest = stats.get("pts"), stats.get("pts_rest")
     return groups, stats["scores"], stats["pvals"], stats["logfoldchanges"]
 

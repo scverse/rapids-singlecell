@@ -4,34 +4,36 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from copy import copy
 from functools import partial
 from types import SimpleNamespace
 
 import cupy as cp
+import dask  # type: ignore[import-not-found]
+import dask.array as da  # type: ignore[import-not-found]
 import numpy as np
+from dask.local import identity  # type: ignore[import-not-found]
 
+from ._wilcoxon_host import _kernel_dtype
 from ._wilcoxon_records import _on_device, csc_records, pack_records, range_base, rank_records
+
+_DENSE_CSC_MAX_ENTRIES = 2**31 - 1
 
 
 def _pack_row(x, codes, *, edges, short_from, block_id=None):
     if short_from is not None and block_id[0] >= short_from:
         edges = edges[: len(edges) // 2 + 1]
-    parts = pack_records(x, codes[:, 0], edges)
-    if parts is None:
-        parts = [None] * (len(edges) - 1)
     block = np.empty((1, 1), dtype=object)
-    block[0, 0] = parts
+    block[0, 0] = pack_records(x, codes[:, 0], edges)
     return block
 
 
 def _host_part(part):
-    if part is None or isinstance(part[1], np.ndarray):
-        return part
+    if part is None:
+        return None
     ptr, words, groups, bits = part
 
     def copy_array(a):
-        if isinstance(a, np.ndarray):
-            return a
         out = np.empty(a.shape, a.dtype)
         if a.size:
             with a.device:
@@ -47,7 +49,7 @@ def _host_part(part):
 
 
 def _record_sizes(parts, *_drained):
-    return None if parts[0] is None else [sum(a.nbytes for a in part[:3]) for part in parts]
+    return None if parts is None else [sum(a.nbytes for a in part[:3]) for part in parts]
 
 
 def _reserve(parts, remaining):
@@ -58,7 +60,7 @@ def _reserve(parts, remaining):
 
 
 def _piece(parts, index, remaining):
-    return parts[index] if remaining is None or remaining.min() >= 0 else None
+    return parts[index] if parts is not None and (remaining is None or remaining.min() >= 0) else None
 
 
 def _gene_bytes(x, labels):
@@ -80,71 +82,94 @@ def _sample_gene_sizes(client, X, codes, concurrency):
     return np.r_[0.0, np.cumsum(sampled * (X.shape[0] / heights[sample].sum()) + 4 * len(heights))]
 
 
-def _rank_columns(blocks, context, options, budget):
-    ptr = sum(block[0].astype(np.int64) for block in blocks)
-    n_cols = len(ptr) - 1
+def _rank_columns(blocks, context, options, budget, *, recover_oom=True):
+    n_cols = len(blocks[0][0]) - 1
     results = []
+    failed = np.zeros(n_cols, bool)
+    pending = []
     start = 0
     max_entries = max(1, min(2**28, budget // 16))
     max_cols = max(1, min(4096, budget // (128 * len(context.group_sizes))))
-    if isinstance(blocks[0][1], np.ndarray) and (ptr[-1] > max_entries or n_cols > max_cols):
-        # Reuse row dictionaries across sort panels. Keep packed expression in RAM.
-        blocks = list(blocks)
-        remaining = budget
-        for i, (offsets, words, aux, bits) in enumerate(blocks):
-            if bits and aux.nbytes <= remaining:
-                remaining -= aux.nbytes
-                blocks[i] = offsets, words, _on_device(aux), bits
-    while start < n_cols:
-        end = int(np.searchsorted(ptr, ptr[start] + max_entries, side="right") - 1)
-        end = min(start + max_cols, max(start + 1, end))
-        ranked = rank_records(blocks, start, end, context, options)
-        if ranked is None:
-            return None
-        if not results:
-            results = [np.empty((a.shape[0], n_cols), dtype=a.dtype, order="F") for a in ranked]
-        for result, values in zip(results, ranked, strict=True):
-            values.get(out=result[:, start:end])
-        start = end
-    return results
+    recoverable = (MemoryError,) if recover_oom else ()
+    try:
+        ptr = sum(block[0].astype(np.int64) for block in blocks)
+        if isinstance(blocks[0][1], np.ndarray) and (ptr[-1] > max_entries or n_cols > max_cols):
+            # Reuse row dictionaries across sort panels. Keep packed expression in RAM.
+            blocks = list(blocks)
+            remaining = budget
+            for i, (offsets, words, aux, bits) in enumerate(blocks):
+                if bits and aux.nbytes <= remaining:
+                    remaining -= aux.nbytes
+                    blocks[i] = offsets, words, _on_device(aux), bits
+        while start < n_cols:
+            if not pending:
+                end = int(np.searchsorted(ptr, ptr[start] + max_entries, side="right") - 1)
+                pending.append(min(start + max_cols, max(start + 1, end)))
+            end = pending[-1]
+            ranked = None
+            with suppress(*recoverable):
+                ranked = rank_records(blocks, start, end, context, options)
+            if ranked is None:
+                if end - start > 1:
+                    pending.append((start + end) // 2)
+                    continue
+                failed[start] = True
+            else:
+                if not results:
+                    results = [np.zeros((a.shape[0], n_cols), dtype=a.dtype, order="F") for a in ranked]
+                for result, values in zip(results, ranked, strict=True):
+                    values.get(out=result[:, start:end])
+            start = pending.pop()
+    except recoverable:
+        failed[start:] = True
+    return results, failed
 
 
-def _set_pts(rg, counts, n_obs):
-    sizes = rg.group_sizes[:, None]
-    rg.pts = counts[: len(sizes)] / sizes
-    if rg.ireference is None:
-        rg.pts_rest = (counts.sum(axis=0) - counts[: len(sizes)]) / (n_obs - sizes)
+def _record_stats(arrays, rg):
+    stats = dict(zip(("scores", "pvals", "logfoldchanges"), arrays[:3], strict=True))
+    if rg.comp_pts:
+        counts = arrays[3]
+        sizes = rg.group_sizes[:, None]
+        group = counts[: len(sizes)]
+        stats["pts"] = group / sizes
+        if rg.ireference is None:
+            stats["pts_rest"] = (counts.sum(axis=0) - group) / (rg.n_obs - sizes)
+    return stats
 
 
-def rank_large_groups(rows, rg, options):
+def rank_large_groups(rows, rg, options, *, target=None):
     """Use integer rank counts when a float64 rank sum can lose a half-rank."""
     width = rows[0].shape[1]
     step = max(1, 2**26 // width)
     blocks = []
-    start = 0
+    start = n_obs = 0
+    dtype = _kernel_dtype(rows[0].dtype, exact=not rg.mean_in_log_space)
     for row in rows:
         for i in range(0, row.shape[0], step):
             chunk = row[i : i + step]
-            if chunk.dtype.kind in "biu":
-                chunk = chunk.astype(np.float64)
-            labels = cp.asarray(rg.group_codes[start : start + chunk.shape[0]], cp.uint16)
-            blocks.append(csc_records(chunk, labels))
+            labels = rg.group_codes[start : start + chunk.shape[0]]
             start += chunk.shape[0]
-    rg.n_obs = start
-    arrays = _rank_columns(blocks, rg, options, start * width * np.dtype(np.float32).itemsize)
-    if arrays is None:
-        return None
-    if rg.comp_pts:
-        _set_pts(rg, arrays.pop(), start)
-    stats = dict(zip(("scores", "pvals", "logfoldchanges"), arrays, strict=True))
-    return stats | {name: v for name in ("pts", "pts_rest") if (v := getattr(rg, name)) is not None}
+            if target is not None:
+                if rg.ireference is not None:
+                    keep = (labels == target) | (labels == rg.ireference)
+                    if not keep.all():
+                        chunk, labels = chunk[keep], labels[keep]
+                labels = labels != target
+            if labels.size:
+                blocks.append(csc_records(chunk, cp.asarray(labels, cp.uint16), dtype))
+                n_obs += labels.size
+    if target is not None:
+        rg = copy(rg)
+        rg.group_sizes, rg.ireference, rg.comp_pts = rg.group_sizes[[target]], None, False
+    rg.n_obs = n_obs
+    budget = n_obs * width * np.dtype(np.float32).itemsize
+    arrays, failed = _rank_columns(blocks, rg, options, budget, recover_oom=False)
+    return _record_stats(arrays, rg) if arrays else None, failed
 
 
 def _project_window(
     X, codes, edges, *, client, workers, concurrency, budget, on_host=False, selected=None, short_from=None
 ):
-    import dask  # type: ignore[import-not-found]
-    from dask.local import identity  # type: ignore[import-not-found]
     from distributed import as_completed, wait  # type: ignore[import-not-found]
 
     columns = [[] for _ in range(len(edges) - 1)]
@@ -235,10 +260,7 @@ def _project_window(
     return columns, max(width, min(2 * width, estimate))
 
 
-def rank_record_windows(rg, options, client, workers, budget, *, host_budget):
-    import dask
-    import dask.array as da  # type: ignore[import-not-found]
-
+def rank_record_windows(rg, options, client, workers, budget, *, host_budget, fallback):
     window_budget = host_budget or budget
     X = rg.X
     lookahead = (
@@ -248,8 +270,11 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget):
         and dask.config.get("rapids-singlecell.wilcoxon.batch-size", default=None) is None
     )
     per_worker = 7 if lookahead else 3
+    shard_limit = X.shape[1]
     if isinstance(X._meta, cp.ndarray):
-        row_bytes = max(X.chunks[0]) * X.shape[1] * X.itemsize
+        max_rows = max(1, max(X.chunks[0]))
+        shard_limit = _DENSE_CSC_MAX_ENTRIES // max_rows
+        row_bytes = max_rows * X.shape[1] * X.itemsize
         per_worker = min(per_worker, max(1, budget // max(1, 2 * row_bytes)))
     concurrency = min(sum(min(n, per_worker) for n in workers.values()), (X.numblocks[0] + 1) // 2)
     workers = list(workers)
@@ -257,20 +282,20 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget):
     project = partial(_project_window, X, codes, client=client, concurrency=concurrency, on_host=bool(host_budget))
     fields = ("group_sizes", "ireference", "mean_in_log_space", "_log1p_base", "comp_pts")
     context = SimpleNamespace(n_obs=X.shape[0], **{name: getattr(rg, name) for name in fields})
-    results = []
     start = 0
-    max_width = (X.shape[1] + 1) // 2
+    max_width = min((X.shape[1] + 1) // 2, len(workers) * shard_limit)
     width = max_width
     prefix = None
     capacity = 0.93 * window_budget
     saved = first = None
     if lookahead:
         rows = np.arange(X.numblocks[0])
-        split = (X.shape[1] + 3) // 4 if host_budget else max_width
+        split = min((X.shape[1] + 3) // 4, max_width) if host_budget else max_width
+        prefetch_stop = min(X.shape[1], split + len(workers) * shard_limit)
         reserve = host_budget // 2 if host_budget else 2 * budget // 3
         reread = rows[-max(1, len(rows) // 8) :] if host_budget else rows[::3]
         left = np.linspace(0, split, len(workers) + 1, dtype=int)
-        right = np.linspace(split, X.shape[1], len(workers) + 1, dtype=int)
+        right = np.linspace(split, prefetch_stop, len(workers) + 1, dtype=int)
         edges = np.r_[left, right[1:]]
         with suppress(MemoryError):
             if host_budget:
@@ -290,44 +315,54 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget):
             stop = min(stop, max(start + 1, int(np.searchsorted(prefix, upper, side="right")) - 1))
             cuts = np.linspace(prefix[start], prefix[stop], min(len(workers), stop - start) + 1)
             edges = np.unique(np.searchsorted(prefix, cuts))
-        columns = None
-        if first:
-            columns, next_width, first = first, max_width, None
-        elif saved:
-            with suppress(MemoryError):
-                columns, next_width = project(edges, workers=workers, budget=window_budget - reserve, selected=reread)
+            for i in range(1, len(edges)):
+                edges[i] = min(edges[i], edges[i - 1] + shard_limit)
+            stop = edges[-1]
+        columns = jobs = batches = None
+        try:
+            if first:
+                columns, next_width, first = first, max_width, None
+            elif saved:
+                with suppress(MemoryError):
+                    columns, next_width = project(
+                        edges, workers=workers, budget=window_budget - reserve, selected=reread
+                    )
+                if columns:
+                    columns = [old + new for old, new in zip(saved[: len(columns)], columns, strict=True)]
+                    saved = saved[len(columns) :]
+                else:
+                    saved = None
+            if not columns:
+                columns, next_width = project(edges, workers=workers, budget=window_budget)
+            if columns == [] and stop - start > 1:
+                if prefix is None:
+                    prefix = _sample_gene_sizes(client, X, codes, concurrency)
+                else:
+                    capacity *= min(0.9, next_width / (stop - start))
+                    width = next_width
+                continue
             if columns:
-                columns = [old + new for old, new in zip(saved[: len(columns)], columns, strict=True)]
-                saved = saved[len(columns) :]
-            else:
-                saved = None
-        if not columns:
-            columns, next_width = project(edges, workers=workers, budget=window_budget)
-        if columns is None or (not columns and stop - start == 1):
-            return None
-        if not columns:
-            if prefix is None:
-                prefix = _sample_gene_sizes(client, X, codes, concurrency)
-            else:
-                capacity *= min(0.9, next_width / (stop - start))
-                width = next_width
-            continue
-        width = X.shape[1] - stop if host_budget and saved else max_width
-        capacity = min(1.5 * window_budget, capacity * next_width / (stop - start))
-        jobs = [
-            client.submit(_rank_columns, column, context, options, budget, workers=[worker], pure=False)
-            for column, worker in zip(columns, workers, strict=False)
-        ]
-        batches = client.gather(jobs, direct=True)
+                width = prefetch_stop - stop if host_budget and saved else max_width
+                capacity = min(1.5 * window_budget, capacity * next_width / (stop - start))
+                jobs = [
+                    client.submit(_rank_columns, column, context, options, budget, workers=[worker], pure=False)
+                    for column, worker in zip(columns, workers, strict=False)
+                ]
+                batches = client.gather(jobs, direct=True)
+        except MemoryError:
+            saved = first = None
+            if stop - start > 1:
+                width = (stop - start + 1) // 2
+                continue
         del columns, jobs
-        if any(batch is None for batch in batches):
-            return None
-        for i, arrays in enumerate(batches):
-            if not results:
-                results = [np.empty((a.shape[0], X.shape[1]), dtype=a.dtype) for a in arrays]
-            for out, part in zip(results, arrays, strict=True):
-                out[:, edges[i] : edges[i + 1]] = part
+        if batches is None:
+            batches = [(None, np.ones(stop - start, bool))]
+        for lo, (arrays, failed) in zip(edges, batches, strict=False):
+            if arrays:
+                yield lo, _record_stats(arrays, context)
+            if failed.any():
+                saved, width = None, max_width
+                bounds = np.flatnonzero(np.diff(failed, prepend=False, append=False)).reshape(-1, 2)
+                for a, b in bounds:
+                    yield from fallback(lo + a, lo + b)
         start = stop
-    if rg.comp_pts:
-        _set_pts(rg, results.pop(), X.shape[0])
-    return results

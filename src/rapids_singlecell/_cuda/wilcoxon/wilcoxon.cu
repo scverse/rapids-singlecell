@@ -3,6 +3,7 @@
 #include <utility>
 #include <vector>
 
+#include "wilcoxon_panel.cuh"
 #include "wilcoxon_sparse.cuh"
 
 using namespace nb::literals;
@@ -834,6 +835,10 @@ static void def_sparse(nb::module_& m) {
 template <typename Device>
 void register_bindings(nb::module_& m) {
     m.doc() = "CUDA kernels for the Wilcoxon rank-sum test";
+    nb::call_guard<nb::gil_scoped_release> release;
+    m.def("transpose_csr", &transpose_csr<Device>, release);
+    m.def("gather_rank_keys", &gather_rank_keys<Device>, release);
+    m.def("rank_panel", &rank_panel<Device>, release);
 
     def_ovr_dense<float, host_dense<const float, nb::c_contig>, true, false,
                   Device>(m);
@@ -886,10 +891,7 @@ void register_bindings(nb::module_& m) {
     def_csr_column_range_gather_device<double, int64_t, int64_t, Device>(m);
 }
 
-void register_wilcoxon_panel(nb::module_& m);
-
 NB_MODULE(_wilcoxon_cuda, m) {
-    register_wilcoxon_panel(m);
     m.def("_set_host_worker_limit", &set_host_worker_limit, "limit"_a);
     m.def(
         "_set_pageable_stage_bytes",

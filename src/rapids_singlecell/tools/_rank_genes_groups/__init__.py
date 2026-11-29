@@ -274,11 +274,8 @@ def rank_genes_groups(
         method = settings.preset.rank_genes_groups.method
 
     if method == "wilcoxon_binned":
-        warnings.warn(
-            "method='wilcoxon_binned' is deprecated. Use method='wilcoxon' for exact ranks.",
-            FutureWarning,
-            skip_file_prefixes=(*rsc.__path__, *scverse_misc.__path__),
-        )
+        message = "method='wilcoxon_binned' is deprecated. Use method='wilcoxon' for exact ranks."
+        warnings.warn(message, FutureWarning, skip_file_prefixes=(*rsc.__path__, *scverse_misc.__path__))
 
     if method not in {
         "logreg",
@@ -298,8 +295,7 @@ def rank_genes_groups(
         raise ValueError(msg)
 
     if method == "wilcoxon" and adata.n_obs >= 2**31:
-        msg = "Wilcoxon currently supports fewer than 2**31 cells per input."
-        raise ValueError(msg)
+        raise ValueError("Wilcoxon currently supports fewer than 2**31 cells per input.")
 
     if (
         multi_gpu is not None
