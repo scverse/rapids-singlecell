@@ -136,18 +136,25 @@ on both CUDA 12 and CUDA 13 without `--no-build-isolation`.
 ### Reading data straight into GPU memory (optional)
 
 For out-of-core analysis, {mod}`rapids_singlecell.io` can read zarr data straight into GPU memory and decompress it there,
-with [zarr-kvikio](https://github.com/scverse/zarr-kvikio), KvikIO and nvCOMP (see {doc}`out_of_core`).
-For the development version, install zarr-kvikio from GitHub in your rapids-singlecell environment:
+with [zarr-kvikio](https://pypi.org/project/zarr-kvikio/), KvikIO and nvCOMP (see {doc}`out_of_core`).
+Install the CUDA wheel with the `rapids` and `io` extras together. For CUDA 13, run
 
 ```bash
-[uv] pip install -c <([uv] pip freeze | grep '^nvidia-libnvcomp-') \
-    'zarr-kvikio[cuda13] @ git+https://github.com/scverse/zarr-kvikio.git'  # or [cuda12]
+pip install --extra-index-url=https://pypi.nvidia.com 'rapids-singlecell-cu13[rapids,io]'
 ```
 
-The constraint preserves the native nvCOMP version required by an existing pip installation of libcudf.
+For CUDA 12, use `rapids-singlecell-cu12[rapids,io]`. Source installs provide the matching
+`io-cu12` and `io-cu13` extras. These extras install AnnData ≥ 0.13 for GPU-backed sparse reads.
+With pip-installed CUDA-X Data Science, GPU I/O needs version 26.06 or newer (for nvCOMP ≥ 5.2).
 
-Once zarr-kvikio is on PyPI, the CUDA wheels provide the `io` extra and the source distribution provides
-`io-cu12` and `io-cu13`. With pip-installed CUDA-X Data Science, this needs version 26.06 or newer (for nvCOMP ≥ 5.2).
+To add GPU I/O to an existing pip environment, keep the native nvCOMP version required by libcudf.
+For CUDA 13 in Bash, run
+
+```bash
+pip install -c <(pip freeze | grep '^nvidia-libnvcomp-') 'anndata[lazy]>=0.13' 'zarr-kvikio[cuda13]'
+```
+
+Use `zarr-kvikio[cuda12]` for CUDA 12.
 
 ### Install from GitHub
 

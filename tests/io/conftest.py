@@ -8,7 +8,7 @@ _KEYS = ("codec_pipeline.path", "buffer", "ndbuffer")
 
 @pytest.fixture(autouse=True)
 def restore_zarr_config():
-    """`rapids_singlecell.io.enable()` (e.g. via `read_lazy`) changes zarr's global config."""
+    """Restore the process-wide buffer and pipeline settings after each test."""
     before = {k: zarr.config.get(k) for k in _KEYS}
     yield
     zarr.config.set(before)

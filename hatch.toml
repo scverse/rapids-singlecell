@@ -19,12 +19,9 @@ pre-install-commands = [
 # Select CUDA feature per matrix
 overrides.matrix.cuda.features = [
   { if = ["12"], value = "rapids-cu12" },
+  { if = ["12"], value = "io-cu12" },
   { if = ["13"], value = "rapids-cu13" },
-]
-# Exercise the I/O extras from upstream until zarr-kvikio is published on PyPI.
-overrides.matrix.cuda.extra-dependencies = [
-  { if = ["12"], value = "zarr-kvikio[cuda12] @ git+https://github.com/scverse/zarr-kvikio.git@1004757e12a7fe8a1f90f5da96dd40593445aced" },
-  { if = ["13"], value = "zarr-kvikio[cuda13] @ git+https://github.com/scverse/zarr-kvikio.git@1004757e12a7fe8a1f90f5da96dd40593445aced" },
+  { if = ["13"], value = "io-cu13" },
 ]
 
 # Python per deps
@@ -36,6 +33,7 @@ overrides.matrix.deps.python = [
 
 # `explicit` honours only the prerelease markers below; `dev` needs none (git refs)
 overrides.matrix.deps.env-vars = [
+  { if = ["stable", "dev"], key = "UV_EXTRA_INDEX_URL", value = "https://pypi.nvidia.com" },
   { if = [
     "rapids_prerelease",
   ], key = "UV_PRERELEASE", value = "explicit" },

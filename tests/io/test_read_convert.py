@@ -7,6 +7,7 @@ from pathlib import Path
 import anndata as ad
 import cupy as cp
 import cupyx.scipy.sparse as cpx
+import dask
 import numpy as np
 import pandas as pd
 import pytest
@@ -16,11 +17,11 @@ from scipy import sparse
 from zarr.codecs import BloscCodec
 
 import rapids_singlecell.io as rio
-from rapids_singlecell.io._check import check_store
-from rapids_singlecell.io._config import gpu_io_available
+from rapids_singlecell.io._config import zarr_kvikio_or_none
 from rapids_singlecell.io._read import _chunk_size
 
-gpu_io = pytest.mark.skipif(not gpu_io_available(), reason="needs KvikIO and nvCOMP")
+zk = zarr_kvikio_or_none()
+gpu_io = pytest.mark.skipif(zk is None or not zk.available(), reason="needs KvikIO and nvCOMP")
 needs_zarr_kvikio = pytest.mark.skipif(find_spec("zarr_kvikio") is None, reason="needs zarr-kvikio")
 
 
@@ -80,12 +81,35 @@ def test_convert_zarr(tmp_path, fmt):
         assert x["data"].chunks == (256,)  # 1024 bytes of float32
         assert x["data"].shards == (256 * 4,)
 
-    store = check_store(dst)
-    assert store["gpu_readable"]
+    store = rio.check(dst, verbose=False)
+    assert store["read_lazy_compatible"] == (fmt != "csc")
+    assert store["local_fast_path"]
     assert store["problems"] == []
-    original = check_store(tmp_path / "src.zarr")
-    assert not original["gpu_readable"]
+    original = rio.check(tmp_path / "src.zarr", verbose=False)
+    assert not original["local_fast_path"]
     assert any("cannot be decoded on the GPU" in p for p in original["problems"])
+
+
+@needs_zarr_kvikio
+def test_convert_complex_matrix_by_shard(tmp_path, monkeypatch):
+    matrix = np.arange(24, dtype=np.float32).reshape(8, 3) * (1 + 2j)
+    src, dst = tmp_path / "src.zarr", tmp_path / "dst.zarr"
+    ad.io.write_elem(zarr.open_group(src, mode="w"), "X", matrix)
+    rows_per_read = []
+    getitem = zarr.Array.__getitem__
+
+    def record_read(array, key):
+        block = getitem(array, key)
+        if array.store.root == src:
+            rows_per_read.append(block.shape[0])
+        return block
+
+    monkeypatch.setattr(zarr.Array, "__getitem__", record_read)
+    rio.convert_zarr(src, dst, chunk_bytes=matrix[0].nbytes, chunks_per_shard=2)
+    assert max(rows_per_read) <= 2
+    converted = zarr.open_group(dst, mode="r")["X"]
+    assert converted.dtype == matrix.dtype
+    np.testing.assert_array_equal(converted[:], matrix)
 
 
 @needs_zarr_kvikio
@@ -101,16 +125,46 @@ def test_convert_large_sparse_indices(tmp_path):
     np.testing.assert_array_equal(x["indices"][:], [col])
 
 
+@needs_zarr_kvikio
+def test_convert_zarr_separate_directories(tmp_path):
+    from zarr.storage import LocalStore, StorePath
+
+    src = tmp_path / "src.zarr"
+    ad.io.write_elem(zarr.open_group(src, mode="w"), "X", np.ones((2, 2)))
+    alias = tmp_path / "alias"
+    alias.symlink_to(src, target_is_directory=True)
+    child = alias / "dst.zarr"
+    root = StorePath(LocalStore(tmp_path))
+    for dst in (child, str(child), child.as_uri(), LocalStore(child), root / "alias/dst.zarr", root):
+        with pytest.raises(ValueError, match="must not contain one another"):
+            rio.convert_zarr(root / src.name, dst)
+    assert not child.exists()
+    assert not (tmp_path / "zarr.json").exists()
+
+    sibling = root / "dst.zarr"
+    rio.convert_zarr(root / src.name, sibling)
+    assert zarr.open_group(sibling, mode="r", use_consolidated=True)["X"].shape == (2, 2)
+
+
 @gpu_io
 @pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "not_enabled"])
 @pytest.mark.parametrize("fmt", ["csr", "dense"])
-def test_read_lazy_gpu(tmp_path, enabled, fmt):
+def test_read_lazy_gpu(tmp_path, enabled, fmt, monkeypatch):
+    import zarr_kvikio
+
+    from rapids_singlecell.io import _read
+
     adata = make_adata(fmt)
     dst = convert(adata, tmp_path)
     if enabled:
-        rio.enable()
+        zarr_kvikio.enable()
     pipeline = zarr.config.get("codec_pipeline.path")
 
+    def unexpected_probe(*args):
+        pytest.fail("Explicit chunks must skip sizing probes")
+
+    monkeypatch.setattr(_read, "_client", unexpected_probe)
+    monkeypatch.setattr(_read, "_describe_X", unexpected_probe)
     lazy = rio.read_lazy(dst, chunks=100)
     assert isinstance(lazy.X, DaskArray)
     assert isinstance(lazy.X._meta, cpx.csr_matrix if fmt == "csr" else cp.ndarray)
@@ -134,7 +188,9 @@ def test_read_lazy_blosc(tmp_path, enabled):
     adata = make_adata()
     src = write_blosc(adata, tmp_path / "src.zarr")
     if enabled:
-        rio.enable()
+        import zarr_kvikio
+
+        zarr_kvikio.enable()
 
     lazy = rio.read_lazy(src, chunks=100)  # blosc: decoded on the CPU, then copied
     assert isinstance(lazy.X._meta, cpx.csr_matrix)
@@ -147,31 +203,84 @@ def test_read_lazy_needs_rows(tmp_path):
         rio.read_lazy(tmp_path / "csc.zarr")
 
 
+def test_read_lazy_preserves_slots(tmp_path):
+    adata = make_adata(n_obs=8, n_vars=6)
+    adata.layers["counts"] = adata.X.copy()
+    adata.obsm["X_pca"] = np.ones((8, 2))
+    adata.varm["PCs"] = np.ones((6, 2))
+    adata.obsp["connectivities"] = sparse.eye(8, format="csr")
+    adata.varp["covariance"] = np.eye(6)
+    adata.uns["neighbors"] = {"n_neighbors": 3}
+    adata.raw = adata.copy()
+    src = write_blosc(adata, tmp_path / "src.zarr")
+
+    lazy = rio.read_lazy(src, chunks=4)
+    pd.testing.assert_frame_equal(lazy.obs, adata.obs)
+    pd.testing.assert_frame_equal(lazy.var, adata.var)
+    for slot, key in [
+        ("layers", "counts"),
+        ("obsm", "X_pca"),
+        ("varm", "PCs"),
+        ("obsp", "connectivities"),
+        ("varp", "covariance"),
+    ]:
+        assert isinstance(getattr(lazy, slot)[key], DaskArray)
+    assert lazy.uns["neighbors"] == adata.uns["neighbors"]
+    assert isinstance(lazy.raw.X, DaskArray)
+    assert (lazy.layers["counts"].compute() != adata.layers["counts"]).nnz == 0
+
+
+@gpu_io
+def test_read_lazy_auto_csr_tail(tmp_path):
+    import zarr_kvikio
+
+    adata = make_adata(n_obs=20_001, n_vars=4)
+    src = write_blosc(adata, tmp_path / "src.zarr")
+    with zarr_kvikio.enable():
+        x = rio.read_lazy(src).X
+        assert 1 not in x.chunks[0]
+        assert (x.compute().get() != adata.X).nnz == 0
+
+
+def test_read_lazy_dense_chunk_budget(tmp_path):
+    adata = make_adata("dense", n_obs=10, n_vars=8)
+    src = write_blosc(adata, tmp_path / "src.zarr")
+    with dask.config.set({"array.chunk-size": "128 B"}):
+        assert rio.read_lazy(src).X.chunks == ((4, 4, 2), (8,))
+
+
 @pytest.mark.parametrize(
-    ("n_obs", "gpu_reads", "n_gpus", "expected"),
+    ("n_obs", "n_gpus", "expected"),
     [
-        (11_441_407, True, 2, 105_000),  # ~55 chunks per GPU
-        (11_441_407, True, 1, 200_000),  # capped
-        (500_000, True, 2, 20_000),  # at least 20k
-        (11_441_407, False, 2, 20_000),  # CPU reads
-        (5_000, True, 1, 5_000),  # small data: one chunk
+        (11_441_407, 2, 105_000),  # ~55 chunks per GPU
+        (11_441_407, 1, 200_000),  # capped
+        (500_000, 2, 20_000),  # at least 20k
+        (11_441_407, None, 20_000),  # CPU reads
+        (5_000, 1, 5_000),  # small data: one chunk
     ],
 )
-def test_chunk_size(n_obs, gpu_reads, n_gpus, expected):
-    assert _chunk_size(n_obs, "auto", gpu_reads=gpu_reads, n_gpus=n_gpus) == expected
-    assert _chunk_size(n_obs, 1234, gpu_reads=gpu_reads, n_gpus=n_gpus) == 1234
+def test_chunk_size(n_obs, n_gpus, expected):
+    assert _chunk_size(n_obs, n_gpus=n_gpus) == expected
 
 
 @needs_zarr_kvikio
 def test_check(tmp_path, capsys):
-    dst = convert(make_adata(), tmp_path)
+    dst = convert(make_adata("csc"), tmp_path)
     report = rio.check(dst)
-    assert set(report) == {"gpu_io_available", "versions", "gds", "store"}
-    assert report["store"]["gpu_readable"]
-    assert "laid out for fast GPU reads" in capsys.readouterr().out
+    assert report["local_fast_path"]
+    assert not report["read_lazy_compatible"]
+    assert "CSR matrix for row-wise reads" in capsys.readouterr().out
 
-    rio.check(tmp_path / "src.zarr")
-    assert "convert_zarr" in capsys.readouterr().out
+
+@needs_zarr_kvikio
+def test_check_memory_store(capsys):
+    store = zarr.storage.MemoryStore()
+    ad.io.write_elem(zarr.open_group(store, mode="w"), "X", np.arange(6).reshape(2, 3))
+    report = rio.check(store)
+    assert report["read_lazy_compatible"]
+    assert not report["local_fast_path"]
+    assert not report["arrays"]["X"]["gpu_readable"]
+    assert "MemoryStore uses Zarr's GPU-buffer pipeline" in capsys.readouterr().out
 
 
 def _offsets_in_order(arr: zarr.Array) -> bool:
@@ -199,30 +308,18 @@ def test_convert_zarr_orders_shards(tmp_path):
 
 
 def test_without_zarr_kvikio(tmp_path, monkeypatch, capsys):
-    """Without zarr-kvikio, everything but `convert_zarr` works with zarr's default pipeline."""
-    from rapids_singlecell.io import _check, _config
-
-    # (before hiding zarr-kvikio: zarr loads the codec pipelines registered here on first use)
     adata = make_adata()
     src = write_blosc(adata, tmp_path / "src.zarr")
     pipeline = zarr.config.get("codec_pipeline.path")
-    real = _config.find_spec
-
-    def hide(name, *args):
-        return None if name.split(".")[0] == "zarr_kvikio" else real(name, *args)
-
-    monkeypatch.setattr(_config, "find_spec", hide)
-    monkeypatch.setattr(_check, "find_spec", hide)
     monkeypatch.setitem(sys.modules, "zarr_kvikio", None)
 
-    with pytest.warns(UserWarning, match="zarr-kvikio"), rio.enable():
-        lazy = rio.read_lazy(src, chunks=100)
-        assert zarr.config.get("codec_pipeline.path") == pipeline
+    lazy = rio.read_lazy(src, chunks=100)
+    assert zarr.config.get("codec_pipeline.path") == pipeline
     assert (lazy.X.compute().get() != adata.X).nnz == 0
     report = rio.check(src)
-    assert not report["gpu_io_available"]
-    assert report["store"] is None
+    assert report["read_lazy_compatible"]
+    assert report["local_fast_path"] is None
+    assert report["arrays"] == {}
     assert "needs zarr-kvikio" in capsys.readouterr().out
-    rio.release_memory()
     with pytest.raises(ImportError, match="pip install zarr-kvikio"):
         rio.convert_zarr(src, tmp_path / "dst.zarr")
