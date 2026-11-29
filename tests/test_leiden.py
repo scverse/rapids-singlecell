@@ -756,6 +756,36 @@ def test_non_canonical_input(device):
 
 
 @needs_native
+@pytest.mark.parametrize(("duplicates", "tiny"), [(False, 2**-25), (True, 2**-25), (True, 0.5)])
+def test_canonicalize_weight_storage(monkeypatch, duplicates, tiny):
+    # Non-adjacent repeats must be added before rounding. A short sort chunk
+    # puts the second nonempty row in a separate chunk.
+    wide = duplicates and tiny == 2**-25
+    with cp.cuda.using_allocator(cp.cuda.malloc_managed):
+        ptr = cp.array([0, 3, 3, 5, 5], dtype=cp.int64)
+        idx = cp.array([3, 0, 3 if duplicates else 2, 3, 0], dtype=cp.int32)
+        values = cp.array([1, 2, tiny, 4, 5], dtype=cp.float32)
+    fp64_sizes = []
+    empty = cp.empty
+
+    def record_empty(size, dtype, *args, **kwargs):
+        if np.dtype(dtype) == np.float64:
+            fp64_sizes.append(size)
+        return empty(size, dtype, *args, **kwargs)
+
+    monkeypatch.setattr(cp, "empty", record_empty)
+    with cp.cuda.using_allocator(cp.get_default_memory_pool().malloc):
+        offsets, columns, weights = _leiden._ld.canonicalize(
+            ptr, indices=idx, data=values, chunk_entries=2, stream=cp.cuda.get_current_stream().ptr
+        )
+    assert weights.dtype == (np.float64 if wide else np.float32)
+    assert fp64_sizes == ([4] if wide else [])
+    np.testing.assert_array_equal(offsets.get(), [0, 2, 2, 4, 4] if duplicates else [0, 3, 3, 5, 5])
+    np.testing.assert_array_equal(columns.get(), [0, 3, 0, 3] if duplicates else [0, 2, 3, 0, 3])
+    np.testing.assert_array_equal(weights.get(), [2, 1 + tiny, 5, 4] if duplicates else [2, tiny, 1, 5, 4])
+
+
+@needs_native
 def test_dense_input():
     """Dense NumPy and CuPy input, also integer, equal the sparse graph."""
     a = _graph("sbm")  # unit weights
