@@ -16,7 +16,7 @@ from cupyx.scipy import sparse
 from dask.distributed import Client, get_worker
 
 import rapids_singlecell as rsc
-from rapids_singlecell.io._config import gpu_io_available
+from rapids_singlecell.io._config import zarr_kvikio_or_none
 from rapids_singlecell.preprocessing._scrublet import _scrublet_dask_batches
 
 A = pytest.importorskip("anndata.acc").A
@@ -107,7 +107,8 @@ def test_scrublet_distributed_legacy_random_state(dist_client):
 
 @pytest.mark.parametrize("kvikio", [False, True], ids=["cpu-decoder", "kvikio"])
 def test_scrublet_read_lazy(client, tmp_path, kvikio):
-    if kvikio and not gpu_io_available():
+    zk = zarr_kvikio_or_none() if kvikio else None
+    if kvikio and (zk is None or not zk.available()):
         pytest.skip("needs KvikIO and nvCOMP")
     eager, _ = _batch_inputs(interleaved=True)
     path = tmp_path / "counts.zarr"
@@ -119,7 +120,7 @@ def test_scrublet_read_lazy(client, tmp_path, kvikio):
 
     kwargs = {"batch": "obs.capture", "rng": 17, "n_prin_comps": 5, "threshold": 0.04}
     rsc.pp.scrublet(eager, **kwargs)
-    with zarr.config.set({"kvikio.fetch": "kvikio"}), rsc.io.enable() if kvikio else nullcontext():
+    with zarr.config.set({"kvikio.fetch": "kvikio"}), zk.enable() if kvikio else nullcontext():
         lazy = rsc.io.read_lazy(path, chunks=23)
         rsc.pp.scrublet(lazy, **kwargs)
     pd.testing.assert_frame_equal(lazy.obs, eager.obs)
