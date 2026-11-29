@@ -12,19 +12,29 @@ from rapids_singlecell.squidpy_gpu._utils import _assert_categorical_obs
 from ._base_metric import BaseMetric, _as_gpu_data, _check_n_bootstrap, _is_sparse, _subset_data
 
 
-def _as_dense(X) -> cp.ndarray:
+def _as_group(X):
     if isinstance(X, pd.DataFrame):
         X = X.to_numpy()
     if X.ndim != 2 or 0 in X.shape:
         raise ValueError("Expected a nonempty two-dimensional cell matrix.")
     if X.dtype not in (np.float32, np.float64):
         X = X.astype(np.float64)
-    gpu = _as_gpu_data(X.tocsr() if _is_sparse(X) else X)
-    return gpu if isinstance(gpu, cp.ndarray) else gpu.toarray()
+    if _is_sparse(X):
+        X = X.tocsr()
+        if not X.has_canonical_format:
+            X = X.copy()
+            X.sum_duplicates()
+    return _as_gpu_data(X)
+
+
+def _as_dense(X) -> cp.ndarray:
+    return X if isinstance(X, cp.ndarray) else X.toarray()
 
 
 class GroupMetric(BaseMetric):
     """Distances evaluated on two cell matrices on the current GPU."""
+
+    supports_sparse = False
 
     def __init__(self, *, metric_name, layer_key=None, obsm_key="X_pca"):
         super().__init__(layer_key=layer_key, obsm_key=obsm_key)
@@ -33,12 +43,18 @@ class GroupMetric(BaseMetric):
     @abstractmethod
     def _compute(self, X, Y): ...
 
+    def _score(self, X, Y):
+        # Keep grouped and bootstrapped cells sparse until this pair is scored.
+        if not self.supports_sparse:
+            X, Y = _as_dense(X), _as_dense(Y)
+        return self._compute(X, Y)
+
     def compute_distance(self, X, Y):
         """Compute the distance for a pair of host or device matrices."""
-        X, Y = _as_dense(X), _as_dense(Y)
+        X, Y = _as_group(X), _as_group(Y)
         if X.shape[1] != Y.shape[1]:
             raise ValueError("X and Y must have the same number of features.")
-        return float(self._compute(X, Y))
+        return float(self._score(X, Y))
 
     def _group_arrays(self, adata, groupby, groups):
         _assert_categorical_obs(adata, key=groupby)
@@ -47,11 +63,11 @@ class GroupMetric(BaseMetric):
         if missing := wanted.difference(indices):
             raise ValueError(f"No cells found for groups: {sorted(missing)}")
         data = self._get_embedding(adata)
-        return {g: _as_dense(_subset_data(data, rows)) for g, rows in indices.items() if g in wanted}
+        return {g: _as_group(_subset_data(data, rows)) for g, rows in indices.items() if g in wanted}
 
     def _evaluate(self, arrays, pairs, *, bootstrap, n_bootstrap, random_state):
         def scores(sample):
-            values = [cp.asarray(self._compute(sample[a], sample[b])) for a, b in pairs]
+            values = [cp.asarray(self._score(sample[a], sample[b])) for a, b in pairs]
             return cp.stack(values).astype(cp.float64, copy=False) if values else cp.empty(0)
 
         if not bootstrap:
@@ -61,7 +77,7 @@ class GroupMetric(BaseMetric):
         mean = cp.zeros(len(pairs))
         m2 = cp.zeros_like(mean)
         for i in range(1, n_bootstrap + 1):
-            sample = {g: x[rng.integers(0, len(x), size=len(x))] for g, x in arrays.items()}
+            sample = {g: x[rng.integers(0, x.shape[0], size=x.shape[0])] for g, x in arrays.items()}
             values = scores(sample)
             delta = values - mean
             mean += delta / i
@@ -70,7 +86,7 @@ class GroupMetric(BaseMetric):
 
     def bootstrap_arrays(self, X, Y, *, n_bootstrap=100, random_state=0):
         """Independently resample the cells in each group with replacement."""
-        X, Y = _as_dense(X), _as_dense(Y)
+        X, Y = _as_group(X), _as_group(Y)
         if X.shape[1] != Y.shape[1]:
             raise ValueError("X and Y must have the same number of features.")
         mean, var = self._evaluate(
@@ -138,8 +154,8 @@ class GroupMetric(BaseMetric):
                 if key not in indices:
                     raise ValueError(f"No cells found for contrast condition {key}")
                 if key not in arrays:
-                    arrays[key] = _as_dense(_subset_data(data, indices[key]))
+                    arrays[key] = _as_group(_subset_data(data, indices[key]))
             pairs.append((left, right))
         result = contrasts.copy()
-        result[self.metric_name] = [float(self._compute(arrays[a], arrays[b])) if a != b else 0.0 for a, b in pairs]
+        result[self.metric_name] = [float(self._score(arrays[a], arrays[b])) if a != b else 0.0 for a, b in pairs]
         return result

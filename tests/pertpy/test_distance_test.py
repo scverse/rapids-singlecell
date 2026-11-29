@@ -140,6 +140,94 @@ def test_edistance_permutations_preserve_large_count_differences(dtype, as_spars
     np.testing.assert_allclose(run(shifted), run(small.astype(float)))
 
 
+@pytest.mark.parametrize(
+    ("metric", "options", "n"),
+    [
+        ("edistance", {"cell_wise_metric": "cityblock", "max_distance_memory": 512}, 31),
+        ("mmd", {"kernel": "rbf"}, 1025),
+        ("ks_test", {}, 31),
+    ],
+)
+def test_sparse_xy_does_not_densify_pooled_features(monkeypatch, metric, options, n):
+    from cupyx.scipy import sparse as gpu_sparse
+
+    data = sparse.random(n, 23, density=0.2, format="csr", random_state=13)
+    labels = np.where(np.arange(n) % 3 == 1, "target", "ref")
+    test = DistanceTest(metric, layer_key="X", n_perms=7, random_state=5, **options)
+
+    def run(matrix):
+        adata = AnnData(matrix)
+        adata.obs["group"] = labels
+        return test.test_xy(adata, "group", "ref", False)
+
+    expected = run(data.toarray())
+    toarray = gpu_sparse.csr_matrix.toarray
+
+    def check_rows(matrix, *args, **kwargs):
+        assert matrix.shape != data.shape
+        return toarray(matrix, *args, **kwargs)
+
+    monkeypatch.setattr(gpu_sparse.csr_matrix, "toarray", check_rows)
+    pd.testing.assert_frame_equal(run(gpu_sparse.csr_matrix(data)), expected)
+
+
+@pytest.mark.parametrize("nonfinite", [np.nan, np.inf])
+def test_xy_edistance_with_nonfinite_cell(nonfinite):
+    cells = np.array([[2.0, 3], [0, 7], [nonfinite, 2], [0, 1]])
+    for matrix in (cells, sparse.csr_matrix(cells)):
+        data = AnnData(matrix)
+        data.obs["group"] = ["a", "ref", "ref", "ref"]
+        result = DistanceTest("edistance", layer_key="X", n_perms=7).test_xy(data, "group", "ref", False)
+        assert result.loc["a", ["distance", "pvalue", "pvalue_adj"]].isna().all()
+        np.testing.assert_array_equal(result.loc["ref", ["distance", "pvalue", "pvalue_adj"]], [0, 1, 1])
+
+
+@pytest.mark.parametrize("case", ["ties", "near_constant", "singleton"])
+def test_xy_edistance_matches_direct_distances_and_preserves_gpu_draws(case):
+    values = np.random.default_rng(11).normal(size=(30, 52))
+    if case == "ties":
+        values = np.eye(30)
+    if case == "near_constant":
+        values = (values + 2**19).astype(np.float32)
+    target = np.arange(len(values)) < (1 if case == "singleton" else 9)
+    test = DistanceTest("edistance", n_perms=17)
+    legacy_rng = cp.random.default_rng(7)
+    _, masks = next(test._permutation_batches(target, legacy_rng, bytes_per_row=len(target)))
+    matrix = cdist(values, values)
+
+    def score(mask):
+        def within(selected):
+            n = selected.sum()
+            return matrix[np.ix_(selected, selected)].sum() / (n * (n - 1)) if n > 1 else 0.0
+
+        return 2 * matrix[np.ix_(mask, ~mask)].mean() - within(mask) - within(~mask)
+
+    expected = [score(mask) for mask in masks.get()]
+    next_draws = legacy_rng.integers(2**31, size=17)
+    for budget in (512, 1 << 20):
+        test.max_distance_memory = budget
+        for cells in (values, sparse.csr_matrix(values)):
+            rng = cp.random.default_rng(7)
+            actual = test._xy_distances(cells, target, rng)
+            np.testing.assert_allclose(actual, expected, rtol=1e-11, atol=1e-12)
+            cp.testing.assert_array_equal(rng.integers(2**31, size=17), next_draws)
+
+
+def test_nonlinear_mmd_uncached_matches_cached(monkeypatch):
+    cells = sparse.random(59, 13, density=0.2, format="csr", random_state=23)
+    target = np.arange(cells.shape[0]) % 3 == 0
+    test = DistanceTest("mmd", kernel="rbf", n_perms=13)
+    expected = test._xy_distances(cells, target, np.random.default_rng(11))
+    test.max_distance_memory = 128
+
+    def unexpected_cache(*args):
+        pytest.fail("The kernel matrix exceeds the configured cache budget")
+
+    monkeypatch.setattr(test, "_quadratic_distances", unexpected_cache)
+    actual = test._xy_distances(cells, target, np.random.default_rng(11))
+    np.testing.assert_allclose(actual, expected, rtol=1e-11, atol=1e-12)
+
+
 @pytest.mark.parametrize("gpu", [False, True])
 def test_edistance_permutations_sum_unsorted_duplicate_counts(gpu):
     from cupyx.scipy import sparse as gpu_sparse

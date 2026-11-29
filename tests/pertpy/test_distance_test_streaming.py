@@ -17,6 +17,89 @@ def test_invalid_distance_memory(budget):
         DistanceTest("edistance", max_distance_memory=budget)
 
 
+@pytest.mark.parametrize("cap", [None, 1 << 20])
+def test_rmm_distance_cache_uses_available_pool_memory(monkeypatch, cap):
+    import rmm
+    from rmm.allocators.cupy import rmm_cupy_allocator
+
+    from rapids_singlecell.pertpy_gpu import _pairwise_permutation
+
+    rng = np.random.default_rng(27)
+    cells = rng.normal(size=(80, 3))
+    labels = np.arange(len(cells)) % 2 == 0
+    test = DistanceTest("edistance", n_perms=11, max_distance_memory=cap)
+    expected = test._precomputed_distances(cells, labels, np.random.default_rng(13))
+
+    def unexpected_stream(*args, **kwargs):
+        pytest.fail("The distance matrix fits in the RMM pool")
+
+    monkeypatch.setattr(_pairwise_permutation, "tiled_scores", unexpected_stream)
+    _, total = cp.cuda.runtime.memGetInfo()
+    monkeypatch.setattr(cp.cuda.runtime, "memGetInfo", lambda: (0, total))
+    original = rmm.mr.get_current_device_resource()
+    pool = rmm.mr.PoolMemoryResource(original, initial_pool_size=32 << 20, maximum_pool_size=32 << 20)
+    rmm.mr.set_current_device_resource(pool)
+    try:
+        with cp.cuda.using_allocator(rmm_cupy_allocator):
+            actual = test._precomputed_distances(cells, labels, np.random.default_rng(13))
+            available = test._available_memory(requested_bytes=64 << 20)
+            assert 1 << 20 <= available <= pool.pool_size() // 2
+    finally:
+        rmm.mr.set_current_device_resource(original)
+    np.testing.assert_allclose(actual, expected, atol=1e-12)
+
+
+def test_resident_allocation_failure_streams_same_shuffles(monkeypatch):
+    from rapids_singlecell.pertpy_gpu import _pairwise_permutation
+
+    n = 65
+    cells = np.random.default_rng(34).normal(size=(n, 3))
+    labels = np.arange(n) % 2 == 0
+    test = DistanceTest("edistance", n_perms=11)
+    rng, reference = (np.random.default_rng(23) for _ in range(2))
+    expected = test._precomputed_distances(cells, labels, reference)
+    make_reader = _pairwise_permutation.cell_distance_blocks
+    attempts = []
+
+    def reader(*args):
+        read = make_reader(*args)
+
+        def read_or_fail(i, stop_i, j, stop_j):
+            attempts.append((stop_i - i, stop_j - j))
+            if attempts[-1] == (n, n):
+                raise MemoryError
+            return read(i, stop_i, j, stop_j)
+
+        return read_or_fail
+
+    monkeypatch.setattr(_pairwise_permutation, "cell_distance_blocks", reader)
+    actual = test._precomputed_distances(cells, labels, rng)
+    assert attempts[0] == (n, n)
+    assert all(max(shape) <= n // 2 for shape in attempts[1:])
+    np.testing.assert_allclose(actual, expected, atol=1e-12)
+    assert rng.bit_generator.state == reference.bit_generator.state
+
+
+def test_large_cupy_key_partitions_preserve_shuffles(monkeypatch):
+    n, n_perms = 2048, 300
+    labels = np.arange(n) % 2 == 0
+    reference, rng = (cp.random.default_rng(45) for _ in range(2))
+    keys = reference.integers(0, 2**64, size=(n_perms, n), dtype=cp.uint64)
+    k = n // 2
+    expected = keys <= cp.partition(keys, (k - 1, k), axis=1)[:, k - 1, None]
+    partition = cp.partition
+
+    def check_partition(keys, *args, **kwargs):
+        assert keys.nbytes <= 4 << 20
+        return partition(keys, *args, **kwargs)
+
+    monkeypatch.setattr(cp, "partition", check_partition)
+    test = DistanceTest("edistance", n_perms=n_perms)
+    [(_, masks)] = test._permutation_batches(labels, rng, bytes_per_row=25 * n)
+    cp.testing.assert_array_equal(masks[1:], expected)
+    cp.testing.assert_array_equal(rng.integers(2**31, size=32), reference.integers(2**31, size=32))
+
+
 @pytest.mark.parametrize(
     ("metric", "ground", "n_target", "offdiagonal"),
     [
@@ -145,7 +228,7 @@ def test_oversized_reference_contrasts_preserve_public_cupy_stream(monkeypatch, 
     monkeypatch.setattr(_reference_energy, "_distances", checked_distances)
     monkeypatch.setattr(_reference_energy.ReferenceEnergy, "__init__", record_build)
     if automatic:
-        monkeypatch.setattr(DistanceTest, "_available_memory", staticmethod(lambda: budget))
+        monkeypatch.setattr(DistanceTest, "_available_memory", staticmethod(lambda **kwargs: budget))
     actual, draws = run(None if automatic else budget)
     assert builds == [True]
     np.testing.assert_allclose(actual.edistance, expected.edistance, atol=2e-12)

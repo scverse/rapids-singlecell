@@ -4,25 +4,40 @@ import cupy as cp
 from cupyx import errstate  # type: ignore[attr-defined]
 from cupyx.scipy.spatial.distance import cdist  # type: ignore[import-not-found]
 
-from ._group_metric import GroupMetric
+from ._group_metric import GroupMetric, _as_dense
+
+
+def _pairwise_blocks(X, Y, pair_values):
+    dtype = cp.result_type(X.dtype, Y.dtype, cp.float32)
+    block_size = 1024
+    if isinstance(X, cp.ndarray) and isinstance(Y, cp.ndarray):
+        X, Y = cp.ascontiguousarray(X, dtype=dtype), cp.ascontiguousarray(Y, dtype=dtype)
+    else:
+        # Bound each dense feature panel to 16 MiB, or a single wide cell.
+        block_size = max(1, min(block_size, (16 << 20) // (X.shape[1] * dtype.itemsize)))
+
+    def rows(data, span):
+        return cp.ascontiguousarray(_as_dense(data[span]), dtype=dtype)
+
+    for i in range(0, X.shape[0], block_size):
+        left_span = slice(i, i + block_size)
+        left = rows(X, left_span)
+        for j in range(0, Y.shape[0], block_size):
+            right_span = slice(j, j + block_size)
+            yield left_span, right_span, pair_values(left, rows(Y, right_span))
 
 
 def _pairwise_mean(X, Y, pair_values):
-    # Bound the temporary pair matrix even when both groups have many cells.
-    block_size = 1024
-    dtype = cp.result_type(X.dtype, Y.dtype, cp.float32)
-    X = cp.ascontiguousarray(X, dtype=dtype)
-    Y = cp.ascontiguousarray(Y, dtype=dtype)
     total = cp.zeros((), dtype=cp.float64)
-    for i in range(0, len(X), block_size):
-        for j in range(0, len(Y), block_size):
-            values = pair_values(X[i : i + block_size], Y[j : j + block_size])
-            total += values.sum(dtype=cp.float64)
-    return total / (len(X) * len(Y))
+    for _, _, values in _pairwise_blocks(X, Y, pair_values):
+        total += values.sum(dtype=cp.float64)
+    return total / (X.shape[0] * Y.shape[0])
 
 
 class MeanPairwiseMetric(GroupMetric):
     """Average distance over all cross-group pairs of cells."""
+
+    supports_sparse = True
 
     def __init__(self, *, cell_wise_metric="euclidean", **kwargs):
         super().__init__(**kwargs)
@@ -44,6 +59,8 @@ class MeanPairwiseMetric(GroupMetric):
 class MMDMetric(GroupMetric):
     """Biased squared maximum mean discrepancy, including within-group self pairs."""
 
+    supports_sparse = True
+
     def __init__(self, *, kernel="linear", gamma=1.0, degree=2, **kwargs):
         super().__init__(**kwargs)
         if kernel not in {"linear", "rbf", "poly"}:
@@ -64,7 +81,13 @@ class MMDMetric(GroupMetric):
 
     def _compute(self, X, Y):
         if self.kernel == "linear":
-            return cp.sum((X.mean(axis=0, dtype=cp.float64) - Y.mean(axis=0, dtype=cp.float64)) ** 2)
+
+            def mean(data):
+                if isinstance(data, cp.ndarray):
+                    return data.mean(axis=0, dtype=cp.float64)
+                return data.astype(cp.float64, copy=False).sum(axis=0) / data.shape[0]
+
+            return cp.sum((mean(X) - mean(Y)) ** 2)
         return (
             _pairwise_mean(X, X, self._kernel_values)
             + _pairwise_mean(Y, Y, self._kernel_values)

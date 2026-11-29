@@ -47,6 +47,11 @@
 ```
 <!-- panache-ignore-format-end -->
 
+For sparse expression data, linear MMD computes group means directly from the stored counts.
+Mean pairwise distance and nonlinear MMD process blocks of cells, and
+negative-binomial likelihood fits blocks of genes. Metrics such as the KS
+test and Mahalanobis distance still need dense data for the active group pair.
+
 ## DistanceTest
 
 <!-- panache-ignore-format-start -->
@@ -106,11 +111,13 @@ test = rsc.ptg.DistanceTest(
 results = test.contrast_distances(adata, global_contrasts)
 ```
 
-`max_distance_memory` sets a byte budget for cached cell distances or a
-distance tile. By default, the test uses up to half of available GPU memory
-for distances. Features, permutation labels and library workspace use
-additional memory. Large balanced comparisons accumulate permutation scores
-one tile at a time. For imbalanced dense Euclidean comparisons, the test can
+For E-distance and mean pairwise tests, `max_distance_memory` sets a byte
+budget for cached cell distances or a tile. By default, the test uses up to
+half of available GPU memory for distances. With RMM, this includes reusable
+space in the active pool.
+Features, permutation labels and library workspace use additional memory.
+Large balanced comparisons accumulate permutation scores one tile at a time.
+For imbalanced dense Euclidean comparisons, the test can
 stream the reference once, keep its row sums and reuse them across consecutive
 targets. These paths use every cell and permutation. Exact distance
 computation still takes quadratic work in the number of cells in a large

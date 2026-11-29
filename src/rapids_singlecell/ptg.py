@@ -28,7 +28,7 @@ __api_members__ = {
         "create_contrasts",
         "bootstrap",
     ],
-    "DistanceTest": ["__call__", "test_xy", "test_precomputed"],
+    "DistanceTest": ["__call__", "test_xy", "test_precomputed", "contrast_distances"],
     "GuideAssignment": [
         "assign_by_threshold",
         "assign_to_max_guide",
