@@ -33,6 +33,7 @@ overrides.matrix.deps.python = [
 
 # `explicit` honours only the prerelease markers below; `dev` needs none (git refs)
 overrides.matrix.deps.env-vars = [
+  { if = ["stable", "dev"], key = "UV_EXTRA_INDEX_URL", value = "https://pypi.nvidia.com" },
   { if = [
     "rapids_prerelease",
   ], key = "UV_PRERELEASE", value = "explicit" },
