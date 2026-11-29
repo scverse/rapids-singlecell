@@ -211,9 +211,7 @@ struct CanonBufs {
     u64* keys_b = nullptr;
     int* vals_a = nullptr;  // [cap] entry index within the chunk
     int* vals_b = nullptr;
-    i64* loff = nullptr;   // [n + 2] distinct columns per row of a chunk
-    i64* loff2 = nullptr;  // [n + 2] chunk-local output offsets
-    i64* base = nullptr;   // [1] output entries written so far
+    int* needs_fp64 = nullptr;
     void* cub = nullptr;
     std::size_t cub_bytes = 0;
 
@@ -239,33 +237,16 @@ struct CanonBufs {
         return std::max(best, b);
     }
 
-    void carve(Carver& c, i64 n, i64 cap) {
+    void carve(Carver& c, i64 cap) {
         keys_a = c.take<u64>(cap);
         keys_b = c.take<u64>(cap);
         vals_a = c.take<int>(cap);
         vals_b = c.take<int>(cap);
-        loff = c.take<i64>(n + 2);
-        loff2 = c.take<i64>(n + 2);
-        base = c.take<i64>(1);
-        cub_bytes = cub_temp(n, cap);
+
+        needs_fp64 = c.take<int>(1);
         cub = c.bytes(cub_bytes);
     }
 };
-
-inline std::size_t canonicalize_scratch_bytes(i64 n, i64 nnz, i64 max_row_nnz,
-                                              i64 chunk = kCanonChunk) {
-    if (n < 0 || nnz < 0 || max_row_nnz < 0)
-        throw std::invalid_argument("n, nnz and max_row_nnz must be >= 0");
-    if (max_row_nnz >= (1ll << 31))
-        throw std::invalid_argument(
-            "leiden: rows with >= 2^31 stored entries are not supported");
-    Carver c;
-    CanonBufs b;
-    if (chunk < 1 || chunk > kCanonChunk)
-        throw std::invalid_argument("chunk_entries must be in [1, 2^26]");
-    b.carve(c, n, canon_chunk_cap(nnz, max_row_nnz, chunk));
-    return c.used();
-}
 
 template <typename IP, typename IX>
 __global__ void canon_keys_kernel(const IP* __restrict__ indptr,
@@ -288,63 +269,94 @@ __global__ void canon_keys_kernel(const IP* __restrict__ indptr,
     }
 }
 
-template <typename IP>
-__global__ void canon_count_kernel(const IP* __restrict__ indptr, i64 r0,
-                                   i64 rows, i64 e0,
-                                   const u64* __restrict__ keys,
-                                   i64* __restrict__ loff) {
-    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
-    for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < rows; i += stride) {
-        const i64 b = static_cast<i64>(indptr[r0 + i]) - e0;
-        const i64 e = static_cast<i64>(indptr[r0 + i + 1]) - e0;
-        i64 k = 0;
-        for (i64 j = b; j < e; ++j) k += (j == b || keys[j] != keys[j - 1]);
-        loff[i] = k;
-        if (i == rows - 1) loff[rows] = 0;
-    }
-}
-
-// Thread per row: the canonical row at base + loff2[i].
+// Keep a row-local displacement: it fits int32 even for > 2^31 total entries.
 template <typename IP, typename WI>
-__global__ void canon_write_kernel(
-    const IP* __restrict__ indptr, i64 r0, i64 rows, i64 e0,
-    const u64* __restrict__ keys, const int* __restrict__ vals,
-    const WI* __restrict__ data, const i64* __restrict__ loff2,
-    const i64* __restrict__ base, i64* __restrict__ indptr_out,
-    int* __restrict__ idx_out, double* __restrict__ data_out) {
-    constexpr u64 kColMask = (1ull << kColumnBits) - 1ull;
-    const i64 b0 = base[0];
-    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
-    for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < rows; i += stride) {
-        const i64 b = static_cast<i64>(indptr[r0 + i]) - e0;
-        const i64 e = static_cast<i64>(indptr[r0 + i + 1]) - e0;
-        i64 out = b0 + loff2[i];
-        indptr_out[r0 + i] = out;
-        i64 j = b;
-        while (j < e) {
-            const u64 key = keys[j];
-            const i64 src = e0 + vals[j];
-            double sum = data ? static_cast<double>(data[src]) : 1.0;
-            for (++j; j < e && keys[j] == key; ++j) {
-                const i64 sj = e0 + vals[j];
-                sum =
-                    __dadd_rn(sum, data ? static_cast<double>(data[sj]) : 1.0);
+__global__ void canon_order_kernel(const IP* __restrict__ indptr, i64 r0,
+                                   i64 rows, i64 e0, const u64* keys,
+                                   const int* vals, const WI* data, int* order,
+                                   i64* counts, int* needs_fp64) {
+    const int lane = threadIdx.x & (kWarp - 1);
+    const i64 warp0 =
+        static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
+    const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
+    bool wide = false;
+    for (i64 v = r0 + warp0; v < r0 + rows; v += nwarps) {
+        const i64 b = indptr[v] - e0, e = indptr[v + 1] - e0;
+        int k = 0;
+        for (i64 j = b + lane; j < e; j += kWarp) {
+            order[e0 + j] = vals[j] - static_cast<int>(j);
+            const bool first = j == b || keys[j] != keys[j - 1];
+            k += first;
+            if constexpr (std::is_same_v<WI, float>) {
+                if (first && !wide && j + 1 < e && keys[j] == keys[j + 1]) {
+                    double sum = data[e0 + vals[j]];
+                    for (i64 t = j + 1; t < e && keys[t] == keys[j]; ++t)
+                        sum = __dadd_rn(
+                            sum, static_cast<double>(data[e0 + vals[t]]));
+                    wide = static_cast<double>(__double2float_rn(sum)) != sum;
+                }
             }
-            idx_out[out] = static_cast<int>(key & kColMask);
-            data_out[out] = sum;
-            ++out;
         }
+        k = warp_sum(k);
+        if (lane == 0) counts[v] = k;
+    }
+    if constexpr (std::is_same_v<WI, float>) {
+        if (__any_sync(kFullMask, wide) && lane == 0) atomicExch(needs_fp64, 1);
     }
 }
 
-__global__ void canon_advance_kernel(const i64* __restrict__ loff2, i64 rows,
-                                     i64* base, i64* indptr_out, i64 n,
-                                     int last) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        base[0] += loff2[rows];
-        if (last) indptr_out[n] = base[0];
+// With no duplicates, replace the permutation in place by column indices.
+template <typename IX, typename WI>
+__global__ void canon_gather_kernel(const IX* indices, const WI* data,
+                                    int* order, WI* data_out, i64 nnz) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 j = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         j < nnz; j += stride) {
+        const i64 src = j + order[j];
+        order[j] = static_cast<int>(indices[src]);
+        data_out[j] = data[src];
+    }
+}
+
+// One lane per group head keeps long hub rows parallel. Each lane adds its
+// group's duplicates in stored order, including across warp boundaries.
+template <typename IP, typename IX, typename WI, typename WO>
+__global__ void canon_sum_kernel(const IP* indptr, const IX* indices,
+                                 const WI* data, const int* order,
+                                 const i64* offsets, int* indices_out,
+                                 WO* data_out, i64 n) {
+    constexpr int mask = (1u << kColumnBits) - 1;
+    const int lane = threadIdx.x & (kWarp - 1);
+    const i64 warp0 =
+        static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
+    const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
+    for (i64 v = warp0; v < n; v += nwarps) {
+        const i64 b = indptr[v], e = indptr[v + 1];
+        i64 out = offsets[v];
+        for (i64 tile = b; tile < e; tile += kWarp) {
+            const i64 j = tile + lane;
+            const int col =
+                j < e ? static_cast<int>(indices[j + order[j]]) & mask : -1;
+            const bool first =
+                j < e &&
+                (j == b ||
+                 col !=
+                     (static_cast<int>(indices[j - 1 + order[j - 1]]) & mask));
+            const u32 heads = __ballot_sync(kFullMask, first);
+            if (first) {
+                double sum = data[j + order[j]];
+                for (i64 t = j + 1;
+                     t < e &&
+                     col == (static_cast<int>(indices[t + order[t]]) & mask);
+                     ++t)
+                    sum =
+                        __dadd_rn(sum, static_cast<double>(data[t + order[t]]));
+                const i64 dst = out + __popc(heads & ((1u << lane) - 1));
+                indices_out[dst] = col;
+                data_out[dst] = static_cast<WO>(sum);
+            }
+            out += __popc(heads);
+        }
     }
 }
 
@@ -359,32 +371,15 @@ inline int bit_length(u64 x) {
 
 // Returns the canonical nnz (`h_indptr`: the input indptr on the host).
 template <typename IP, typename IX, typename WI>
-i64 run_canonicalize(const IP* indptr, const std::vector<i64>& h_indptr,
-                     const IX* indices, const WI* data, i64 n, i64* indptr_out,
-                     int* idx_out, double* data_out, void* scratch,
-                     std::size_t scratch_bytes, i64 chunk, cudaStream_t s) {
-    const i64 nnz = n > 0 ? h_indptr[n] : 0;
-    i64 max_row = 0;
-    for (i64 v = 0; v < n; ++v)
-        max_row = std::max(max_row, h_indptr[v + 1] - h_indptr[v]);
-    if (chunk < 1 || chunk > kCanonChunk)
-        throw std::invalid_argument("chunk_entries must be in [1, 2^26]");
-    const i64 cap = canon_chunk_cap(nnz, max_row, chunk);
-    Carver c{static_cast<char*>(scratch), 0};
-    CanonBufs b;
-    b.carve(c, n, cap);
-    if (c.used() > scratch_bytes)
-        throw std::invalid_argument(
-            "leiden: canonicalize scratch too small; need " +
-            std::to_string(c.used()) + " bytes");
-    cuda_check(cudaMemsetAsync(b.base, 0, sizeof(i64), s),
-               "leiden: canonicalize base");
-    if (n == 0) {
-        cuda_check(cudaMemsetAsync(indptr_out, 0, sizeof(i64), s),
-                   "leiden: canonicalize empty");
-        cuda_check(cudaStreamSynchronize(s), "leiden: canonicalize sync");
-        return 0;
-    }
+i64 run_canonicalize_order(const IP* indptr, const std::vector<IP>& h_indptr,
+                           const IX* indices, const WI* data, i64 n,
+                           i64* indptr_out, int* order, CanonBufs& b, i64 cap,
+                           int& wide, cudaStream_t s) {
+    if constexpr (std::is_same_v<WI, float>)
+        cuda_check(cudaMemsetAsync(b.needs_fp64, 0, sizeof(int), s),
+                   "leiden: canonical precision flag");
+    cuda_check(cudaMemsetAsync(indptr_out + n, 0, sizeof(i64), s),
+               "leiden: canonicalize last offset");
     i64 r0 = 0;
     while (r0 < n) {
         i64 r1 = r0 + 1;
@@ -406,28 +401,25 @@ i64 run_canonicalize(const IP* indptr, const std::vector<i64>& h_indptr,
                            cub_items(m, "canonical sort"), 0, end_bit, s),
                        "leiden: canonical row sort");
         }
-        const unsigned g = grid_items(rows);
-        canon_count_kernel<IP>
-            <<<g, kBlock, 0, s>>>(indptr, r0, rows, e0, keys.Current(), b.loff);
-        CUDA_CHECK_LAST_ERROR(canon_count_kernel);
-        std::size_t tb = b.cub_bytes;
-        cuda_check(cub::DeviceScan::ExclusiveSum(
-                       b.cub, tb, b.loff, b.loff2,
-                       cub_items(rows + 1, "canonical offsets"), s),
-                   "leiden: canonical offsets");
-        canon_write_kernel<IP, WI><<<g, kBlock, 0, s>>>(
-            indptr, r0, rows, e0, keys.Current(), vals.Current(), data, b.loff2,
-            b.base, indptr_out, idx_out, data_out);
-        CUDA_CHECK_LAST_ERROR(canon_write_kernel);
-        canon_advance_kernel<<<1, 1, 0, s>>>(b.loff2, rows, b.base, indptr_out,
-                                             n, r1 == n ? 1 : 0);
-        CUDA_CHECK_LAST_ERROR(canon_advance_kernel);
+        canon_order_kernel<<<grid_rows(rows), kBlock, 0, s>>>(
+            indptr, r0, rows, e0, keys.Current(), vals.Current(), data, order,
+            indptr_out, b.needs_fp64);
+        CUDA_CHECK_LAST_ERROR(canon_order_kernel);
         r0 = r1;
     }
-    i64 out = 0;
+    std::size_t tb = b.cub_bytes;
     cuda_check(
-        cudaMemcpyAsync(&out, b.base, sizeof(i64), cudaMemcpyDeviceToHost, s),
-        "leiden: canonical nnz");
+        cub::DeviceScan::ExclusiveSum(b.cub, tb, indptr_out, indptr_out,
+                                      cub_items(n + 1, "canonical offsets"), s),
+        "leiden: canonical offsets");
+    if constexpr (std::is_same_v<WI, float>)
+        cuda_check(cudaMemcpyAsync(&wide, b.needs_fp64, sizeof(int),
+                                   cudaMemcpyDeviceToHost, s),
+                   "leiden: canonical precision");
+    i64 out = 0;
+    cuda_check(cudaMemcpyAsync(&out, indptr_out + n, sizeof(i64),
+                               cudaMemcpyDeviceToHost, s),
+               "leiden: canonical nnz");
     cuda_check(cudaStreamSynchronize(s), "leiden: canonicalize sync");
     return out;
 }
@@ -767,61 +759,112 @@ void register_ingest_typed(nb::module_& m) {
             "canonicalize",
             [](gpu_array_c<const IP, Device> indptr,
                gpu_array_c<const IX, Device> indices,
-               gpu_array_c<const WI, Device> data,
-               gpu_array_c<i64, Device> out_indptr,
-               gpu_array_c<int, Device> out_indices,
-               gpu_array_c<double, Device> out_data,
-               gpu_array_c<std::uint8_t, Device> scratch,
-               long long chunk_entries, std::uintptr_t stream) {
+               gpu_array_c<const WI, Device> data, long long chunk_entries,
+               std::uintptr_t stream) {
                 if (indptr.ndim() != 1 || indptr.size() < 1)
                     throw std::invalid_argument(
                         "indptr must be 1-D with n + 1 entries");
-                const i64 n = static_cast<i64>(indptr.size()) - 1;
-                const i64 nnz = static_cast<i64>(indices.size());
-                if (n >= kMaxVertices)
-                    throw std::invalid_argument("leiden: n must be < 2^30");
-                if (static_cast<i64>(data.size()) != nnz)
+                const i64 n = indptr.size() - 1, nnz = indices.size();
+                if (n >= kMaxVertices || static_cast<i64>(data.size()) != nnz)
                     throw std::invalid_argument(
-                        "data and indices must have equal length");
-                if (static_cast<i64>(out_indptr.size()) != n + 1 ||
-                    static_cast<i64>(out_indices.size()) < nnz ||
-                    static_cast<i64>(out_data.size()) < nnz)
+                        "leiden: invalid canonicalization shape");
+                if (chunk_entries < 1 || chunk_entries > kCanonChunk)
                     throw std::invalid_argument(
-                        "outputs must hold n + 1 offsets and nnz entries");
-                i64 out = 0;
+                        "chunk_entries must be in [1, 2^26]");
+                const auto s = (cudaStream_t)stream;
+                std::vector<IP> raw(n + 1);
                 {
                     nb::gil_scoped_release release;
-                    const auto s = (cudaStream_t)stream;
-                    out = run_synced(s, [&] {
-                        std::vector<IP> raw(n + 1);
-                        cuda_check(cudaMemcpyAsync(raw.data(), indptr.data(),
-                                                   (n + 1) * sizeof(IP),
-                                                   cudaMemcpyDeviceToHost, s),
-                                   "leiden: canonicalize indptr");
-                        cuda_check(cudaStreamSynchronize(s),
-                                   "leiden: canonicalize sync");
-                        std::vector<i64> h(raw.begin(), raw.end());
-                        if (h[0] != 0 || h[n] != nnz)
-                            throw std::invalid_argument(
-                                "leiden: indptr must start at 0 and end at "
-                                "nnz");
-                        for (i64 v = 0; v < n; ++v)
-                            if (h[v + 1] < h[v])
-                                throw std::invalid_argument(
-                                    "leiden: indptr must be non-decreasing");
-                        return run_canonicalize<IP, IX, WI>(
-                            indptr.data(), h, indices.data(), data.data(), n,
-                            out_indptr.data(), out_indices.data(),
-                            out_data.data(), scratch.data(), scratch.size(),
-                            chunk_entries, s);
+                    cuda_check(cudaMemcpyAsync(raw.data(), indptr.data(),
+                                               (n + 1) * sizeof(IP),
+                                               cudaMemcpyDeviceToHost, s),
+                               "leiden: canonicalize indptr");
+                    cuda_check(cudaStreamSynchronize(s),
+                               "leiden: canonicalize sync");
+                }
+                if (raw.front() != 0 || raw.back() != nnz)
+                    throw std::invalid_argument(
+                        "leiden: indptr must start at 0 and end at nnz");
+                i64 max_row = 0;
+                for (i64 v = 0; v < n; ++v) {
+                    if (raw[v + 1] < raw[v] || raw[v + 1] > nnz ||
+                        static_cast<i64>(raw[v + 1]) - raw[v] >= (1ll << 31))
+                        throw std::invalid_argument(
+                            "leiden: invalid row length in canonicalization");
+                    max_row = std::max(max_row,
+                                       static_cast<i64>(raw[v + 1]) - raw[v]);
+                }
+                const i64 cap = canon_chunk_cap(nnz, max_row, chunk_entries);
+                // The active CuPy allocator may differ from the input (CUDA
+                // or CUDA managed). Its output pointers are GPU-accessible.
+                auto empty = nb::module_::import_("cupy").attr("empty");
+                nb::object indptr_out = empty(n + 1, "int64"),
+                           order = empty(nnz, "int32");
+                auto offsets =
+                    nb::cast<nb::ndarray<i64, nb::c_contig>>(indptr_out);
+                auto permutation =
+                    nb::cast<nb::ndarray<int, nb::c_contig>>(order);
+                i64 unique;
+                int wide = std::is_same_v<WI, double>;
+                {
+                    Carver size;
+                    CanonBufs buf;
+                    buf.cub_bytes = CanonBufs::cub_temp(n, cap);
+                    buf.carve(size, cap);
+                    auto scratch =
+                        nb::cast<nb::ndarray<std::uint8_t, nb::c_contig>>(
+                            empty(size.used(), "uint8"));
+                    Carver carver{reinterpret_cast<char*>(scratch.data()), 0};
+                    buf.carve(carver, cap);
+                    nb::gil_scoped_release release;
+                    unique = run_synced(s, [&] {
+                        return run_canonicalize_order(
+                            indptr.data(), raw, indices.data(), data.data(), n,
+                            offsets.data(), permutation.data(), buf, cap, wide,
+                            s);
                     });
                 }
-                return out;
+                nb::object indices_out = order;
+                nb::object data_out =
+                    empty(unique, wide ? "float64" : "float32");
+                if (unique == nnz) {
+                    if (nnz) {
+                        auto values =
+                            nb::cast<nb::ndarray<WI, nb::c_contig>>(data_out);
+                        canon_gather_kernel<<<grid_items(nnz), kBlock, 0, s>>>(
+                            indices.data(), data.data(), permutation.data(),
+                            values.data(), nnz);
+                        CUDA_CHECK_LAST_ERROR(canon_gather_kernel);
+                    }
+                } else {
+                    indices_out = empty(unique, "int32");
+                    auto cols =
+                        nb::cast<nb::ndarray<int, nb::c_contig>>(indices_out);
+                    auto write = [&](auto* values) {
+                        canon_sum_kernel<<<grid_rows(n), kBlock, 0, s>>>(
+                            indptr.data(), indices.data(), data.data(),
+                            permutation.data(), offsets.data(), cols.data(),
+                            values, n);
+                    };
+                    if (wide)
+                        write(nb::cast<nb::ndarray<double, nb::c_contig>>(
+                                  data_out)
+                                  .data());
+                    else
+                        write(
+                            nb::cast<nb::ndarray<float, nb::c_contig>>(data_out)
+                                .data());
+                    CUDA_CHECK_LAST_ERROR(canon_sum_kernel);
+                }
+                {
+                    nb::gil_scoped_release release;
+                    cuda_check(cudaStreamSynchronize(s),
+                               "leiden: canonicalize sync");
+                }
+                return nb::make_tuple(indptr_out, indices_out, data_out);
             },
             "indptr"_a.noconvert(), nb::kw_only(), "indices"_a.noconvert(),
-            "data"_a.noconvert(), "out_indptr"_a.noconvert(),
-            "out_indices"_a.noconvert(), "out_data"_a.noconvert(),
-            "scratch"_a.noconvert(), "chunk_entries"_a = kCanonChunk,
+            "data"_a.noconvert(), "chunk_entries"_a = kCanonChunk,
             "stream"_a = 0);
     }
 }
@@ -903,15 +946,6 @@ inline void register_ingest(nb::module_& m) {
         if (all.h_fwd != all.h_rev) all.flags |= kFlagAsymmetric;
         return info_dict(all, false);  // partition column indices are int32
     });
-
-    m.def(
-        "canonicalize_scratch_bytes",
-        [](long long n, long long nnz, long long max_row_nnz,
-           long long chunk_entries) {
-            return canonicalize_scratch_bytes(n, nnz, max_row_nnz,
-                                              chunk_entries);
-        },
-        "n"_a, "nnz"_a, "max_row_nnz"_a = 0, "chunk_entries"_a = kCanonChunk);
 }
 
 }  // namespace leiden
