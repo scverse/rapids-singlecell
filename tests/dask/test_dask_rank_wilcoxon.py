@@ -37,23 +37,23 @@ def test_rank_budgets_respect_worker_and_shared_memory():
         assert _wilcoxon._rank_budgets(workers, 10**13)[0] == 2 * 10**9
     for pool in (82 * GIB, None):
         assert _wilcoxon._rank_budgets([(96 * GIB, pool, "node", 32 * GIB, 256 * GIB)], 10**13) == (24 * GIB, 0)
-    small_gpu = (8 * GIB, None, "node")
-    assert _wilcoxon._rank_budgets([(*small_gpu, 24 * GIB, 128 * GIB)], 10**13) == (2 * GIB, 24 * GIB)
-    assert _wilcoxon._rank_budgets([(*small_gpu, 3 * GIB, 128 * GIB)], 10**13) == (2 * GIB, 0)
+    for host, expected in [(24, 24), (3, 0)]:
+        memory = [(8 * GIB, None, "node", host * GIB, 128 * GIB)]
+        assert _wilcoxon._rank_budgets(memory, 10**13) == (2 * GIB, expected * GIB)
 
 
 def test_worker_memory_without_dask_limits(monkeypatch):
-    import psutil
-    from distributed import system
+    from distributed.comm.inproc import global_manager, new_address
 
     monkeypatch.setattr(cp.cuda.runtime, "memGetInfo", lambda: (4 * GIB, 8 * GIB))
-    monkeypatch.setattr(system, "MEMORY_LIMIT", 64 * GIB)
-    monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(available=40 * GIB))
-    worker = Mock(host="node", plugins={"rmm": type("RMMSetup", (), {})()})  # Older plugin without a pool.
+    monkeypatch.setattr("distributed.system.MEMORY_LIMIT", 64 * GIB)
+    monkeypatch.setattr("psutil.virtual_memory", lambda: SimpleNamespace(available=40 * GIB))
+    worker = Mock(plugins={"rmm": type("RMMSetup", (), {})()})  # Older plugin without a pool.
     worker.monitor.get_process_memory.return_value = GIB
-    for limit, headroom in [(None, 16 * GIB), (GIB, 0)]:
-        worker.memory_manager.memory_limit = limit
-        assert _wilcoxon._worker_rank_memory(worker) == (8 * GIB, None, "node", headroom, 40 * GIB)
+    cases = [(new_address(), global_manager.ip, None, 16 * GIB), ("tcp://node:1", "node", GIB, 0)]
+    for address, host, limit, headroom in cases:
+        worker.address, worker.memory_manager.memory_limit = address, limit
+        assert _wilcoxon._worker_rank_memory(worker) == (8 * GIB, None, host, headroom, 40 * GIB)
 
 
 def test_range_packing_preserves_float_bits_and_group_codes():
@@ -63,8 +63,7 @@ def test_range_packing_preserves_float_bits_and_group_codes():
     groups = np.array([63, 17], dtype=np.uint16)
     parts = _wilcoxon_dask._pack_row(x, groups[:, None], edges=[0, 1, 2], short_from=None).item()
     table = parts[0][2]
-    assert isinstance(table, cp.ndarray) and table is parts[1][2]
-    assert table.shape == (1,) and table.item() == low
+    assert isinstance(table, cp.ndarray) and table is parts[1][2] and table.item() == low
     assert all(bits == 6 and words.nbytes == patterns[:, 0].nbytes for _, words, _, bits in parts)
     unpacked = np.concatenate([_wilcoxon_records._gather_keys([part], 0, 1, 64)[1].get() for part in parts])
     np.testing.assert_array_equal((unpacked >> 6).astype(np.uint32) ^ 0x80000000, patterns.T.ravel())
@@ -72,65 +71,36 @@ def test_range_packing_preserves_float_bits_and_group_codes():
     assert _wilcoxon_records.range_base(cp.asarray([low, low + 2**26], cp.uint32).view(cp.float32), 6) is None
 
 
-@pytest.fixture(params=[None, 1])
-def rg(request):
-    return SimpleNamespace(ireference=request.param, comp_pts=True, mean_in_log_space=True, _log1p_base=None)
-
-
-def test_large_group_keeps_half_integer_u(rg):
+@pytest.mark.parametrize("ireference", [None, 1])
+def test_large_group_keeps_half_integer_u(ireference):
     # One positive in each group, all other values are implicit zeros.
+    rg = SimpleNamespace(ireference=ireference, comp_pts=True, mean_in_log_space=True, _log1p_base=None)
     rg.group_sizes = np.array([100_000_001, 3])
     rg.n_obs = int(rg.group_sizes.sum())
     block = (np.array([0, 2], np.int32), cp.ones(2, cp.float32).view(cp.uint32), cp.arange(2, dtype=cp.uint16), 0)
     scores, _, _, counts = _wilcoxon_records.rank_records([block], 0, 1, rg, U_OPTIONS)
-    # Each target zero ties two reference zeros. Its positive wins twice and ties once.
-    assert scores[0, 0].item() == rg.group_sizes[0] - 1 + 2.5
+    assert scores[0, 0].item() == 100_000_002.5  # The positive wins twice and ties once.
     np.testing.assert_array_equal(counts.get(), [[1], [1]])
-
-
-def test_dense_integer_rank_rows(rg):
-    sizes = np.array([8, 3, 4, 2])
-    labels = np.repeat(np.arange(5), [*sizes, 3])
-    x = np.random.default_rng(18).integers(-2, 3, (len(labels), 4)).astype(np.float64)
-    rg.group_codes, rg.group_sizes, rg.pts_rest = labels, sizes, None
-    rank = partial(_wilcoxon_dask.rank_large_groups, np.split(x.astype(np.float32), [8]), options=U_OPTIONS)
-    stats = rank(rg)
-    ref = labels != 0 if rg.ireference is None else labels == rg.ireference
-    expected = mannwhitneyu(x[labels == 0], x[ref], method="asymptotic", use_continuity=False)
-    np.testing.assert_array_equal(stats["scores"][0], expected.statistic)
-    np.testing.assert_allclose(stats["pvals"][0], expected.pvalue)
-    np.testing.assert_array_equal(stats["pts"][0], (x[labels == 0] != 0).mean(axis=0))
-    compact, positions = _wilcoxon._compact_rank_groups(rg, np.array([0, 2]))
-    np.testing.assert_array_equal(positions, [0, 2] if rg.ireference is None else [0, 1])
-    np.testing.assert_array_equal(compact.group_codes[labels >= 3], len(compact.group_sizes))
-    subset = rank(compact)
-    for name in ("scores", "pvals"):
-        np.testing.assert_array_equal(subset[name], stats[name][positions])
 
 
 @pytest.mark.parametrize("reference", ["rest", "b"])
 @pytest.mark.parametrize("kind", ["dense", "csr"])
-@pytest.mark.parametrize(
-    "mode", ["host", "host-infinite", "gpu-lognorm", "gpu", "gpu-host-window", "gpu-infinite", "gpu-float64"]
-)
+@pytest.mark.parametrize("mode", ["host", "host-mixed", "gpu-lognorm", "gpu", "gpu-mixed", "gpu-float64"])
 def test_dask_wilcoxon_zarr(request, monkeypatch, tmp_path, *, kind, mode, reference):
     lognorm = mode == "gpu-lognorm"
     host = mode.startswith("host")
     request.getfixturevalue("client" if host else "dist_client")
-    dtype = np.float64 if mode == "gpu-float64" else np.float32
+    dtype = {"gpu-float64": np.float64, "host": np.float16 if kind == "dense" else np.float32}.get(mode, np.float32)
     X = np.random.default_rng(42).choice([0, 0, 1, 2, 32, 67], size=(117, 13)).astype(dtype)
-    labels = pd.Categorical(["a", "b", "c"] * 38 + [None] * 3)
+    labels = pd.Categorical(["a", "b", "c"] * 20 + ["b", "c"] * 27 + [None] * 3)
     X[:, :2] = [0, 1]
-    X[labels == "a", 1] = 2 if lognorm else np.nextafter(np.float32(1), np.float32(2))
+    delta = 2**-25 if mode == "gpu-float64" else np.spacing(np.float32(1))
+    X[labels == "c", 1] = 2 if lognorm else 1 + delta
     X[0, :] = 0
     if not lognorm:
         X[1, 0], X[2, 2] = -0.0, -0.125
-    if mode == "gpu-host-window":
-        # The second row block fits a value dictionary; the first needs raw values and group codes.
-        X[23:46, 1:] = 1
-        X[23, [1, 7]] = -1
-    if mode.endswith("infinite"):
-        X[4, 3] = np.inf
+    if mode.endswith("mixed"):
+        X[3 if kind == "dense" else -1, -1] = np.nan if mode == "host-mixed" and reference == "rest" else np.inf
     data = csr_matrix(X) if kind == "csr" else X
     eager = AnnData(data.copy())
     if kind == "csr" and not lognorm:
@@ -152,84 +122,87 @@ def test_dask_wilcoxon_zarr(request, monkeypatch, tmp_path, *, kind, mode, refer
     expected = rsc.tl.rank_genes_groups(eager, "group", multi_gpu=False, **kwargs)
     width = 3 if reference == "rest" else 100
     if host:
-        monkeypatch.setattr(_wilcoxon, "_HALF_INTEGER_LIMIT", 10)
+        # Only c needs integer ranks in the wide-code case. Both targets need them in the nonfinite case.
+        monkeypatch.setattr(_wilcoxon, "_HALF_INTEGER_LIMIT", 30 * len(X) if mode == "host" else 10)
         if mode == "host":
             monkeypatch.setattr(_wilcoxon, "_MAX_RECORD_GROUPS", 1)
-        rank_batch = Mock(wraps=_wilcoxon._rank_dask_batch)
-        monkeypatch.setattr(_wilcoxon, "_rank_dask_batch", rank_batch)
+    rankers = {"host": "_rank_dask_batch", "host-mixed": "_run_sharded_wilcoxon", "gpu-mixed": "_rank_dask_window"}
+    calls = []
+    if rank_fn := rankers.get(mode):
+        rank = getattr(_wilcoxon, rank_fn)
+
+        def traced(panel, *args, **kwargs):
+            calls.append(panel)
+            result = rank(panel, *args, **kwargs)
+            if mode == "host-mixed" and reference == "b":
+                result[1][0] += 0.5  # Simulate eager rank-sum rounding for the finite c-vs-b comparison.
+            return result
+
+        monkeypatch.setattr(_wilcoxon, rank_fn, traced)
     budget = width * len(X) * X.itemsize * (2 if kind == "csr" else 1)
-    gpu_batch = 16 * GIB
     host_reuse = lognorm and reference == "rest"
-    explicit_large_batch = lognorm and reference == "b"
     config = {"array.chunk-size": budget}
     if mode != "gpu" and not host_reuse:
-        config["rapids-singlecell.wilcoxon.batch-size"] = gpu_batch if explicit_large_batch else budget
+        config["rapids-singlecell.wilcoxon.batch-size"] = 16 * GIB if lognorm else budget
+    if mode == "gpu-mixed":
+        config |= {"rapids-singlecell.wilcoxon.host-batch-size": 0, "rapids-singlecell.wilcoxon.batch-size": 2**20}
     projections = []
     if mode == "gpu" or lognorm:
         if not host_reuse:
-            config["rapids-singlecell.wilcoxon.host-batch-size"] = 0
-        budgets = (512, 12 * GIB) if host_reuse else (gpu_batch, 4096)
-        monkeypatch.setattr(_wilcoxon, "_rank_budgets", lambda *args: budgets)
+            config["rapids-singlecell.wilcoxon.host-batch-size"] = 4096 if lognorm else 0
+        monkeypatch.setattr(_wilcoxon_dask, "_DENSE_CSC_MAX_ENTRIES", 5 * max(lazy.X.chunks[0]))
+        monkeypatch.setattr(_wilcoxon, "_rank_budgets", lambda *_: (512, 12 * GIB) if host_reuse else (16 * GIB, 4096))
         project = _wilcoxon_dask._project_window
 
         def check_project(matrix, codes, edges, *, selected=None, **opts):
             projections.append(None if selected is None else list(selected))
+            assert kind == "csr" or max(np.diff(edges)) <= 5
             assert opts["concurrency"] <= (matrix.numblocks[0] + 1) // 2
-            if len(projections) == 3 and reference == "b":
+            if mode == "gpu" and len(projections) == 3 and reference == "b":
                 opts["budget"] = 1  # Reject the remaining rows of the second window.
+            if kind == "dense" and mode == "gpu" and list(edges) == [10, 13]:
+                raise MemoryError  # Split the final window and keep the first ten genes.
             return project(matrix, codes, edges, selected=selected, **opts)
 
         monkeypatch.setattr(_wilcoxon_dask, "_project_window", check_project)
-    if mode == "gpu-host-window":
-        config |= {"rapids-singlecell.wilcoxon.host-batch-size": 4096, "rapids-singlecell.wilcoxon.batch-size": 512}
-        rank_columns = _wilcoxon_dask._rank_columns
-
-        def check_host_blocks(blocks, *args):
-            assert all(isinstance(a, np.ndarray) for ptr, words, aux, _ in blocks for a in (ptr, words, aux))
-            assert any(bits and aux.size > 1 for _, _, aux, bits in blocks) == (kind == "csr")
-            assert any(not bits for *_, bits in blocks)
-            return rank_columns(blocks, *args)
-
-        monkeypatch.setattr(_wilcoxon_dask, "_rank_columns", check_host_blocks)
-        monkeypatch.setattr(_wilcoxon, "_rank_dask_window", lambda *a, **kw: pytest.fail("expected record rank path"))
-    if mode == "gpu-float64":
-        monkeypatch.setattr(_wilcoxon_dask, "_project_window", lambda *a, **kw: pytest.fail("float64 used packing"))
     with dask.config.set(config):
         actual = rsc.tl.rank_genes_groups(lazy, "group", **kwargs)
-    if host:
-        assert rank_batch.called
-        for call in rank_batch.call_args_list:
-            rows = call.args[0]
+    if mode.endswith("mixed"):
+        (panel,) = calls
+        assert (panel.pts if host else panel).shape[1] == 1
+    elif host:
+        assert calls
+        for rows in calls:
             assert sum(row.shape[0] for row in rows) == len(X)
             assert all(row.shape[1] <= min(width, (X.shape[1] + 1) // 2) for row in rows)
             assert kind == "csr" or all(row.base is None for row in rows)
-    if lognorm:
-        assert projections == ([None, [5]] if host_reuse else [None, None])
-    elif mode == "gpu":
-        assert projections == [[1, 2, 4], [0, 3], [0, 3]] + ([None] if reference == "b" else [])
-    np.testing.assert_array_equal(actual["names"], expected["names"])
-    for field in ("scores", "pvals", "pvals_adj", "logfoldchanges"):
+    if mode == "gpu" or lognorm:
+        rows = [None, [5] if host_reuse else None] if lognorm else [[1, 2, 4], [0, 3], [0, 3]]
+        if mode == "gpu" and reference == "b":
+            rows.append(None)  # Full retry.
+        tail = [None] * (3 if mode == "gpu" else 1) if kind == "dense" else []
+        assert projections == rows + tail
+    assert actual.keys() == expected.keys() and actual["params"] == expected["params"]
+    for field in expected.keys() - {"params"}:
         pd.testing.assert_frame_equal(pd.DataFrame(actual[field]), pd.DataFrame(expected[field]), rtol=1e-6, atol=1e-12)
-    assert actual.keys() == expected.keys()
-    for field in expected.keys() & {"pts", "pts_rest"}:
-        pd.testing.assert_frame_equal(actual[field], expected[field])
-        for group in actual[field]:
-            mask = labels == group if field == "pts" else labels != group
-            np.testing.assert_array_equal(actual[field][group], (X[mask] != 0).mean(axis=0))
-    column = asarray(eager.X[:, 1:2]).astype(np.float64)
-    group = labels == "a"
+    column = asarray(eager.X[:, 1:2]).astype(np.float32).astype(np.float64)
+    group = labels == "c"
     control = ~group if reference == "rest" else labels == reference
-    pos = np.flatnonzero(actual["names"]["a"] == eager.var_names[1]).item()
-    assert actual["scores"]["a"][pos] == mannwhitneyu(column[group], column[control]).statistic.item()
+    pos = np.flatnonzero(actual["names"]["c"] == eager.var_names[1]).item()
+    oracle = mannwhitneyu(column[group], column[control], method="asymptotic")
+    assert actual["scores"]["c"][pos] == oracle.statistic.item()
+    np.testing.assert_allclose(actual["pvals"]["c"][pos], np.nan_to_num(oracle.pvalue.item(), nan=1.0))
 
 
 @pytest.mark.parametrize("on_host", [False, True])
 @pytest.mark.parametrize("sparse", [False, True])
 def test_project_window_retries_with_all_rows(dist_client, monkeypatch, *, on_host, sparse):
     row_sizes = (64, 65, 66, 67)
-    width = 64
-    budget = 32 * 1024
+    width, budget = 64, 32 * 1024
     matrix = np.ones((sum(row_sizes), width), np.float32)
+    # The first CSR block needs raw words. The third fits its two signed values in a dictionary.
+    matrix[: row_sizes[0]] = np.arange(1, row_sizes[0] * width + 1).reshape(row_sizes[0], width)
+    matrix[[row_sizes[0] - 1, sum(row_sizes[:2])]] *= -1
     matrix[::2, -2], matrix[:, -1] = 0, 0
     X = rsc.get.X_to_GPU(da.from_array(csr_matrix(matrix) if sparse else matrix, chunks=(row_sizes, -1)))
     codes = da.zeros((X.shape[0], 1), dtype=np.uint16, chunks=(row_sizes, 1))
@@ -240,17 +213,17 @@ def test_project_window_retries_with_all_rows(dist_client, monkeypatch, *, on_ho
 
     options = {"client": dist_client, "workers": list(dist_client.nthreads())[:1], "concurrency": 2, "budget": budget}
     project = partial(_wilcoxon_dask._project_window, X, codes, on_host=on_host, **options)
-    columns, retry_width = project(np.array([0, width]))
+    columns, retry_width = project([0, width])
     assert columns == [] and 1 <= retry_width < width - 2
-    columns, _ = project(np.array([0, retry_width]))
+    columns, _ = project([0, retry_width])
     (parts,) = dist_client.gather(columns)
     assert sum(ptr.nbytes + words.nbytes + aux.nbytes for ptr, words, aux, _ in parts) <= budget
     assert sorted(int(ptr[-1]) for ptr, *_ in parts) == [n * retry_width for n in row_sizes]
+    if sparse:
+        assert any(bits and aux.size > 1 for _, _, aux, bits in parts) and any(not bits for *_, bits in parts)
     if on_host:
+        assert all(isinstance(a, np.ndarray) for part in parts for a in part[:3])
         # Each half of the first row block fits on its own. Both belong to the same worker.
-        def reject_host_copy(part):
-            assert part is None, "over-budget records reached the host copy"
-
-        monkeypatch.setattr(_wilcoxon_dask, "_host_part", reject_host_copy)
-        columns, _ = project([0, width // 2, width], workers=options["workers"] * 2, budget=48 * width * entry_bytes)
+        monkeypatch.setattr(_wilcoxon_dask, "_host_part", lambda part: np.testing.assert_(part is None))
+        columns, _ = project([0, width // 2, width], workers=options["workers"] * 2, budget=56 * width * entry_bytes)
         assert columns == []

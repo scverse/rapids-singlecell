@@ -23,15 +23,16 @@ def range_base(data, bits):
     return extrema[:1] if high - low < 1 << (32 - bits) else None
 
 
-def csc_records(chunk, labels):
+def csc_records(chunk, labels, dtype=np.float32):
     """Gather raw float32 words and row group codes in column order."""
+    if not getattr(chunk, "has_canonical_format", True):
+        chunk = chunk.copy()
+        chunk.sum_duplicates()
+    chunk = chunk.astype(dtype, copy=False)
     part = csc_matrix(cp.asarray(chunk) if isinstance(chunk, np.ndarray) else chunk)
-    if not isinstance(chunk, np.ndarray | cp.ndarray) and not part.has_canonical_format:
-        part = part.copy()
-        part.sum_duplicates()
-    offsets = part.indptr.get().astype(np.int32, copy=False)
     words = part.data.astype(cp.float32, copy=False).view(cp.uint32)
-    return offsets, words, labels[part.indices], 0
+    groups = labels[part.indices]
+    return part.indptr.get().astype(np.int32, copy=False), words, groups, 0
 
 
 def pack_records(x, labels, bounds):
@@ -44,9 +45,7 @@ def pack_records(x, labels, bounds):
         if any(rows * int(hi - lo) >= 2**31 for lo, hi in shards):
             return None
         labels = cp.asarray(labels)
-        pieces = [csc_records(x[:, lo:hi], labels) for lo, hi in shards]
-        cp.cuda.get_current_stream().synchronize()  # Dask can transfer these arrays on another stream.
-        return pieces
+        return [csc_records(x[:, lo:hi], labels) for lo, hi in shards]
     csr = x
     if not isspmatrix_csr(csr) or csr.nnz >= 2**31 or cols > 128 * 65535:
         return None
@@ -130,7 +129,7 @@ def _gather_keys(blocks, lo, hi, group_count):
         _wc.gather_rank_keys(
             _on_device(words[span]), table, labels, bits, offsets[i], dest[i], keys, invalid, group_count, stream.ptr
         )
-    return ptr.astype(np.int32), None if invalid.item() else keys
+    return (None, None) if invalid.item() else (cp.asarray(ptr, cp.int32), keys)
 
 
 def rank_records(blocks, lo, hi, rg, options):
@@ -154,7 +153,6 @@ def rank_records(blocks, lo, hi, rg, options):
     scale = 0.0 if rg.mean_in_log_space else _log1p_scale(rg)
     population = rg.n_obs if ref is None else int(sizes[ref])
     ref_code = -1 if ref is None else int(ref)
-    indptr = cp.asarray(indptr, cp.int32)
     group_sizes = cp.asarray(all_sizes, cp.int32)
     stream = cp.cuda.get_current_stream().ptr
     _wc.rank_panel(

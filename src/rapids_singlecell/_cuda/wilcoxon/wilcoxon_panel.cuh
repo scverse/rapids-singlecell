@@ -1,3 +1,5 @@
+#pragma once
+
 #include <cuda/std/algorithm>
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
@@ -361,15 +363,4 @@ void gather_rank_keys(Array<const unsigned, Device> words,
     CUDA_CHECK_LAST_ERROR(gather_keys);
 }
 
-template <typename Device>
-void define_panel(nb::module_& m) {
-    nb::call_guard<nb::gil_scoped_release> release;
-    m.def("transpose_csr", &transpose_csr<Device>, release);
-    m.def("gather_rank_keys", &gather_rank_keys<Device>, release);
-    m.def("rank_panel", &rank_panel<Device>, release);
-}
 }  // namespace
-
-void register_wilcoxon_panel(nb::module_& m) {
-    REGISTER_GPU_BINDINGS(define_panel, m);
-}
