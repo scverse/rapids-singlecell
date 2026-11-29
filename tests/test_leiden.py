@@ -814,12 +814,12 @@ def test_directed_orientation(reverse, monkeypatch):
     rows, cols = ([0, 0, 3, 2], [1, 2, 1, 3]) if reverse else ([0, 0, 1, 3], [1, 2, 3, 2])
     a = sparse.csr_matrix((np.ones(4), (rows, cols)), shape=(4, 4))
     a.setdiag(2)
-    monkeypatch.setattr(_leiden, "_COMPACTION_CHUNK", 3)
+    monkeypatch.setattr(_leiden, "_MAX_MASK_SIZE", 3)
     searchsorted = cp.searchsorted
 
     def bounded_row_lookup(indptr, positions, side="left"):
         if side == "right":  # the following boolean gather uses a 32-bit count on CuPy
-            assert positions.size <= _leiden._COMPACTION_CHUNK
+            assert positions.size <= _leiden._MAX_MASK_SIZE
         return searchsorted(indptr, positions, side=side)
 
     monkeypatch.setattr(cp, "searchsorted", bounded_row_lookup)
