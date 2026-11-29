@@ -495,7 +495,7 @@ def _leiden_rapids(
         if n_parts > 1 and _ld.n_replicas(info["nnz_counted"], n, max_replicas) > 1:
             prepared_replica = shard and (graph.nnz < stored or (single_ingest_oom and source is not None))
             if oom is not None and not prepared_replica:
-                raise oom
+                return None
             msg = "multi_gpu: graphs this small run as replicas, which split runs do not have; running on one GPU."
             warnings.warn(msg, UserWarning, skip_file_prefixes=_SKIP)
             if shard and not (_HOST_ZERO_COPY and _reads_host_memory(home)):
@@ -540,6 +540,8 @@ def _leiden_rapids(
                     raise
                 if location is None:
                     raise
+        else:
+            raise oom  # the graph still requires replicas after staging it on the host
         with cp.cuda.Device(home if n_parts == 1 else devices[0]), _cuda_memory_errors():
             membership = _compact_initial_membership(initial_membership, n)
         if info["nnz_counted"] == 0:
