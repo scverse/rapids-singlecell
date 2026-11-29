@@ -5,6 +5,7 @@ import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
+import scanpy as sc
 from anndata import AnnData
 from cupyx.scipy import sparse as cusparse
 from scanpy.datasets import pbmc3k
@@ -78,6 +79,27 @@ def test_csc_qc_and_filters(client, chunks):
     pd.testing.assert_frame_equal(adata.obs, reference.obs)
     pd.testing.assert_frame_equal(adata.var, reference.var)
     np.testing.assert_array_equal(rsc.get.X_to_CPU(adata.X).compute().toarray(), reference.X.get().toarray())
+
+
+@pytest.mark.parametrize("storage", ["csr", "csc"])
+@pytest.mark.parametrize("chunked", [False, True], ids=["eager", "dask"])
+def test_signed_sparse_qc_detection(client, storage, chunked):
+    counts = sparse.csr_matrix(
+        ([1.0, -2.0, 0.0, -3.0, 0.0, 2.0, -1.0], [0, 1, 2, 0, 1, 1, 2], [0, 3, 5, 7, 7]), shape=(4, 3)
+    ).asformat(storage)
+    obs, var = sc.pp.calculate_qc_metrics(AnnData(counts.copy()), percent_top=None, log1p=False)
+    chunks = (2, -1) if storage == "csr" else (2, 2)
+    X = rsc.get.X_to_GPU(da.from_array(counts, chunks=chunks) if chunked else counts)
+    actual = rsc.pp.calculate_qc_metrics(AnnData(X), out=True, log1p=False)
+    for result, expected, field, filter_func, threshold in [
+        (actual.obs, obs, "n_genes_by_counts", rsc.pp.filter_cells, {"min_genes": 2}),
+        (actual.var, var, "n_cells_by_counts", rsc.pp.filter_genes, {"min_cells": 2}),
+    ]:
+        np.testing.assert_array_equal(result["total_counts"], expected["total_counts"])
+        np.testing.assert_array_equal(result[field], expected[field])
+        keep, detected = filter_func(X, **threshold, out=True, verbose=False)
+        np.testing.assert_array_equal(detected, expected[field])
+        np.testing.assert_array_equal(keep, expected[field] >= 2)
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

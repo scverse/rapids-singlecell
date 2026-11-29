@@ -32,11 +32,12 @@ from rapids_singlecell.get._out import (
 
 from ._utils import (
     _as_float_counts,
-    _canonicalize_sparse_block,
     _check_gpu_X,
     _check_nonnegative_integers,
     _get_mean_var,
+    _sparse_to_dense,
     _sum_dask_partials,
+    _sum_sparse_duplicates,
 )
 
 if TYPE_CHECKING:
@@ -429,7 +430,7 @@ def _calc_log1p(X: ArrayTypesDask, base: float | None = None) -> ArrayTypesDask:
         X = X.map_blocks(_calc_log1p, base=base, meta=_calc_log1p(X._meta, base=base))
     else:
         if sparse.issparse(X):
-            X = _canonicalize_sparse_block(X).log1p()
+            X = _sum_sparse_duplicates(X).log1p()
             if base is not None:
                 X.data /= cp.log(base)
         else:
@@ -508,7 +509,7 @@ def _calc_sqrt(X: ArrayTypesDask) -> ArrayTypesDask:
     if isinstance(X, DaskArray):
         X = X.map_blocks(_calc_sqrt, meta=_calc_sqrt(X._meta))
     elif sparse.issparse(X):
-        X = _canonicalize_sparse_block(X).sqrt()
+        X = _sum_sparse_duplicates(X).sqrt()
     else:
         X = cp.sqrt(X)
     return X
@@ -844,12 +845,15 @@ def normalize_shifted_clr(
         if sparse.isspmatrix_csc(X._meta):
 
             def log_counts(block):
-                return (_canonicalize_sparse_block(block) * scale).log1p()
+                block = _sum_sparse_duplicates(block).copy()
+                block.data *= scale
+                cp.log1p(block.data, out=block.data)
+                return block
 
             logged = X.map_blocks(log_counts, meta=X._meta)
             offsets = (_row_sums(logged.astype(cp.float64)) / X.shape[1]).astype(X.dtype)
             X = logged.map_blocks(
-                lambda block, offset: block.toarray() - offset, offsets[:, None], meta=_meta_dense(X.dtype)
+                lambda block, offset: _sparse_to_dense(block) - offset, offsets[:, None], meta=_meta_dense(X.dtype)
             )
         else:
             X = X.map_blocks(_shifted_clr, scale, meta=_meta_dense(X.dtype), dtype=X.dtype)

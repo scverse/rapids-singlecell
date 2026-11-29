@@ -32,7 +32,7 @@ def _sparse_to_dense(X: spmatrix, order: Literal["C", "F"] | None = None) -> cp.
     dense = cp.zeros(X.shape, order=order, dtype=X.dtype)
     if X.nnz == 0:
         return dense
-    X = _canonicalize_sparse_block(X)
+    X = _sum_sparse_duplicates(X)
     max_nnz = int(cp.diff(X.indptr).max())
     _s2d.sparse2dense(
         X.indptr,
@@ -65,13 +65,72 @@ def _sanitize_column(adata: AnnData, column: str):
         adata.obs[column] = c
 
 
+def _has_canonical_format(X):
+    if (
+        not issparse(X)
+        and not hasattr(X, "_has_canonical_format")
+        and X.indptr.dtype in (np.int32, np.int64)
+        and X.indices.dtype == X.indptr.dtype
+        and X.indptr.flags.c_contiguous
+        and X.indices.flags.c_contiguous
+    ):
+        # Cache the same flag as SciPy, using the parallel host scan for atlas-sized inputs.
+        from rapids_singlecell._cuda import _wilcoxon_cuda as _wc
+
+        X.has_canonical_format = _wc.has_canonical_format_host(X.indptr, X.indices)
+    return X.has_canonical_format
+
+
 def _canonicalize_sparse_block(X):
     if not X.has_canonical_format:
         if X.dtype == cp.bool_ and issparse(X):
-            return _as_float_counts(X, cp.float32).astype(cp.bool_)
+            out = X.astype(cp.float32)
+            out.sum_duplicates()
+            return out.astype(cp.bool_)
         X = X.copy()
         X.sum_duplicates()
     return X
+
+
+def _has_sparse_duplicates(X):
+    """Check compressed segments for repeated indices without changing their order."""
+    same_index_dtype = X.indptr.dtype == X.indices.dtype
+    if X.nnz < 2 or (same_index_dtype and _has_canonical_format(X)):
+        return False
+    from rapids_singlecell._cuda import _mean_var_cuda as _mv
+
+    major, minor = X.shape if X.format == "csr" else X.shape[::-1]
+    words = (minor + 31) // 32
+    max_words = (8 << 20) // 4
+    if words <= max_words and same_index_dtype:
+        if not issparse(X):
+            return _mv.duplicate_indices_host(X.indptr, X.indices, words)
+        blocks = min(major, 1024, max_words // words)
+        seen = cp.zeros((blocks, words), dtype=cp.uint32)
+        duplicate = cp.zeros(1, dtype=cp.int32)
+        _mv.duplicate_indices(X.indptr, X.indices, seen, duplicate, cp.cuda.get_current_stream().ptr)
+        return bool(duplicate[0])
+
+    # Very wide axes or mixed index dtypes use batches of complete segments.
+    # Only indices are sorted. Scratch scales with the batch or the longest segment.
+    xp = cp if issparse(X) else np
+    start = 0
+    while start < X.nnz:
+        stop = min(start + (1 << 18), X.nnz)
+        if stop < X.nnz:
+            stop = int(X.indptr[xp.searchsorted(X.indptr, stop)])
+        segments = xp.searchsorted(X.indptr, xp.arange(start, stop), side="right")
+        indices = X.indices[start:stop]
+        order = xp.lexsort(xp.stack((indices, segments)))
+        if bool(xp.any((segments[order[1:]] == segments[order[:-1]]) & (indices[order[1:]] == indices[order[:-1]]))):
+            return True
+        start = stop
+    return False
+
+
+def _sum_sparse_duplicates(X):
+    """Sum duplicate coordinates on a copy, preserving unsorted unique input."""
+    return _canonicalize_sparse_block(X) if _has_sparse_duplicates(X) else X
 
 
 def _as_float_counts(X, dtype=cp.float64):
@@ -81,7 +140,7 @@ def _as_float_counts(X, dtype=cp.float64):
     if isinstance(X, DaskArray):
         return X.map_blocks(_as_float_counts, dtype, meta=X._meta.astype(dtype))
     out = X.astype(dtype)
-    if X.dtype == cp.bool_ and issparse(X) and not X.has_canonical_format:
+    if X.dtype == cp.bool_ and issparse(X) and _has_sparse_duplicates(X):
         # Repeated boolean coordinates combine by logical OR. Coalesce in numeric storage.
         out.sum_duplicates()
         cp.minimum(out.data, 1, out=out.data)
@@ -96,7 +155,7 @@ def _sparse_sums(X, axis):
     sums = cp.zeros((2, length), dtype=cp.float64)
     if X.nnz == 0:
         return sums
-    X = _canonicalize_sparse_block(X)
+    X = _sum_sparse_duplicates(X)
 
     compressed_axis = 0 if isspmatrix_csr(X) else 1
     if axis != compressed_axis:

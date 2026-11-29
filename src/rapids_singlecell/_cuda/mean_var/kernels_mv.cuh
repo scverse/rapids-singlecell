@@ -60,3 +60,30 @@ __global__ void mean_var_minor_kernel(const IdxT* __restrict__ indices,
         atomicAdd(&vars[minor_pos], value * value);
     }
 }
+
+// Each block owns a bitmap and reuses it across compressed segments. Only
+// touched words need clearing, so even very sparse segments take O(nnz) work.
+template <typename Index>
+__global__ void duplicate_indices_kernel(const Index* indptr,
+                                         const Index* indices,
+                                         unsigned int* seen, int* duplicate,
+                                         long long major, size_t words,
+                                         long long ptr_stride,
+                                         long long idx_stride) {
+    seen += blockIdx.x * words;
+    for (long long row = blockIdx.x; row < major; row += gridDim.x) {
+        const Index start = indptr[row * ptr_stride],
+                    stop = indptr[(row + 1) * ptr_stride];
+        for (long long p = (long long)start + threadIdx.x; p < stop;
+             p += blockDim.x) {
+            const Index col = indices[p * idx_stride];
+            const unsigned int bit = 1u << (col & 31);
+            if (atomicOr(&seen[col >> 5], bit) & bit) atomicExch(duplicate, 1);
+        }
+        __syncthreads();
+        for (long long p = (long long)start + threadIdx.x; p < stop;
+             p += blockDim.x)
+            atomicExch(&seen[indices[p * idx_stride] >> 5], 0u);
+        __syncthreads();
+    }
+}

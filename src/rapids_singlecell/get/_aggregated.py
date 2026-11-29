@@ -17,7 +17,7 @@ from scverse_misc import deprecated_arg
 from rapids_singlecell._compat import DaskArray, _meta_dense
 from rapids_singlecell._cuda import _aggr_cuda
 from rapids_singlecell._settings import Preset, settings
-from rapids_singlecell.preprocessing._utils import _as_float_counts, _canonicalize_sparse_block, _check_gpu_X
+from rapids_singlecell.preprocessing._utils import _as_float_counts, _check_gpu_X, _sum_sparse_duplicates
 
 from ._out import DEPR_USE
 from ._utils import (
@@ -96,13 +96,10 @@ class Aggregate:
         )
         self.n_cells = counts.astype(cp.float64, copy=False).reshape(-1, 1)
         if data.dtype == np.bool_:
-            if sp.issparse(data):
-                data = _canonicalize_sparse_block(data if data.format == "csc" else data.tocsr())
-            data = _as_float_counts(data, cp.float32)
+            if not sp.issparse(data):
+                data = _as_float_counts(data, cp.float32)
         elif data.dtype.kind != "f":
             data = data.astype(cp.float32, copy=False)
-        if cp_sparse.issparse(data):
-            data = _canonicalize_sparse_block(data)
         self.data = data
 
     groupby: cp.ndarray
@@ -183,8 +180,8 @@ class Aggregate:
         if sp.issparse(X):
             if X.format not in {"csr", "csc"}:
                 X = X.tocsr()
-            if need_count or need_sqsum:
-                X = _canonicalize_sparse_block(X)
+            if need_count or need_sqsum or X.dtype == np.bool_:
+                X = _sum_sparse_duplicates(X)
             data = X.data
             if data.dtype not in (np.float32, np.float64):
                 data = data.astype(np.float32)
@@ -246,7 +243,7 @@ class Aggregate:
 
             if cp_sparse.issparse(X_part):
                 if need_sqsum or need_count:
-                    X_part = _canonicalize_sparse_block(X_part)
+                    X_part = _sum_sparse_duplicates(X_part)
                 _aggr_cuda.sparse_aggr(
                     X_part.indptr,
                     X_part.indices,
@@ -320,6 +317,8 @@ class Aggregate:
         assert dof >= 0
         funcs = _ALL_FUNCS if funcs is None else set(funcs)
         need_sum, need_count, need_sqsum = _planes_for_funcs(funcs)
+        if need_count or need_sqsum:
+            self.data = _sum_sparse_duplicates(self.data)
         n_groups, n_genes = self.n_cells.shape[0], self.data.shape[1]
 
         sums = cp.zeros((n_groups, n_genes), dtype=cp.float64) if need_sum else None
@@ -367,6 +366,9 @@ class Aggregate:
             _sum_duplicates_diff,
         )
 
+        _, need_count, need_sqsum = _planes_for_funcs(funcs)
+        if need_count or need_sqsum:
+            self.data = _sum_sparse_duplicates(self.data)
         if self.data.format == "csc":
             self.data = self.data.tocsr()
 

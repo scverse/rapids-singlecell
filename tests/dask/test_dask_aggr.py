@@ -37,24 +37,31 @@ def test_dask_csc_aggregate(client, axis, chunks):
 
 @pytest.mark.parametrize("fmt", ["csr", "csc"])
 @pytest.mark.parametrize("dtype", [np.float64, np.bool_])
-def test_sparse_aggregate_duplicates_and_zeros(client, fmt, dtype):
+@pytest.mark.parametrize("metrics", [("sum", "mean"), ("count_nonzero", "sq_sum")])
+def test_sparse_aggregate_duplicates_and_zeros(client, fmt, dtype, metrics, monkeypatch):
     values = np.array([1, 2, -2, 3, 4, 0], dtype=dtype)
     X = sparse.csc_matrix((values, [0, 1, 1, 1, 3, 2], [0, 3, 6]), shape=(4, 2)).asformat(fmt)
     dense = X.toarray().astype(float)
     expected = {
         "sum": dense.sum(axis=0),
+        "mean": dense.mean(axis=0),
         "count_nonzero": np.count_nonzero(dense, axis=0),
         "sq_sum": (dense**2).sum(axis=0),
     }
     gpu = rsc.get.X_to_GPU(X)
     distributed = rsc.get.X_to_GPU(da.from_array(X, chunks=(2, 1)))
+    if metrics == ("sum", "mean") and dtype != np.bool_:
+        monkeypatch.setattr(
+            "rapids_singlecell.get._aggregated._sum_sparse_duplicates",
+            lambda _: pytest.fail("unnecessary coalescing"),
+        )
     for matrix, return_sparse in ((X, False), (gpu, False), (gpu, True), (distributed, False)):
         data = AnnData(matrix)
         data.obs["group"] = pd.Categorical(["a", "a", "a", "a"])
-        result = rsc.get.aggregate(data, "group", list(expected), return_sparse=return_sparse)
-        for key, reference in expected.items():
+        result = rsc.get.aggregate(data, "group", metrics, return_sparse=return_sparse)
+        for key in metrics:
             value = result.layers[key]
-            cp.testing.assert_array_equal(value.toarray() if return_sparse else value, reference[None, :])
+            cp.testing.assert_array_equal(value.toarray() if return_sparse else value, expected[key][None, :])
     assert X.nnz == gpu.nnz == 6
 
 

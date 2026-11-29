@@ -30,10 +30,10 @@ from rapids_singlecell.get._out import (
 from rapids_singlecell.get._utils import AdRef
 from rapids_singlecell.preprocessing._utils import (
     _as_float_counts,
-    _canonicalize_sparse_block,
     _check_gpu_X,
     _get_mean_var,
     _sparse_to_dense,
+    _sum_sparse_duplicates,
 )
 
 if TYPE_CHECKING:
@@ -263,7 +263,7 @@ def _scale_array(X, *, mask_obs=None, zero_center=True, inplace=True, max_value=
 
 def _scale_sparse_csc(X, *, mask_obs=None, zero_center=True, inplace=True, max_value=None):
     if not zero_center and max_value is not None:
-        X = _canonicalize_sparse_block(X)
+        X = _sum_sparse_duplicates(X)
     if zero_center:
         X = _sparse_to_dense(X, order="C")
         # inplace is True because we copied with `toarray`
@@ -350,7 +350,7 @@ def _scale_sparse_csr(X, *, mask_obs=None, zero_center=True, inplace=True, max_v
 
 def _scale_dask(X, *, mask_obs=None, zero_center=True, max_value=None):
     if sparse.issparse(X._meta):
-        X = X.map_blocks(_canonicalize_sparse_block, meta=X._meta)
+        X = X.map_blocks(_sum_sparse_duplicates, meta=X._meta)
     mean, var = dask.compute(*_get_mean_var(X if mask_obs is None else X[mask_obs, :]))
     std = cp.sqrt(var)
     std[std == 0] = 1

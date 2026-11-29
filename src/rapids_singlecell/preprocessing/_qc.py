@@ -13,7 +13,7 @@ from rapids_singlecell.get import _get_arr
 from rapids_singlecell.get._out import DEPR_USE, _out_dests, _use_args, _write_dests
 from rapids_singlecell.get._utils import LayerAcc
 
-from ._utils import _as_float_counts, _canonicalize_sparse_block, _check_gpu_X, _sum_dask_partials
+from ._utils import _as_float_counts, _check_gpu_X, _sum_dask_partials, _sum_sparse_duplicates
 
 if TYPE_CHECKING:
     from anndata import AnnData
@@ -165,7 +165,7 @@ def _basic_qc(
     X = _as_float_counts(X)
     if isinstance(X, DaskArray):
         if sparse.issparse(X._meta):
-            X = X.map_blocks(_canonicalize_sparse_block, meta=X._meta)
+            X = X.map_blocks(_sum_sparse_duplicates, meta=X._meta)
         return _basic_qc_dask(X)
 
     sums_cells = cp.zeros(X.shape[0], dtype=X.dtype)
@@ -175,7 +175,7 @@ def _basic_qc(
     if sparse.issparse(X):
         from rapids_singlecell._cuda import _qc_cuda as _qc
 
-        X = _canonicalize_sparse_block(X)
+        X = _sum_sparse_duplicates(X)
         if sparse.isspmatrix_csr(X):
             sparse_qc = _qc.sparse_qc_csr
             is_csr = True
