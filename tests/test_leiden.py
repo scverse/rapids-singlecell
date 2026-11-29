@@ -1361,6 +1361,26 @@ def test_shards_compact_before_replica_upload(monkeypatch):
 
 
 @needs_native
+@pytest.mark.parametrize("last_weight", [1.0, 2**-24])
+@pytest.mark.parametrize("cpu_fallback", [False, True])
+def test_host_shards_canonical_precision(monkeypatch, last_weight, cpu_fallback):
+    n = 64
+    weights = np.ones(2 * n, dtype=np.float32)
+    weights[-1] = last_weight
+    graph = sparse.csr_matrix((weights, np.repeat(np.arange(n), 2), 2 * np.arange(n + 1)), shape=(n, n))
+    parts = _leiden._split_rows(graph, 2, [0], owned=False)
+    if cpu_fallback:
+
+        def no_scratch(*args):
+            raise MemoryError("sort scratch")
+
+        monkeypatch.setattr(_leiden, "_canonicalize", no_scratch)
+    result = _leiden._canonicalize_host_parts(graph, parts, n, units=False)
+    assert result.data.dtype == (np.float32 if last_weight == 1.0 else np.float64)
+    np.testing.assert_array_equal(result.data, weights.reshape(-1, 2).sum(axis=1, dtype=np.float64))
+
+
+@needs_native
 def test_host_shards_fix_and_validate(partitions, monkeypatch):
     """A cross-partition transpose, duplicate sums and invalid int64 columns are checked before narrowing."""
     a = sparse.triu(_graph("pbmc3k"), k=1, format="coo")

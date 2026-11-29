@@ -1036,7 +1036,7 @@ def _canonicalize_host_parts(graph, parts, n, *, units):
     """Sort each owner's rows on its GPU and join them on the host for the next global check."""
     ip = np.empty(n + 1, dtype=np.int64)
     indices = np.empty(graph.nnz, dtype=np.int32)
-    data = np.empty(graph.nnz, dtype=np.float64)
+    data = np.empty(graph.nnz, dtype=graph.data.dtype)
     total = 0
     for p, device in enumerate(parts.devices):
         r0, r1 = parts.bounds[p : p + 2]
@@ -1058,11 +1058,14 @@ def _canonicalize_host_parts(graph, parts, n, *, units):
             end = total + result.indices.size
             np.add(cp.asnumpy(result.indptr), total, dtype=np.int64, out=ip[r0 : r1 + 1])
             indices[total:end] = cp.asnumpy(result.indices)
+            if result.data.dtype == np.float64 and data.dtype == np.float32:
+                wide = np.empty(end + graph.nnz - e1, dtype=np.float64)
+                wide[:total] = data[:total]
+                data = wide
             data[total:end] = cp.asnumpy(result.data)
             total = end
             del result, local
-    data = data[:total].astype(np.float32) if graph.data.dtype == np.float32 and total == graph.nnz else data[:total]
-    return SimpleNamespace(indptr=ip, indices=indices[:total], data=data, host=True)
+    return SimpleNamespace(indptr=ip, indices=indices[:total], data=data[:total], host=True)
 
 
 def _canonicalize_host(graph, n_cols):
@@ -1071,13 +1074,19 @@ def _canonicalize_host(graph, n_cols):
     rows = np.repeat(np.arange(n_rows, dtype=np.int32), np.diff(graph.indptr))
     order = np.lexsort((graph.indices, rows))
     a = sparse.csr_matrix(
-        (graph.data[order].astype(np.float64, copy=False), graph.indices[order], graph.indptr.copy()),
+        (graph.data[order], graph.indices[order], graph.indptr.copy()),
         shape=(n_rows, n_cols),
     )
     a.has_sorted_indices = True
-    a.sum_duplicates()
-    data = a.data.astype(np.float32) if graph.data.dtype == np.float32 and a.nnz == graph.nnz else a.data
-    return SimpleNamespace(indptr=a.indptr, indices=a.indices, data=data, host=True)
+    if not a.has_canonical_format:
+        a.data = a.data.astype(np.float64, copy=False)
+        a.sum_duplicates()
+        if graph.data.dtype == np.float32:
+            with np.errstate(over="ignore"):
+                compact = a.data.astype(np.float32)
+            if np.array_equal(compact, a.data):
+                a.data = compact
+    return SimpleNamespace(indptr=a.indptr, indices=a.indices, data=a.data, host=True)
 
 
 def _canonicalize(graph: SimpleNamespace, n: int) -> SimpleNamespace:
