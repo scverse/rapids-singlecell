@@ -1346,11 +1346,11 @@ def test_device_split_repair_oom(partitions, monkeypatch, selection):
     attempts = []
     canonicalize = _leiden._canonicalize
 
-    def limited(graph, n):
+    def limited(graph):
         attempts.append((cp.cuda.Device().id, graph.nnz))
         if graph.nnz == messy.nnz:
             raise cp.cuda.runtime.CUDARuntimeError(2)
-        return canonicalize(graph, n)
+        return canonicalize(graph)
 
     monkeypatch.setattr(_leiden, "_canonicalize", limited)
     assert_same(native(source, multi_gpu=selection, initial_membership=initial), expected)
