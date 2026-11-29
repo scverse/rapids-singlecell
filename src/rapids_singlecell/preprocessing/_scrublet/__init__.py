@@ -334,7 +334,12 @@ def scrublet(
             verbose=verbose,
         )
 
-        return {"obs": ad_obs.obs[list(ScrubletResult._fields)], "uns": ad_obs.uns["scrublet"] if keep_uns else None}
+        info = ad_obs.uns["scrublet"]
+        return {
+            "obs": ad_obs.obs[list(ScrubletResult._fields)],
+            "uns": info if keep_uns else None,
+            "threshold_failed": "threshold" not in info,
+        }
 
     if batch is not None:
         try:
@@ -349,6 +354,12 @@ def scrublet(
             batches, scrubbed = _scrublet_dask_batches(
                 adata_obs.X, batch_info, _run_scrublet, rng, subsampling=synthetic_doublet_umi_subsampling < 1
             )
+            if verbose:
+                failed = batches[[r["threshold_failed"] for r in scrubbed]].tolist()
+                if failed:
+                    logg.warning(
+                        f"Scrublet could not set a threshold for captures {failed}. They received no doublet calls."
+                    )
         else:
             batches = np.unique(batch_info)
             scrubbed = [
@@ -378,15 +389,29 @@ def scrublet(
     return None
 
 
+def _gather_capture(X, rows):
+    if rows[-1] - rows[0] + 1 == len(rows):
+        capture = X[rows[0] : rows[-1] + 1]
+    else:
+        starts = np.r_[0, np.cumsum(X.chunks[0])]
+        cuts = rows.searchsorted(starts)
+
+        def select_rows(block, block_id):
+            i = block_id[0]
+            return block[rows[cuts[i] : cuts[i + 1]] - starts[i]]
+
+        # Slice inside each read task. Rechunking skips the zero-length output chunks.
+        capture = X.map_blocks(select_rows, chunks=(tuple(np.diff(cuts)), X.chunks[1]), meta=X._meta)
+    return capture.rechunk((-1, -1)).to_delayed().item()
+
+
 def _scrublet_dask_batches(X, batch_info, run, rng, *, subsampling):
     """Score each capture on a worker and map its surviving cells back to input row positions."""
     from copy import copy
-    from itertools import batched
+    from itertools import islice
 
     import dask
     from dask.base import get_scheduler
-
-    from rapids_singlecell.io._read import _client
 
     if len(batch_info) == 0 or pd.isna(batch_info).any():
         raise ValueError("Dask counts require a capture library label for every cell in `batch`.")
@@ -404,22 +429,27 @@ def _scrublet_dask_batches(X, batch_info, run, rng, *, subsampling):
             batch_rng = _LegacyRng(legacy_seed if legacy_seed is not None else rs, rs)
         return run(AnnData(X_to_GPU(matrix)), rng=batch_rng), batch_rng.state if carry_state else None
 
-    client = _client()
-    if client is not None and get_scheduler() != client.get:
-        client = None  # Respect an explicitly configured local scheduler.
-    workers = list(client.nthreads()) if client is not None else []
-    workers = workers or [None]
+    try:
+        from distributed import Client
+    except ImportError:
+        client = None
+    else:
+        owner = getattr(get_scheduler(), "__self__", None)
+        client = owner if isinstance(owner, Client) else None
+
     captures = zip(groups.values(), rng.spawn(len(groups)), strict=True)
     results = []
     # Bound the gathers as well as the scores. Interleaved groups may reread a source chunk.
-    for wave in batched(captures, 1 if carry_state else len(workers), strict=False):
-        tasks = []
-        for worker, (rows, child) in zip(workers, wave, strict=False):
-            index = slice(rows[0], rows[-1] + 1) if rows[-1] - rows[0] + 1 == len(rows) else rows
-            block = X[index].rechunk((-1, -1)).to_delayed().item()
-            task = score(block, state if legacy else child)
-            tasks.append(client.compute(task, workers=worker) if client is not None else task)
-        completed = client.gather(tasks) if client is not None else dask.compute(*tasks)
+    while len(results) < len(groups):
+        workers = list(client.nthreads()) if client is not None and not carry_state else []
+        wave = islice(captures, max(1, len(workers)))
+        tasks = [score(_gather_capture(X, rows), state if legacy else child) for rows, child in wave]
+        if client is None:
+            completed = dask.compute(*tasks, scheduler="synchronous")
+        elif len(tasks) == 1:
+            completed = client.compute(tasks, sync=True)
+        else:
+            completed = _score_on_workers(client, tasks, workers)
         for result, next_state in completed:
             results.append(result)
             if carry_state:
@@ -432,6 +462,26 @@ def _scrublet_dask_batches(X, batch_info, run, rng, *, subsampling):
         if carry_state and result["uns"] is not None:
             result["uns"]["parameters"]["random_state"] = rng.arg
     return batch_info[[rows[0] for rows in groups.values()]], results
+
+
+def _score_on_workers(client, tasks, workers):
+    from distributed import wait
+
+    futures = [client.compute(task, workers=worker) for task, worker in zip(tasks, workers, strict=False)]
+    # Dask can wait indefinitely for a pinned worker whose replacement has a new address.
+    with client.as_current():
+        while True:
+            try:
+                wait(futures, timeout=5)
+            except TimeoutError:
+                active = client.nthreads()
+                if any(w not in active and not f.done() for w, f in zip(workers, futures, strict=False)):
+                    client.cancel(futures)
+                    raise RuntimeError(
+                        "A Dask worker left while Scrublet was scoring captures. Retry the call."
+                    ) from None
+            else:
+                return client.gather(futures)
 
 
 def _ref_to_uns(ref: AdRef | str, vals: np.ndarray) -> str | np.ndarray:

@@ -245,7 +245,7 @@ The functions below are implemented to run on Dask‑backed `AnnData` with GPU a
 - {func}`~.pp.scale`
 - {func}`~.pp.regress_out`
 - {func}`~.pp.pca`
-- {func}`~.pp.scrublet` with a capture annotation such as `batch="obs.library"`. Dask collects and scores one capture at a time per GPU worker, or one at a time locally. Each capture, its simulated doublets, and its scoring intermediates must fit on that GPU. Interleaved captures may reread the same storage chunks. Storing rows by capture minimizes these reads. Legacy random states that advance across captures require sequential scoring to reproduce eager results.
+- {func}`~.pp.scrublet` with a capture annotation such as `batch="obs.library"`. Dask collects and scores one capture at a time per GPU worker. Without a distributed client, it reads one chunk at a time on the caller's GPU. Each capture, its simulated doublets, and its scoring intermediates must fit on that GPU. Interleaved captures select their rows during chunk reads and may reread the same storage chunks. Storing rows by capture minimizes these reads. Legacy random states that advance across captures require sequential scoring to reproduce eager results.
 - {func}`~.tl.score_genes`
 - {func}`~.tl.score_genes_cell_cycle`
 - `tl.louvain` (deprecated; set `use_dask=True` to distribute graph clustering)
