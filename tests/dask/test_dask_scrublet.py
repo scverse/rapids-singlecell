@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from itertools import pairwise
+from time import monotonic_ns
 
 import cupy as cp
+import dask
 import dask.array as da
 import numpy as np
 import pandas as pd
@@ -10,9 +13,11 @@ import pytest
 import zarr
 from anndata import AnnData
 from cupyx.scipy import sparse
+from dask.distributed import Client, get_worker
 
 import rapids_singlecell as rsc
 from rapids_singlecell.io._config import gpu_io_available
+from rapids_singlecell.preprocessing._scrublet import _scrublet_dask_batches
 
 A = pytest.importorskip("anndata.acc").A
 
@@ -37,14 +42,6 @@ def _batch_inputs(*, interleaved):
 @pytest.mark.parametrize("interleaved", [False, True], ids=["dense-grouped", "csr-interleaved"])
 def test_scrublet_batched(client, interleaved):
     eager, lazy = _batch_inputs(interleaved=interleaved)
-    reads = []
-
-    def read_chunk(chunk, block_id):
-        reads.append(block_id[0])
-        return chunk
-
-    counts = lazy.layers["counts"]
-    lazy.layers["counts"] = counts.map_blocks(read_chunk, meta=counts._meta)
     kwargs = {
         "batch": "obs.capture",
         "n_prin_comps": 5,
@@ -57,10 +54,38 @@ def test_scrublet_batched(client, interleaved):
     rsc.pp.scrublet(eager, **kwargs)
     rsc.pp.scrublet(lazy, use="layers.counts", **kwargs)
 
-    assert sorted(reads) == list(range(counts.numblocks[0]))
     assert lazy.obs.loc["cell-13", ["doublet_score", "predicted_doublet"]].isna().all()
     pd.testing.assert_frame_equal(lazy.obs, eager.obs)
     np.testing.assert_equal(lazy.uns["scrublet"], eager.uns["scrublet"])
+
+
+@pytest.mark.parametrize("n_workers", [0, 1, 2], ids=["threads", "one-worker", "two-workers"])
+def test_scrublet_one_capture_in_flight_per_worker(n_workers):
+    labels = np.tile(np.arange(4), 8)  # every capture touches every chunk
+
+    def read(chunk):
+        return np.full(chunk.shape, monotonic_ns(), dtype=np.int64)
+
+    def score(adata, *, rng):
+        worker = get_worker().address if n_workers else None
+        first_read = int(adata.X.min())
+        return {"obs": pd.DataFrame(index=range(adata.n_obs)), "uns": (first_read, monotonic_ns(), worker)}
+
+    counts = da.empty((len(labels), 1), chunks=(4, 1), dtype=np.int64)
+    counts = counts.map_blocks(read, meta=counts._meta)
+    scheduler = (
+        Client(processes=False, n_workers=n_workers, threads_per_worker=4, dashboard_address=":0")
+        if n_workers
+        else dask.config.set(scheduler="threads", num_workers=4)
+    )
+    with scheduler as client:
+        _, results = _scrublet_dask_batches(counts, labels, score, np.random.default_rng(17), subsampling=False)
+        records = [result["uns"] for result in results]
+        workers = list(client.scheduler_info()["workers"]) if n_workers else [None]
+        for worker in workers:
+            intervals = sorted((start, end) for start, end, address in records if address == worker)
+            assert len(intervals) == 4 // len(workers)
+            assert all(finish <= first_read for (_, finish), (first_read, _) in pairwise(intervals))
 
 
 def test_scrublet_distributed_legacy_random_state(dist_client):

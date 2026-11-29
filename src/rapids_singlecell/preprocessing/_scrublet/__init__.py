@@ -381,8 +381,12 @@ def scrublet(
 def _scrublet_dask_batches(X, batch_info, run, rng, *, subsampling):
     """Score each capture on a worker and map its surviving cells back to input row positions."""
     from copy import copy
+    from itertools import batched
 
     import dask
+    from dask.base import get_scheduler
+
+    from rapids_singlecell.io._read import _client
 
     if len(batch_info) == 0 or pd.isna(batch_info).any():
         raise ValueError("Dask counts require a capture library label for every cell in `batch`.")
@@ -393,24 +397,33 @@ def _scrublet_dask_batches(X, batch_info, run, rng, *, subsampling):
     carry_state = legacy and (legacy_seed is None or subsampling)
     state = rng.state if carry_state else None
 
-    @dask.delayed(nout=2)
+    @dask.delayed
     def score(matrix, batch_rng):
         if legacy:
             rs = copy(batch_rng) if carry_state else None
             batch_rng = _LegacyRng(legacy_seed if legacy_seed is not None else rs, rs)
         return run(AnnData(X_to_GPU(matrix)), rng=batch_rng), batch_rng.state if carry_state else None
 
-    tasks = []
-    for rows, child in zip(groups.values(), rng.spawn(len(groups)), strict=True):
-        index = slice(rows[0], rows[-1] + 1) if rows[-1] - rows[0] + 1 == len(rows) else rows
-        # Keep source chunks shared across captures until the whole graph is optimized.
-        block = X[index].rechunk((-1, -1)).to_delayed(optimize_graph=False).item()
-        result, next_state = score(block, state if legacy else child)
-        tasks.append(result)
-        if carry_state:
-            state = next_state
-
-    results, state = dask.compute(tasks, state)
+    client = _client()
+    if client is not None and get_scheduler() != client.get:
+        client = None  # Respect an explicitly configured local scheduler.
+    workers = list(client.nthreads()) if client is not None else []
+    workers = workers or [None]
+    captures = zip(groups.values(), rng.spawn(len(groups)), strict=True)
+    results = []
+    # Bound the gathers as well as the scores. Interleaved groups may reread a source chunk.
+    for wave in batched(captures, 1 if carry_state else len(workers), strict=False):
+        tasks = []
+        for worker, (rows, child) in zip(workers, wave, strict=False):
+            index = slice(rows[0], rows[-1] + 1) if rows[-1] - rows[0] + 1 == len(rows) else rows
+            block = X[index].rechunk((-1, -1)).to_delayed().item()
+            task = score(block, state if legacy else child)
+            tasks.append(client.compute(task, workers=worker) if client is not None else task)
+        completed = client.gather(tasks) if client is not None else dask.compute(*tasks)
+        for result, next_state in completed:
+            results.append(result)
+            if carry_state:
+                state = next_state
     if carry_state:
         rng.state.set_state(state.get_state())
     for rows, result in zip(groups.values(), results, strict=True):
