@@ -12,14 +12,14 @@ from rapids_singlecell.preprocessing._neighbors._helper import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
     from rapids_singlecell.preprocessing._neighbors import _Metrics
 
 
 def _ivf_flat_knn(
     X: cp.ndarray,
-    Y: cp.ndarray,
+    Y: cp.ndarray | Iterator[cp.ndarray],
     k: int,
     *,
     metric: _Metrics,
@@ -52,10 +52,12 @@ def _ivf_flat_knn(
 
     # Create SearchParams with nprobes if provided
     search_params = ivf_flat.SearchParams(n_probes=n_probes)
-    distances, neighbors = _batched_search(lambda q: ivf_flat.search(search_params, index, q, k, **search_kwargs), Y)
-
-    if resources is not None:
-        resources.sync()
+    distances, neighbors = _batched_search(
+        lambda q: ivf_flat.search(search_params, index, q, k, **search_kwargs),
+        Y,
+        limit_query_size=True,
+        resources=resources,
+    )
 
     distances = cp.asarray(distances)
     neighbors = cp.asarray(neighbors)

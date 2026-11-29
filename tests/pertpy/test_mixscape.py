@@ -125,14 +125,72 @@ def test_perturbation_signature_deterministic(mode):
     assert np.allclose(xp[obs["cell_class"] == "KO"], expected_ko, atol=1e-4)
 
 
-def test_sparse_nn_signature_averages_controls_before_log():
+@pytest.mark.parametrize("sparse_type", [sparse.csr_matrix, sparse.csc_matrix])
+def test_sparse_nn_signature_averages_controls_before_log(sparse_type):
     counts = np.array([[0, 8, 0], [2, 0, 0], [0, 0, 3]])
     logged = np.log1p(counts)
-    adata = anndata.AnnData(sparse.csr_matrix(logged))
+    stored = sparse_type(logged)
+    duplicated = sparse_type(
+        (np.repeat(stored.data / 2, 2), np.repeat(stored.indices, 2), stored.indptr * 2), shape=stored.shape
+    )
+    adata = anndata.AnnData(duplicated)
     adata.obs["target"] = ["NT", "NT", "A"]
     rsc.ptg.Mixscape().perturbation_signature(adata, "target", "NT", use_rep="X", n_neighbors=2)
     expected = np.log1p(counts[:2].mean(axis=0)) - logged
     np.testing.assert_allclose(adata.layers["X_pert"].get(), expected, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "mode,feature_chunks,sparse_type",
+    [("split_by", (17,), sparse.csr_matrix), ("nn", (7, 7, 3), sparse.csc_matrix)],
+)
+def test_materialized_signature_reads_each_source_chunk_once(mode, feature_chunks, sparse_type, monkeypatch):
+    rng = np.random.default_rng(42)
+    counts = rng.poisson(0.5, (16, 17)).astype(np.float32)
+    values = np.log1p(counts)
+    splits = np.tile(["b", "a"], 8)
+    control = np.isin(np.arange(16), [0, 1, 4, 5, 10, 11])
+    embedding = rng.normal(size=(16, 3)).astype(np.float32)
+    row_chunks = (5, 6, 5)
+    reads = np.zeros((len(row_chunks), len(feature_chunks)), dtype=int)
+
+    def read_chunk(block_info):
+        info = block_info[None]
+        reads[info["chunk-location"]] += 1
+        rows, cols = (slice(*bounds) for bounds in info["array-location"])
+        return sparse_type(values[rows, cols])
+
+    expression = da.map_blocks(
+        read_chunk, chunks=(row_chunks, feature_chunks), meta=sparse_type((0, 0), dtype=values.dtype)
+    )
+    adata = anndata.AnnData(expression)
+    adata.obs["split"] = splits
+    adata.obs["target"] = np.where(control, "NT", "target")
+    adata.obsm["embedding"] = embedding
+    monkeypatch.setattr(_base, "_SIGNATURE_TILE_BYTES", 128)
+
+    def check_chunk(key, result, dask_graph, state, worker):
+        assert getattr(result, "shape", None) != values.shape
+
+    with dask.config.set(scheduler="synchronous"), Callback(posttask=check_chunk):
+        rsc.ptg.Mixscape().perturbation_signature(
+            adata, "target", "NT", split_by="split", ref_selection_mode=mode, use_rep="embedding", n_neighbors=2
+        )
+
+    expected = np.empty_like(values)
+    for split in np.unique(splits):
+        rows = np.flatnonzero(splits == split)
+        controls = np.flatnonzero(control & (splits == split))
+        if mode == "nn":
+            distances = np.square(embedding[rows, None] - embedding[controls]).sum(axis=-1)
+            neighbors = controls[np.argsort(distances, axis=1)[:, :2]]
+            baseline = np.log1p(counts[neighbors].mean(axis=1))
+        else:
+            baseline = values[controls].mean(axis=0)
+        expected[rows] = baseline - values[rows]
+    assert adata.X is expression
+    np.testing.assert_allclose(adata.layers["X_pert"].get(), expected, atol=1e-6)
+    np.testing.assert_array_equal(reads, np.ones_like(reads))
 
 
 @pytest.fixture
@@ -515,6 +573,51 @@ def test_perturbation_signature_knn_backends(knn_algorithm):
     xp = rsc.get.X_to_CPU(adata.layers["X_pert"])
     assert xp.shape == adata.shape
     assert np.all(np.isfinite(xp))
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "backend", "n_controls"),
+    [
+        ("brute", "brute", 128),
+        ("ivfflat", "ivf_flat", 1024),
+        ("cagra", "cagra", 1024),
+        ("ivfpq", "ivf_pq", 1024),
+        ("ivfpq", "brute", 128),
+    ],
+)
+def test_dask_control_neighbors_builds_once_per_split(algorithm, backend, n_controls, monkeypatch):
+    from importlib import import_module
+
+    if backend == "brute":
+        from cuml.neighbors import NearestNeighbors as impl
+
+        build, search = "fit", "kneighbors"
+    else:
+        impl = import_module(f"cuvs.neighbors.{backend}")
+        build, search = "build", "search"
+    calls = []
+
+    def track(name):
+        original = getattr(impl, name)
+
+        def counted(*args, **kwargs):
+            calls.append(name)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(impl, name, counted)
+
+    track(build)
+    track(search)
+    per_split = 1536
+    values = np.random.default_rng(4).normal(size=(2 * per_split, 16)).astype(np.float32)
+    adata = anndata.AnnData(da.from_array(values, chunks=(512, -1)))
+    adata.obs["pert"] = np.tile(np.where(np.arange(per_split) < n_controls, "control", "guide"), 2)
+    adata.obs["split"] = np.repeat(["a", "b"], per_split)
+    rsc.ptg.Mixscape().perturbation_signature(
+        adata, pert_key="pert", control="control", split_by="split", use_rep="X", n_neighbors=5, knn_algorithm=algorithm
+    )
+    assert calls == [build, search, search, search] * 2
+    assert np.isfinite(rsc.get.X_to_CPU(adata.layers["X_pert"])).all()
 
 
 def test_perturbation_signature_incomplete_neighbors_raise():

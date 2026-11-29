@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 # expression, so they are excluded without copying/subsetting the matrix.
 _DE_IGNORE_LABEL = "__mixscape_other__"
 _MARKER_BLOCK_BYTES = 256 * 1024**2
+_SIGNATURE_TILE_BYTES = 64 * 1024**2
 
 
 class PerturbationEfficacyAnalyzer:
@@ -432,15 +433,24 @@ class _PerturbationSignature:
             self.references.append((rows, weights, controls))
 
     def materialize(self):
-        result = cp.empty(self.expression.shape, dtype=self.dtype)
-        for split, (rows, _, _) in enumerate(self.references):
-            if rows.size:
-                # Target 64 MiB per dense tile when writing the full signature.
-                width = max(1, (64 * 1024**2) // (rows.size * self.dtype.itemsize))
-                row_ids = cp.asarray(rows)
-                for start in range(0, result.shape[1], width):
-                    cols = slice(start, start + width)
-                    result[row_ids, cols] = _get_marker_block(self, rows, cols, split)
+        X = self.expression
+        result = cp.empty(X.shape, dtype=self.dtype)
+        if isinstance(X, DaskArray):
+            from dask.array.core import slices_from_chunks
+
+            for region, part in zip(slices_from_chunks(X.chunks), X.to_delayed().flat, strict=True):
+                _copy_expression_block(result[region], part.compute())
+        else:
+            _copy_expression_block(result, X)
+
+        for split, (rows, _, controls) in enumerate(self.references):
+            if not controls.size:
+                continue
+            width = max(1, _SIGNATURE_TILE_BYTES // (rows.size * self.dtype.itemsize))
+            row_ids = cp.asarray(rows)
+            for start in range(0, result.shape[1], width):
+                cols = slice(start, start + width)
+                result[row_ids, cols] = self.residual(result[row_ids, cols], rows, split)
         return result
 
     def residual(self, block, rows, split):
@@ -458,6 +468,29 @@ class _PerturbationSignature:
         return cp.subtract(baseline, block, out=block)
 
 
+def _copy_expression_block(dest, block):
+    """Write a source chunk into its slice of the dense output."""
+    if isinstance(block, cp.ndarray):
+        dest[...] = block
+        return
+    if isinstance(block, np.ndarray):
+        if dest.flags.c_contiguous and block.flags.c_contiguous:
+            dest.set(block)
+            return
+        height = max(1, _SIGNATURE_TILE_BYTES // max(1, block.shape[1] * block.dtype.itemsize))
+        for start in range(0, block.shape[0], height):
+            rows = slice(start, start + height)
+            dest[rows] = cp.asarray(block[rows])
+        return
+    block = X_to_GPU(block)
+    if not block.has_canonical_format:
+        block = block.copy()
+        block.sum_duplicates()
+    coo = block.tocoo(copy=False)
+    dest.fill(0)
+    dest[coo.row, coo.col] = coo.data
+
+
 def _get_marker_block(X, rows, cols, split):
     """Read the expression for one marker panel, then apply its control reference."""
     signature = X if isinstance(X, _PerturbationSignature) else None
@@ -466,8 +499,7 @@ def _get_marker_block(X, rows, cols, split):
     if isinstance(X, DaskArray):
         block = _dask_marker_block(X, rows, cols).compute()
     else:
-        row_ids = cp.asarray(rows)
-        block = X[row_ids, cols] if isinstance(cols, slice) else X[row_ids[:, None], cp.asarray(cols)[None, :]]
+        block = X[cp.asarray(rows)[:, None], cp.asarray(cols)[None, :]]
     block = _dense_marker_values(block)
     return block if signature is None else signature.residual(block, rows, split)
 
@@ -480,9 +512,6 @@ def _dense_marker_values(panel):
 def _dask_marker_block(X, rows, cols):
     """Gather on workers, retaining sparse storage until the scoring GPU receives the panel."""
     from scipy.sparse import issparse
-
-    if isinstance(cols, slice):
-        cols = np.arange(X.shape[1])[cols]
 
     def local_indices(indices, chunks):
         edges = np.r_[0, np.cumsum(chunks)]
@@ -564,6 +593,7 @@ def _choose_representation_gpu(adata: AnnData, *, use_rep, n_pcs, n_dims, knn_al
 
 
 def _control_neighbors(representation, controls, rows, k, *, knn_algorithm, knn_kwargs):
+    from rapids_singlecell.preprocessing._neighbors._helper import _batched_search
     from rapids_singlecell.preprocessing._neighbors._neighbors import KNN_ALGORITHMS
 
     knn = KNN_ALGORITHMS[knn_algorithm]
@@ -578,19 +608,8 @@ def _control_neighbors(representation, controls, rows, k, *, knn_algorithm, knn_
         return cp.ascontiguousarray(block)
 
     index = gather(controls)
-    if knn_algorithm == "brute":
-        from rapids_singlecell.preprocessing._neighbors._algorithms._brute import _fit_brute_knn
-
-        index = _fit_brute_knn(index, k, metric="euclidean", metric_kwds={})
-
-    indices, distances = [], []
     batch_size = max(representation.chunks[0])
-    for start in range(0, len(rows), batch_size):
-        queries = gather(rows[start : start + batch_size])
-        if knn_algorithm == "brute":
-            dist, ind = index.kneighbors(queries)
-        else:
-            ind, dist = knn(index, queries, k, **kwargs)
-        indices.append(ind)
-        distances.append(dist)
-    return cp.concatenate(indices), cp.concatenate(distances)
+    batches = (gather(rows[start : start + batch_size]) for start in range(0, len(rows), batch_size))
+    if knn_algorithm in {"brute", "cagra", "ivfflat", "ivfpq"}:
+        return knn(index, batches, k, **kwargs)
+    return _batched_search(lambda query: knn(index, query, k, **kwargs), batches)
