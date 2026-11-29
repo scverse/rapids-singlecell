@@ -145,6 +145,8 @@ def leiden(
         by maximizing the weighted sum of the layers' unnormalized modularity
         objectives, using each graph's own strengths and resolution. Weights
         must be finite and non-negative, with at least one positive weight.
+        Multiplex Leiden keeps all layers on one GPU as float64 graphs. Its
+        peak memory also includes sorting buffers for edges across all layers.
     directed
         Must not be ``True``: the graph is treated as undirected.
     use_weights
