@@ -35,14 +35,27 @@ def test_dask_csc_aggregate(client, axis, chunks):
         cp.testing.assert_allclose(result.layers[name], expected.layers[name])
 
 
-def test_dask_csc_aggregate_duplicates_and_zeros(client):
-    X = sparse.csc_matrix(([1.0, 2.0, -2.0, 3.0, 4.0, 0.0], [0, 1, 1, 1, 3, 2], [0, 3, 6]), shape=(4, 2))
-    for matrix in (X, da.from_array(X, chunks=(2, 1))):
-        data = AnnData(rsc.get.X_to_GPU(matrix))
+@pytest.mark.parametrize("fmt", ["csr", "csc"])
+@pytest.mark.parametrize("dtype", [np.float64, np.bool_])
+def test_sparse_aggregate_duplicates_and_zeros(client, fmt, dtype):
+    values = np.array([1, 2, -2, 3, 4, 0], dtype=dtype)
+    X = sparse.csc_matrix((values, [0, 1, 1, 1, 3, 2], [0, 3, 6]), shape=(4, 2)).asformat(fmt)
+    dense = X.toarray().astype(float)
+    expected = {
+        "sum": dense.sum(axis=0),
+        "count_nonzero": np.count_nonzero(dense, axis=0),
+        "sq_sum": (dense**2).sum(axis=0),
+    }
+    gpu = rsc.get.X_to_GPU(X)
+    distributed = rsc.get.X_to_GPU(da.from_array(X, chunks=(2, 1)))
+    for matrix, return_sparse in ((X, False), (gpu, False), (gpu, True), (distributed, False)):
+        data = AnnData(matrix)
         data.obs["group"] = pd.Categorical(["a", "a", "a", "a"])
-        result = rsc.get.aggregate(data, "group", ["count_nonzero", "sq_sum"])
-        cp.testing.assert_array_equal(result.layers["count_nonzero"], [[1, 2]])
-        cp.testing.assert_array_equal(result.layers["sq_sum"], [[1, 25]])
+        result = rsc.get.aggregate(data, "group", list(expected), return_sparse=return_sparse)
+        for key, reference in expected.items():
+            value = result.layers[key]
+            cp.testing.assert_array_equal(value.toarray() if return_sparse else value, reference[None, :])
+    assert X.nnz == gpu.nnz == 6
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

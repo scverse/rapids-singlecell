@@ -77,6 +77,7 @@ adata = ad.AnnData(
 
 For CSC-encoded `X`, set the chunk size along genes, e.g. `chunks=(-1, 128)`.
 {func}`~.get.anndata_to_GPU` preserves the CSC format and chunk layout. The preprocessing pipeline below works with these gene chunks.
+For integer sparse counts, cast lazily before GPU transfer with `adata.X = adata.X.astype("float32")`. Use `float64` when the counts require more precision.
 
 ## Example: out-of-core preprocessing pipeline
 

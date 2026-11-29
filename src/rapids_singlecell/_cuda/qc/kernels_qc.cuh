@@ -21,8 +21,10 @@ __global__ void qc_csc_kernel(const IdxT* __restrict__ indptr,
         IdxT cell = index[p];
         sums_genes_i += v;
         atomicAdd(&sums_cells[cell], v);
-        ++gene_ex_i;
-        atomicAdd(&cell_ex[cell], 1);
+        if (v > T(0)) {
+            ++gene_ex_i;
+            atomicAdd(&cell_ex[cell], 1);
+        }
     }
     sums_genes[gene] = sums_genes_i;
     gene_ex[gene] = gene_ex_i;
@@ -47,8 +49,10 @@ __global__ void qc_csr_kernel(const IdxT* __restrict__ indptr,
         IdxT gene = index[p];
         atomicAdd(&sums_genes[gene], v);
         sums_cells_i += v;
-        atomicAdd(&gene_ex[gene], 1);
-        ++cell_ex_i;
+        if (v > T(0)) {
+            atomicAdd(&gene_ex[gene], 1);
+            ++cell_ex_i;
+        }
     }
     sums_cells[cell] = sums_cells_i;
     cell_ex[cell] = cell_ex_i;

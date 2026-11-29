@@ -29,6 +29,7 @@ from rapids_singlecell.get._out import (
 )
 from rapids_singlecell.get._utils import AdRef
 from rapids_singlecell.preprocessing._utils import (
+    _as_float_counts,
     _canonicalize_sparse_block,
     _check_gpu_X,
     _get_mean_var,
@@ -178,8 +179,7 @@ def scale(
 
 
 def _scale_dispatch(X, *, mask_obs, zero_center, inplace, max_value):
-    if X.dtype.kind in "iu":
-        X = X.astype(cp.float64)
+    X = _as_float_counts(X)
     if isinstance(X, DaskArray):
         return _scale_dask(
             X,
@@ -384,6 +384,8 @@ def _scale_block(block, mask, mean, std, *, zero_center, masked, max_value):
         block = _sparse_to_dense(block, order="C")
     elif sparse.isspmatrix_csc(block):
         result = block.copy()
+        if result.nnz == 0:
+            return result
         _sc.csc_scale_diff(result.indptr, result.data, std, ncols=result.shape[1], stream=stream)
         if max_value != np.inf:
             cp.minimum(result.data, max_value, out=result.data)

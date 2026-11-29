@@ -12,6 +12,7 @@ from rapids_singlecell._compat import DaskArray
 from rapids_singlecell.get import _get_obs_rep
 from rapids_singlecell.preprocessing._qc import _basic_qc
 from rapids_singlecell.preprocessing._utils import (
+    _canonicalize_sparse_block,
     _check_gpu_X,
     _get_mean_var,
     _sanitize_column,
@@ -27,12 +28,10 @@ if TYPE_CHECKING:
 def _hvg_expm1(X):
     if isinstance(X, DaskArray):
         X = X.map_blocks(_hvg_expm1, meta=X._meta)
+    elif issparse(X):
+        X = _canonicalize_sparse_block(X).expm1()
     else:
-        X = X.copy()
-        if issparse(X):
-            X = X.expm1()
-        else:
-            X = cp.expm1(X)
+        X = cp.expm1(X)
     return X
 
 

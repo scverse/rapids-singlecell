@@ -67,9 +67,25 @@ def _sanitize_column(adata: AnnData, column: str):
 
 def _canonicalize_sparse_block(X):
     if not X.has_canonical_format:
+        if X.dtype == cp.bool_ and issparse(X):
+            return _as_float_counts(X, cp.float32).astype(cp.bool_)
         X = X.copy()
         X.sum_duplicates()
     return X
+
+
+def _as_float_counts(X, dtype=cp.float64):
+    """Promote integral counts for floating-point kernels, preserving boolean duplicate semantics."""
+    if X.dtype.kind not in "biu":
+        return X
+    if isinstance(X, DaskArray):
+        return X.map_blocks(_as_float_counts, dtype, meta=X._meta.astype(dtype))
+    out = X.astype(dtype)
+    if X.dtype == cp.bool_ and issparse(X) and not X.has_canonical_format:
+        # Repeated boolean coordinates combine by logical OR. Coalesce in numeric storage.
+        out.sum_duplicates()
+        cp.minimum(out.data, 1, out=out.data)
+    return out
 
 
 def _sparse_sums(X, axis):
@@ -159,7 +175,8 @@ def _get_mean_var(X, axis=0, *, correction=1):
         sums, squared_sums = _sum_dask_partials(X, axis, _sparse_sums, axis) if is_dask else _sparse_sums(X, axis)
         n = X.shape[axis]
         mean = sums / n
-        var = (squared_sums - sums * mean) / (n - correction)
+        # A constant feature can have a slightly negative sum of squared deviations after rounding.
+        var = np.maximum(squared_sums - sums * mean, 0) / (n - correction)
         return mean, var
     if is_dask:
         if isinstance(meta, cp.ndarray):

@@ -81,6 +81,17 @@ def test_mean_var_csc_duplicate_entries(client):
     assert block.nnz == 4
 
 
+def test_constant_csc_variance(client):
+    import dask.array as da
+
+    values = cp.full((3, 1), 0.7885489358200289, dtype=cp.float64)
+    x = cusparse.csc_matrix(values)
+    tiled = da.from_array(x, chunks=(2, 1), asarray=False)
+    cp.testing.assert_array_equal(_get_mean_var(x)[1], [0])
+    cp.testing.assert_array_equal(_get_mean_var(tiled)[1].compute(), [0])
+    cp.testing.assert_allclose(rsc.pp.scale(tiled, zero_center=True).compute(), 0, atol=1e-15)
+
+
 @pytest.mark.parametrize("array_type", ["csr", "dense"])
 @pytest.mark.parametrize("percent_nan", [0, 0.3])
 def test_sparse_nanmean(client, array_type, percent_nan):

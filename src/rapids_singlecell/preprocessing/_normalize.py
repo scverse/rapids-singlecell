@@ -31,6 +31,7 @@ from rapids_singlecell.get._out import (
 )
 
 from ._utils import (
+    _as_float_counts,
     _canonicalize_sparse_block,
     _check_gpu_X,
     _check_nonnegative_integers,
@@ -132,8 +133,8 @@ def normalize_total(
     _check_gpu_X(X, allow_dask=True)
 
     detached = dests is True or dests[1].normalized != src  # the result isn't written back to its source
-    if X.dtype.kind in "iu":
-        X = X.astype(cp.float32)
+    if X.dtype.kind in "biu":
+        X = _as_float_counts(X, cp.float32)
     elif detached:
         X = X.copy()
     need_factor = dests is True or dests[1].norm_factor is not None
@@ -377,6 +378,7 @@ def _normalize_total_dask(X: DaskArray, target_sum: float | None, *, copy: bool)
 
 def _row_sums(X: ArrayTypesDask) -> cp.ndarray | DaskArray:
     """Row sums, lazy for Dask arrays (whose sparse blocks `X.sum` can't reduce)."""
+    X = _as_float_counts(X)
     if not isinstance(X, DaskArray):
         return X.sum(axis=1).ravel()
     if isinstance(X._meta, sparse.csc_matrix):
@@ -426,9 +428,8 @@ def _calc_log1p(X: ArrayTypesDask, base: float | None = None) -> ArrayTypesDask:
     if isinstance(X, DaskArray):
         X = X.map_blocks(_calc_log1p, base=base, meta=_calc_log1p(X._meta, base=base))
     else:
-        X = X.copy()
         if sparse.issparse(X):
-            X = X.log1p()
+            X = _canonicalize_sparse_block(X).log1p()
             if base is not None:
                 X.data /= cp.log(base)
         else:
@@ -506,12 +507,10 @@ def log1p(
 def _calc_sqrt(X: ArrayTypesDask) -> ArrayTypesDask:
     if isinstance(X, DaskArray):
         X = X.map_blocks(_calc_sqrt, meta=_calc_sqrt(X._meta))
+    elif sparse.issparse(X):
+        X = _canonicalize_sparse_block(X).sqrt()
     else:
-        X = X.copy()
-        if sparse.issparse(X):
-            X = X.sqrt()
-        else:
-            X = cp.sqrt(X)
+        X = cp.sqrt(X)
     return X
 
 
@@ -830,10 +829,9 @@ def normalize_shifted_clr(
 
     X = _get_arr(adata, dim="obs", **src)
     _check_gpu_X(X, allow_dask=True)
+    X = _as_float_counts(X)
     if sparse.isspmatrix_csc(X):
         X = X.tocsr()
-    if X.dtype.kind in "iub":
-        X = X.astype(cp.float64)
 
     if alpha is None:
         alpha = _estimate_nb_overdispersion(X)

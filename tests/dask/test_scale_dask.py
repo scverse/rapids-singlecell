@@ -26,6 +26,13 @@ def _get_anndata():
     return adata.copy()
 
 
+def test_scale_csc_no_genes(client):
+    source = da.from_array(cusparse.csc_matrix((3, 0), dtype=cp.float32), chunks=(1, -1), asarray=False)
+    scaled = rsc.pp.scale(source, zero_center=False).compute()
+    assert cusparse.isspmatrix_csc(scaled)
+    assert scaled.shape == (3, 0)
+
+
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])
 @pytest.mark.parametrize("zero_center", [True, False])
 def test_scale(client, data_kind, zero_center):

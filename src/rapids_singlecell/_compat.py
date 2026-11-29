@@ -4,12 +4,13 @@ import cupy as cp
 import numpy as np
 from cupyx.scipy.sparse import csc_matrix, csr_matrix, hstack, vstack
 from dask.array import Array as DaskArray  # noqa: F401
-from dask.array.dispatch import concatenate_lookup
+from dask.array.backends import register_cupyx
+from dask.array.dispatch import concatenate_lookup, take_lookup
 from scipy.sparse import csc_matrix as csc_matrix_cpu
 from scipy.sparse import csr_matrix as csr_matrix_cpu
 
-# Initialize Dask's CuPy sparse handlers, including the take used by shuffles.
-concatenate_lookup.dispatch(csc_matrix)
+# A shuffle can request sparse take before Dask's first sparse concatenate.
+take_lookup.register_lazy("cupyx", register_cupyx)
 
 
 @concatenate_lookup.register(csc_matrix)

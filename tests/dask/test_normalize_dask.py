@@ -85,7 +85,11 @@ def test_log1p_sqrt_csc(client):
     import dask.array as da
 
     values = cp.array([[0, 3, 0, 15, 1], [7, 0, 0, 0, 0]], dtype=cp.float32)
-    source = da.from_array(cusparse.csc_matrix(values), chunks=(-1, 2), asarray=False)
+    block = cusparse.csc_matrix(values)
+    block = cusparse.csc_matrix(
+        (cp.repeat(block.data / 2, 2), cp.repeat(block.indices, 2), 2 * block.indptr), shape=block.shape
+    )
+    source = da.from_array(block, chunks=(-1, 2), asarray=False)
     adata = sc.AnnData(source)
     with dask.config.set(scheduler=_fail_on_compute):
         rsc.pp.log1p(adata, base=2)
@@ -97,6 +101,8 @@ def test_log1p_sqrt_csc(client):
     computed = result.compute()
     assert cusparse.isspmatrix_csc(computed)
     cp.testing.assert_allclose(computed.toarray(), cp.sqrt(cp.log2(1 + values)))
+    cp.testing.assert_allclose(rsc.pp.sqrt(source).compute().toarray(), cp.sqrt(values))
+    assert block.nnz == 2 * cp.count_nonzero(values)
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

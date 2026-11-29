@@ -16,7 +16,7 @@ __global__ void qc_csr_cells_kernel(const IdxT* __restrict__ indptr,
     int ex = 0;
     for (IdxT p = start_idx; p < stop_idx; ++p) {
         sums += data[p];
-        ++ex;
+        ex += data[p] > T(0);
     }
     sums_cells[cell] = sums;
     cell_ex[cell] = ex;
@@ -33,7 +33,7 @@ __global__ void qc_csr_genes_kernel(const IdxT* __restrict__ index,
         IdxT g = index[i];
         T v = data[i];
         atomicAdd(&sums_genes[g], v);
-        atomicAdd(&gene_ex[g], 1);
+        if (v > T(0)) atomicAdd(&gene_ex[g], 1);
     }
 }
 
