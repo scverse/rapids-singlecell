@@ -13,7 +13,7 @@ from dask.utils import parse_bytes
 from zarr.buffer import gpu
 from zarr.registry import get_ndbuffer_class
 
-from ._check import _describe_X, _is_row_readable
+from ._check import _describe_X, _read_lazy_problem
 from ._config import PIPELINE_PATH
 
 if TYPE_CHECKING:
@@ -41,9 +41,11 @@ def read_lazy(path: StoreLike, *, chunks: int | Literal["auto"] = "auto") -> ad.
     Parameters
     ----------
     path
-        The AnnData zarr store. Its `X` must be a CSR matrix or a dense array.
+        The AnnData zarr store. Its `X` must be a CuPy-supported numeric or boolean dense
+        array, or a CSR matrix with bool, float32, float64, complex64 or complex128 values.
     chunks
-        Observations per chunk. `"auto"` picks a size that worked best in benchmarks:
+        Observations per chunk. Use a positive integer or `-1` for one block containing all rows.
+        `"auto"` picks a size that worked best in benchmarks:
         ~55 chunks per GPU (Dask worker, else visible GPU; 20,000 to 200,000 observations) for GPU reads,
         20,000 observations otherwise. Dense chunks are also limited by Dask's `array.chunk-size`
         (at least one complete row). Automatic CSR chunks avoid a one-row tail when possible.
@@ -56,11 +58,16 @@ def read_lazy(path: StoreLike, *, chunks: int | Literal["auto"] = "auto") -> ad.
     """
     from rapids_singlecell.get import X_to_GPU
 
+    if isinstance(chunks, int | np.integer) and not isinstance(chunks, bool) and (chunks > 0 or chunks == -1):
+        chunks = int(chunks)
+    elif not isinstance(chunks, str) or chunks != "auto":
+        msg = '`chunks` must be "auto", a positive integer, or -1 for all rows.'
+        raise ValueError(msg)
+
     g = zarr.open_group(path, mode="r")
     x = g["X"]
-    if not _is_row_readable(x):
-        msg = f"`X` must be a CSR matrix or a dense array with two dimensions, got {x.attrs.get('encoding-type')}."
-        raise ValueError(msg)
+    if (problem := _read_lazy_problem(x)) is not None:
+        raise ValueError(problem)
 
     with zarr.config.set({"buffer": "zarr.buffer.cpu.Buffer", "ndbuffer": "zarr.buffer.cpu.NDBuffer"}):
         adata = ad.experimental.read_lazy(g)

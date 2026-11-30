@@ -25,7 +25,9 @@ rsc.pp.scale(adata, zero_center=False, max_value=10)
 adata.X = adata.X.persist()
 rsc.pp.pca(adata, n_comps=100)
 adata.obsm["X_pca"] = rsc.get.X_to_CPU(adata.obsm["X_pca"]).compute()
-client.restart()  # frees the workers' GPU memory for the steps in this process (and drops the persisted adata.X)
+# Save the scaled X first if you need it later. The graph and UMAP below use the PCA scores.
+adata.X = None
+client.restart()  # release the workers' GPU memory
 
 rsc.pp.neighbors(adata)
 rsc.tl.umap(adata)
@@ -65,14 +67,19 @@ with one thread block) and in shards (few files per read). Other local chunks, e
 existing stores, are decompressed on the CPU
 and copied to the GPU, with the codec pipeline zarr was configured with before (e.g. [zarrs](https://zarrs-python.readthedocs.io)),
 or else zarr’s fast fused pipeline. Other stores, including S3 and in-memory stores, use zarr’s standard GPU-buffer pipeline.
-{func}`~rapids_singlecell.io.check` reports whether `X` supports row-wise reading and whether its layout supports local GPU decoding.
-For example, KvikIO can decode the component arrays of a converted CSC matrix, while the row-wise reader requires CSR or dense `X`.
+{func}`~rapids_singlecell.io.check` reports whether the reader supports the encoding and dtype of `X`, and whether its chunks support local GPU decoding.
+For example, KvikIO can decode integer CSR counts, but CuPy sparse matrices require boolean, float32/64 or complex64/128 values.
+CSC matrices retain their column orientation after conversion, so row-wise reading requires a CSR copy.
 
 ```python
 rsc.io.check("data.zarr")
-# zstd, 256 KiB chunks in shards
+# Write a separate Zstd-compressed store with 256 KiB chunks in shards.
 rsc.io.convert_zarr("data.zarr", "data_gpu.zarr")
 ```
+
+Conversion preserves the value dtype and CSR or CSC orientation. `chunk_bytes` and
+`chunks_per_shard` control the layout on disk. Set `read_lazy(..., chunks=...)` to change
+how many observations Dask computes at once when reading that store.
 
 Automatic chunking avoids a one-row tail for CSR matrices with at least two rows and limits the size of dense blocks.
 For a single observation or an explicit chunk size, AnnData 0.13.4 can raise a `TypeError` when computing a one-row CSR chunk on the GPU.
@@ -124,7 +131,7 @@ cluster = LocalCUDACluster(
     CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7",
     protocol="ucx",
     threads_per_worker=1,  # GPU-safe default
-    rmm_pool_size="80%",  # per-worker pool; % of free VRAM at start
+    rmm_pool_size=0.8,  # 80% of each GPU's total memory
     rmm_managed_memory=False,  # avoid UM to maximize P2P
     rmm_allocator_external_lib_list=["cupy"],  # auto-patch CuPy to use RMM
 )

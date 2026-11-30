@@ -44,8 +44,8 @@ dependencies = [
   "zarr>=3.3",
 ]
 # reading zarr straight into GPU memory (`rapids_singlecell.io`)
-optional-dependencies.io-cu12 = [ "anndata>=0.13", "zarr-kvikio[cuda12]>=0.1" ]
-optional-dependencies.io-cu13 = [ "anndata>=0.13", "zarr-kvikio[cuda13]>=0.1" ]
+optional-dependencies.io-cu12 = [ "anndata>=0.13", "zarr-kvikio[cuda12]>=0.1.1" ]
+optional-dependencies.io-cu13 = [ "anndata>=0.13", "zarr-kvikio[cuda13]>=0.1.1" ]
 optional-dependencies.rapids-cu12 = [
   "cudf-cu12>=25.12",
   "cugraph-cu12>=25.12",

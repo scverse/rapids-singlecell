@@ -11,6 +11,8 @@ from ._config import zarr_kvikio_or_none
 if TYPE_CHECKING:
     from zarr.storage import StoreLike
 
+_CUPY_SPARSE_DTYPES = ("bool", "float32", "float64", "complex64", "complex128")
+
 
 def check(path: StoreLike, *, verbose: bool = True) -> dict[str, Any]:
     """Inspect the layout of `X` in an AnnData Zarr store.
@@ -24,19 +26,21 @@ def check(path: StoreLike, *, verbose: bool = True) -> dict[str, Any]:
 
     Returns
     -------
-    A dictionary with the ``encoding`` of `X` and whether its layout is
-    ``read_lazy_compatible`` (dense or CSR, which can be read by observations).
+    A dictionary with the ``encoding`` of `X` and whether ``read_lazy_compatible`` is true
+    for its encoding and dtype. If false, ``read_lazy_problem`` explains why.
     ``local_fast_path`` reports whether its arrays support KvikIO/nvCOMP reads from a local store.
     This can be true for a CSC matrix, whose columns are stored together.
     ``arrays`` describes each array and ``problems`` lists issues with the chunk layout.
     Use :func:`~rapids_singlecell.io.convert_zarr` to optimize an existing AnnData store.
     Without zarr-kvikio, local chunk eligibility is unknown (``None``).
     """
-    report = _describe_X(zarr.open_group(path, mode="r")["X"])
+    x = zarr.open_group(path, mode="r")["X"]
+    problem = _read_lazy_problem(x)
+    report = {**_describe_X(x), "read_lazy_compatible": problem is None, "read_lazy_problem": problem}
     if verbose:
         print(f"X ({report['encoding']}):")
-        if not report["read_lazy_compatible"]:
-            print("  read_lazy needs a dense two-dimensional array or a CSR matrix for row-wise reads.")
+        if problem is not None:
+            print(f"  {problem}")
         for name, d in report["arrays"].items():
             print(
                 f"  {name}: {d['dtype']}, zarr v{d['zarr_format']}, {', '.join(d['codecs'])}, "
@@ -51,11 +55,25 @@ def check(path: StoreLike, *, verbose: bool = True) -> dict[str, Any]:
     return report
 
 
-def _is_row_readable(x: zarr.Array | zarr.Group) -> bool:
+def _read_lazy_problem(x: zarr.Array | zarr.Group) -> str | None:
     encoding = x.attrs.get("encoding-type")
-    return (encoding == "csr_matrix" and isinstance(x, zarr.Group)) or (
-        encoding == "array" and isinstance(x, zarr.Array) and x.ndim == 2
-    )
+    if encoding == "array" and isinstance(x, zarr.Array) and x.ndim == 2:
+        dtype = x.dtype
+        if dtype.kind in "biufc" and dtype.itemsize <= (16 if dtype.kind == "c" else 8):
+            return None
+        return (
+            f"Dense `X` has dtype {dtype}. Store numeric or boolean values in a CuPy-supported dtype for GPU analysis."
+        )
+    if encoding == "csr_matrix" and isinstance(x, zarr.Group):
+        data = x["data"]
+        assert isinstance(data, zarr.Array)
+        if data.dtype.name in _CUPY_SPARSE_DTYPES:
+            return None
+        return (
+            f"CSR `X` has dtype {data.dtype}. CuPy sparse matrices support {', '.join(_CUPY_SPARSE_DTYPES)}. "
+            "Cast the values to a supported dtype before writing the store for GPU analysis."
+        )
+    return f"`X` must be a CSR matrix or a dense array with two dimensions for row-wise reads, got {encoding}."
 
 
 def _describe_X(x: zarr.Array | zarr.Group) -> dict[str, Any]:
@@ -88,7 +106,6 @@ def _describe_X(x: zarr.Array | zarr.Group) -> dict[str, Any]:
         local_fast_path = bool(arrays) and all(d["gpu_readable"] for d in arrays.values())
     return {
         "encoding": encoding,
-        "read_lazy_compatible": _is_row_readable(x),
         "local_fast_path": local_fast_path,
         "arrays": arrays,
         "problems": problems,

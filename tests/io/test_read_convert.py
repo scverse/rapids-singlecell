@@ -146,6 +146,50 @@ def test_convert_zarr_separate_directories(tmp_path):
     assert zarr.open_group(sibling, mode="r", use_consolidated=True)["X"].shape == (2, 2)
 
 
+@needs_zarr_kvikio
+@pytest.mark.parametrize(
+    ("option", "value"), [("chunk_bytes", 0), ("chunks_per_shard", -1), ("n_threads", 1.5), ("level", 23)]
+)
+def test_convert_rejects_invalid_settings_before_writing(tmp_path, option, value):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    ad.io.write_elem(zarr.open_group(src, mode="w"), "X", np.eye(2))
+    with pytest.raises(ValueError):
+        rio.convert_zarr(src, dst, **{option: value})
+    assert not dst.exists()
+
+
+@needs_zarr_kvikio
+@pytest.mark.parametrize("use_uri", [False, True])
+def test_convert_store_subgroups(tmp_path, use_uri):
+    from zarr.storage import MemoryStore, StorePath
+
+    if use_uri:
+        parent = f"memory://{tmp_path.name}"
+        src, dst, nested = (f"{parent}/{key}" for key in ("src", "src-copy", "src/child"))
+    else:
+        parent = StorePath(MemoryStore())
+        src, dst, nested = (parent / key for key in ("src", "src-copy", "src/child"))
+    ad.io.write_elem(zarr.open_group(src, mode="w"), "X", np.eye(2))
+    for overlapping in (nested, parent):
+        with pytest.raises(ValueError, match="must not contain one another"):
+            rio.convert_zarr(src, overlapping)
+    assert list(zarr.open_group(src, mode="r", use_consolidated=False)) == ["X"]
+    rio.convert_zarr(src, dst, level=-1)
+    np.testing.assert_array_equal(zarr.open_group(dst, mode="r", use_consolidated=True)["X"][:], np.eye(2))
+
+
+@needs_zarr_kvikio
+@pytest.mark.parametrize(("group", "encoding"), [(False, "array"), (False, "csr_matrix"), (True, "array")])
+def test_convert_requires_matrix(tmp_path, group, encoding):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    root = zarr.open_group(src, mode="w")
+    x = root.create_group("X") if group else root.create_array("X", data=np.arange(3))
+    x.attrs["encoding-type"] = encoding
+    with pytest.raises(ValueError, match="two-dimensional dense array"):
+        rio.convert_zarr(src, dst)
+    assert not dst.exists()
+
+
 @gpu_io
 @pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "not_enabled"])
 @pytest.mark.parametrize("fmt", ["csr", "dense"])
@@ -201,6 +245,44 @@ def test_read_lazy_needs_rows(tmp_path):
     make_adata("csc").write_zarr(tmp_path / "csc.zarr")
     with pytest.raises(ValueError, match=r"CSR matrix or a dense array"):
         rio.read_lazy(tmp_path / "csc.zarr")
+
+
+@pytest.mark.parametrize("fmt", ["dense", "csr"])
+def test_read_lazy_explicit_chunks(tmp_path, fmt):
+    path = tmp_path / "cells.zarr"
+    make_adata(fmt, n_obs=4, n_vars=3).write_zarr(path)
+    for chunks in (0, -2, 1.5, True):
+        with pytest.raises(ValueError, match="a positive integer, or -1"):
+            rio.read_lazy(path, chunks=chunks)
+    assert rio.read_lazy(path, chunks=np.int64(-1)).X.chunks == ((4,), (3,))
+
+
+@needs_zarr_kvikio
+def test_read_lazy_integer_csr(tmp_path, capsys):
+    adata = ad.AnnData(sparse.csr_matrix([[1, 0], [0, 3]], dtype=np.int32))
+    dst = convert(adata, tmp_path)
+    converted = ad.io.read_zarr(dst).X
+    assert converted.dtype == adata.X.dtype
+    assert (converted != adata.X).nnz == 0
+    report = rio.check(dst)
+    assert report["local_fast_path"]
+    assert not report["read_lazy_compatible"]
+    assert "CSR `X` has dtype int32" in report["read_lazy_problem"]
+    assert report["read_lazy_problem"] in capsys.readouterr().out
+    with pytest.raises(ValueError, match="CSR `X` has dtype int32"):
+        rio.read_lazy(dst)
+
+
+def test_read_lazy_dense_dtype(tmp_path):
+    matrix = np.arange(6).reshape(3, 2).astype("datetime64[ns]")
+    path = tmp_path / "dates.zarr"
+    ad.AnnData(X=matrix).write_zarr(path)
+    np.testing.assert_array_equal(ad.io.read_zarr(path).X, matrix)
+    report = rio.check(path, verbose=False)
+    assert not report["read_lazy_compatible"]
+    assert "Dense `X` has dtype datetime64" in report["read_lazy_problem"]
+    with pytest.raises(ValueError, match="Dense `X` has dtype datetime64"):
+        rio.read_lazy(path)
 
 
 def test_read_lazy_preserves_slots(tmp_path):
@@ -269,7 +351,7 @@ def test_check(tmp_path, capsys):
     report = rio.check(dst)
     assert report["local_fast_path"]
     assert not report["read_lazy_compatible"]
-    assert "CSR matrix for row-wise reads" in capsys.readouterr().out
+    assert "CSR matrix or a dense array" in capsys.readouterr().out
 
 
 @needs_zarr_kvikio

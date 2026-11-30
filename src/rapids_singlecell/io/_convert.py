@@ -1,19 +1,24 @@
 from __future__ import annotations
 
 from os import PathLike
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath
+from threading import Lock
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 import anndata as ad
 import numpy as np
 import zarr
+from zarr.abc.store import Store
+from zarr.codecs import ZstdCodec
 from zarr.storage import LocalStore, StorePath
 
 from ._check import _zarr_kvikio
 
 if TYPE_CHECKING:
     from zarr.storage import StoreLike
+
+_CONVERT_LOCK = Lock()
 
 
 def convert_zarr(
@@ -41,13 +46,16 @@ def convert_zarr(
     Other matrices (e.g. in `layers`, `raw`, `obsm` or `obsp`) are streamed the same way,
     so none is read into memory at once; all other elements (`obs`, `var`, `uns`, …)
     are copied unchanged.
+    Conversions run one at a time per process. Other Zarr reads in this process see the
+    temporary CPU buffer and codec settings during conversion.
 
     Parameters
     ----------
     src
         The AnnData zarr store to convert. Its `X` must be a CSR or CSC matrix or a dense array.
     dst
-        Where to write the new store (must not exist). Local source and destination directories must be separate.
+        Where to write the new store (must not exist). Source and destination must not contain one another.
+        A failure after writing starts can leave a partial store. Use a fresh destination when retrying.
     chunk_bytes
         Size of the (decompressed) chunks, in bytes.
     chunks_per_shard
@@ -60,43 +68,57 @@ def convert_zarr(
         Read the converted matrices back and check they are identical to the source.
     """
     zk = _zarr_kvikio()
-    with zk.cpu_pipeline():
+    opts = {
+        "chunk_bytes": _positive_int("chunk_bytes", chunk_bytes),
+        "chunks_per_shard": _positive_int("chunks_per_shard", chunks_per_shard),
+        "level": ZstdCodec(level=level).level,
+        "n_threads": _positive_int("n_threads", n_threads),
+        "verify": verify,
+    }
+    with _CONVERT_LOCK, zk.cpu_pipeline():
         src_g = zarr.open_group(src, mode="r")
-        fmt = src_g["X"].attrs.get("encoding-type")
-        if fmt not in {*_SPARSE, "array"}:
-            msg = f"`X` must be a CSR or CSC matrix or a dense array, got {fmt}."
+        x = src_g["X"]
+        fmt = x.attrs.get("encoding-type")
+        if not (
+            (isinstance(x, zarr.Group) and fmt in _SPARSE)
+            or (isinstance(x, zarr.Array) and x.ndim == 2 and fmt == "array")
+        ):
+            msg = f"`X` must be a CSR or CSC matrix or a two-dimensional dense array, got {fmt!r}."
             raise ValueError(msg)
-        if isinstance(src_g.store, LocalStore) and (dst_path := _local_path(dst)) is not None:
-            src_path = (src_g.store.root / src_g.path).resolve()
-            dst_path = dst_path.resolve()
-            if src_path in dst_path.parents or dst_path in src_path.parents:
-                msg = "The source and destination Zarr directories must not contain one another."
+        source, destination = _store_location(src), _store_location(dst)
+        if source is not None and destination is not None and source[0] == destination[0]:
+            src_path, dst_path = source[1], destination[1]
+            if src_path.is_relative_to(dst_path) or dst_path.is_relative_to(src_path):
+                msg = "The source and destination Zarr paths must not contain one another."
                 raise ValueError(msg)
         dst_g = zarr.open_group(dst, mode="w-", zarr_format=3)
         dst_g.attrs.update({"encoding-type": "anndata", "encoding-version": "0.1.0"})
-        opts = {
-            "chunk_bytes": chunk_bytes,
-            "chunks_per_shard": chunks_per_shard,
-            "level": level,
-            "n_threads": n_threads,
-            "verify": verify,
-        }
         for key in src_g:
             _copy(zk, src_g, dst_g, key, opts)
         zarr.consolidate_metadata(dst_g.store_path)
 
 
-def _local_path(store: StoreLike) -> Path | None:
-    if isinstance(store, LocalStore):
-        return store.root
-    if isinstance(store, StorePath) and isinstance(store.store, LocalStore):
-        return store.store.root / store.path
+def _positive_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int | np.integer) or value < 1:
+        msg = f"`{name}` must be a positive integer."
+        raise ValueError(msg)
+    return int(value)
+
+
+def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
+    if isinstance(store, Store):
+        store = StorePath(store)
+    if isinstance(store, StorePath):
+        if not isinstance(store.store, LocalStore):
+            return id(store.store), PurePosixPath(store.path)
+        store = store.store.root / store.path
     if isinstance(store, str):
         url = urlparse(store)
-        if url.scheme in {"", "file"}:
-            return Path(url.path.lstrip("/") if url.scheme and url.netloc else url.path)
+        if url.scheme not in {"", "file"}:
+            return (url.scheme, url.netloc), PurePosixPath(url.path or "/")
+        store = Path(url.path.lstrip("/") if url.scheme and url.netloc else url.path)
     if isinstance(store, PathLike) and getattr(store, "protocol", "") in {"", "file"}:
-        return Path(store)
+        return None, Path(store).resolve()
     return None
 
 
