@@ -17,6 +17,7 @@ from rapids_singlecell._cuda import _autocorr_cuda as _ac
 from rapids_singlecell._utils import parse_device_ids
 from rapids_singlecell._utils._multi_gpu import _peer_copy_works
 from rapids_singlecell.get import X_to_GPU
+from rapids_singlecell.preprocessing._utils import _sparse_to_dense
 
 from ._spatial_data import _extract_adata
 from ._utils import _check_precision_issues, _g_moments, _p_value_calc
@@ -78,9 +79,7 @@ def _gene_blocks(matrix, gene_mask, start, stop, *, width, dtype):
         with _matrix_device(matrix):
             block = matrix[:, genes if columns is None else columns[genes]]
         block = X_to_GPU(block, device=device.id, dtype=dtype)
-        if sparse_gpu.issparse(block):
-            block = block.toarray(order="C")
-        yield cp.ascontiguousarray(block)
+        yield _sparse_to_dense(block, order="C") if sparse_gpu.issparse(block) else cp.ascontiguousarray(block)
 
 
 def _block_scores(expression, graph, row_weights, col_weights, keys, *, total, uniform, geary, permutation=None):
