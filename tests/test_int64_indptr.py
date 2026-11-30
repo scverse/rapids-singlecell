@@ -909,6 +909,20 @@ def test_mean_sparse(dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    ("canonical", "columns", "values"),
+    [(True, [0, 2, 3], [3, 5, 7]), (False, [3, 2, 0, 2], [7, 2, 3, 3])],
+)
+def test_autocorr_csr_blocks_int64(dtype, canonical, columns, values):
+    indptr = cp.array([0, len(columns), len(columns) + 1], dtype=cp.int64)
+    indices = cp.array([*columns, 1], dtype=cp.int32)
+    data = cp.array([*values, 6], dtype=dtype)
+    blocks = cp.zeros((2, 2, 1), dtype=dtype)
+    _ac.csr_blocks(indptr, indices, data, first=1, out=blocks, canonical=canonical, stream=_stream())
+    np.testing.assert_array_equal(blocks.get()[:, :, 0], [[0, 6], [5, 0]])
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("idx_dtype", [np.int32, np.int64])
 def test_autocorr_graph_kernels(dtype, idx_dtype):
     # Row offsets can exceed int32 even when observation IDs still fit.

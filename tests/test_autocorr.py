@@ -264,17 +264,22 @@ def _reference(x, w, mode):
 
 @pytest.mark.parametrize("mode", ["moran", "geary"])
 @pytest.mark.parametrize("n_perms", [1, 17])
-def test_block_scores_match_reference(mode, n_perms):
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("uniform", [False, True])
+def test_block_scores_match_reference(mode, n_perms, dtype, uniform):
     """Observed and permuted scores match NumPy with the kernel's permutations."""
     from rapids_singlecell._cuda import _autocorr_cuda as _ac
     from rapids_singlecell.squidpy_gpu._autocorr import _block_scores
 
     rng = np.random.default_rng(0)
     n = 97
-    x = rng.random((n, 69))
+    x = rng.random((n, 69), dtype=dtype)
     x[::3, ::2] = 0
     x[:32, :32] = 0
-    w = sparse.random(n, n, density=0.1, format="csr", random_state=1)
+    if uniform:
+        w = sparse.eye(n, format="csr", dtype=dtype)[rng.integers(n, size=n)]
+    else:
+        w = sparse.random(n, n, density=0.1, format="csr", dtype=dtype, random_state=1)
     keys = cp.asarray(rng.integers(0, 2**32, (n_perms, _ac.ROUNDS), dtype=np.uint32))
     shuffles = cp.empty((n_perms, n), dtype=cp.int32)
     if n_perms == 1:
@@ -285,18 +290,20 @@ def test_block_scores_match_reference(mode, n_perms):
         for key, shuffle in zip(keys, shuffles, strict=True):
             _ac.permutation(key, out=shuffle)
     adj = X_to_GPU(w)
+    w = w.astype(np.float64)
     observed, changes = _block_scores(
         X_to_GPU(x),
         (adj.indptr, adj.indices, adj.data),
-        adj.sum(axis=1).ravel(),
-        adj.sum(axis=0).ravel(),
+        X_to_GPU(w.sum(axis=1).A1),
+        X_to_GPU(w.sum(axis=0).A1),
         keys,
         total=w.sum(),
-        uniform=False,
+        uniform=uniform,
         geary=mode == "geary",
         permutation=shuffles[0] if n_perms == 1 else None,
     )
-    np.testing.assert_allclose(observed.get(), _reference(x, w, mode), rtol=1e-10)
+    x = x.astype(np.float64)
+    np.testing.assert_allclose(observed.get(), _reference(x, w, mode), rtol=1e-10, atol=1e-12)
     if n_perms == 1:
         np.testing.assert_array_equal(changes[0, :32].get(), 0)
     for score, shuffle in zip((observed + changes).get(), shuffles.get(), strict=True):
@@ -315,13 +322,11 @@ def test_permutation_rejects_dtype_conversion(key_dtype, out_dtype):
 
 @pytest.mark.parametrize("mode", ["moran", "geary"])
 def test_uniform_permutation_statistics(mode):
-    import dask.array as da
-
     from rapids_singlecell._cuda import _autocorr_cuda as _ac
 
     x = np.random.default_rng(42).random((64, 37), dtype=np.float32)
     graph = sparse.eye(64, format="csr")[np.roll(np.arange(64), 1)]
-    adata = AnnData(da.from_array(x, chunks=(32, 16)))
+    adata = AnnData(x)
     adata.obsp["spatial_connectivities"] = graph
     draws = 17
     result = spatial_autocorr(adata, mode=mode, seed=3, n_perms=draws, multi_gpu=False, copy=True).loc[adata.var_names]
@@ -544,12 +549,8 @@ def test_autocorr_analytic_variance(mode, stat):
     np.testing.assert_allclose(df["pval_norm"], stats.norm.sf(np.abs(z)), rtol=1e-6)
 
 
-@pytest.mark.parametrize(("fmt", "stream"), [("csr", False), ("csr", True), ("csc", False)])
-def test_autocorr_backed_sparse(fmt, stream, tmp_path, monkeypatch):
-    import h5py
-
-    from rapids_singlecell.squidpy_gpu import _autocorr
-
+@pytest.mark.parametrize("fmt", ["csr", "csc"])
+def test_autocorr_backed_sparse(fmt, tmp_path):
     x = sparse.random(51, 65, density=0.15, format=fmt, dtype=np.float64, random_state=17)
     adata = AnnData(x)
     adata.obsp["spatial_connectivities"] = sparse.random(51, 51, density=0.25, format="csr", random_state=31)
@@ -558,25 +559,11 @@ def test_autocorr_backed_sparse(fmt, stream, tmp_path, monkeypatch):
     path = tmp_path / "backed.h5ad"
     adata.write_h5ad(path)
     backed = read_h5ad(path, backed="r")
-    if stream:
-        monkeypatch.setattr(_autocorr, "sysconf", lambda _: 0)
-    values_read = []
-    getitem = h5py.Dataset.__getitem__
-
-    def read(dataset, key):
-        value = getitem(dataset, key)
-        if dataset.name == "/X/data":
-            values_read.append(value.size)
-        return value
-
-    monkeypatch.setattr(h5py.Dataset, "__getitem__", read)
     try:
         actual = spatial_autocorr(backed, **kwargs)
     finally:
         backed.file.close()
     pd.testing.assert_frame_equal(actual, expected, rtol=1e-10, atol=1e-12)
-    if fmt == "csr":
-        assert sum(values_read) == x.nnz
 
 
 @pytest.mark.skipif(not MULTI_GPU_AVAILABLE, reason="Requires >= 2 GPUs")

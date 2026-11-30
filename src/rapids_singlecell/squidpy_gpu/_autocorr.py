@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from itertools import zip_longest
-from os import sysconf
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -10,16 +9,14 @@ from typing import (
 import cupy as cp
 import numpy as np
 import pandas as pd
-from anndata.abc import CSRDataset
 from cupyx.scipy import sparse as sparse_gpu
 from scipy import sparse
 from statsmodels.stats.multitest import multipletests
 
-from rapids_singlecell._compat import DaskArray
 from rapids_singlecell._cuda import _autocorr_cuda as _ac
 from rapids_singlecell._utils import parse_device_ids
 from rapids_singlecell._utils._multi_gpu import _peer_copy_works
-from rapids_singlecell.get import X_to_CPU, X_to_GPU
+from rapids_singlecell.get import X_to_GPU
 from rapids_singlecell.preprocessing._utils import _sparse_to_dense
 from rapids_singlecell.tools._rank_genes_groups._utils import _data_device
 
@@ -96,15 +93,14 @@ def _gene_blocks(matrix, gene_mask, start, stop, *, width, dtype):
         return
 
     columns = None if gene_mask is None else np.flatnonzero(gene_mask)
-    row_reads = isinstance(matrix, CSRDataset) or (
-        isinstance(matrix, sparse_gpu.csr_matrix)
+    strided_csr = (
+        columns is not None
+        and isinstance(matrix, sparse_gpu.csr_matrix)
         and any(not a.flags.c_contiguous for a in (matrix.data, matrix.indices, matrix.indptr))
     )
-    # Stage a sparse panel once for several scoring blocks. Row slices keep backed reads bounded.
     panel_width = width
-    if row_reads:
-        panel_width = max(width, (512 << 20) // (n_cells * (dtype.itemsize + 8) * width) * width)
-    elif isinstance(matrix, (sparse.csr_matrix, sparse.csr_array)):
+    if isinstance(matrix, (sparse.csr_matrix, sparse.csr_array)):
+        # Stage a host CSR panel once for several scoring blocks.
         storage = max(1, matrix.nnz * (dtype.itemsize + matrix.indices.itemsize))
         estimated = matrix.shape[1] * min(512 << 20, free_bytes // 8) // storage
         panel_width = max(width, estimated // width * width)
@@ -112,15 +108,11 @@ def _gene_blocks(matrix, gene_mask, start, stop, *, width, dtype):
         genes = slice(first, min(first + panel_width, stop))
         selected = genes if columns is None else columns[genes]
         with _data_device(matrix):
-            if row_reads:
-                row_step = max(1, (32 << 20) // (matrix.shape[1] * (matrix.dtype.itemsize + 8)))
-                panel = sparse.vstack(
-                    [X_to_CPU(matrix[r : r + row_step])[:, selected] for r in range(0, n_cells, row_step)], format="csr"
-                )
+            if strided_csr:
+                # CuPy's fancy CSR indexer reads raw pointers; a range slice packs the buffers first.
+                panel = matrix[:, selected[0] : selected[-1] + 1][:, selected - selected[0]]
             else:
                 panel = matrix[:, selected]
-        if isinstance(panel, DaskArray):
-            panel = panel.compute()
         if panel.shape[1] > width and sparse.issparse(panel) and _csr_fits(panel, dtype, device.mem_info[0]):
             panel = X_to_GPU(panel, device=device.id, dtype=dtype)
             yield from _gene_blocks(panel, None, 0, panel.shape[1], width=width, dtype=dtype)
@@ -222,7 +214,7 @@ def _score_genes(source, gene_mask, adjacency, row_weights, col_weights, *, tota
     else:
         n_genes = np.count_nonzero(gene_mask)
         # For a tiny host panel, transfer just the selected columns.
-        if n_genes <= 4 and not (isinstance(source, (cp.ndarray, CSRDataset)) or sparse_gpu.issparse(source)):
+        if n_genes <= 4 and not (isinstance(source, cp.ndarray) or sparse_gpu.issparse(source)):
             source = source[:, gene_mask]
             gene_mask = None
     n_blocks = (n_genes + 31) // 32
@@ -238,13 +230,9 @@ def _score_genes(source, gene_mask, adjacency, row_weights, col_weights, *, tota
                     free_bytes[device] = min(free_bytes[device], limit - pool.used_bytes())
     bytes_per_cell = adjacency.dtype.itemsize + (8 if n_perms else 0)
     # A single draw can score several warps of genes before the next host transfer.
-    max_width = min(192, (128 << 20) // (n_cells * adjacency.dtype.itemsize)) if n_perms == 1 else 32
-    if isinstance(source, CSRDataset) and (n_genes > max(1, max_width) or len(devices) > 1):
-        group = getattr(source, "group", None)
-        if group is not None and sum(group[k].nbytes for k in ("data", "indices", "indptr")) <= (
-            sysconf("SC_AVPHYS_PAGES") * sysconf("SC_PAGE_SIZE") // 4
-        ):
-            source = source.to_memory()
+    max_width = 32
+    if n_perms == 1:
+        max_width = max(32, min(192, (128 << 20) // (n_cells * adjacency.dtype.itemsize)))
     # Share a single host upload when the selected GPUs can copy directly from the first.
     if (
         len(devices) > 1

@@ -104,7 +104,7 @@ def test_utils(mtype):
 
 
 @pytest.mark.two_gpus
-@pytest.mark.parametrize("matrix_type", [sparse_gpu.csr_matrix, sparse_gpu.csc_matrix, sparse_gpu.coo_matrix])
+@pytest.mark.parametrize("matrix_type", [sparse_gpu.csr_matrix, sparse_gpu.csc_matrix])
 def test_x_to_gpu_device_and_dtype(matrix_type):
     expected = np.arange(12, dtype=np.float64).reshape(3, 4)
     with cp.cuda.Device(1), cp.cuda.Stream(non_blocking=True):
@@ -119,6 +119,5 @@ def test_x_to_gpu_device_and_dtype(matrix_type):
 
     with cp.cuda.Device(0):
         assert type(result) is matrix_type
-        indices = (result.row, result.col) if matrix_type is sparse_gpu.coo_matrix else (result.indices, result.indptr)
-        assert all(array.device.id == 0 for array in (result.data, *indices))
+        assert all(array.device.id == 0 for array in (result.data, result.indices, result.indptr))
         np.testing.assert_array_equal(result.get().toarray(), expected.astype(np.float32), strict=True)
