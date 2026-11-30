@@ -21,7 +21,7 @@ from rapids_singlecell._compat import (
     _meta_sparse_csc_cpu,
     _meta_sparse_csr_cpu,
 )
-from rapids_singlecell._utils import _copy_to_device
+from rapids_singlecell._utils._multi_gpu import _copy_to_device, _device_sparse_from_arrays
 
 from ._utils import _get_obs_rep, _set_obs_rep
 
@@ -132,12 +132,9 @@ def X_to_GPU(
             result = coo_matrix_gpu((data, coords), shape=X.shape)
             result.has_canonical_format = X.has_canonical_format
             return result
-        compressed = csr_matrix_gpu if X.format == "csr" else csc_matrix_gpu
-        arrays = (data, X_to_GPU(X.indices, device=device), X_to_GPU(X.indptr, device=device))
-        result = compressed(arrays, shape=X.shape)
-    if getattr(X, "_has_canonical_format", False):
-        result.has_canonical_format = True
-    return result
+        indices = X_to_GPU(X.indices, device=device)
+        indptr = X_to_GPU(X.indptr, device=device)
+        return _device_sparse_from_arrays(X, data, indices, indptr, X.shape)
 
 
 def anndata_to_CPU(

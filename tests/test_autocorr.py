@@ -622,14 +622,15 @@ def test_autocorr_backed_sparse(fmt, tmp_path):
 
 @pytest.mark.skipif(not MULTI_GPU_AVAILABLE, reason="Requires >= 2 GPUs")
 @pytest.mark.parametrize("gpu_csr", [False, True])
-def test_autocorr_independent_gene_shards(gpu_csr, monkeypatch):
+@pytest.mark.parametrize("all_genes", [False, True])
+def test_autocorr_independent_gene_shards(gpu_csr, all_genes, monkeypatch):
     from rapids_singlecell.squidpy_gpu import _autocorr
 
     rng = np.random.default_rng(41)
     x = sparse.random(128, 161, density=0.25, format="csr", dtype=np.float64, random_state=rng)
     adata = AnnData(x.toarray())
     adata.obsp["spatial_connectivities"] = sparse.eye(x.shape[0], k=1, format="csr")
-    cols = np.arange(2, 161, 2)
+    cols = np.arange(x.shape[1]) if all_genes else np.arange(2, 161, 2)
     kwargs = {"genes": adata.var_names[cols], "n_perms": 13, "seed": 17, "copy": True}
     expected = spatial_autocorr(adata, multi_gpu=False, **kwargs)
 
@@ -643,18 +644,28 @@ def test_autocorr_independent_gene_shards(gpu_csr, monkeypatch):
         adata.X = csr
     original_nnz = adata.X.nnz
     scored_genes = {}
+    remote_widths = []
     score = _autocorr._block_scores
+    to_gpu = _autocorr.X_to_GPU
 
     def record(expression, *args, **kwargs):
         device = expression.device.id
         scored_genes[device] = scored_genes.get(device, 0) + expression.shape[1]
         return score(expression, *args, **kwargs)
 
+    def record_transfer(matrix, *, device, dtype=None):
+        if sparse_gpu.isspmatrix_csr(matrix) and matrix.data.device.id != device:
+            remote_widths.append(matrix.shape[1])
+        return to_gpu(matrix, device=device, dtype=dtype)
+
     monkeypatch.setattr(_autocorr, "_block_scores", record)
+    monkeypatch.setattr(_autocorr, "X_to_GPU", record_transfer)
     with cp.cuda.Device(0), cp.cuda.Stream(non_blocking=True):
         result = spatial_autocorr(adata, multi_gpu=[1, 0], **kwargs)
     assert set(scored_genes) == {0, 1}
     assert sum(scored_genes.values()) == len(cols)
+    if gpu_csr:
+        assert remote_widths == [scored_genes[0] if all_genes else x.shape[1]]
     assert adata.X.nnz == original_nnz
     pd.testing.assert_frame_equal(result, expected, rtol=1e-10, atol=1e-12)
     np.testing.assert_array_equal(result["pval_sim"], expected["pval_sim"])

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import copy as shallow_copy
 from itertools import zip_longest
 from typing import (
     TYPE_CHECKING,
@@ -15,7 +16,7 @@ from statsmodels.stats.multitest import multipletests
 
 from rapids_singlecell._cuda import _autocorr_cuda as _ac
 from rapids_singlecell._utils import parse_device_ids
-from rapids_singlecell._utils._multi_gpu import _peer_copy_works
+from rapids_singlecell._utils._multi_gpu import _can_shard_device_csr, _device_csr_column_shard, _peer_copy_works
 from rapids_singlecell.get import X_to_GPU
 from rapids_singlecell.preprocessing._utils import _sparse_to_dense
 
@@ -49,7 +50,7 @@ def _gene_blocks(matrix, gene_mask, start, stop, *, width, dtype):
     if _csr_fits(matrix, dtype, device.mem_info[0]):
         matrix = X_to_GPU(matrix, device=device.id, dtype=dtype)
         if not matrix.has_canonical_format:
-            matrix = matrix.copy()
+            matrix = shallow_copy(matrix)
             matrix.sum_duplicates()
         indices = matrix.indices.astype(cp.int32, copy=False)
         # The prefix sum maps a source column to its position among selected genes.
@@ -125,8 +126,19 @@ def _block_scores(expression, graph, row_weights, col_weights, keys, *, total, u
 
 def _score_gene_shard(source, gene_mask, start, stop, *, width, device, graph, keys, total, uniform, geary):
     """Queue one score block at a time on this GPU's current stream."""
+    result_columns = range(start, stop, width)
     with cp.cuda.Device(device):
         indptr, indices, weights, row_weights, col_weights = graph
+        owner = _matrix_device(source)
+        if (
+            gene_mask is None
+            and owner.id != device
+            and _csr_fits(source, source.dtype, owner.mem_info[0])
+            and _csr_fits(source, weights.dtype, cp.cuda.Device(device).mem_info[0])
+            and _can_shard_device_csr(source)
+        ):
+            source = X_to_GPU(_device_csr_column_shard(source, start, stop), device=device, dtype=weights.dtype)
+            start, stop = 0, stop - start
         # cudaFree on the default RMM resource synchronizes the device between blocks.
         scratch = cp.cuda.MemoryPool(cp.cuda.get_allocator())
         keys = None if keys is None else cp.asarray(keys)
@@ -136,7 +148,7 @@ def _score_gene_shard(source, gene_mask, start, stop, *, width, device, graph, k
             _ac.permutation(keys[0], out=permutation, stream=cp.cuda.get_current_stream().ptr)
         blocks = _gene_blocks(source, gene_mask, start, stop, width=width, dtype=weights.dtype)
 
-    for first in range(start, stop, width):
+    for first in result_columns:
         with cp.cuda.Device(device), cp.cuda.using_allocator(scratch.malloc):
             observed, changes = _block_scores(
                 next(blocks),

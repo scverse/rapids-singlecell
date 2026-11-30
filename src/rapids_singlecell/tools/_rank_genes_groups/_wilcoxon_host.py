@@ -12,7 +12,9 @@ import numpy as np
 import scipy.sparse as sp
 
 from rapids_singlecell._cuda import _wilcoxon_cuda as _wc
-from rapids_singlecell._utils import _copy_to_device, parse_device_ids
+from rapids_singlecell._utils import parse_device_ids
+from rapids_singlecell._utils._multi_gpu import _device_csr_column_shard, _device_sparse_from_arrays
+from rapids_singlecell.get import X_to_GPU
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -223,25 +225,6 @@ def _concat_shard_stat(workers: list[_RankGenes], name: str) -> NDArray | None:
     return np.concatenate(arrays, axis=1)
 
 
-def _device_sparse_from_arrays(X, data, indices, indptr, shape):
-    result = type(X)((data, indices, indptr), shape=shape, copy=False)
-    # CuPyX may narrow int64 metadata; restore the validated source dtype.
-    result.data = data
-    result.indices = indices
-    result.indptr = indptr
-    return result
-
-
-def _copy_device_sparse_to_device(X, device_id: int):
-    if X.data.device.id == device_id:
-        return X
-    data = _copy_to_device(X.data, device_id)
-    indices = _copy_to_device(X.indices, device_id)
-    indptr = _copy_to_device(X.indptr, device_id)
-    with cp.cuda.Device(device_id):
-        return _device_sparse_from_arrays(X, data, indices, indptr, X.shape)
-
-
 def _device_csc_column_shard(X, start: int, stop: int):
     with cp.cuda.Device(X.data.device.id):
         ptr_start = int(X.indptr[start].item())
@@ -252,41 +235,6 @@ def _device_csc_column_shard(X, start: int, stop: int):
             X.data[ptr_start:ptr_stop],
             X.indices[ptr_start:ptr_stop],
             indptr,
-            (X.shape[0], stop - start),
-        )
-
-
-def _device_csr_column_shard(X, start: int, stop: int):
-    with cp.cuda.Device(X.data.device.id):
-        stream = cp.cuda.get_current_stream()
-        local_indptr = cp.empty_like(X.indptr)
-        local_nnz = _wc.csr_column_range_indptr_device(
-            X.indices,
-            X.indptr,
-            local_indptr,
-            col_start=start,
-            col_stop=stop,
-            stream=stream.ptr,
-        )
-        local_data = cp.empty(local_nnz, dtype=X.data.dtype)
-        local_indices = cp.empty(local_nnz, dtype=X.indices.dtype)
-        _wc.csr_column_range_gather_device(
-            X.data,
-            X.indices,
-            X.indptr,
-            local_indptr,
-            local_data,
-            local_indices,
-            col_start=start,
-            col_stop=stop,
-            stream=stream.ptr,
-        )
-        stream.synchronize()
-        return _device_sparse_from_arrays(
-            X,
-            local_data,
-            local_indices,
-            local_indptr,
             (X.shape[0], stop - start),
         )
 
@@ -305,16 +253,7 @@ def _device_column_shard(X, start: int, stop: int, device_id: int):
         else:
             local = _device_csr_column_shard(X, start, stop)
 
-    result = (
-        _copy_to_device(local, device_id)
-        if isinstance(local, cp.ndarray)
-        else _copy_device_sparse_to_device(local, device_id)
-    )
-    if device_id != source_device:
-        # Finish remote use before releasing source-side shard buffers.
-        with cp.cuda.Device(device_id):
-            cp.cuda.runtime.deviceSynchronize()
-    return result
+    return X_to_GPU(local, device=device_id)
 
 
 def _prepare_device_column_shards(X, ranges, device_ids):
@@ -339,7 +278,7 @@ def _prepare_device_column_shards(X, ranges, device_ids):
 def _concat_gpu_shards(arrays: list[cp.ndarray], device_id: int) -> cp.ndarray:
     if len(arrays) == 1:
         return arrays[0]
-    local_arrays = [_copy_to_device(array, device_id) for array in arrays]
+    local_arrays = [X_to_GPU(array, device=device_id) for array in arrays]
     result = cp.concatenate(local_arrays, axis=1)
     # Keep peer-copy buffers alive until concatenation finishes.
     cp.cuda.runtime.deviceSynchronize()
