@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
-from cupyx.scipy.sparse import csc_matrix, csr_matrix
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -183,64 +182,6 @@ def _copy_to_device(array: cp.ndarray, destination: int, *, out: cp.ndarray | No
     if _peer_copy_works(destination, source):
         return _copy_to_device_p2p(array, destination, out=out)
     return _copy_to_device_via_host(array, destination, out=out)
-
-
-def _device_sparse_from_arrays(X, data, indices, indptr, shape):
-    """Build compressed GPU storage with the source's known canonicality and GPU index width."""
-    compressed = csr_matrix if X.format == "csr" else csc_matrix
-    result = compressed((data, indices, indptr), shape=shape, copy=False)
-    wide_indices = indices.dtype == indptr.dtype == np.int64
-    if isinstance(X.data, cp.ndarray) and wide_indices and result.indices.dtype != np.int64:
-        # CuPyX can narrow int64 metadata when the values fit in int32.
-        result.indices = indices[: result.data.size]
-        result.indptr = indptr
-    if getattr(X, "_has_canonical_format", False) and X.has_canonical_format:
-        result.has_canonical_format = True
-    return result
-
-
-def _can_shard_device_csr(X):
-    """Whether the sorted-row CUDA gather accepts this matrix's buffers."""
-    if (
-        not isinstance(X, csr_matrix)
-        or X.dtype not in (np.float32, np.float64)
-        or X.indices.dtype != X.indptr.dtype
-        or X.indices.dtype not in (np.int32, np.int64)
-        or max(X.shape[1], X.indptr.size) > np.iinfo(np.int32).max
-        or not all(a.flags.c_contiguous for a in (X.data, X.indices, X.indptr))
-    ):
-        return False
-    with X.data.device:
-        return X.has_sorted_indices
-
-
-def _device_csr_column_shard(X, start: int, stop: int):
-    """Gather contiguous columns of a compatible sorted CSR on its owning GPU."""
-    if start == 0 and stop == X.shape[1]:
-        return X
-    from rapids_singlecell._cuda import _wilcoxon_cuda as _wc
-
-    with cp.cuda.Device(X.data.device.id):
-        stream = cp.cuda.get_current_stream()
-        local_indptr = cp.empty_like(X.indptr)
-        local_nnz = _wc.csr_column_range_indptr_device(
-            X.indices, X.indptr, local_indptr, col_start=start, col_stop=stop, stream=stream.ptr
-        )
-        local_data = cp.empty(local_nnz, dtype=X.data.dtype)
-        local_indices = cp.empty(local_nnz, dtype=X.indices.dtype)
-        _wc.csr_column_range_gather_device(
-            X.data,
-            X.indices,
-            X.indptr,
-            local_indptr,
-            local_data,
-            local_indices,
-            col_start=start,
-            col_stop=stop,
-            stream=stream.ptr,
-        )
-        stream.synchronize()
-        return _device_sparse_from_arrays(X, local_data, local_indices, local_indptr, (X.shape[0], stop - start))
 
 
 @contextmanager

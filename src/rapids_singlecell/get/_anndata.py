@@ -21,7 +21,7 @@ from rapids_singlecell._compat import (
     _meta_sparse_csc_cpu,
     _meta_sparse_csr_cpu,
 )
-from rapids_singlecell._utils._multi_gpu import _copy_to_device, _device_sparse_from_arrays
+from rapids_singlecell._utils import _copy_to_device
 
 from ._utils import _get_obs_rep, _set_obs_rep
 
@@ -77,6 +77,20 @@ def anndata_to_GPU(
     if copy:
         return adata
     return None
+
+
+def _device_sparse_from_arrays(X, data, indices, indptr, shape):
+    """Build compressed GPU storage with the source's known canonicality and GPU index width."""
+    compressed = csr_matrix_gpu if X.format == "csr" else csc_matrix_gpu
+    result = compressed((data, indices, indptr), shape=shape, copy=False)
+    wide_indices = indices.dtype == indptr.dtype == np.int64
+    if isinstance(X.data, cp.ndarray) and wide_indices and result.indices.dtype != np.int64:
+        # CuPyX can narrow int64 metadata when the values fit in int32.
+        result.indices = indices[: result.data.size]
+        result.indptr = indptr
+    if getattr(X, "_has_canonical_format", False) and X.has_canonical_format:
+        result.has_canonical_format = True
+    return result
 
 
 def X_to_GPU(

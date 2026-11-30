@@ -16,9 +16,10 @@ from statsmodels.stats.multitest import multipletests
 
 from rapids_singlecell._cuda import _autocorr_cuda as _ac
 from rapids_singlecell._utils import parse_device_ids
-from rapids_singlecell._utils._multi_gpu import _can_shard_device_csr, _device_csr_column_shard, _peer_copy_works
+from rapids_singlecell._utils._multi_gpu import _peer_copy_works
 from rapids_singlecell.get import X_to_GPU
 from rapids_singlecell.preprocessing._utils import _sparse_to_dense
+from rapids_singlecell.tools._rank_genes_groups._utils import _data_device
 
 from ._spatial_data import _extract_adata
 from ._utils import _check_precision_issues, _g_moments, _p_value_calc
@@ -30,17 +31,27 @@ if TYPE_CHECKING:
     from spatialdata import SpatialData
 
 
-def _matrix_device(matrix):
-    if sparse_gpu.issparse(matrix):
-        matrix = matrix.data
-    return matrix.device if isinstance(matrix, cp.ndarray) else cp.cuda.Device()
-
-
 def _csr_fits(matrix, dtype, free_bytes):
     if not isinstance(matrix, (sparse.csr_matrix, sparse.csr_array, sparse_gpu.csr_matrix)):
         return False
     csr_bytes = matrix.data.size * (dtype.itemsize + matrix.indices.itemsize) + matrix.indptr.nbytes
     return matrix.shape[1] < 2**31 and csr_bytes < free_bytes // 4
+
+
+def _can_load_csr_shard(matrix, target, dtype):
+    if not isinstance(matrix, sparse_gpu.csr_matrix) or matrix.data.device == target:
+        return False
+    with matrix.data.device:
+        return (
+            _csr_fits(matrix, matrix.dtype, matrix.data.device.mem_info[0])
+            and _csr_fits(matrix, dtype, target.mem_info[0])
+            and matrix.dtype in (np.float32, np.float64)
+            and matrix.indices.dtype == matrix.indptr.dtype
+            and matrix.indices.dtype in (np.int32, np.int64)
+            and matrix.indptr.size < 2**31
+            and all(a.flags.c_contiguous for a in (matrix.data, matrix.indices, matrix.indptr))
+            and matrix.has_sorted_indices
+        )
 
 
 def _gene_blocks(matrix, gene_mask, start, stop, *, width, dtype):
@@ -77,7 +88,7 @@ def _gene_blocks(matrix, gene_mask, start, stop, *, width, dtype):
     columns = None if gene_mask is None else np.flatnonzero(gene_mask)
     for first in range(start, stop, width):
         genes = slice(first, min(first + width, stop))
-        with _matrix_device(matrix):
+        with _data_device(matrix):
             block = matrix[:, genes if columns is None else columns[genes]]
         block = X_to_GPU(block, device=device.id, dtype=dtype)
         yield _sparse_to_dense(block, order="C") if sparse_gpu.issparse(block) else cp.ascontiguousarray(block)
@@ -127,17 +138,12 @@ def _block_scores(expression, graph, row_weights, col_weights, keys, *, total, u
 def _score_gene_shard(source, gene_mask, start, stop, *, width, device, graph, keys, total, uniform, geary):
     """Queue one score block at a time on this GPU's current stream."""
     result_columns = range(start, stop, width)
-    with cp.cuda.Device(device):
+    with cp.cuda.Device(device) as target:
         indptr, indices, weights, row_weights, col_weights = graph
-        owner = _matrix_device(source)
-        if (
-            gene_mask is None
-            and owner.id != device
-            and _csr_fits(source, source.dtype, owner.mem_info[0])
-            and _csr_fits(source, weights.dtype, cp.cuda.Device(device).mem_info[0])
-            and _can_shard_device_csr(source)
-        ):
-            source = X_to_GPU(_device_csr_column_shard(source, start, stop), device=device, dtype=weights.dtype)
+        if gene_mask is None and _can_load_csr_shard(source, target, weights.dtype):
+            from rapids_singlecell.tools._rank_genes_groups._wilcoxon_host import _device_column_shard
+
+            source = _device_column_shard(source, start, stop, device, dtype=weights.dtype)
             start, stop = 0, stop - start
         # cudaFree on the default RMM resource synchronizes the device between blocks.
         scratch = cp.cuda.MemoryPool(cp.cuda.get_allocator())

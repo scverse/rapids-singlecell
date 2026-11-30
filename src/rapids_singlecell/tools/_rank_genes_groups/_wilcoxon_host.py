@@ -12,9 +12,9 @@ import numpy as np
 import scipy.sparse as sp
 
 from rapids_singlecell._cuda import _wilcoxon_cuda as _wc
-from rapids_singlecell._utils import parse_device_ids
-from rapids_singlecell._utils._multi_gpu import _device_csr_column_shard, _device_sparse_from_arrays
+from rapids_singlecell._utils import _concat_on_device, parse_device_ids
 from rapids_singlecell.get import X_to_GPU
+from rapids_singlecell.get._anndata import _device_sparse_from_arrays
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -200,19 +200,16 @@ def _split_gene_ranges(X, *, n_devices: int) -> list[tuple[int, int]]:
     return list(zip(bounds[:-1], bounds[1:], strict=True))
 
 
-def _host_csc_column_shard(X, start: int, stop: int):
+def _csc_column_shard(X, start: int, stop: int):
     ptr_start = int(X.indptr[start])
     ptr_stop = int(X.indptr[stop])
+    data = X.data[ptr_start:ptr_stop]
+    indices = X.indices[ptr_start:ptr_stop]
     indptr = X.indptr[start : stop + 1] - ptr_start
-    return type(X)(
-        (
-            X.data[ptr_start:ptr_stop],
-            X.indices[ptr_start:ptr_stop],
-            indptr,
-        ),
-        shape=(X.shape[0], stop - start),
-        copy=False,
-    )
+    shape = (X.shape[0], stop - start)
+    if cpsp.issparse(X):
+        return _device_sparse_from_arrays(X, data, indices, indptr, shape)
+    return type(X)((data, indices, indptr), shape=shape, copy=False)
 
 
 def _concat_shard_stat(workers: list[_RankGenes], name: str) -> NDArray | None:
@@ -225,41 +222,62 @@ def _concat_shard_stat(workers: list[_RankGenes], name: str) -> NDArray | None:
     return np.concatenate(arrays, axis=1)
 
 
-def _device_csc_column_shard(X, start: int, stop: int):
+def _device_csr_column_shard(X, start: int, stop: int):
     with cp.cuda.Device(X.data.device.id):
-        ptr_start = int(X.indptr[start].item())
-        ptr_stop = int(X.indptr[stop].item())
-        indptr = X.indptr[start : stop + 1] - ptr_start
+        stream = cp.cuda.get_current_stream()
+        local_indptr = cp.empty_like(X.indptr)
+        local_nnz = _wc.csr_column_range_indptr_device(
+            X.indices,
+            X.indptr,
+            local_indptr,
+            col_start=start,
+            col_stop=stop,
+            stream=stream.ptr,
+        )
+        local_data = cp.empty(local_nnz, dtype=X.data.dtype)
+        local_indices = cp.empty(local_nnz, dtype=X.indices.dtype)
+        _wc.csr_column_range_gather_device(
+            X.data,
+            X.indices,
+            X.indptr,
+            local_indptr,
+            local_data,
+            local_indices,
+            col_start=start,
+            col_stop=stop,
+            stream=stream.ptr,
+        )
+        stream.synchronize()
         return _device_sparse_from_arrays(
             X,
-            X.data[ptr_start:ptr_stop],
-            X.indices[ptr_start:ptr_stop],
-            indptr,
+            local_data,
+            local_indices,
+            local_indptr,
             (X.shape[0], stop - start),
         )
 
 
-def _device_column_shard(X, start: int, stop: int, device_id: int):
+def _device_column_shard(X, start: int, stop: int, device_id: int, *, dtype=None):
     source_device = X.device.id if isinstance(X, cp.ndarray) else X.data.device.id
-    if start == 0 and stop == X.shape[1] and device_id == source_device:
-        return X
+    if start == 0 and stop == X.shape[1] and (device_id == source_device or not isinstance(X, cp.ndarray)):
+        return X_to_GPU(X, device=device_id, dtype=dtype)
 
     with cp.cuda.Device(source_device):
         if isinstance(X, cp.ndarray):
             # Pack columns contiguously for the dense binding and peer copy.
             local = cp.asfortranarray(X[:, start:stop])
         elif X.format == "csc":
-            local = _device_csc_column_shard(X, start, stop)
+            local = _csc_column_shard(X, start, stop)
         else:
             local = _device_csr_column_shard(X, start, stop)
 
-    return X_to_GPU(local, device=device_id)
+    return X_to_GPU(local, device=device_id, dtype=dtype)
 
 
 def _prepare_device_column_shards(X, ranges, device_ids):
+    if len(device_ids) == 1:
+        return [_device_column_shard(X, *ranges[0], device_ids[0])]
     source_device = X.device.id if isinstance(X, cp.ndarray) else X.data.device.id
-    if len(device_ids) == 1 and device_ids[0] == source_device and ranges[0] == (0, X.shape[1]):
-        return [X]
     with cp.cuda.Device(source_device):
         cp.cuda.get_current_stream().synchronize()
 
@@ -273,16 +291,6 @@ def _prepare_device_column_shards(X, ranges, device_ids):
     with cp.cuda.Device(source_device):
         cp.cuda.get_current_stream().synchronize()
     return shards
-
-
-def _concat_gpu_shards(arrays: list[cp.ndarray], device_id: int) -> cp.ndarray:
-    if len(arrays) == 1:
-        return arrays[0]
-    local_arrays = [X_to_GPU(array, device=device_id) for array in arrays]
-    result = cp.concatenate(local_arrays, axis=1)
-    # Keep peer-copy buffers alive until concatenation finishes.
-    cp.cuda.runtime.deviceSynchronize()
-    return result
 
 
 def _run_sharded_wilcoxon(
@@ -316,7 +324,7 @@ def _run_sharded_wilcoxon(
     if multi_gpu is False or (multi_gpu is None and is_device_input):
         device_ids = [source_device if source_device is not None else cp.cuda.Device().id]
     else:
-        device_ids = list(dict.fromkeys(parse_device_ids(multi_gpu=multi_gpu)))
+        device_ids = parse_device_ids(multi_gpu=multi_gpu)
         device_ids.sort(key=lambda device_id: device_id != source_device)
     ranges = _split_gene_ranges(X, n_devices=len(device_ids))
     device_ids = device_ids[: len(ranges)]
@@ -358,7 +366,7 @@ def _run_sharded_wilcoxon(
             if keep is not None:
                 csr_row_spans = [(starts[keep], stops[keep]) for starts, stops in csr_row_spans]
         else:
-            kernel_inputs = [_host_csc_column_shard(sparse_source, start, stop) for start, stop in ranges]
+            kernel_inputs = [_csc_column_shard(sparse_source, start, stop) for start, stop in ranges]
 
     def run_shard(
         shard_index: int,
@@ -404,28 +412,25 @@ def _run_sharded_wilcoxon(
         worker.X = None
     kernel_inputs.clear()
 
-    gpu_results = [result for _, result in shards]
-    if all(result is None for result in gpu_results):
+    if len(shards) == 1:
+        return shards[0][1]
+    complete_gpu_results = [result for _, result in shards if result is not None]
+    if not complete_gpu_results:
         return None
-    if any(result is None for result in gpu_results):
+    if len(complete_gpu_results) != len(shards):
         msg = "Inconsistent sharded Wilcoxon GPU result state."
         raise RuntimeError(msg)
-    complete_gpu_results = [result for result in gpu_results if result is not None]
     group_indices = complete_gpu_results[0][0]
     if any(not np.array_equal(result[0], group_indices) for result in complete_gpu_results[1:]):
         msg = "Inconsistent sharded Wilcoxon group ordering."
         raise RuntimeError(msg)
     result_device = device_ids[0]
-    with cp.cuda.Device(result_device):
-        scores = _concat_gpu_shards([result[1] for result in complete_gpu_results], result_device)
-        pvals = _concat_gpu_shards([result[2] for result in complete_gpu_results], result_device)
-        logfoldchange_parts = [result[3] for result in complete_gpu_results]
-        logfoldchanges = (
-            _concat_gpu_shards(
-                [part for part in logfoldchange_parts if part is not None],
-                result_device,
-            )
-            if all(part is not None for part in logfoldchange_parts)
-            else None
-        )
+    scores = _concat_on_device([result[1] for result in complete_gpu_results], result_device, axis=1)
+    pvals = _concat_on_device([result[2] for result in complete_gpu_results], result_device, axis=1)
+    logfoldchange_parts = [result[3] for result in complete_gpu_results if result[3] is not None]
+    logfoldchanges = (
+        _concat_on_device(logfoldchange_parts, result_device, axis=1)
+        if len(logfoldchange_parts) == len(complete_gpu_results)
+        else None
+    )
     return group_indices, scores, pvals, logfoldchanges
