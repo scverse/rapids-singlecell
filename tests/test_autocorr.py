@@ -549,21 +549,14 @@ def test_autocorr_analytic_variance(mode, stat):
     np.testing.assert_allclose(df["pval_norm"], stats.norm.sf(np.abs(z)), rtol=1e-6)
 
 
-@pytest.mark.parametrize("fmt", ["csr", "csc"])
-def test_autocorr_backed_sparse(fmt, tmp_path):
-    x = sparse.random(51, 65, density=0.15, format=fmt, dtype=np.float64, random_state=17)
-    adata = AnnData(x)
-    adata.obsp["spatial_connectivities"] = sparse.random(51, 51, density=0.25, format="csr", random_state=31)
-    kwargs = {"genes": adata.var_names[3:62], "n_perms": 7, "seed": 13, "multi_gpu": False, "copy": True}
-    expected = spatial_autocorr(adata, **kwargs)
-    path = tmp_path / "backed.h5ad"
-    adata.write_h5ad(path)
-    backed = read_h5ad(path, backed="r")
+def test_autocorr_rejects_backed_input(monkeypatch):
+    backed = read_h5ad(Path(__file__).parent / "_data/dummy.h5ad", backed="r")
     try:
-        actual = spatial_autocorr(backed, **kwargs)
+        monkeypatch.setattr("h5py.Dataset.__getitem__", lambda *_: pytest.fail("read from a backed dataset"))
+        with pytest.raises(TypeError, match="in-memory"):
+            spatial_autocorr(backed[:2])
     finally:
         backed.file.close()
-    pd.testing.assert_frame_equal(actual, expected, rtol=1e-10, atol=1e-12)
 
 
 @pytest.mark.skipif(not MULTI_GPU_AVAILABLE, reason="Requires >= 2 GPUs")

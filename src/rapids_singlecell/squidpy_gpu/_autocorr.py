@@ -16,7 +16,8 @@ from statsmodels.stats.multitest import multipletests
 from rapids_singlecell._cuda import _autocorr_cuda as _ac
 from rapids_singlecell._utils import parse_device_ids
 from rapids_singlecell._utils._multi_gpu import _peer_copy_works
-from rapids_singlecell.get import X_to_GPU
+from rapids_singlecell.get import X_to_GPU, _get_obs_rep
+from rapids_singlecell.get._anndata import CPU_ARRAY_TYPE, GPU_ARRAY_TYPE
 from rapids_singlecell.preprocessing._utils import _sparse_to_dense
 from rapids_singlecell.tools._rank_genes_groups._utils import _data_device
 
@@ -324,7 +325,7 @@ def spatial_autocorr(
     Parameters
     ----------
         adata
-            Annotated data matrix or a SpatialData object containing the selected table.
+            In-memory AnnData or a SpatialData object containing an in-memory table.
         table_key
             Key in ``SpatialData.tables``; required for SpatialData input.
             All reads and writes use this table; ignored for AnnData input.
@@ -371,9 +372,11 @@ def spatial_autocorr(
             If `copy` is False, the results are stored in `adata.uns` and None is returned.
     """
     adata = _extract_adata(adata, table_key=table_key)
+    if adata.isbacked:
+        raise TypeError("spatial_autocorr requires an in-memory AnnData.")
     if genes is None:
         if "highly_variable" in adata.var:
-            genes = adata[:, adata.var["highly_variable"]].var_names.values
+            genes = adata.var_names[adata.var["highly_variable"]].values
         else:
             genes = adata.var_names.values
     if isinstance(genes, str):
@@ -382,9 +385,9 @@ def spatial_autocorr(
         if adata.raw is None:
             raise AttributeError("No `.raw` attribute found. Try specifying `use_raw=False`.")
         genes = [gene for gene in genes if gene in adata.raw.var_names]
-        source, var_names = adata.raw.X, adata.raw.var_names
+        var_names = adata.raw.var_names
+        layer = None
     else:
-        source = adata.layers[layer] if layer is not None else adata.X
         var_names = adata.var_names
     missing = pd.Index(genes).difference(var_names)
     if len(missing):
@@ -394,6 +397,16 @@ def spatial_autocorr(
 
     if mode not in ("moran", "geary"):
         raise ValueError(f"Invalid mode: {mode}")
+
+    def matrices(table):
+        return _get_obs_rep(table, layer=layer, use_raw=use_raw), table.obsp[connectivity_key]
+
+    # AnnData slices its parent's arrays when a view's matrices are accessed.
+    source, weights = matrices(adata._adata_ref if adata.is_view else adata)
+    if not all(isinstance(matrix, (CPU_ARRAY_TYPE, GPU_ARRAY_TYPE)) for matrix in (source, weights)):
+        raise TypeError("spatial_autocorr requires in-memory expression and connectivity matrices.")
+    if adata.is_view:
+        source, weights = matrices(adata)
     compute_dtype = np.dtype(dtype) if dtype is not None else np.dtype(source.dtype)
     if compute_dtype not in (np.float32, np.float64):
         compute_dtype = np.dtype(np.float32)
@@ -401,11 +414,8 @@ def spatial_autocorr(
     n = adata.n_obs
     if not 2 <= n <= np.iinfo(np.int32).max:
         raise ValueError("Spatial autocorrelation needs between 2 and 2**31 - 1 observations.")
-    weights = adata.obsp[connectivity_key]
     if sparse.issparse(weights):
         weights = weights.tocsr()
-    elif not (sparse_gpu.issparse(weights) or isinstance(weights, cp.ndarray)):
-        weights = np.asarray(weights)
     adj = sparse_gpu.csr_matrix(X_to_GPU(weights, device=cp.cuda.Device().id, dtype=compute_dtype))
     if transformation:
         normalized = cp.empty_like(adj.data)
