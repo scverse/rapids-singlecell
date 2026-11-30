@@ -283,7 +283,7 @@ def test_block_scores_match_reference(mode, n_perms, density):
     from rapids_singlecell.squidpy_gpu._autocorr import _block_scores
 
     rng = np.random.default_rng(0)
-    n, n_genes = 400, 21
+    n, n_genes = 400, 69 if n_perms == 1 else 21
     x = rng.random((n, n_genes)) * (rng.random((n, n_genes)) < density)
     x[:5] = 0  # rows without expression are skipped
     w = sparse.random(n, n, density=0.02, format="csr", random_state=1)
@@ -408,7 +408,8 @@ def test_geary_float32_weighted_ties():
 
 
 @pytest.mark.parametrize(("mode", "stat"), [("moran", "I"), ("geary", "C")])
-def test_autocorr_one_permutation_sparse(mode, stat):
+@pytest.mark.parametrize("on_gpu", [False, True])
+def test_autocorr_one_permutation_sparse(mode, stat, on_gpu, monkeypatch):
     from rapids_singlecell._cuda import _autocorr_cuda as _ac
 
     rng = np.random.default_rng(12)
@@ -420,7 +421,8 @@ def test_autocorr_one_permutation_sparse(mode, stat):
     csr = sparse.csr_matrix(x[:, ::-1], dtype=np.float64)
     parts = np.column_stack((0.25 * csr.data, 0.75 * csr.data))
     indices = (n_genes - 1 - csr.indices).repeat(2)
-    adata = AnnData(sparse.csr_matrix((parts.ravel(), indices, csr.indptr * 2), shape=x.shape))
+    values = sparse.csr_matrix((parts.ravel(), indices, csr.indptr * 2), shape=x.shape)
+    adata = AnnData(sparse_gpu.csr_matrix(values) if on_gpu else values)
     cells = np.arange(n)
     w = sparse.csr_matrix((np.ones(n), (cells, cells // 2)), shape=(n, n))
     adata.obsp["spatial_connectivities"] = w
@@ -431,7 +433,16 @@ def test_autocorr_one_permutation_sparse(mode, stat):
     tied = _reference(x, w[pi.get()], mode) == observed
     assert tied[0] and not tied.all()
 
-    for cols in (np.arange(n_genes), np.arange(0, n_genes, 10)[::-1]):
+    host_slices = []
+    getitem = type(adata.X).__getitem__
+
+    def record_slice(matrix, key):
+        if matrix is adata.X:
+            host_slices.append(np.count_nonzero(key[1]))
+        return getitem(matrix, key)
+
+    monkeypatch.setattr(type(adata.X), "__getitem__", record_slice)
+    for cols in (np.arange(n_genes), np.arange(0, n_genes, 10)[::-1], np.array([5, 0])):
         genes = adata.var_names[cols]
         result = spatial_autocorr(
             adata, genes=genes, mode=mode, dtype=np.float32, n_perms=1, seed=17, multi_gpu=False, copy=True
@@ -442,6 +453,7 @@ def test_autocorr_one_permutation_sparse(mode, stat):
         np.testing.assert_array_equal(result["pval_sim"], 0.5)
         np.testing.assert_equal(result["pval_z_sim"].to_numpy(), np.where(tied[cols], np.nan, 0.0))
         np.testing.assert_equal(result["pval_z_sim_fdr_bh"].to_numpy(), np.where(tied[cols], np.nan, 0.0))
+    assert host_slices == ([] if on_gpu else [2])
 
 
 def test_autocorr_full_mask_with_repeated_var_names():

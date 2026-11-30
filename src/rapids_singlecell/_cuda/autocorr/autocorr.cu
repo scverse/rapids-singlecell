@@ -10,6 +10,12 @@ using namespace nb::literals;
 
 constexpr int AUTOCORR_BLOCK = 256;
 
+static unsigned int gene_warps(size_t n_genes) {
+    nb_require(n_genes > 0 && n_genes <= 32ULL * max_grid_dim_z(),
+               "gene block width exceeds CUDA launch limits");
+    return (n_genes + 31) / 32;
+}
+
 template <typename T, typename P>
 static void moments_launch(const P* indptr, const int* indices, const T* data,
                            int n, double* row, double* col, double* out,
@@ -43,11 +49,12 @@ void def_sums(nb::module_& m) {
            std::optional<gpu_array_c<const int, Device>> permutation) {
             const int n = x.shape(0), n_genes = x.shape(1);
             const int n_perms = keys.shape(0);
-            nb_require(n_genes <= 32 && z.shape(0) == (size_t)n &&
-                           z.shape(1) == (size_t)n_genes &&
-                           r.shape(0) == (size_t)n &&
-                           offsets.size() == (size_t)n_genes,
-                       "sums: x, z (n, <= 32 genes) and r (n) must match");
+            const auto warps = gene_warps(x.shape(1));
+            nb_require(
+                z.shape(0) == (size_t)n && z.shape(1) == (size_t)n_genes &&
+                    r.shape(0) == (size_t)n &&
+                    offsets.size() == (size_t)n_genes,
+                "sums: x and z must match the row weights and gene offsets");
             nb_require(keys.shape(1) == AUTOCORR_ROUNDS,
                        "sums: each permutation needs six round keys");
             nb_require(
@@ -67,7 +74,8 @@ void def_sums(nb::module_& m) {
             const long long step = (long long)max_grid_dim_y() * AUTOCORR_BATCH;
             for (long long first = 0; first < n_perms; first += step) {
                 dim3 blocks(grid,
-                            strided_grid_y(n_perms - first, AUTOCORR_BATCH));
+                            strided_grid_y(n_perms - first, AUTOCORR_BATCH),
+                            warps);
                 kernel<<<blocks, AUTOCORR_BLOCK, 0, (cudaStream_t)stream>>>(
                     x.data(), z.data(), r.data(), offsets.data(), n, n_genes,
                     keys.data(), permutation ? permutation->data() : nullptr,
@@ -88,23 +96,26 @@ void def_graph_ops(nb::module_& m) {
         [](gpu_array_c<const P, Device> indptr,
            gpu_array_c<const int, Device> indices,
            gpu_array_c<const T, Device> data, int first,
-           gpu_array_c<T, Device> out, std::uintptr_t stream) {
-            nb_require(out.ndim() == 3 && out.shape(1) + 1 == indptr.size() &&
-                           indices.size() == data.size() && first >= 0 &&
-                           out.shape(2) >= 1 && out.shape(2) <= 32,
-                       "csr_blocks: expected CSR and (blocks, cells, <= 32 "
-                       "genes) output");
+           gpu_array_c<T, Device> out, std::uintptr_t stream,
+           std::optional<gpu_array_c<const int, Device>> gene_offsets) {
+            nb_require(
+                out.ndim() == 3 && out.shape(1) + 1 == indptr.size() &&
+                    indices.size() == data.size() && first >= 0 &&
+                    out.shape(2) >= 1 && out.shape(2) <= INT32_MAX,
+                "csr_blocks: expected CSR and (blocks, cells, genes) output");
             if (!out.size()) return;
             const int n = out.shape(1);
             autocorr_csr_blocks_kernel<<<
                 strided_grid((long long)n * 32, AUTOCORR_BLOCK), AUTOCORR_BLOCK,
-                0, (cudaStream_t)stream>>>(indptr.data(), indices.data(),
-                                           data.data(), n, first, out.shape(0),
-                                           out.shape(2), out.data());
+                0, (cudaStream_t)stream>>>(
+                indptr.data(), indices.data(), data.data(), n, first,
+                out.shape(0), out.shape(2),
+                gene_offsets ? gene_offsets->data() : nullptr, out.data());
             CUDA_CHECK_LAST_ERROR(autocorr_csr_blocks_kernel);
         },
         "indptr"_a.noconvert(), "indices"_a.noconvert(), "data"_a.noconvert(),
-        nb::kw_only(), "first"_a, "out"_a.noconvert(), "stream"_a = 0);
+        nb::kw_only(), "first"_a, "out"_a.noconvert(), "stream"_a = 0,
+        "gene_offsets"_a.noconvert().none() = nb::none());
     m.def(
         "normalize",
         [](gpu_array_c<const P, Device> indptr,
@@ -133,16 +144,15 @@ void def_graph_ops(nb::module_& m) {
            gpu_array_c<double, Device> stats, bool geary,
            std::uintptr_t stream) {
             const int n = x.shape(0), n_genes = x.shape(1);
-            nb_require(n > 0 && n_genes > 0 && n_genes <= 32 &&
-                           indptr.size() == (size_t)n + 1 &&
-                           indices.size() == weights.size() &&
-                           row.size() == (size_t)n && col.size() == (size_t)n &&
-                           offsets.size() == (size_t)n_genes &&
-                           (!lag || lag->size() == x.size()) &&
-                           stats.shape(0) == 4 &&
-                           stats.shape(1) == (size_t)n_genes,
-                       "observed: expected CSR graph, row and column sums, and "
-                       "up to 32 genes");
+            const auto warps = gene_warps(x.shape(1));
+            nb_require(
+                n > 0 && indptr.size() == (size_t)n + 1 &&
+                    indices.size() == weights.size() &&
+                    row.size() == (size_t)n && col.size() == (size_t)n &&
+                    offsets.size() == (size_t)n_genes &&
+                    (!lag || lag->size() == x.size()) && stats.shape(0) == 4 &&
+                    stats.shape(1) == (size_t)n_genes,
+                "observed: expression, graph and gene statistics must match");
             const int n_sm = device_attribute(cudaDevAttrMultiProcessorCount);
             const int grid = std::min<long long>(
                 strided_grid((long long)n * 32, AUTOCORR_BLOCK), 16LL * n_sm);
@@ -155,7 +165,8 @@ void def_graph_ops(nb::module_& m) {
                              : autocorr_observed_kernel<T, P, true, false>)
                       : (lag ? autocorr_observed_kernel<T, P, false, true>
                              : autocorr_observed_kernel<T, P, false, false>);
-            kernel<<<grid, AUTOCORR_BLOCK, 0, (cudaStream_t)stream>>>(
+            kernel<<<dim3(grid, 1, warps), AUTOCORR_BLOCK, 0,
+                     (cudaStream_t)stream>>>(
                 indptr.data(), indices.data(), weights.data(), x.data(),
                 row.data(), col.data(), offsets.data(), n, n_genes,
                 lag ? lag->data() : nullptr, stats.data());

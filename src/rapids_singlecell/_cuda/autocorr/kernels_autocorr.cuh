@@ -69,14 +69,15 @@ __global__ void autocorr_sums_kernel(const T* __restrict__ x,
         block_sums[t] = 0.0;
     __syncthreads();
     const int lane = threadIdx.x & 31;
-    const double offset = lane < n_genes ? offsets[lane] : 0;
+    const int gene = blockIdx.z * 32 + lane;
+    const double offset = gene < n_genes ? offsets[gene] : 0;
     double a[BATCH] = {}, b[BATCH] = {};
     const int warps = (gridDim.x * blockDim.x) >> 5;
     for (long long i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; i < n;
          i += warps) {
-        const double xv = lane < n_genes ? x[i * n_genes + lane] - offset : 0;
+        const double xv = gene < n_genes ? x[i * n_genes + gene] - offset : 0;
         if (!__any_sync(0xFFFFFFFFu, xv != 0)) continue;
-        const double zi = xv != 0 ? z[i * n_genes + lane] : 0;
+        const double zi = xv != 0 ? z[i * n_genes + gene] : 0;
         const double ri = UNIFORM ? 0 : r[i];
         int mine = i;
         if constexpr (BATCH == 1) {
@@ -90,7 +91,7 @@ __global__ void autocorr_sums_kernel(const T* __restrict__ x,
         for (int p = 0; p < BATCH; ++p) {
             const int j = BATCH == 1 ? mine : __shfl_sync(0xFFFFFFFFu, mine, p);
             if (p < batch && xv != 0) {
-                a[p] += xv * (z[(long long)j * n_genes + lane] - zi);
+                a[p] += xv * (z[(long long)j * n_genes + gene] - zi);
                 if constexpr (!UNIFORM)
                     b[p] += (GEARY ? xv * xv : xv) * (r[j] - ri);
             }
@@ -98,7 +99,7 @@ __global__ void autocorr_sums_kernel(const T* __restrict__ x,
     }
 #pragma unroll
     for (int p = 0; p < BATCH; ++p) {
-        if (p < batch && lane < n_genes) {
+        if (p < batch && gene < n_genes) {
             atomicAdd(&block_sums[p * stride + lane], a[p]);
             if constexpr (!UNIFORM)
                 atomicAdd(&block_sums[p * stride + 32 + lane], b[p]);
@@ -106,18 +107,19 @@ __global__ void autocorr_sums_kernel(const T* __restrict__ x,
     }
     __syncthreads();
     for (int t = threadIdx.x; t < batch * stride; t += blockDim.x) {
-        const int g = t % 32;
+        const int g = blockIdx.z * 32 + t % 32;
         if (g < n_genes)
             atomicAdd(&out[((long long)first * terms + t / 32) * n_genes + g],
                       block_sums[t]);
     }
 }
 
-// A warp scatters one sorted CSR row into the requested contiguous gene blocks.
+// A warp scatters one sorted CSR row into blocks of selected genes.
 template <typename T, typename P>
 __global__ void autocorr_csr_blocks_kernel(const P* indptr, const int* indices,
                                            const T* data, int n, int first,
-                                           int blocks, int width, T* out) {
+                                           int blocks, int width,
+                                           const int* gene_offsets, T* out) {
     const long long row =
         ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (row >= n) return;
@@ -128,7 +130,8 @@ __global__ void autocorr_csr_blocks_kernel(const P* indptr, const int* indices,
         P hi = end;
         while (lo < hi) {
             const P mid = lo + (hi - lo) / 2;
-            if (indices[mid] < first)
+            const int col = indices[mid];
+            if ((gene_offsets ? gene_offsets[col] : col) < first)
                 lo = mid + 1;
             else
                 hi = mid;
@@ -136,8 +139,11 @@ __global__ void autocorr_csr_blocks_kernel(const P* indptr, const int* indices,
     }
     lo = __shfl_sync(0xFFFFFFFFu, lo, 0);
     for (long long k = (long long)lo + lane; k < end; k += 32) {
-        const int g = indices[k] - first;
+        const int col = indices[k];
+        const int rank = gene_offsets ? gene_offsets[col] : col;
+        const int g = rank - first;
         if (g >= (long long)blocks * width) break;
+        if (gene_offsets && rank == gene_offsets[col + 1]) continue;
         const int block = width == 32 ? g >> 5 : g / width;
         out[((long long)block * n + row) * width + (g - block * width)] =
             data[k];
@@ -171,7 +177,7 @@ __global__ void autocorr_offsets_kernel(const T* x, int n, int n_genes,
     if (threadIdx.x == 0) out[g] = offset;
 }
 
-// One warp per cell, one lane per gene. Compute the observed numerator
+// A warp spans 32 genes of one cell. Compute the observed numerator
 // directly from the edges. Only permutation tests need a stored spatial lag.
 template <typename T, typename P, bool GEARY, bool SAVE_LAG>
 __global__ void autocorr_observed_kernel(
@@ -181,22 +187,23 @@ __global__ void autocorr_observed_kernel(
     const T* __restrict__ offsets, int n, int n_genes, double* __restrict__ z,
     double* __restrict__ stats) {
     const int lane = threadIdx.x & 31;
+    const int gene = blockIdx.z * 32 + lane;
     const int warps = (gridDim.x * blockDim.x) >> 5;
     double s[4] = {};
-    if (lane < n_genes) {
-        const double offset = offsets[lane];
+    if (gene < n_genes) {
+        const double offset = offsets[gene];
         for (long long i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; i < n;
              i += warps) {
-            const double v = x[i * n_genes + lane] - offset;
+            const double v = x[i * n_genes + gene] - offset;
             double lag = 0;
             for (P e = indptr[i]; e < indptr[i + 1]; ++e) {
                 const double other =
-                    x[(long long)indices[e] * n_genes + lane] - offset;
+                    x[(long long)indices[e] * n_genes + gene] - offset;
                 const double w = weights[e];
                 if constexpr (SAVE_LAG || !GEARY) lag += w * other;
                 if constexpr (GEARY) s[3] += w * ((v - other) * (v - other));
             }
-            if constexpr (SAVE_LAG) z[i * n_genes + lane] = lag;
+            if constexpr (SAVE_LAG) z[i * n_genes + gene] = lag;
             s[0] += v;
             s[1] += v * v;
             if constexpr (!GEARY) {
@@ -208,11 +215,11 @@ __global__ void autocorr_observed_kernel(
     __shared__ double block_sums[4 * 32];
     if (threadIdx.x < 4 * 32) block_sums[threadIdx.x] = 0.0;
     __syncthreads();
-    if (lane < n_genes)
+    if (gene < n_genes)
         for (int t = 0; t < 4; ++t) atomicAdd(&block_sums[t * 32 + lane], s[t]);
     __syncthreads();
-    if (threadIdx.x < 4 * 32 && lane < n_genes)
-        atomicAdd(&stats[(threadIdx.x / 32) * n_genes + lane],
+    if (threadIdx.x < 4 * 32 && gene < n_genes)
+        atomicAdd(&stats[(threadIdx.x / 32) * n_genes + gene],
                   block_sums[threadIdx.x]);
 }
 
