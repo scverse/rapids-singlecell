@@ -314,6 +314,33 @@ def test_permutation_rejects_dtype_conversion(key_dtype, out_dtype):
 
 
 @pytest.mark.parametrize("mode", ["moran", "geary"])
+def test_uniform_permutation_statistics(mode):
+    import dask.array as da
+
+    from rapids_singlecell._cuda import _autocorr_cuda as _ac
+
+    x = np.random.default_rng(42).random((64, 37), dtype=np.float32)
+    graph = sparse.eye(64, format="csr")[np.roll(np.arange(64), 1)]
+    adata = AnnData(da.from_array(x, chunks=(32, 16)))
+    adata.obsp["spatial_connectivities"] = graph
+    draws = 17
+    result = spatial_autocorr(adata, mode=mode, seed=3, n_perms=draws, multi_gpu=False, copy=True).loc[adata.var_names]
+    x = x.astype(np.float64)
+    reference = _reference(x, graph, mode)
+    simulated = []
+    shuffle = cp.empty(len(x), dtype=cp.int32)
+    for key in np.random.default_rng(3).integers(0, 2**32, (draws, _ac.ROUNDS), dtype=np.uint32):
+        _ac.permutation(cp.asarray(key), out=shuffle)
+        simulated.append(_reference(x, graph[shuffle.get()], mode))
+    exceed = (simulated >= reference).sum(axis=0)
+    variance = np.var(simulated, axis=0)
+    np.testing.assert_array_equal(result["pval_sim"], (np.minimum(exceed, draws - exceed) + 1) / (draws + 1))
+    np.testing.assert_allclose(result["var_sim"], variance, rtol=1e-5)
+    z = (reference - np.mean(simulated, axis=0)) / np.sqrt(variance)
+    np.testing.assert_allclose(result["pval_z_sim"], stats.norm.sf(np.abs(z)), rtol=1e-5)
+
+
+@pytest.mark.parametrize("mode", ["moran", "geary"])
 def test_autocorr_permutation_ties(mode):
     # Every row of W is the same. Permuting rows leaves every score unchanged.
     rng = np.random.default_rng(41)
@@ -397,6 +424,8 @@ def test_autocorr_full_mask_with_repeated_var_names():
     adata.obsp["spatial_connectivities"] = sparse.eye(8, format="csr")
     result = spatial_autocorr(adata, copy=True)
     assert result.index.value_counts().to_dict() == {"A": 2, "B": 1}
+    with pytest.raises(ValueError, match="duplicate"):
+        spatial_autocorr(adata, genes=["A"], connectivity_key="unused")
 
 
 def test_autocorr_moran_weight_scaling():
@@ -423,12 +452,14 @@ def test_autocorr_normalization_preserves_graph(owner):
     weights = normalized.copy()
     weights.data[0] = 7
     with cp.cuda.Device(owner), cp.cuda.Stream(non_blocking=True):
-        graph = X_to_GPU(weights)
+        graph = X_to_GPU(_duplicate_entries(weights))
         adata.obsp["spatial_connectivities"] = graph
         with cp.cuda.Device(0):
             result = spatial_autocorr(adata, multi_gpu=False, copy=True)
         np.testing.assert_array_equal(graph.get().toarray(), weights.toarray())
     np.testing.assert_allclose(result["I"], _reference(expression, normalized, "moran"))
+    adata.obsp["spatial_connectivities"] = normalized
+    pd.testing.assert_frame_equal(result, spatial_autocorr(adata, copy=True))
 
 
 @pytest.mark.parametrize(("mode", "stat"), [("moran", "I"), ("geary", "C")])
@@ -472,6 +503,8 @@ def test_autocorr_wide_sparse(mode, matrix_type, owner, n_perms, monkeypatch):
     cols = np.arange(n_genes) if values.format == "csr" else np.arange(1, n_genes, 3)[::-1]
     devices = [0, 1] if owner == 1 else [0]
     adata = AnnData(values if owner is None else X_to_GPU(values, device=owner))
+    if owner == 0:
+        adata.X.data = cp.repeat(adata.X.data, 2)[::2]
     adata.obsp["spatial_connectivities"] = w
     genes = adata.var_names[cols]
 
@@ -511,8 +544,12 @@ def test_autocorr_analytic_variance(mode, stat):
     np.testing.assert_allclose(df["pval_norm"], stats.norm.sf(np.abs(z)), rtol=1e-6)
 
 
-@pytest.mark.parametrize("fmt", ["csr", "csc"])
-def test_autocorr_backed_sparse(fmt, tmp_path):
+@pytest.mark.parametrize(("fmt", "stream"), [("csr", False), ("csr", True), ("csc", False)])
+def test_autocorr_backed_sparse(fmt, stream, tmp_path, monkeypatch):
+    import h5py
+
+    from rapids_singlecell.squidpy_gpu import _autocorr
+
     x = sparse.random(51, 65, density=0.15, format=fmt, dtype=np.float64, random_state=17)
     adata = AnnData(x)
     adata.obsp["spatial_connectivities"] = sparse.random(51, 51, density=0.25, format="csr", random_state=31)
@@ -521,11 +558,25 @@ def test_autocorr_backed_sparse(fmt, tmp_path):
     path = tmp_path / "backed.h5ad"
     adata.write_h5ad(path)
     backed = read_h5ad(path, backed="r")
+    if stream:
+        monkeypatch.setattr(_autocorr, "sysconf", lambda _: 0)
+    values_read = []
+    getitem = h5py.Dataset.__getitem__
+
+    def read(dataset, key):
+        value = getitem(dataset, key)
+        if dataset.name == "/X/data":
+            values_read.append(value.size)
+        return value
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", read)
     try:
         actual = spatial_autocorr(backed, **kwargs)
     finally:
         backed.file.close()
     pd.testing.assert_frame_equal(actual, expected, rtol=1e-10, atol=1e-12)
+    if fmt == "csr":
+        assert sum(values_read) == x.nnz
 
 
 @pytest.mark.skipif(not MULTI_GPU_AVAILABLE, reason="Requires >= 2 GPUs")

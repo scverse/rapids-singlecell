@@ -97,7 +97,8 @@ void def_graph_ops(nb::module_& m) {
            gpu_array_c<const int, Device> indices,
            gpu_array_c<const T, Device> data, int first,
            gpu_array_c<T, Device> out, std::uintptr_t stream,
-           std::optional<gpu_array_c<const int, Device>> gene_offsets) {
+           std::optional<gpu_array_c<const int, Device>> gene_offsets,
+           bool canonical) {
             nb_require(
                 out.ndim() == 3 && out.shape(1) + 1 == indptr.size() &&
                     indices.size() == data.size() && first >= 0 &&
@@ -110,12 +111,13 @@ void def_graph_ops(nb::module_& m) {
                 0, (cudaStream_t)stream>>>(
                 indptr.data(), indices.data(), data.data(), n, first,
                 out.shape(0), out.shape(2),
-                gene_offsets ? gene_offsets->data() : nullptr, out.data());
+                gene_offsets ? gene_offsets->data() : nullptr, out.data(),
+                canonical);
             CUDA_CHECK_LAST_ERROR(autocorr_csr_blocks_kernel);
         },
         "indptr"_a.noconvert(), "indices"_a.noconvert(), "data"_a.noconvert(),
         nb::kw_only(), "first"_a, "out"_a.noconvert(), "stream"_a = 0,
-        "gene_offsets"_a.noconvert().none() = nb::none());
+        "gene_offsets"_a.noconvert().none() = nb::none(), "canonical"_a = true);
     m.def(
         "normalize",
         [](gpu_array_c<const P, Device> indptr,

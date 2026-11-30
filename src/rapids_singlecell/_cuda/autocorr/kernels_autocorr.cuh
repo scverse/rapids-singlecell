@@ -114,19 +114,20 @@ __global__ void autocorr_sums_kernel(const T* __restrict__ x,
     }
 }
 
-// A warp scatters one sorted CSR row into blocks of selected genes.
+// A warp scatters one CSR row into blocks of selected genes.
 template <typename T, typename P>
 __global__ void autocorr_csr_blocks_kernel(const P* indptr, const int* indices,
                                            const T* data, int n, int first,
                                            int blocks, int width,
-                                           const int* gene_offsets, T* out) {
+                                           const int* gene_offsets, T* out,
+                                           bool canonical) {
     const long long row =
         ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (row >= n) return;
     const int lane = threadIdx.x & 31;
     const P end = indptr[row + 1];
     P lo = indptr[row];
-    if (lane == 0 && first) {
+    if (canonical && lane == 0 && first) {
         P hi = end;
         while (lo < hi) {
             const P mid = lo + (hi - lo) / 2;
@@ -142,11 +143,18 @@ __global__ void autocorr_csr_blocks_kernel(const P* indptr, const int* indices,
         const int col = indices[k];
         const int rank = gene_offsets ? gene_offsets[col] : col;
         const int g = rank - first;
-        if (g >= (long long)blocks * width) break;
+        if (g < 0 || g >= (long long)blocks * width) {
+            if (canonical) break;
+            continue;
+        }
         if (gene_offsets && rank == gene_offsets[col + 1]) continue;
         const int block = width == 32 ? g >> 5 : g / width;
-        out[((long long)block * n + row) * width + (g - block * width)] =
-            data[k];
+        T* dest =
+            out + ((long long)block * n + row) * width + (g - block * width);
+        if (canonical)
+            *dest = data[k];
+        else
+            atomicAdd(dest, data[k]);
     }
 }
 

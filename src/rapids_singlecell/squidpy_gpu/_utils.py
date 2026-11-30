@@ -10,6 +10,8 @@ from pandas.api.types import infer_dtype
 from scipy import stats
 from scipy.sparse import issparse, spmatrix
 
+from rapids_singlecell.get import X_to_CPU, X_to_GPU
+
 
 def _check_precision_issues(score: np.ndarray, dtype: np.dtype) -> None:
     """Raise if a gene in this block has an undefined spatial score."""
@@ -125,8 +127,10 @@ def _g_moments(w):
             w = cp.asarray(w, dtype=dtype)
         w = cpx_sparse.csr_matrix(w, dtype=dtype)
     if not w.has_canonical_format:
-        w = w.astype(cp.float64)
-        w.sum_duplicates()
+        # SciPy consolidates duplicates in CSR without allocating a GPU COO sort.
+        host = X_to_CPU(w).astype(np.float64, copy=False)
+        host.sum_duplicates()
+        w = X_to_GPU(host, device=w.data.device.id)
     row = cp.empty(w.shape[0], dtype=cp.float64)
     col = cp.zeros_like(row)
     sums = cp.zeros(4, dtype=cp.float64)
