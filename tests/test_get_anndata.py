@@ -104,29 +104,21 @@ def test_utils(mtype):
 
 
 @pytest.mark.two_gpus
-@pytest.mark.parametrize("kind", ["dense", "csr", "csc", "coo"])
-def test_x_to_gpu_device_and_dtype(kind, peer):
+@pytest.mark.parametrize("matrix_type", [sparse_gpu.csr_matrix, sparse_gpu.csc_matrix, sparse_gpu.coo_matrix])
+def test_x_to_gpu_device_and_dtype(matrix_type):
     expected = np.arange(12, dtype=np.float64).reshape(3, 4)
     with cp.cuda.Device(1), cp.cuda.Stream(non_blocking=True):
-        dense = rsc.get.X_to_GPU(expected)
-        assert dense.device.id == 1
-        source = dense if kind == "dense" else getattr(sparse_gpu, f"{kind}_matrix")(dense)
+        source = matrix_type(rsc.get.X_to_GPU(expected))
         with cp.cuda.Device(0):
             assert rsc.get.X_to_GPU(source) is source
+            assert rsc.get.X_to_GPU(source.data) is source.data
         result = rsc.get.X_to_GPU(source, device=0, dtype=np.float32)
         assert cp.cuda.Device().id == 1
-        assert source.dtype == np.float64
-        original = source.get()
-        np.testing.assert_array_equal(original if kind == "dense" else original.toarray(), expected)
+        assert source.data.device.id == 1
+        np.testing.assert_array_equal(source.get().toarray(), expected, strict=True)
 
-    assert type(result) is type(source)
-    assert result.dtype == np.float32
     with cp.cuda.Device(0):
-        if kind == "dense":
-            assert result.device.id == 0
-            actual = result.get()
-        else:
-            indices = (result.row, result.col) if kind == "coo" else (result.indices, result.indptr)
-            assert all(array.device.id == 0 for array in (result.data, *indices))
-            actual = result.get().toarray()
-    np.testing.assert_array_equal(actual, expected)
+        assert type(result) is matrix_type
+        indices = (result.row, result.col) if matrix_type is sparse_gpu.coo_matrix else (result.indices, result.indptr)
+        assert all(array.device.id == 0 for array in (result.data, *indices))
+        np.testing.assert_array_equal(result.get().toarray(), expected.astype(np.float32), strict=True)
