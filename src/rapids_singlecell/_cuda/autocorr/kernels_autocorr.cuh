@@ -195,14 +195,21 @@ __global__ void autocorr_observed_kernel(
         for (long long i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; i < n;
              i += warps) {
             const double v = x[i * n_genes + gene] - offset;
-            double lag = 0;
-            for (P e = indptr[i]; e < indptr[i + 1]; ++e) {
-                const double other =
-                    x[(long long)indices[e] * n_genes + gene] - offset;
-                const double w = weights[e];
-                if constexpr (SAVE_LAG || !GEARY) lag += w * other;
-                if constexpr (GEARY) s[3] += w * ((v - other) * (v - other));
-            }
+            const auto score_neighbors = [&](double origin) {
+                double lag = 0;
+                for (P e = indptr[i]; e < indptr[i + 1]; ++e) {
+                    const double other =
+                        x[(long long)indices[e] * n_genes + gene] - origin;
+                    const double w = weights[e];
+                    if constexpr (SAVE_LAG || !GEARY) lag += w * other;
+                    if constexpr (GEARY)
+                        s[3] += w * ((v - other) * (v - other));
+                }
+                return lag;
+            };
+            // A zero origin skips an FP64 subtraction on every edge.
+            const double lag =
+                offset == 0 ? score_neighbors(0.0) : score_neighbors(offset);
             if constexpr (SAVE_LAG) z[i * n_genes + gene] = lag;
             s[0] += v;
             s[1] += v * v;
