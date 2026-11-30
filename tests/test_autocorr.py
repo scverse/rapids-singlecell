@@ -444,6 +444,14 @@ def test_autocorr_one_permutation_sparse(mode, stat):
         np.testing.assert_equal(result["pval_z_sim_fdr_bh"].to_numpy(), np.where(tied[cols], np.nan, 0.0))
 
 
+def test_autocorr_full_mask_with_repeated_var_names():
+    adata = AnnData(np.arange(24, dtype=np.float64).reshape(8, 3))
+    adata.var_names = ["A", "A", "B"]
+    adata.obsp["spatial_connectivities"] = sparse.eye(8, format="csr")
+    result = spatial_autocorr(adata, copy=True)
+    assert result.index.value_counts().to_dict() == {"A": 2, "B": 1}
+
+
 def test_autocorr_moran_weight_scaling():
     adata = AnnData(np.array([[0.0], [0.0], [1.0], [1.0]]))
     pairs = np.array([1, 0, 3, 2])

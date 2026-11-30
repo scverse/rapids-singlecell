@@ -357,7 +357,7 @@ def spatial_autocorr(
             params=params,
         )
 
-    df = pd.DataFrame({params["stat"]: score, **pval_results}, index=var_names[gene_mask]).loc[genes]
+    df = pd.DataFrame({params["stat"]: score, **pval_results}, index=var_names[gene_mask]).reindex(genes)
 
     if corr_method is not None and len(df):
         for pv in filter(lambda x: "pval" in x, df.columns):
