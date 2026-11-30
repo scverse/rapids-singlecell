@@ -21,6 +21,7 @@ from rapids_singlecell._compat import (
     _meta_sparse_csc_cpu,
     _meta_sparse_csr_cpu,
 )
+from rapids_singlecell._utils import _copy_to_device
 
 from ._utils import _get_obs_rep, _set_obs_rep
 
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
     from anndata import AnnData
 
 GPU_ARRAY_TYPE = Union[cp.ndarray, csr_matrix_gpu, csc_matrix_gpu, coo_matrix_gpu]  # noqa: UP007
-CPU_ARRAY_TYPE = Union[np.ndarray, csr_matrix_cpu, csc_matrix_cpu]  # noqa: UP007
+CPU_ARRAY_TYPE = Union[np.ndarray, csr_matrix_cpu, csr_array_cpu, csc_matrix_cpu, csc_array_cpu]  # noqa: UP007
 
 
 def anndata_to_GPU(
@@ -78,7 +79,13 @@ def anndata_to_GPU(
     return None
 
 
-def X_to_GPU(X: CPU_ARRAY_TYPE | DaskArray, warning: str = "X") -> GPU_ARRAY_TYPE | DaskArray:
+def X_to_GPU(
+    X: CPU_ARRAY_TYPE | GPU_ARRAY_TYPE | DaskArray,
+    warning: str = "X",
+    *,
+    device: int | None = None,
+    dtype: np.dtype | None = None,
+) -> GPU_ARRAY_TYPE | DaskArray:
     """
     Transfers matrices and arrays to the GPU
 
@@ -88,22 +95,49 @@ def X_to_GPU(X: CPU_ARRAY_TYPE | DaskArray, warning: str = "X") -> GPU_ARRAY_TYP
         Matrix or array to transfer to the GPU
     warning
         Warning message to display if the input is not supported
+    device
+        Destination GPU. By default, host inputs use the current GPU and GPU inputs stay on their device.
+        Applies to in-memory inputs.
+    dtype
+        Value dtype for in-memory inputs. The default preserves the input dtype.
     """
-    if isinstance(X, GPU_ARRAY_TYPE):
-        pass
-    elif isinstance(X, DaskArray):
+    if isinstance(X, DaskArray):
+        if device is not None or dtype is not None:
+            raise TypeError("The device and dtype arguments require an in-memory array.")
         if isinstance(X._meta, csr_matrix_cpu | csr_array_cpu | np.ndarray):
             meta = _meta_sparse if isinstance(X._meta, csr_matrix_cpu | csr_array_cpu) else _meta_dense
             X = X.map_blocks(X_to_GPU, meta=meta(X.dtype))
-    elif isinstance(X, csr_array_cpu | csr_matrix_cpu):
-        X = csr_matrix_gpu((X_to_GPU(X.data), X_to_GPU(X.indices), X_to_GPU(X.indptr)), shape=X.shape)
-    elif isinstance(X, csc_array_cpu | csc_matrix_cpu):
-        X = csc_matrix_gpu((X_to_GPU(X.data), X_to_GPU(X.indices), X_to_GPU(X.indptr)), shape=X.shape)
+        return X
+
+    if isinstance(X, GPU_ARRAY_TYPE):
+        owner = X.device.id if isinstance(X, cp.ndarray) else X.data.device.id
+        device = owner if device is None else device
+        if device == owner and (dtype is None or dtype == X.dtype):
+            return X
+        if isinstance(X, cp.ndarray):
+            with X.device:
+                values = X.astype(dtype) if dtype is not None and dtype != X.dtype else X
+            return _copy_to_device(values, device)
     elif isinstance(X, np.ndarray):
-        X = cp.array(X)
-    else:
+        with cp.cuda.Device(device):
+            return cp.array(X, dtype=dtype)
+    elif not isinstance(X, csr_matrix_cpu | csr_array_cpu | csc_matrix_cpu | csc_array_cpu):
         warnings.warn(f"{warning} not supported for GPU conversion returning {warning}", Warning, stacklevel=2)
-    return X
+        return X
+
+    data = X_to_GPU(X.data, device=device, dtype=dtype)
+    with cp.cuda.Device(device):
+        if isinstance(X, coo_matrix_gpu):
+            coords = (X_to_GPU(X.row, device=device), X_to_GPU(X.col, device=device))
+            result = coo_matrix_gpu((data, coords), shape=X.shape)
+            result.has_canonical_format = X.has_canonical_format
+            return result
+        compressed = csr_matrix_gpu if X.format == "csr" else csc_matrix_gpu
+        arrays = (data, X_to_GPU(X.indices, device=device), X_to_GPU(X.indptr, device=device))
+        result = compressed(arrays, shape=X.shape)
+    if getattr(X, "_has_canonical_format", False):
+        result.has_canonical_format = True
+    return result
 
 
 def anndata_to_CPU(

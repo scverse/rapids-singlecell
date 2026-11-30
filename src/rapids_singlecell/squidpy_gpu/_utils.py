@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-from typing import (
-    TYPE_CHECKING,
-    Any,
-)
+from typing import TYPE_CHECKING, Any
 
 import cupy as cp
 import numpy as np
@@ -13,15 +10,10 @@ from pandas.api.types import infer_dtype
 from scipy import stats
 from scipy.sparse import issparse, spmatrix
 
-if TYPE_CHECKING:
-    from threading import Event
 
-
-def _check_precision_issues(score: np.ndarray, dtype: np.dtype, invalid_score: Event) -> None:
-    """Stop all scoring workers when a completed block contains a non-finite score."""
+def _check_precision_issues(score: np.ndarray, dtype: np.dtype) -> None:
+    """Raise if a gene in this block has an undefined spatial score."""
     if not np.isfinite(score).all():
-        invalid_score.set()
-    if invalid_score.is_set():
         if dtype == np.float32:
             raise ValueError(
                 "Detected nan/inf values in results with float32 precision. "
@@ -133,7 +125,7 @@ def _g_moments(w):
             w = cp.asarray(w, dtype=dtype)
         w = cpx_sparse.csr_matrix(w, dtype=dtype)
     if not w.has_canonical_format:
-        w = w.astype(cp.float64, copy=True)
+        w = w.astype(cp.float64)
         w.sum_duplicates()
     row = cp.empty(w.shape[0], dtype=cp.float64)
     col = cp.zeros_like(row)

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import cupy as cp
 import numpy as np
 import pytest
 from anndata import AnnData
+from cupyx.scipy import sparse as sparse_gpu
 from scipy.sparse import csc_array, csc_matrix, csr_array, csr_matrix
 
 import rapids_singlecell as rsc
@@ -99,3 +101,32 @@ def test_utils(mtype):
     _check_gpu_X(adata.layers["test"])
     rsc.get.anndata_to_CPU(adata, convert_all=True)
     assert isinstance(adata.layers["test"], np.ndarray | csr_matrix | csc_matrix)
+
+
+@pytest.mark.two_gpus
+@pytest.mark.parametrize("kind", ["dense", "csr", "csc", "coo"])
+def test_x_to_gpu_device_and_dtype(kind, peer):
+    expected = np.arange(12, dtype=np.float64).reshape(3, 4)
+    with cp.cuda.Device(1), cp.cuda.Stream(non_blocking=True):
+        dense = rsc.get.X_to_GPU(expected)
+        assert dense.device.id == 1
+        source = dense if kind == "dense" else getattr(sparse_gpu, f"{kind}_matrix")(dense)
+        with cp.cuda.Device(0):
+            assert rsc.get.X_to_GPU(source) is source
+        result = rsc.get.X_to_GPU(source, device=0, dtype=np.float32)
+        assert cp.cuda.Device().id == 1
+        assert source.dtype == np.float64
+        original = source.get()
+        np.testing.assert_array_equal(original if kind == "dense" else original.toarray(), expected)
+
+    assert type(result) is type(source)
+    assert result.dtype == np.float32
+    with cp.cuda.Device(0):
+        if kind == "dense":
+            assert result.device.id == 0
+            actual = result.get()
+        else:
+            indices = (result.row, result.col) if kind == "coo" else (result.indices, result.indptr)
+            assert all(array.device.id == 0 for array in (result.data, *indices))
+            actual = result.get().toarray()
+    np.testing.assert_array_equal(actual, expected)
