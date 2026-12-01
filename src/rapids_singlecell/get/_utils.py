@@ -44,9 +44,28 @@ def _require_anndata_acc():
     return A
 
 
+_MATRIX_FORMS = "`X`, `layers.<key>`, `obsm.<key>`, `varm.<key>`, `obsp.<key>`, or `varp.<key>`"
+
+
+def _x_name_error(spec: str) -> ValueError | None:
+    """Return an error for strings like `X_pca` that only start with `X`.
+
+    anndata<0.13.3 resolves every string starting with `X` to `A.X`
+    (fixed in scverse/anndata#2605), so `use="X_pca"` would silently use `.X`.
+    """
+    if not spec.startswith("X") or (name := spec.split("[", 1)[0]) == "X":
+        return None
+    hint = "" if "[" in spec else f" Did you mean `obsm.{name}` or `layers.{name}`?"
+    return ValueError(f"Unknown accessor name {name!r}.{hint}")
+
+
 def _resolve_vector_acc(spec: str, *, strict: bool):
     """Resolve a vector string across released and development AnnData APIs."""
     resolve = _require_anndata_acc().resolve
+    if (err := _x_name_error(spec)) is not None:
+        if strict:
+            raise err
+        return None
     kwargs = {"strict": strict}
     if "vec" in signature(resolve).parameters:
         kwargs["vec"] = True
@@ -56,20 +75,21 @@ def _resolve_vector_acc(spec: str, *, strict: bool):
 def _resolve_matrix_acc(spec: str) -> ArrAcc:
     """Resolve a whole-array accessor string across AnnData accessor versions."""
     acc_api = _require_anndata_acc()
+    if (err := _x_name_error(spec)) is not None:
+        raise err
+    if spec != "X" and "." not in spec:
+        raise ValueError(
+            f"Cannot parse matrix accessor {spec!r}. Expected {_MATRIX_FORMS}, e.g. `obsm.{spec}` or `layers.{spec}`."
+        )
     if "vec" in signature(acc_api.resolve).parameters:
         return acc_api.resolve(spec, vec=False)
     if spec == "X":
         return acc_api.X
-    if "." in spec:
-        name, key = spec.split(".", 1)
-        mapping = getattr(acc_api, name, None)
-        if name in {"layers", "obsm", "varm", "obsp", "varp"} and mapping is not None:
-            return mapping[key]
-    raise ValueError(
-        f"Cannot parse matrix accessor {spec!r}. Expected `X`, "
-        "`layers.<key>`, `obsm.<key>`, `varm.<key>`, `obsp.<key>`, "
-        "or `varp.<key>`."
-    )
+    name, key = spec.split(".", 1)
+    mapping = getattr(acc_api, name, None)
+    if name in {"layers", "obsm", "varm", "obsp", "varp"} and mapping is not None:
+        return mapping[key]
+    raise ValueError(f"Cannot parse matrix accessor {spec!r}. Expected {_MATRIX_FORMS}.")
 
 
 def _get_accessor_array(adata: AnnData, acc: ArrAcc) -> Any:

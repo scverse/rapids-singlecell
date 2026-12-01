@@ -104,3 +104,79 @@ def test_string_specs_without_resolve_vec(monkeypatch) -> None:
     assert "highly_variable_nbatches" in adata.var
     assert_array_equal(adata.varm["PCs"][~adata.var["highly_variable"].to_numpy()], 0)
     assert adata.obs["x"].nunique() == 2
+
+
+def _bare_key_adata() -> ad.AnnData:
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(rng.poisson(rng.gamma(2.0, 1.0, 40) + 0.2, (100, 40)).astype(np.float32))
+    adata.obs["batch"] = np.tile(["a", "b"], 50)
+    adata.obsm["X_pca_harmony"] = rng.normal(size=(100, 5)).astype(np.float32)
+    adata.layers["X_counts"] = adata.X.copy()
+    rsc.get.anndata_to_GPU(adata, convert_all=True)
+    return adata
+
+
+_BARE_KEY_CALLS = {
+    "neighbors": lambda adata: rsc.pp.neighbors(adata, use="X_pca_harmony"),
+    "pca": lambda adata: rsc.pp.pca(adata, n_comps=2, use="X_counts"),
+    "harmony_integrate": lambda adata: rsc.pp.harmony_integrate(adata, "batch", use="X_pca_harmony"),
+    "tsne": lambda adata: rsc.tl.tsne(adata, use="X_pca_harmony"),
+    "scrublet": lambda adata: rsc.pp.scrublet(adata, use="X_counts"),
+    "aggregate": lambda adata: rsc.get.aggregate(adata, "batch", "mean", use="X_pca_harmony"),
+}
+
+
+@pytest.fixture(params=["installed", "anndata<0.13.3"])
+def acc_resolve(request, monkeypatch) -> None:
+    """Also model anndata<0.13.3, whose `A.resolve` returns `A.X` for any string starting with `X`."""
+    acc = pytest.importorskip("anndata.acc").A
+    if request.param == "installed":
+        return
+    resolve = acc.resolve
+    has_vec = "vec" in signature(resolve).parameters
+
+    def old_resolve(self, spec, *, strict=True, vec=None):
+        if spec.startswith("X") and "[" not in spec:
+            return self.X
+        return resolve(spec, strict=strict, **({"vec": vec} if has_vec else {}))
+
+    monkeypatch.setattr(type(acc), "resolve", old_resolve)
+
+
+@pytest.mark.parametrize("call", _BARE_KEY_CALLS.values(), ids=_BARE_KEY_CALLS.keys())
+@pytest.mark.usefixtures("acc_resolve")
+def test_use_bare_key_starting_with_x_raises(call) -> None:
+    """`use="X_pca_harmony"` must not silently fall back to `.X` (scverse/anndata#2605)."""
+    adata = _bare_key_adata()
+    with pytest.raises(ValueError, match=r"Unknown accessor name 'X_"):
+        call(adata)
+    assert "neighbors" not in adata.uns
+    assert set(adata.obsm) == {"X_pca_harmony"}
+
+
+@pytest.mark.usefixtures("acc_resolve")
+def test_use_bare_key_error_suggests_accessor() -> None:
+    adata = _bare_key_adata()
+    with pytest.raises(ValueError, match=r"Did you mean `obsm\.X_pca_harmony` or `layers\.X_pca_harmony`\?"):
+        rsc.pp.neighbors(adata, use="X_pca_harmony")
+    with pytest.raises(ValueError, match=r"Cannot parse matrix accessor 'counts'.*`layers\.counts`"):
+        rsc.pp.highly_variable_genes(adata, n_top_genes=10, flavor="seurat_v3", use="counts")
+
+
+@pytest.mark.usefixtures("acc_resolve")
+def test_use_obsm_accessor_string_still_works() -> None:
+    adata = _bare_key_adata()
+    rsc.pp.neighbors(adata, use="obsm.X_pca_harmony", n_neighbors=5)
+    assert adata.uns["neighbors"]["params"]["use_rep"] == "X_pca_harmony"
+    rsc.pp.neighbors(adata, use="X", n_neighbors=5, out="obsp.on_x")
+    assert adata.uns["on_x"]["params"]["use_rep"] == "X"
+
+
+@pytest.mark.usefixtures("acc_resolve")
+def test_vector_spec_starting_with_x_raises() -> None:
+    from rapids_singlecell.get._utils import _resolve_vector_acc
+
+    with pytest.raises(ValueError, match=r"Unknown accessor name 'X_umap'"):
+        _resolve_vector_acc("X_umap[:, 0]", strict=True)
+    assert _resolve_vector_acc("X_umap[:, 0]", strict=False) is None
+    assert _resolve_vector_acc("Xist", strict=False) is None
