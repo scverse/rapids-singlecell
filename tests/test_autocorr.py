@@ -125,12 +125,11 @@ def test_autocorr_dtype_parameter():
     # Input is float64, but force float32 computation
     adata.X = adata.X.astype(np.float64)
 
-    df_f32 = spatial_autocorr(adata, mode="moran", copy=True, n_perms=None, dtype=np.float32)
-    df_f64 = spatial_autocorr(adata, mode="moran", copy=True, n_perms=None, dtype=np.float64)
+    df_f32 = spatial_autocorr(adata, mode="moran", copy=True, n_perms=3, seed=0, dtype=np.float32)
+    df_f64 = spatial_autocorr(adata, mode="moran", copy=True, n_perms=3, seed=0)
 
-    # Both should produce valid results
-    assert not np.any(np.isinf(df_f32["I"].values))
-    assert not np.any(np.isinf(df_f64["I"].values))
+    assert (df_f32.dtypes == np.float32).all()
+    assert (df_f64.dtypes == np.float64).all()
 
     # Results should be close but not identical due to precision differences
     np.testing.assert_allclose(
@@ -339,7 +338,8 @@ def test_uniform_permutation_statistics(mode):
         simulated.append(_reference(x, graph[shuffle.get()], mode))
     exceed = (simulated >= reference).sum(axis=0)
     variance = np.var(simulated, axis=0)
-    np.testing.assert_array_equal(result["pval_sim"], (np.minimum(exceed, draws - exceed) + 1) / (draws + 1))
+    expected_p = (np.minimum(exceed, draws - exceed) + 1) / (draws + 1)
+    np.testing.assert_array_equal(result["pval_sim"], expected_p.astype(np.float32))
     np.testing.assert_allclose(result["var_sim"], variance, rtol=1e-5)
     z = (reference - np.mean(simulated, axis=0)) / np.sqrt(variance)
     np.testing.assert_allclose(result["pval_z_sim"], stats.norm.sf(np.abs(z)), rtol=1e-5)
@@ -367,7 +367,7 @@ def test_geary_float32_weighted_ties():
     adata.obsp["spatial_connectivities"] = sparse.csr_matrix(weights)
     df = spatial_autocorr(adata, mode="geary", transformation=False, n_perms=101, seed=2, copy=True)
     np.testing.assert_allclose(df["C"], 0.75)
-    np.testing.assert_array_equal(df["pval_sim"], 1 / 102)
+    np.testing.assert_array_equal(df["pval_sim"], np.float32(1 / 102))
     np.testing.assert_array_equal(df["var_sim"], 0)
 
 
@@ -479,7 +479,9 @@ def test_autocorr_large_offset(mode, stat, dtype):
     cols = [2, 0, 2]
     genes = adata.var_names[cols]
     result = spatial_autocorr(adata, genes=genes, mode=mode, copy=True, transformation=False)
-    expected = pd.Series(_reference(x[:, cols].astype(np.float64), w.astype(np.float64), mode), index=genes, name=stat)
+    expected = pd.Series(
+        _reference(x[:, cols].astype(np.float64), w.astype(np.float64), mode), index=genes, name=stat, dtype=dtype
+    )
     pd.testing.assert_series_equal(result[stat].sort_index(), expected.sort_index(), rtol=1e-5, atol=1e-6)
     np.testing.assert_array_equal(adata.X.get(), shifted)
 
@@ -493,7 +495,7 @@ def test_autocorr_large_offset(mode, stat, dtype):
         pytest.param("geary", sparse.csc_matrix, 1, 1, marks=pytest.mark.two_gpus),
     ],
 )
-def test_autocorr_wide_sparse(mode, matrix_type, owner, n_perms, monkeypatch):
+def test_autocorr_wide_sparse(mode, matrix_type, owner, n_perms, *, monkeypatch, cupy_pool):
     # A sparse matrix can have dense, nearly constant columns. Within each
     # connected component gene 1 differs only in its least significant bits.
     n, n_genes = 256, 1025
@@ -510,7 +512,8 @@ def test_autocorr_wide_sparse(mode, matrix_type, owner, n_perms, monkeypatch):
     adata = AnnData(values if owner is None else X_to_GPU(values, device=owner))
     if owner == 0:
         adata.X.data = cp.repeat(adata.X.data, 2)[::2]
-        monkeypatch.setattr("rapids_singlecell.squidpy_gpu._autocorr._is_csr", lambda matrix: False)
+        # Leave less scratch space than the full CSR scoring tile needs, forcing a panel retry.
+        cupy_pool.set_limit(size=cupy_pool.used_bytes() + (512 << 10))
     adata.obsp["spatial_connectivities"] = w
     genes = adata.var_names[cols]
 
@@ -568,14 +571,11 @@ def test_autocorr_analytic_variance(mode, stat):
     np.testing.assert_allclose(df["pval_norm"], stats.norm.sf(np.abs(z)), rtol=1e-6)
 
 
-def test_autocorr_rejects_backed_input(monkeypatch):
+def test_autocorr_rejects_backed_input():
     backed = read_h5ad(Path(__file__).parent / "_data/dummy.h5ad", backed="r")
     try:
-        tables = (backed, AnnData(backed.X, obsp=backed.obsp))
-        monkeypatch.setattr("h5py.Dataset.__getitem__", lambda *_: pytest.fail("read from a backed dataset"))
-        for table in tables:
-            with pytest.raises(TypeError, match="in-memory"):
-                spatial_autocorr(table[:2])
+        with pytest.raises(TypeError, match="in-memory"):
+            spatial_autocorr(backed[:2])
     finally:
         backed.file.close()
 

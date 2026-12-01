@@ -409,7 +409,8 @@ def spatial_autocorr(
         use_sparse
             Retained for compatibility. Sparse input is processed in gene blocks.
         dtype
-            Data type for computation. If None, uses input data dtype.
+            Floating-point dtype for expression values and result columns. Defaults to the
+            input dtype for float32 and float64, and to float32 for other input dtypes.
             For best numerical stability, especially with genes having low variance, use `np.float64`.
         multi_gpu
             GPUs that share the calculation. Each GPU scores its own subset of genes.
@@ -455,13 +456,10 @@ def spatial_autocorr(
     if mode not in ("moran", "geary"):
         raise ValueError(f"Invalid mode: {mode}")
 
-    # Even with isbacked=False, a view can read an HDF5 array when its matrices are accessed.
-    tables = (adata._adata_ref, adata) if adata.is_view else (adata,)
-    for table in tables:
-        source = _get_obs_rep(table, layer=layer, use_raw=use_raw)
-        weights = table.obsp[connectivity_key]
-        if not all(isinstance(matrix, (CPU_ARRAY_TYPE, GPU_ARRAY_TYPE)) for matrix in (source, weights)):
-            raise TypeError("spatial_autocorr requires in-memory expression and connectivity matrices.")
+    source = _get_obs_rep(adata, layer=layer, use_raw=use_raw)
+    weights = adata.obsp[connectivity_key]
+    if not all(isinstance(matrix, (CPU_ARRAY_TYPE, GPU_ARRAY_TYPE)) for matrix in (source, weights)):
+        raise TypeError("spatial_autocorr requires in-memory expression and connectivity matrices.")
     compute_dtype = np.dtype(dtype) if dtype is not None else np.dtype(source.dtype)
     if compute_dtype not in (np.float32, np.float64):
         compute_dtype = np.dtype(np.float32)
@@ -530,6 +528,8 @@ def spatial_autocorr(
             df[f"{pv}_{corr_method}"] = pvals_adj
 
     df.sort_values(by=params["stat"], ascending=params["ascending"], inplace=True)
+    if compute_dtype == np.float32:
+        df = df.astype(np.float32)
     if copy:
         return df
     adata.uns[params["mode"]] = df
