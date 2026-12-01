@@ -4,6 +4,8 @@ Process datasets larger than GPU memory by chunking work with Dask while keeping
 
 ## Quick start
 
+The {mod}`rapids_singlecell.io` functions used in this guide are experimental. Their parameters and defaults may change.
+
 {func}`rapids_singlecell.dask.start_cluster` starts a local Dask cluster with one worker per GPU and settings that work out of the box,
 and returns a regular Dask {class}`~distributed.Client` for it;
 and {func}`rapids_singlecell.io.read_lazy` loads an AnnData zarr store with `X` as a Dask array of GPU chunks:

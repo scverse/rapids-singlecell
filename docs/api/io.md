@@ -1,5 +1,9 @@
 # Reading data: `io`
 
+```{note}
+The `rapids_singlecell.io` API is experimental. Function parameters and defaults for chunking and GPU reads may change in future releases.
+```
+
 Read AnnData zarr stores lazily for out-of-core analysis. With [zarr-kvikio](https://github.com/scverse/zarr-kvikio),
 KvikIO and nvCOMP installed, eligible local chunks can be read and decompressed in GPU memory
 (see {doc}`/out_of_core`).
