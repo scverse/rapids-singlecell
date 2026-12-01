@@ -11,13 +11,14 @@ from scanpy import logging as logg
 from scverse_misc import deprecated_arg
 
 from rapids_singlecell import preprocessing as pp
+from rapids_singlecell._compat import DaskArray
 from rapids_singlecell._utils._random import (
     RNGLike,
     SeedLike,
     _accepts_legacy_random_state,
     _LegacyRng,
 )
-from rapids_singlecell.get import _get_arr
+from rapids_singlecell.get import X_to_GPU, _get_arr
 from rapids_singlecell.get._out import (
     DEPR_BATCH_KEY,
     DEPR_USE,
@@ -26,7 +27,6 @@ from rapids_singlecell.get._out import (
     _use_args,
     _write_dests,
     deprecated_copy,
-    own_deprecations,
 )
 from rapids_singlecell.get._utils import AdRef, LayerAcc, _get_vec, _to_numpy_1d
 
@@ -51,6 +51,51 @@ class ScrubletOut(TypedDict, total=False):
 
     doublet_score: AdRef | str
     predicted_doublet: AdRef | str
+
+
+def scrublet_split_batches(capture: pd.Series, *, max_size: int, rng: SeedLike | RNGLike | None = None) -> pd.Series:
+    """Assign cells within each capture to random groups of at most `max_size` for Scrublet.
+
+    Parameters
+    ----------
+    capture
+        Per-cell capture library labels, for example `adata.obs["library"]`.
+    max_size
+        Maximum cells per scoring group. Smaller captures stay together. If the final
+        group would contain fewer than half this many cells, balance the last two groups.
+    rng
+        Seed or generator for assigning cells to groups, independent of the Scrublet RNG.
+
+    Returns
+    -------
+    A categorical Series with the input index and unique group IDs across captures.
+    Save it in `.obs` and pass that column to :func:`scrublet` as `batch`. Each group
+    fits its own model and threshold, so splitting can change doublet calls.
+    """
+    if isinstance(max_size, bool) or not isinstance(max_size, int | np.integer) or max_size < 1:
+        raise ValueError("max_size must be a positive integer.")
+    if capture.isna().any():
+        raise ValueError("Every cell must have a capture label.")
+
+    max_size = int(max_size)
+    rng = np.random.default_rng(rng)
+    codes = np.empty(len(capture), dtype=np.intp)
+    # Scrublet spawns RNGs in sorted label order. Reserve each capture's original slot.
+    captures = capture.groupby(capture.to_numpy(), sort=True).indices
+    n_groups = len(captures)
+    for capture_id, rows in enumerate(captures.values()):
+        codes[rows] = capture_id
+        if len(rows) <= max_size:
+            continue
+        cuts = np.arange(max_size, len(rows), max_size)
+        if 2 * (len(rows) - cuts[-1]) < max_size:
+            cuts[-1] = (cuts[-1] - max_size + len(rows)) // 2
+        for group in np.split(rng.permutation(rows), cuts)[1:]:
+            codes[group] = n_groups
+            n_groups += 1
+    categories = pd.RangeIndex(n_groups).astype(str).str.zfill(len(str(n_groups - 1)))
+    labels = pd.Categorical.from_codes(codes, categories=categories)
+    return pd.Series(labels, index=capture.index, name="scrublet_batch")
 
 
 @_accepts_legacy_random_state(0)
@@ -110,6 +155,9 @@ def scrublet(
         filtering genes and cells and selecting highly-variable genes.
     batch
         Optional annotation discriminating between batches, e.g. `A.obs['batch']` (or `'obs.batch'`).
+        Required with Dask counts. Each capture library is processed on one GPU and must
+        fit there together with its simulated doublets and scoring intermediates.
+        Dask inputs must use internally simulated doublets.
     sim_doublet_ratio
         Number of doublets to simulate relative to the number of observed
         transcriptomes.
@@ -229,6 +277,12 @@ def scrublet(
         obs=pd.DataFrame(index=adata.obs_names),
         var=pd.DataFrame(index=adata.var_names),
     )
+    is_dask = isinstance(adata_obs.X, DaskArray)
+    if is_dask and batch is None:
+        raise ValueError("Dask counts require a `batch` annotation identifying capture libraries.")
+    if is_dask and adata_sim is not None:
+        raise ValueError("Passing `adata_sim` with Dask counts is unsupported.")
+    keep_uns = dests is not True
 
     def _run_scrublet(
         ad_obs: AnnData,
@@ -240,43 +294,28 @@ def scrublet(
         # counts and simulating doublets
 
         if ad_sim is None:
-            with own_deprecations():
-                pp.filter_genes(ad_obs, min_cells=3, verbose=False)
-                pp.filter_cells(ad_obs, min_genes=3, verbose=False)
+            pp.filter_genes(ad_obs, min_cells=3, verbose=False)
+            pp.filter_cells(ad_obs, min_genes=3, verbose=False)
 
-                # Doublet simulation will be based on the un-normalised counts, but on the
-                # selection of genes following normalisation and variability filtering. So
-                # we need to save the raw and subset at the same time.
+            # Select genes on log-normalized counts, then simulate from the matching raw counts.
+            ad_obs.layers["raw"] = ad_obs.X.copy()
+            pp.normalize_total(ad_obs)
+            logged = AnnData(pp.log1p(ad_obs.X), obs=ad_obs.obs, var=ad_obs.var)
+            hvg = pp.highly_variable_genes(logged, flavor="seurat", out=True)
+            del logged
+            ad_obs = ad_obs[:, hvg["highly_variable"]].copy()
+            ad_sim = scrublet_simulate_doublets(
+                AnnData(ad_obs.layers.pop("raw"), obs=ad_obs.obs, var=ad_obs.var),
+                sim_doublet_ratio=sim_doublet_ratio,
+                synthetic_doublet_umi_subsampling=synthetic_doublet_umi_subsampling,
+                rng=rng,
+            )
 
-                ad_obs.layers["raw"] = ad_obs.X.copy()
-                pp.normalize_total(ad_obs)
-
-                # HVG process needs log'd data.
-
-                ad_obs.layers["logged"] = pp.log1p(ad_obs, inplace=False)
-                pp.highly_variable_genes(ad_obs, layer="logged", flavor="seurat")
-                del ad_obs.layers["logged"]
-                ad_obs = ad_obs[:, ad_obs.var["highly_variable"]].copy()
-
-                # Simulate the doublets based on the raw expressions from the normalised
-                # and filtered object.
-
-                ad_sim = scrublet_simulate_doublets(
-                    ad_obs,
-                    layer="raw",
-                    sim_doublet_ratio=sim_doublet_ratio,
-                    synthetic_doublet_umi_subsampling=synthetic_doublet_umi_subsampling,
-                    rng=rng,
-                )
-
-                if log_transform:
-                    pp.log1p(ad_obs)
-                    pp.log1p(ad_sim)
-                del ad_obs.layers["raw"]
-                # Now normalise simulated and observed in the same way
-
-                pp.normalize_total(ad_obs, target_sum=1e6)
-                pp.normalize_total(ad_sim, target_sum=1e6)
+            if log_transform:
+                pp.log1p(ad_obs)
+                pp.log1p(ad_sim)
+            pp.normalize_total(ad_obs, target_sum=1e6)
+            pp.normalize_total(ad_sim, target_sum=1e6)
 
         ad_obs = _scrublet_call_doublets(
             adata_obs=ad_obs,
@@ -295,7 +334,12 @@ def scrublet(
             verbose=verbose,
         )
 
-        return {"obs": ad_obs.obs, "uns": ad_obs.uns["scrublet"]}
+        info = ad_obs.uns["scrublet"]
+        return {
+            "obs": ad_obs.obs[list(ScrubletResult._fields)],
+            "uns": info if keep_uns else None,
+            "threshold_failed": "threshold" not in info,
+        }
 
     if batch is not None:
         try:
@@ -306,18 +350,22 @@ def scrublet(
         # Run Scrublet independently on batches and return just the
         # scrublet-relevant parts of the objects to add to the input object
 
-        batches = np.unique(batch_info)
-        # spawn sub-rngs so this can maybe be parallelized without changing
-        # random number generation
-        sub_rngs = rng.spawn(len(batches))
-        scrubbed = [
-            _run_scrublet(
-                adata_obs[batch_info == batch].copy(),
-                adata_sim,
-                rng=sub_rng,
+        if is_dask:
+            batches, scrubbed = _scrublet_dask_batches(
+                adata_obs.X, batch_info, _run_scrublet, rng, subsampling=synthetic_doublet_umi_subsampling < 1
             )
-            for batch, sub_rng in zip(batches, sub_rngs, strict=True)
-        ]
+            if verbose:
+                failed = batches[[r["threshold_failed"] for r in scrubbed]].tolist()
+                if failed:
+                    logg.warning(
+                        f"Scrublet could not set a threshold for captures {failed}. They received no doublet calls."
+                    )
+        else:
+            batches = np.unique(batch_info)
+            scrubbed = [
+                _run_scrublet(adata_obs[batch_info == batch].copy(), adata_sim, rng=sub_rng)
+                for batch, sub_rng in zip(batches, rng.spawn(len(batches)), strict=True)
+            ]
         scrubbed_obs = pd.concat([scrub["obs"] for scrub in scrubbed])
         # Save the .uns from each batch separately, and record that we've done
         # batched analysis, so e.g. the plotting function knows what to do.
@@ -331,7 +379,7 @@ def scrublet(
 
     logg.info("    Scrublet finished", time=start)
     # Copy outcomes in input order (cells filtered out in preprocessing get NaN)
-    scrubbed_obs = scrubbed_obs.reindex(adata.obs_names)
+    scrubbed_obs = scrubbed_obs.reindex(pd.RangeIndex(adata.n_obs) if is_dask else adata.obs_names)
     vals = ScrubletResult(*(scrubbed_obs[name].to_numpy() for name in ScrubletResult._fields))
     if dests is True:
         return vals
@@ -339,6 +387,101 @@ def scrublet(
     _write_dests(adata, vals, dests)
     adata.uns[uns_key] = uns
     return None
+
+
+def _gather_capture(X, rows):
+    if rows[-1] - rows[0] + 1 == len(rows):
+        capture = X[rows[0] : rows[-1] + 1]
+    else:
+        starts = np.r_[0, np.cumsum(X.chunks[0])]
+        cuts = rows.searchsorted(starts)
+
+        def select_rows(block, block_id):
+            i = block_id[0]
+            return block[rows[cuts[i] : cuts[i + 1]] - starts[i]]
+
+        # Slice inside each read task. Rechunking skips the zero-length output chunks.
+        capture = X.map_blocks(select_rows, chunks=(tuple(np.diff(cuts)), X.chunks[1]), meta=X._meta)
+    return capture.rechunk((-1, -1)).to_delayed().item()
+
+
+def _scrublet_dask_batches(X, batch_info, run, rng, *, subsampling):
+    """Score each capture on a worker and map its surviving cells back to input row positions."""
+    from copy import copy
+    from itertools import islice
+
+    import dask
+    from dask.base import get_scheduler
+
+    if len(batch_info) == 0 or pd.isna(batch_info).any():
+        raise ValueError("Dask counts require a capture library label for every cell in `batch`.")
+    groups = pd.Series(batch_info).groupby(batch_info, sort=True).indices
+    legacy = isinstance(rng, _LegacyRng)
+    legacy_seed = rng.arg if legacy and isinstance(rng.arg, int | np.integer) else None
+    # A mutable legacy seed or UMI subsampling advances the same RandomState across captures.
+    carry_state = legacy and (legacy_seed is None or subsampling)
+    state = rng.state if carry_state else None
+
+    @dask.delayed
+    def score(matrix, batch_rng):
+        if legacy:
+            rs = copy(batch_rng) if carry_state else None
+            batch_rng = _LegacyRng(legacy_seed if legacy_seed is not None else rs, rs)
+        return run(AnnData(X_to_GPU(matrix)), rng=batch_rng), batch_rng.state if carry_state else None
+
+    try:
+        from distributed import Client
+    except ImportError:
+        client = None
+    else:
+        owner = getattr(get_scheduler(), "__self__", None)
+        client = owner if isinstance(owner, Client) else None
+
+    captures = zip(groups.values(), rng.spawn(len(groups)), strict=True)
+    results = []
+    # Bound the gathers as well as the scores. Interleaved groups may reread a source chunk.
+    while len(results) < len(groups):
+        workers = list(client.nthreads()) if client is not None and not carry_state else []
+        wave = islice(captures, max(1, len(workers)))
+        tasks = [score(_gather_capture(X, rows), state if legacy else child) for rows, child in wave]
+        if client is None:
+            completed = dask.compute(*tasks, scheduler="synchronous")
+        elif len(tasks) == 1:
+            completed = client.compute(tasks, sync=True)
+        else:
+            completed = _score_on_workers(client, tasks, workers)
+        for result, next_state in completed:
+            results.append(result)
+            if carry_state:
+                state = next_state
+    if carry_state:
+        rng.state.set_state(state.get_state())
+    for rows, result in zip(groups.values(), results, strict=True):
+        obs = result["obs"]
+        obs.index = rows[obs.index.to_numpy(dtype=np.intp)]
+        if carry_state and result["uns"] is not None:
+            result["uns"]["parameters"]["random_state"] = rng.arg
+    return batch_info[[rows[0] for rows in groups.values()]], results
+
+
+def _score_on_workers(client, tasks, workers):
+    from distributed import wait
+
+    futures = [client.compute(task, workers=worker) for task, worker in zip(tasks, workers, strict=False)]
+    # Dask can wait indefinitely for a pinned worker whose replacement has a new address.
+    with client.as_current():
+        while True:
+            try:
+                wait(futures, timeout=5)
+            except TimeoutError:
+                active = client.nthreads()
+                if any(w not in active and not f.done() for w, f in zip(workers, futures, strict=False)):
+                    client.cancel(futures)
+                    raise RuntimeError(
+                        "A Dask worker left while Scrublet was scoring captures. Retry the call."
+                    ) from None
+            else:
+                return client.gather(futures)
 
 
 def _ref_to_uns(ref: AdRef | str, vals: np.ndarray) -> str | np.ndarray:

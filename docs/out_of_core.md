@@ -254,6 +254,7 @@ The functions below are implemented to run on Dask‑backed `AnnData` with GPU a
 - {func}`~.pp.scale`
 - {func}`~.pp.regress_out`
 - {func}`~.pp.pca`
+- {func}`~.pp.scrublet` with a capture annotation such as `batch="obs.library"`. Dask collects and scores one capture at a time per GPU worker. Without a distributed client, it reads one chunk at a time on the caller's GPU. Each capture, its simulated doublets, and its scoring intermediates must fit on that GPU. Interleaved captures select their rows during chunk reads and may reread the same storage chunks. Storing rows by capture minimizes these reads. Legacy random states that advance across captures require sequential scoring to reproduce eager results.
 - {func}`~.tl.score_genes`
 - {func}`~.tl.score_genes_cell_cycle`
 - `tl.louvain` (deprecated; set `use_dask=True` to distribute graph clustering)
@@ -267,6 +268,17 @@ For Dask inputs, {func}`~.pp.normalize_total` does not support
 `exclude_highly_expressed=True`. {func}`~.pp.pca` uses the
 `covariance_eigh` solver by default; `chunked=True`, `lanczos`, and `randomized` are not
 supported.
+
+### Splitting a large Scrublet capture
+
+If a capture exceeds one GPU’s memory, {func}`~.pp.scrublet_split_batches` can randomly partition its cells into smaller scoring groups.
+Each group selects its own variable genes, simulates doublets, fits PCA, and estimates a threshold. Doublet calls can therefore differ from whole-capture scoring.
+Store the group labels alongside the original capture annotation to inspect the per-group results.
+
+```python
+adata.obs["scrublet_batch"] = rsc.pp.scrublet_split_batches(adata.obs["library"], max_size=100_000, rng=42)
+rsc.pp.scrublet(adata, batch="obs.scrublet_batch", rng=20261128)
+```
 
 ## Troubleshooting
 
