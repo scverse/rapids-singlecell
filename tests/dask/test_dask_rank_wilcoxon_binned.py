@@ -190,9 +190,8 @@ def test_wilcoxon_binned_dask_reference_subset(client, data_kind):
     _compare_scores(adata.uns["rank_genes_groups"], dask_data.uns["rank_genes_groups"])
 
 
-@pytest.mark.parametrize("chunks", [(-1, 3), (11, 3)], ids=["columns", "tiled"])
 @pytest.mark.parametrize("reference", ["rest", "b"])
-def test_wilcoxon_binned_csc(client, chunks, reference, monkeypatch):
+def test_wilcoxon_binned_csc(client, reference, monkeypatch):
     import cupy as cp
     import dask.array as da
     import pandas as pd
@@ -227,7 +226,7 @@ def test_wilcoxon_binned_csc(client, chunks, reference, monkeypatch):
     values[::2] += 0.25
     values[1::2] = -0.25
     source = csc_matrix((values, cp.repeat(x.indices, 2), 2 * x.indptr), shape=x.shape)
-    adata.X = da.from_array(source, chunks=chunks, asarray=False)
+    adata.X = da.from_array(source, chunks=(-1, 3), asarray=False)
     monkeypatch.setattr(_wilcoxon_binned, "_auto_chunk_width", lambda *args, **kwargs: 2)
     result = rsc.tl.rank_genes_groups(adata, "group", **kwargs)
 
@@ -260,7 +259,7 @@ def test_wilcoxon_binned_dask_negative_sparse_raises(client, storage):
         import dask.array as da
         from cupyx.scipy.sparse import csc_matrix
 
-        adata.X = da.from_array(csc_matrix(adata.X.tocsc()), chunks=(11, 3), asarray=False)
+        adata.X = da.from_array(csc_matrix(adata.X.tocsc()), chunks=(-1, 3), asarray=False)
     else:
         adata.X = as_sparse_cupy_dask_array(adata.X).persist()
 

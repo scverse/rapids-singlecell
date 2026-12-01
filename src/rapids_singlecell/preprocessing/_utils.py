@@ -261,14 +261,16 @@ def _check_nonnegative_integers(X):
         return True
 
 
-def _check_gpu_X(X, *, require_cf=False, allow_dask=False, allow_dense_tiles=False):
+def _check_gpu_X(X, *, require_cf=False, allow_dask=False, allow_dense_gene_chunks=False):
     if isinstance(X, DaskArray):
         if allow_dask:
-            if X.numblocks[1] != 1 and not (
-                isspmatrix_csc(X._meta) or (allow_dense_tiles and isinstance(X._meta, cp.ndarray))
-            ):
+            # CSC chunks hold all observations of their variables, other chunks all variables of their observations.
+            axis = 0 if isspmatrix_csc(X._meta) else 1
+            dense_gene_chunks = allow_dense_gene_chunks and isinstance(X._meta, cp.ndarray) and X.numblocks[0] == 1
+            if X.numblocks[axis] != 1 and not dense_gene_chunks:
+                along = "variables" if axis == 0 else "observations"
                 raise ValueError(
-                    "Dask arrays must be chunked only along observations. Rechunk with `X.rechunk({1: -1})`."
+                    f"Dask arrays must be chunked only along {along}. Rechunk with `X.rechunk({{{axis}: -1}})`."
                 )
             return _check_gpu_X(X._meta)
         else:

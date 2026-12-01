@@ -37,7 +37,7 @@ def test_csc_transfer(client, csc_type):
 
 def test_csc_mask_and_concatenate(client):
     values = np.arange(63, dtype=np.float64).reshape(9, 7)
-    x = rsc.get.X_to_GPU(da.from_array(sparse.csc_matrix(values), chunks=(3, 2)))
+    x = rsc.get.X_to_GPU(da.from_array(sparse.csc_matrix(values), chunks=(-1, 2)))
     mask = np.arange(9) % 2 == 0
     result = x[mask].compute()
     assert isinstance(result, gpu_csc_matrix)

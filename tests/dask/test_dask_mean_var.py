@@ -42,15 +42,14 @@ def test_mean_var(client, data_kind, axis, dtype, correction):
     cp.testing.assert_allclose(var, dask_var)
 
 
-@pytest.mark.parametrize("chunks", [(-1, 2), (3, -1), (3, 2)], ids=["columns", "rows", "tiled"])
 @pytest.mark.parametrize("axis", [0, 1])
 @pytest.mark.parametrize("correction", [0, 1])
-def test_mean_var_csc(client, chunks, axis, correction):
+def test_mean_var_csc(client, axis, correction):
     import dask
     import dask.array as da
 
     x = np.array([[0, 0, 0, 0, 0], [2, 0, 1, 5, 0], [0, 4, 0, 0, 0], [1, 0, 0, 0, 0]], dtype=np.float32)
-    X = da.from_array(cusparse.csc_matrix(cp.asarray(x)), chunks=chunks, asarray=False)
+    X = da.from_array(cusparse.csc_matrix(cp.asarray(x)), chunks=(-1, 2), asarray=False)
 
     def fail_on_compute(*args, **kwargs):
         pytest.fail("_get_mean_var computed a Dask array")
@@ -86,10 +85,10 @@ def test_constant_csc_variance(client):
 
     values = cp.full((3, 1), 0.7885489358200289, dtype=cp.float64)
     x = cusparse.csc_matrix(values)
-    tiled = da.from_array(x, chunks=(2, 1), asarray=False)
+    chunked = da.from_array(x, chunks=(-1, 1), asarray=False)
     cp.testing.assert_array_equal(_get_mean_var(x)[1], [0])
-    cp.testing.assert_array_equal(_get_mean_var(tiled)[1].compute(), [0])
-    cp.testing.assert_allclose(rsc.pp.scale(tiled, zero_center=True).compute(), 0, atol=1e-15)
+    cp.testing.assert_array_equal(_get_mean_var(chunked)[1].compute(), [0])
+    cp.testing.assert_allclose(rsc.pp.scale(chunked, zero_center=True).compute(), 0, atol=1e-15)
 
 
 @pytest.mark.parametrize("array_type", ["csr", "dense"])

@@ -20,7 +20,7 @@ from testing.rapids_singlecell._helper import (
 )
 
 
-@pytest.mark.parametrize("chunks", [None, (-1, 2), (2, 2)], ids=["eager", "columns", "tiled"])
+@pytest.mark.parametrize("chunks", [None, (-1, 2)], ids=["eager", "columns"])
 def test_boolean_csc_counts(client, chunks):
     import dask
 
@@ -59,14 +59,13 @@ def test_boolean_csc_counts(client, chunks):
         cp.testing.assert_allclose(std, expected_scale.std)
 
 
-@pytest.mark.parametrize("chunks", [(-1, 2), (2, 2)])
-def test_csc_qc_and_filters(client, chunks):
+def test_csc_qc_and_filters(client):
     # A stored zero and duplicate coordinates must not inflate detection counts.
     counts = sparse.csc_matrix(
         (np.array([0, 1, 1, 1, 4, 2, 1], dtype=np.float32), [0, 1, 1, 2, 2, 2, 1], [0, 4, 4, 5, 6, 7]),
         shape=(3, 5),
     )
-    adata = AnnData(rsc.get.X_to_GPU(da.from_array(counts, chunks=chunks)))
+    adata = AnnData(rsc.get.X_to_GPU(da.from_array(counts, chunks=(-1, 2))))
     reference = AnnData(rsc.get.X_to_GPU(counts))
     for data in (adata, reference):
         data.var["selected"] = [True, False, False, True, True]
@@ -81,6 +80,13 @@ def test_csc_qc_and_filters(client, chunks):
     np.testing.assert_array_equal(rsc.get.X_to_CPU(adata.X).compute().toarray(), reference.X.get().toarray())
 
 
+@pytest.mark.parametrize("chunks", [(2, -1), (2, 2)], ids=["rows", "tiled"])
+def test_csc_requires_gene_chunks(client, chunks):
+    X = rsc.get.X_to_GPU(da.from_array(sparse.csc_matrix(np.eye(4, dtype=np.float32)), chunks=chunks))
+    with pytest.raises(ValueError, match=r"only along variables.*rechunk\(\{0: -1\}\)"):
+        rsc.pp.calculate_qc_metrics(AnnData(X))
+
+
 @pytest.mark.parametrize("storage", ["csr", "csc"])
 @pytest.mark.parametrize("chunked", [False, True], ids=["eager", "dask"])
 def test_signed_sparse_qc_detection(client, storage, chunked):
@@ -88,7 +94,7 @@ def test_signed_sparse_qc_detection(client, storage, chunked):
         ([1.0, -2.0, 0.0, -3.0, 0.0, 2.0, -1.0], [0, 1, 2, 0, 1, 1, 2], [0, 3, 5, 7, 7]), shape=(4, 3)
     ).asformat(storage)
     obs, var = sc.pp.calculate_qc_metrics(AnnData(counts.copy()), percent_top=None, log1p=False)
-    chunks = (2, -1) if storage == "csr" else (2, 2)
+    chunks = (2, -1) if storage == "csr" else (-1, 2)
     X = rsc.get.X_to_GPU(da.from_array(counts, chunks=chunks) if chunked else counts)
     actual = rsc.pp.calculate_qc_metrics(AnnData(X), out=True, log1p=False)
     for result, expected, field, filter_func, threshold in [

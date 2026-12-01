@@ -20,7 +20,7 @@ def test_shifted_clr_csc(client, alpha):
     from cupyx.scipy.sparse import csc_matrix
 
     x = cp.array(_counts())
-    source = da.from_array(csc_matrix(x), chunks=(17, 11), asarray=False)
+    source = da.from_array(csc_matrix(x), chunks=(-1, 11), asarray=False)
     with pytest.warns(UserWarning, match="zero counts"):
         expected = rsc.pp.normalize_shifted_clr(AnnData(x), alpha=alpha, out=True)
     result = rsc.pp.normalize_shifted_clr(AnnData(source), alpha=alpha, out=True)

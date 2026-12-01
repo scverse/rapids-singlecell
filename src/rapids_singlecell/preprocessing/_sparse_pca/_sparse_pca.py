@@ -161,7 +161,7 @@ def _cov_sparse(x: spmatrix | DaskArray, *, return_gram: bool = False) -> cp.nda
     """
     gram_matrix = mean_x = None
     if isinstance(x, DaskArray):
-        if x.numblocks[0] == 1 and x.numblocks[1] > 1:
+        if x.numblocks[1] > 1:
             gram_matrix, mean_x = _gram_by_row_bands(x, need_mean=not return_gram)
         if gram_matrix is None:
             if mean_x is None and not return_gram:
@@ -191,7 +191,7 @@ def _row_bands(x):
 
 
 def _gram_by_row_bands(x, *, need_mean):
-    """Gram matrix of gene chunks without row chunks, one pass per row band that fits in GPU memory.
+    """Gram matrix of gene chunks, one pass per row band that fits in GPU memory.
 
     Every pair of gene chunks has to meet, so a single pass would hold the whole matrix.
     The first pass counts the stored values (and takes the mean). Returns no Gram matrix when one band is enough.

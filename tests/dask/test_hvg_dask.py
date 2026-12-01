@@ -19,8 +19,8 @@ from testing.rapids_singlecell._helper import (
 
 
 @pytest.mark.parametrize("flavor", ["seurat", "cell_ranger", "seurat_v3", "seurat_v3_paper", "poisson_gene_selection"])
-@pytest.mark.parametrize(("batched", "chunks"), [(False, (-1, 31)), (True, (-1, 31)), (True, (37, 31))])
-def test_csc_hvg(client, flavor, batched, chunks):
+@pytest.mark.parametrize("batched", [False, True])
+def test_csc_hvg(client, flavor, batched):
     rng = np.random.default_rng(42)
     counts = rng.poisson(np.linspace(0.1, 5, 127), size=(153, 127)).astype(np.float64)
     counts[::2, :3] = 0
@@ -32,7 +32,7 @@ def test_csc_hvg(client, flavor, batched, chunks):
         matrix = sparse.csc_matrix(
             (np.repeat(matrix.data / 2, 2), np.repeat(matrix.indices, 2), matrix.indptr * 2), shape=matrix.shape
         )
-    adata = AnnData(rsc.get.X_to_GPU(da.from_array(matrix, chunks=chunks)))
+    adata = AnnData(rsc.get.X_to_GPU(da.from_array(matrix, chunks=(-1, 31))))
     for data in (adata, reference):
         data.obs["batch"] = np.where(np.arange(data.n_obs) % 2, "a", "b")
     kwargs = {"flavor": flavor, "n_top_genes": 20, "batch": "obs.batch" if batched else None, "out": True}

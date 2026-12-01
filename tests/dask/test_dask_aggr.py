@@ -18,11 +18,10 @@ from testing.rapids_singlecell._helper import (
 
 
 @pytest.mark.parametrize("axis", ["obs", "var"])
-@pytest.mark.parametrize("chunks", [(3, -1), (-1, 2), (3, 2)])
-def test_dask_csc_aggregate(client, axis, chunks):
+def test_dask_csc_aggregate(client, axis):
     values = np.arange(56, dtype=np.float32).reshape(8, 7) % 5
     X = sparse.csc_matrix(values)
-    adata = AnnData(rsc.get.X_to_GPU(da.from_array(X, chunks=chunks)))
+    adata = AnnData(rsc.get.X_to_GPU(da.from_array(X, chunks=(-1, 2))))
     reference = AnnData(rsc.get.X_to_GPU(X))
     for data in (adata, reference):
         frame = getattr(data, axis)
@@ -49,7 +48,7 @@ def test_sparse_aggregate_duplicates_and_zeros(client, fmt, dtype, metrics, monk
         "sq_sum": (dense**2).sum(axis=0),
     }
     gpu = rsc.get.X_to_GPU(X)
-    distributed = rsc.get.X_to_GPU(da.from_array(X, chunks=(2, 1)))
+    distributed = rsc.get.X_to_GPU(da.from_array(X, chunks=(2, -1) if fmt == "csr" else (-1, 1)))
     if metrics == ("sum", "mean") and dtype != np.bool_:
         monkeypatch.setattr(
             "rapids_singlecell.get._aggregated._sum_sparse_duplicates",

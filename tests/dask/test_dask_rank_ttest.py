@@ -24,8 +24,7 @@ pytestmark = pytest.mark.filterwarnings("ignore:invalid value encountered in log
 
 @pytest.mark.parametrize("method", ["t-test", "t-test_overestim_var"])
 @pytest.mark.parametrize("mean_in_log_space", [True, False])
-@pytest.mark.parametrize("chunks", [(-1, 4), (7, 4)])
-def test_ttest_csc(client, method, mean_in_log_space, chunks):
+def test_ttest_csc(client, method, mean_in_log_space):
     rng = np.random.default_rng(23)
     values = np.log1p(rng.random((34, 17)) * (rng.random((34, 17)) > 0.6))
     adata = AnnData(sparse.csc_matrix(values))
@@ -33,7 +32,7 @@ def test_ttest_csc(client, method, mean_in_log_space, chunks):
     # Duplicate coordinates still represent one expression value before undoing log1p.
     x = adata.X
     duplicated = sparse.csc_matrix((np.repeat(x.data / 2, 2), np.repeat(x.indices, 2), x.indptr * 2), shape=x.shape)
-    lazy = AnnData(da.from_array(duplicated, chunks=chunks), obs=adata.obs.copy())
+    lazy = AnnData(da.from_array(duplicated, chunks=(-1, 4)), obs=adata.obs.copy())
     adata.X = cp.asarray(values)
     kwargs = {
         "groupby": "group",

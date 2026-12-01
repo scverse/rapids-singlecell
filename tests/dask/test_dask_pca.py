@@ -16,12 +16,11 @@ from testing.rapids_singlecell._helper import (
 
 
 @pytest.mark.parametrize("zero_center", [True, False])
-@pytest.mark.parametrize("chunks", [(-1, 2), (3, 2), (3, -1)], ids=["columns", "tiled", "rows"])
-def test_pca_dask_csc(client, zero_center, chunks):
+def test_pca_dask_csc(client, zero_center):
     counts = np.random.default_rng(7).poisson(0.6, size=(13, 7)).astype(np.float64)
     counts[:3, :2] = 0
     source = cusparse.csc_matrix(cp.asarray(counts))
-    X = da.from_array(source, chunks=chunks, asarray=False)
+    X = da.from_array(source, chunks=(-1, 2), asarray=False)
     kwargs = {"n_comps": 3, "zero_center": zero_center, "dtype": "float64", "return_info": True}
     embedding, components, ratio, variance = rsc.pp.pca(X, **kwargs)
     reference, ref_components, ref_ratio, ref_variance = rsc.pp.pca(source, **kwargs)

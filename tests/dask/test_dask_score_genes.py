@@ -11,8 +11,7 @@ from testing.rapids_singlecell._helper import (
 )
 
 
-@pytest.mark.parametrize("chunks", [(-1, 5), (4, 5)], ids=["columns", "tiled"])
-def test_score_genes_csc(client, chunks):
+def test_score_genes_csc(client):
     import dask.array as da
     import numpy as np
     import pandas as pd
@@ -22,7 +21,7 @@ def test_score_genes_csc(client, chunks):
     x = np.random.default_rng(7).poisson(1.5, size=(11, 24)).astype(np.float32)
     x[2, ::4] = np.nan
     eager = AnnData(cp.asarray(x))
-    chunked = AnnData(da.from_array(csc_matrix(eager.X), chunks=chunks, asarray=False))
+    chunked = AnnData(da.from_array(csc_matrix(eager.X), chunks=(-1, 5), asarray=False))
     pool = eager.var_names[::2]
     genes = pool[[0, 3, 8]]
     kwargs = {"gene_list": genes, "n_bins": 3, "ctrl_size": len(pool), "ctrl_as_ref": False, "rng": 42, "out": True}

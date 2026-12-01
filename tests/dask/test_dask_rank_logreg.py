@@ -19,8 +19,7 @@ from testing.rapids_singlecell._helper import (
 A = pytest.importorskip("anndata.acc").A
 
 
-@pytest.mark.parametrize("chunks", [(11, -1), (-1, 3), (11, 3)], ids=["rows", "columns", "tiled"])
-def test_logreg_dask_csc(dist_client, chunks, monkeypatch):
+def test_logreg_dask_csc(dist_client, monkeypatch):
     from cuml.dask.linear_model import LogisticRegression
 
     groups = np.arange(68) % 4
@@ -37,7 +36,7 @@ def test_logreg_dask_csc(dist_client, chunks, monkeypatch):
 
     monkeypatch.setattr(LogisticRegression, "fit", check_partitions)
     results = []
-    for source, layout in [(sparse.csr_matrix(counts), (11, -1)), (sparse.csc_matrix(counts), chunks)]:
+    for source, layout in [(sparse.csr_matrix(counts), (11, -1)), (sparse.csc_matrix(counts), (-1, 3))]:
         adata = AnnData(rsc.get.X_to_GPU(da.from_array(source, chunks=layout)))
         adata.obs["group"] = pd.Categorical(groups.astype(str))
         with dask.config.set({"array.chunk-size": "768 B"}):

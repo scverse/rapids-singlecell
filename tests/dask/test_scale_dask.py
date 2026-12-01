@@ -27,7 +27,7 @@ def _get_anndata():
 
 
 def test_scale_csc_no_genes(client):
-    source = da.from_array(cusparse.csc_matrix((3, 0), dtype=cp.float32), chunks=(1, -1), asarray=False)
+    source = da.from_array(cusparse.csc_matrix((3, 0), dtype=cp.float32), chunks=(-1, -1), asarray=False)
     scaled = rsc.pp.scale(source, zero_center=False).compute()
     assert cusparse.isspmatrix_csc(scaled)
     assert scaled.shape == (3, 0)
@@ -62,14 +62,13 @@ def test_scale(client, data_kind, zero_center):
 
 @pytest.mark.parametrize("zero_center", [False, True])
 @pytest.mark.parametrize("masked", [False, True])
-@pytest.mark.parametrize("row_chunks", [(5,), (2, 3)])
-def test_scale_csc(client, zero_center, masked, row_chunks):
+def test_scale_csc(client, zero_center, masked):
     # The last cell has two stored values at gene 0. Combine them before clipping.
     source = csc_matrix(
         ([4, -4, 3, 4, 3, 2, 2, 6, 1], [1, 3, 4, 4, 0, 2, 0, 1, 3], [0, 4, 6, 6, 9]), shape=(5, 4), dtype=np.float32
     )
     x = cp.asarray(source.toarray())
-    X = da.from_array(cusparse.csc_matrix(source), chunks=(row_chunks, (1, 3)), asarray=False).persist()
+    X = da.from_array(cusparse.csc_matrix(source), chunks=(-1, (1, 3)), asarray=False).persist()
     mask = np.array([False, False, True, True, True]) if masked else None
     kwargs = {"zero_center": zero_center, "mask": mask, "max_value": 1.1, "out": True}
     expected = rsc.pp.scale(sc.AnnData(x.copy()), **kwargs)

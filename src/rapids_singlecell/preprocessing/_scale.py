@@ -131,7 +131,7 @@ def scale(
         if layer is not None or obsm is not None or use is not None or out is not False:
             raise ValueError("`use` and `out` can only be used with an AnnData object.")
         X = data
-        _check_gpu_X(X, allow_dask=True, allow_dense_tiles=True)
+        _check_gpu_X(X, allow_dask=True, allow_dense_gene_chunks=True)
         X, _, _ = _scale_dispatch(
             X,
             mask_obs=_check_mask(X, mask, "obs"),
@@ -161,7 +161,7 @@ def scale(
     view_to_actual(adata)
 
     X = _get_arr(adata, dim="obs", **src)
-    _check_gpu_X(X, allow_dask=True, allow_dense_tiles=True)
+    _check_gpu_X(X, allow_dask=True, allow_dense_gene_chunks=True)
 
     X, means, std = _scale_dispatch(
         X,

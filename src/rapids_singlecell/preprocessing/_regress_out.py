@@ -103,7 +103,7 @@ def regress_out(
 
     X = _get_arr(adata, dim="obs", **src)
 
-    _check_gpu_X(X, allow_dask=True, allow_dense_tiles=True)
+    _check_gpu_X(X, allow_dask=True, allow_dense_gene_chunks=True)
 
     if not sparse.issparse(X) and not isinstance(X, DaskArray) and out is not False:
         X = cp.array(X)

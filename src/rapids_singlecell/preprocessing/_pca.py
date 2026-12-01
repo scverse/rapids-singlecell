@@ -339,7 +339,7 @@ def _pca_compute(
     if isinstance(X, DaskArray):
         if chunked:
             raise ValueError("Dask arrays are not supported for chunked PCA computation.")
-        _check_gpu_X(X, allow_dask=True, allow_dense_tiles=True)
+        _check_gpu_X(X, allow_dask=True, allow_dense_gene_chunks=True)
         if svd_solver in ("lanczos", "randomized"):
             raise NotImplementedError(
                 f"'{svd_solver}' SVD solver does not support Dask arrays. Use svd_solver='covariance_eigh' instead."
