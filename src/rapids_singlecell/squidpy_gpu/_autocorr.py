@@ -35,6 +35,10 @@ def _is_csr(matrix):
     return isinstance(matrix, (sparse.csr_matrix, sparse.csr_array, sparse_gpu.csr_matrix)) and matrix.shape[1] < 2**31
 
 
+def _csr_buffers_contiguous(matrix):
+    return all(array.flags.c_contiguous for array in (matrix.data, matrix.indices, matrix.indptr))
+
+
 def _can_pack_csr(matrix):
     """Input layout accepted by the shared host and device CSR range loaders."""
     with _data_device(matrix):
@@ -44,7 +48,6 @@ def _can_pack_csr(matrix):
             and matrix.indices.dtype == matrix.indptr.dtype
             and matrix.indices.dtype in (np.int32, np.int64)
             and matrix.indptr.size < 2**31
-            and all(a.flags.c_contiguous for a in (matrix.data, matrix.indices, matrix.indptr))
             and matrix.has_sorted_indices
         )
 
@@ -52,10 +55,7 @@ def _can_pack_csr(matrix):
 def _csr_blocks(matrix, gene_mask, start, stop, width):
     """Expand device CSR into row-major scoring blocks."""
     n_cells, dtype = matrix.shape[0], matrix.dtype
-    indptr = cp.ascontiguousarray(matrix.indptr)
-    indices = cp.ascontiguousarray(matrix.indices, dtype=cp.int32)
-    data = cp.ascontiguousarray(matrix.data)
-    canonical = matrix.indptr.flags.c_contiguous and matrix.indices.flags.c_contiguous and matrix.has_canonical_format
+    indices = matrix.indices.astype(cp.int32, copy=False)
     # The prefix sum maps a source column to its position among selected genes.
     offsets = None if gene_mask is None else cp.asarray(np.pad(gene_mask.cumsum(dtype=np.int32), (1, 0)))
     # Expand several adjacent blocks per CSR scan, up to 128 MiB per tile.
@@ -64,13 +64,13 @@ def _csr_blocks(matrix, gene_mask, start, stop, width):
         count = min(stop - first, blocks_per_tile * width)
         tile = cp.zeros(((count + width - 1) // width, n_cells, width), dtype=dtype)
         _ac.csr_blocks(
-            indptr,
+            matrix.indptr,
             indices,
-            data,
+            matrix.data,
             first=first,
             gene_offsets=offsets,
             out=tile,
-            canonical=canonical,
+            canonical=matrix.has_canonical_format,
             stream=cp.cuda.get_current_stream().ptr,
         )
         for index, block in enumerate(tile):
@@ -99,7 +99,7 @@ def _host_sparse_panel(matrix, columns):
         from rapids_singlecell.tools._rank_genes_groups._wilcoxon_host import _csc_column_shard
 
         return _csc_column_shard(matrix, start, stop)
-    if _can_pack_csr(matrix):
+    if _csr_buffers_contiguous(matrix) and _can_pack_csr(matrix):
         from rapids_singlecell._cuda import _wilcoxon_cuda as _wc
 
         arrays = _wc.csr_column_range_gather_host(
@@ -122,11 +122,6 @@ def _gene_blocks(matrix, gene_mask, start, stop, *, width, dtype, low_memory):
         return
 
     columns = None if gene_mask is None else np.flatnonzero(gene_mask)
-    strided_csr = (
-        columns is not None
-        and isinstance(matrix, sparse_gpu.csr_matrix)
-        and any(not a.flags.c_contiguous for a in (matrix.data, matrix.indices, matrix.indptr))
-    )
     panel_width = width
     if host_sparse and matrix.format == "csr" and not low_memory:
         # Convert the transfer target to columns using the mean number of entries per gene.
@@ -140,11 +135,7 @@ def _gene_blocks(matrix, gene_mask, start, stop, *, width, dtype, low_memory):
             panel = _host_sparse_panel(matrix, selected)
         else:
             with _data_device(matrix):
-                if strided_csr:
-                    # CuPy's fancy CSR indexer reads raw pointers; a range slice packs the buffers first.
-                    panel = matrix[:, selected[0] : selected[-1] + 1][:, selected - selected[0]]
-                else:
-                    panel = matrix[:, selected]
+                panel = matrix[:, selected]
         panel = X_to_GPU(panel, device=device, dtype=dtype)
         if panel.shape[1] > width:
             yield from _csr_blocks(panel, None, 0, panel.shape[1], width)
@@ -383,6 +374,7 @@ def spatial_autocorr(
     ----------
         adata
             In-memory AnnData or a SpatialData object containing an in-memory table.
+            GPU CSR expression and connectivity matrices require contiguous data, indices, and indptr arrays.
         table_key
             Key in ``SpatialData.tables``; required for SpatialData input.
             All reads and writes use this table; ignored for AnnData input.
@@ -458,8 +450,11 @@ def spatial_autocorr(
 
     source = _get_obs_rep(adata, layer=layer, use_raw=use_raw)
     weights = adata.obsp[connectivity_key]
-    if not all(isinstance(matrix, (CPU_ARRAY_TYPE, GPU_ARRAY_TYPE)) for matrix in (source, weights)):
-        raise TypeError("spatial_autocorr requires in-memory expression and connectivity matrices.")
+    for matrix in (source, weights):
+        if not isinstance(matrix, (CPU_ARRAY_TYPE, GPU_ARRAY_TYPE)):
+            raise TypeError("spatial_autocorr requires in-memory expression and connectivity matrices.")
+        if isinstance(matrix, sparse_gpu.csr_matrix) and not _csr_buffers_contiguous(matrix):
+            raise ValueError("GPU CSR inputs require contiguous data, indices, and indptr arrays.")
     compute_dtype = np.dtype(dtype) if dtype is not None else np.dtype(source.dtype)
     if compute_dtype not in (np.float32, np.float64):
         compute_dtype = np.dtype(np.float32)

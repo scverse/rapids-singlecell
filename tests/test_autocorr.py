@@ -511,7 +511,6 @@ def test_autocorr_wide_sparse(mode, matrix_type, owner, n_perms, *, monkeypatch,
     devices = [0, 1] if owner == 1 else [0]
     adata = AnnData(values if owner is None else X_to_GPU(values, device=owner))
     if owner == 0:
-        adata.X.data = cp.repeat(adata.X.data, 2)[::2]
         # Leave less scratch space than the full CSR scoring tile needs, forcing a panel retry.
         cupy_pool.set_limit(size=cupy_pool.used_bytes() + (512 << 10))
     adata.obsp["spatial_connectivities"] = w
@@ -530,6 +529,14 @@ def test_autocorr_wide_sparse(mode, matrix_type, owner, n_perms, *, monkeypatch,
     stat = "I" if mode == "moran" else "C"
     np.testing.assert_allclose(df.loc[genes, stat], expected[cols], atol=1e-12, rtol=1e-10)
     np.testing.assert_allclose(df.loc[adata.var_names[1], stat], expected[1], atol=0, rtol=1e-10)
+
+
+def test_autocorr_rejects_strided_gpu_csr():
+    graph = sparse.eye(4, format="csr")
+    values = cp.arange(8, dtype=cp.float32)[::2]
+    matrix = sparse_gpu.csr_matrix((values, cp.arange(4, dtype=cp.int32), cp.arange(5, dtype=cp.int32)), shape=(4, 4))
+    with pytest.raises(ValueError, match="GPU CSR inputs require contiguous"):
+        spatial_autocorr(AnnData(matrix, obsp={"spatial_connectivities": graph}))
 
 
 def test_autocorr_capped_pool(cupy_pool):
