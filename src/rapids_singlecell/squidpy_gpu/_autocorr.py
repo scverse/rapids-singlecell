@@ -129,8 +129,9 @@ def _gene_blocks(matrix, gene_mask, start, stop, *, width, dtype, low_memory):
     )
     panel_width = width
     if host_sparse and matrix.format == "csr" and not low_memory:
+        # Convert the transfer target to columns using the mean number of entries per gene.
         storage = max(1, matrix.nnz * (dtype.itemsize + matrix.indices.itemsize))
-        estimated = matrix.shape[1] * (64 << 20) // storage
+        estimated = matrix.shape[1] * (256 << 20) // storage
         panel_width = max(width, min(2048, estimated) // width * width)
     for first in range(start, stop, panel_width):
         genes = slice(first, min(first + panel_width, stop))
