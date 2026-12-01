@@ -401,7 +401,7 @@ def spatial_autocorr(
         use_sparse
             Retained for compatibility. Sparse input is processed in gene blocks.
         dtype
-            Floating-point dtype for expression values and result columns. Defaults to the
+            Floating-point dtype for expression values, scores and variances; p-values are float64. Defaults to the
             input dtype for float32 and float64, and to float32 for other input dtypes.
             For best numerical stability, especially with genes having low variance, use `np.float64`.
         multi_gpu
@@ -524,7 +524,8 @@ def spatial_autocorr(
 
     df.sort_values(by=params["stat"], ascending=params["ascending"], inplace=True)
     if compute_dtype == np.float32:
-        df = df.astype(np.float32)
+        # float32 p-values underflow to 0 below 1.4e-45.
+        df = df.astype({column: np.float32 for column in df if not column.startswith("pval")})
     if copy:
         return df
     adata.uns[params["mode"]] = df

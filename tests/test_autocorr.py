@@ -128,7 +128,9 @@ def test_autocorr_dtype_parameter():
     df_f32 = spatial_autocorr(adata, mode="moran", copy=True, n_perms=3, seed=0, dtype=np.float32)
     df_f64 = spatial_autocorr(adata, mode="moran", copy=True, n_perms=3, seed=0)
 
-    assert (df_f32.dtypes == np.float32).all()
+    pvalues = df_f32.columns.str.startswith("pval")
+    assert (df_f32.dtypes[~pvalues] == np.float32).all()
+    assert (df_f32.dtypes[pvalues] == np.float64).all()
     assert (df_f64.dtypes == np.float64).all()
 
     # Results should be close but not identical due to precision differences
@@ -338,8 +340,7 @@ def test_uniform_permutation_statistics(mode):
         simulated.append(_reference(x, graph[shuffle.get()], mode))
     exceed = (simulated >= reference).sum(axis=0)
     variance = np.var(simulated, axis=0)
-    expected_p = (np.minimum(exceed, draws - exceed) + 1) / (draws + 1)
-    np.testing.assert_array_equal(result["pval_sim"], expected_p.astype(np.float32))
+    np.testing.assert_array_equal(result["pval_sim"], (np.minimum(exceed, draws - exceed) + 1) / (draws + 1))
     np.testing.assert_allclose(result["var_sim"], variance, rtol=1e-5)
     z = (reference - np.mean(simulated, axis=0)) / np.sqrt(variance)
     np.testing.assert_allclose(result["pval_z_sim"], stats.norm.sf(np.abs(z)), rtol=1e-5)
@@ -367,7 +368,7 @@ def test_geary_float32_weighted_ties():
     adata.obsp["spatial_connectivities"] = sparse.csr_matrix(weights)
     df = spatial_autocorr(adata, mode="geary", transformation=False, n_perms=101, seed=2, copy=True)
     np.testing.assert_allclose(df["C"], 0.75)
-    np.testing.assert_array_equal(df["pval_sim"], np.float32(1 / 102))
+    np.testing.assert_array_equal(df["pval_sim"], 1 / 102)
     np.testing.assert_array_equal(df["var_sim"], 0)
 
 
