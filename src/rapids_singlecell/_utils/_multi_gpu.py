@@ -30,8 +30,6 @@ _DEVICE_ATTRS_CACHE: dict[int, dict] = {}
 
 _RELAY_BYTES = 1 << 23  # pinned chunk of copies through the host
 _D2H, _H2D = cp.cuda.runtime.memcpyDeviceToHost, cp.cuda.runtime.memcpyHostToDevice
-_CANARY = np.arange(1, 9, dtype=np.float64)
-_CANARY_POISON = -_CANARY
 # Kept as a fallback: drivers that reject peer copies of stream-ordered pool
 # memory report "invalid argument".
 _CUDA_ERROR_INVALID_VALUE = 1
@@ -70,12 +68,16 @@ def _peer_copy_works(destination: int, source: int) -> bool:
                 except runtime.CUDARuntimeError as error:
                     if error.status != _CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED:
                         raise
+        # A stale buffer from a previous probe must not validate a broken link.
+        canary = np.random.default_rng().integers(0, 256, size=64 << 10, dtype=np.uint8)
         with cp.cuda.Device(source):
-            expected = cp.asarray(_CANARY, blocking=True)
+            expected = cp.asarray(canary, blocking=True)
         with cp.cuda.Device(destination):
-            actual = cp.asarray(_CANARY_POISON, blocking=True)
+            actual = cp.asarray(~canary, blocking=True)
             _copy_to_device_p2p(expected, destination, out=actual)
-            works = bool(np.array_equal(cp.asnumpy(actual), _CANARY))
+            works = bool(np.array_equal(cp.asnumpy(actual), canary))
+    except MemoryError:
+        why = "not enough memory for the peer check"
     except runtime.CUDARuntimeError as error:
         if error.status not in _PEER_ERRORS:
             raise
