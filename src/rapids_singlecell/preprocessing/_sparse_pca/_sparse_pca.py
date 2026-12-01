@@ -14,7 +14,7 @@ from rapids_singlecell._compat import (
     _meta_dense,
 )
 from rapids_singlecell._cuda import _spca_cuda as _spca
-from rapids_singlecell.preprocessing._utils import _canonicalize_sparse_block, _get_mean_var, _sum_dask_partials
+from rapids_singlecell.preprocessing._utils import _canonicalize_sparse_block, _get_mean_var
 
 from ._helper import _check_matrix_for_zero_genes, _compute_cov, _copy_gram
 
@@ -94,11 +94,21 @@ class PCA_sparse:
         return X_transformed.get()
 
     def _transform_dask(self, X: DaskArray) -> DaskArray:
-        def project(block, components):
-            return (block @ components.T).T
+        @dask.delayed
+        def project(scores, block, components):
+            part = block @ components.T
+            return part if scores is None else cp.add(scores, part, out=part)
 
-        components = da.from_array(self.components_, chunks=(-1, X.chunks[1]))
-        scores = _sum_dask_partials(X, 1, project, components, n_sums=components.shape[0], dtype=X.dtype).T
+        # Each row block adds its gene chunks to a running sum, one chunk at a time.
+        # A tree reduction would hold a score array per chunk, and array operations would fuse into one task.
+        stops = cp.cumsum(cp.asarray(X.chunks[1])).tolist()
+        rows = []
+        for n_rows, blocks in zip(X.chunks[0], X.to_delayed(), strict=True):
+            scores = None
+            for start, stop, block in zip([0, *stops], stops, blocks, strict=False):
+                scores = project(scores, block, self.components_[:, start:stop])
+            rows.append(da.from_delayed(scores, (n_rows, self.n_components_), meta=_meta_dense(X.dtype)))
+        scores = da.concatenate(rows)
         if self.zero_center:
             scores -= self.mean_ @ self.components_.T
         return scores
