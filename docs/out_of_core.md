@@ -158,6 +158,8 @@ Grouped aggregation, t-tests, and binned Wilcoxon reduce gene chunks directly. A
 Logistic regression rechunks feature-split input into full-gene row partitions for cuML. Each worker must fit its assigned partitions in GPU memory.
 The batched decoupler methods also need all genes per batch. Use `bsize` to limit how many cells they gather at once from gene-chunked CSC.
 Centered scaling, shifted CLR normalization, and regression produce dense chunks. Covariance PCA keeps the gene-by-gene covariance matrix on one GPU.
+Covariance PCA gathers all genes of one row chunk at a time. For gene chunks without row chunks it reads the data in several passes, one per band of cells sized to the free GPU memory; the scores of all cells then form one chunk.
+{func}`~.pp.normalize_total` and {func}`~.pp.normalize_shifted_clr` read gene chunks once for the per-cell totals when called and scale lazily afterwards.
 
 For Dask inputs, {func}`~.pp.normalize_total` does not support
 `exclude_highly_expressed=True`. {func}`~.pp.pca` uses the

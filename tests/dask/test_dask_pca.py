@@ -34,6 +34,34 @@ def test_pca_dask_csc(client, zero_center, chunks):
     np.testing.assert_allclose(variance, ref_variance)
 
 
+@pytest.mark.parametrize("zero_center", [True, False])
+@pytest.mark.parametrize("sparse", [True, False], ids=["csc", "dense"])
+def test_pca_dask_gene_chunks_row_bands(client, monkeypatch, zero_center, sparse):
+    from rapids_singlecell.preprocessing._sparse_pca import _sparse_pca
+
+    # No usable memory: the Gram matrix takes one pass per row.
+    monkeypatch.setattr(_sparse_pca, "_BAND_MEMORY_FRACTION", 0)
+    counts = cp.asarray(np.random.default_rng(7).poisson(0.6, size=(13, 7)).astype(np.float64))
+    source = cusparse.csc_matrix(counts) if sparse else counts
+    X = da.from_array(source, chunks=(-1, 2), asarray=False)
+    kwargs = {"n_comps": 3, "zero_center": zero_center, "dtype": "float64", "return_info": True}
+    with monkeypatch.context() as patch:
+        passes = []
+        create = _sparse_pca._create_gram_matrix
+        patch.setattr(
+            _sparse_pca,
+            "_create_gram_matrix",
+            lambda x: isinstance(x, da.Array) and passes.append(x.shape[0]) or create(x),
+        )
+        embedding, components, _, variance = rsc.pp.pca(X, **kwargs)
+    assert passes == [1] * 13
+    reference, ref_components, _, ref_variance = rsc.pp.pca(cusparse.csc_matrix(counts), **kwargs)
+
+    sign = np.sign((components * ref_components).sum(axis=1))
+    np.testing.assert_allclose(embedding.compute().get() * sign, reference, atol=1e-10)
+    np.testing.assert_allclose(variance, ref_variance)
+
+
 @pytest.mark.parametrize("solver", ["covariance_eigh", "full"])
 def test_pca_after_scaling_column_chunked_csc(dist_client, solver):
     counts = np.random.default_rng(102).poisson(1, size=(17, 7)).astype(np.float64)

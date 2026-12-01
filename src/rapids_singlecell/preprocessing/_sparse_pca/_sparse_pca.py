@@ -18,6 +18,9 @@ from rapids_singlecell.preprocessing._utils import _canonicalize_sparse_block, _
 
 from ._helper import _check_matrix_for_zero_genes, _compute_cov, _copy_gram
 
+_BAND_MEMORY_FRACTION = 0.60  # as for the gene windows of binned Wilcoxon
+_BAND_COPIES = 5
+
 
 class PCA_sparse:
     def __init__(self, n_components: int | None, *, zero_center: bool = True) -> None:
@@ -146,28 +149,66 @@ def _cov_sparse(x: spmatrix | DaskArray, *, return_gram: bool = False) -> cp.nda
             cov(X, X), gram(X, X), mean(X), mean(X)
             when return_gram is True and return_mean is True
     """
-    gram_matrix = _create_gram_matrix(x)
+    gram_matrix = mean_x = None
+    if isinstance(x, DaskArray):
+        if x.numblocks[0] == 1 and x.numblocks[1] > 1:
+            gram_matrix, mean_x = _gram_by_row_bands(x, need_mean=not return_gram)
+        if gram_matrix is None:
+            if mean_x is None and not return_gram:
+                mean_x = _get_mean_var(_row_bands(x), axis=0)[0]
+            gram_matrix, mean_x = dask.compute(_create_gram_matrix(_row_bands(x)), mean_x)
+    else:
+        gram_matrix = _create_gram_matrix(x)
+        if not return_gram:
+            mean_x = _get_mean_var(x, axis=0)[0]
+    if _check_sparse_meta(x) or isinstance(x, csr_matrix):
+        gram_matrix = _copy_gram(gram_matrix, x.shape[1])
 
     if return_gram:
-        if isinstance(x, DaskArray):
-            gram_matrix = gram_matrix.compute()
-        if _check_csr_meta(x) or isinstance(x, csr_matrix):
-            return _copy_gram(gram_matrix, x.shape[1])
-        else:
-            return gram_matrix
+        return gram_matrix
     else:
-        mean_x, _ = _get_mean_var(x, axis=0)
-        if isinstance(x, DaskArray):
-            gram_matrix, mean_x = dask.compute(gram_matrix, mean_x)
-        if _check_csr_meta(x) or isinstance(x, csr_matrix):
-            gram_matrix = _copy_gram(gram_matrix, x.shape[1])
-
         mean_x = mean_x.astype(x.dtype)
         gram_matrix *= 1 / x.shape[0]
 
         cov_result = gram_matrix
         cov_result = _compute_cov(cov_result, gram_matrix, mean_x)
         return cov_result, mean_x
+
+
+def _row_bands(x):
+    """One block per row band, so bands stream. Dask's peer-to-peer shuffle assumes dense blocks."""
+    return x.rechunk({1: -1}, method="tasks") if x.numblocks[1] > 1 else x
+
+
+def _gram_by_row_bands(x, *, need_mean):
+    """Gram matrix of gene chunks without row chunks, one pass per row band that fits in GPU memory.
+
+    Every pair of gene chunks has to meet, so a single pass would hold the whole matrix.
+    The first pass counts the stored values (and takes the mean). Returns no Gram matrix when one band is enough.
+    """
+    sparse = isinstance(x._meta, spmatrix)
+    n_genes = x.shape[1]
+
+    def stored(block):
+        return cp.full((1, 1), block.nnz if sparse else block.size, dtype=cp.int64)
+
+    counts = x.map_blocks(stored, chunks=((1,), (1,) * x.numblocks[1]), meta=_meta_dense(cp.int64))
+    mean = _get_mean_var(x, axis=0)[0] if need_mean else None
+    total, largest, mean = dask.compute(counts.sum(), counts.max(), mean)
+
+    value_bytes = x.dtype.itemsize + 4 * sparse
+    # A source chunk and its slice, the band's Gram matrix and the running sum stay resident next to a band.
+    fixed = 2 * int(largest) * value_bytes + 2 * n_genes * n_genes * x.dtype.itemsize
+    usable = int(cp.cuda.runtime.memGetInfo()[0] * _BAND_MEMORY_FRACTION) - fixed
+    # A band is held as its sliced pieces, the joined block and, for CSC, a CSR copy with its temporaries.
+    n_bands = min(x.shape[0], -(-_BAND_COPIES * int(total) * value_bytes // max(usable, 1)))
+    if n_bands <= 1:
+        return None, mean
+    gram = cp.zeros((n_genes, n_genes), dtype=x.dtype)
+    bounds = [x.shape[0] * i // n_bands for i in range(n_bands + 1)]
+    for lo, hi in zip(bounds[:-1], bounds[1:], strict=True):
+        gram += _create_gram_matrix(_row_bands(x[lo:hi])).compute()
+    return gram, mean
 
 
 def _create_gram_matrix(x):
@@ -183,44 +224,28 @@ def _create_gram_matrix(x):
             stream=cp.cuda.get_current_stream().ptr,
         )
     elif isinstance(x, DaskArray):
-        if isinstance(x._meta, csr_matrix):
-            # Row-chunked CSR uses the same upper-triangle kernel as eager CSR.
-            def gram_block(block):
-                return _create_gram_matrix(block)[None, :, :]
 
-            partials = x.map_blocks(
-                gram_block,
-                new_axis=1,
-                chunks=((1,) * x.numblocks[0], (x.shape[1],), (x.shape[1],)),
-                meta=_meta_dense(x.dtype),
-            )
-        else:
-            # A pair of gene chunks contributes one tile of the Gram matrix.
-            def gram_tile(left, right):
-                gram = left.T @ right
-                if isinstance(gram, spmatrix):
-                    gram = gram.toarray(order="C")
-                return gram[None, :, :]
+        def gram_block(block):
+            if isinstance(block, csc_matrix):
+                block = block.tocsr()
+            gram = _create_gram_matrix(block) if isinstance(block, csr_matrix) else block.T @ block
+            return gram[None, :, :]
 
-            partials = da.blockwise(
-                gram_tile,
-                "ijk",
-                x,
-                "ij",
-                x,
-                "ik",
-                adjust_chunks={"i": 1},
-                meta=_meta_dense(x.dtype),
-            )
+        partials = x.map_blocks(
+            gram_block,
+            new_axis=1,
+            chunks=((1,) * x.numblocks[0], (x.shape[1],), (x.shape[1],)),
+            meta=_meta_dense(x.dtype),
+        )
         gram_matrix = partials.sum(axis=0) if x.numblocks[0] > 1 else partials[0, :, :]
     else:
         raise ValueError(f"Unsupported matrix type: {type(x)}")
     return gram_matrix
 
 
-def _check_csr_meta(x):
-    # Check if the meta of the DaskArray is a CSR matrix
+def _check_sparse_meta(x):
+    # Sparse blocks fill only the upper triangle of the Gram matrix
     if isinstance(x, DaskArray):
-        return isinstance(x._meta, csr_matrix)
+        return isinstance(x._meta, csr_matrix | csc_matrix)
     else:
         return False
