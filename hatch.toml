@@ -19,7 +19,9 @@ pre-install-commands = [
 # Select CUDA feature per matrix
 overrides.matrix.cuda.features = [
   { if = ["12"], value = "rapids-cu12" },
+  { if = ["12"], value = "io-cu12" },
   { if = ["13"], value = "rapids-cu13" },
+  { if = ["13"], value = "io-cu13" },
 ]
 
 # Python per deps
@@ -31,6 +33,7 @@ overrides.matrix.deps.python = [
 
 # `explicit` honours only the prerelease markers below; `dev` needs none (git refs)
 overrides.matrix.deps.env-vars = [
+  { if = ["stable", "dev"], key = "UV_EXTRA_INDEX_URL", value = "https://pypi.nvidia.com" },
   { if = [
     "rapids_prerelease",
   ], key = "UV_PRERELEASE", value = "explicit" },
@@ -39,11 +42,14 @@ overrides.matrix.deps.env-vars = [
   ], key = "UV_EXTRA_INDEX_URL", value = "https://pypi.anaconda.org/rapidsai-wheels-nightly/simple" },
 ]
 
-# Dev: use upstream heads for anndata/scanpy
+# Dev: keep MuData's accessor API in sync with upstream AnnData.
 overrides.matrix.deps.extra-dependencies = [
   { if = [
     "dev",
   ], value = "anndata @ git+https://github.com/scverse/anndata.git" },
+  { if = [
+    "dev",
+  ], value = "mudata @ git+https://github.com/scverse/mudata.git" },
   { if = [
     "dev",
   ], value = "scanpy @ git+https://github.com/scverse/scanpy.git" },
@@ -65,17 +71,20 @@ overrides.matrix.deps.extra-dependencies = [
   ], value = "numba-cuda<0.30" },
 ]
 # RAPIDS pins depend on both `deps` and `cuda`, so they key off the env name
+# Match the nvCOMP bindings to libcudf 26.10's native library across Hatch's two install steps.
 overrides.name."(stable|dev)-12$".extra-dependencies = [
   "cuml-cu12<26.12",
   "cudf-cu12<26.12",
   "cugraph-cu12<26.12",
   "cuvs-cu12<26.12",
+  "nvidia-nvcomp-cu12==5.3.0.16",
 ]
 overrides.name."(stable|dev)-13$".extra-dependencies = [
   "cuml-cu13<26.12",
   "cudf-cu13<26.12",
   "cugraph-cu13<26.12",
   "cuvs-cu13<26.12",
+  "nvidia-nvcomp-cu13==5.3.0.16",
 ]
 
 # uv honours prerelease markers only on direct requirements, so list the whole RAPIDS
@@ -88,6 +97,7 @@ overrides.name."rapids_prerelease-12$".extra-dependencies = [
   "cuvs-cu12>=26.12.0a0",
   "dask-cudf-cu12>=26.12.0a0",
   "distributed-ucxx-cu12>=0.53.0a0",
+  "kvikio-cu12>=26.12.0a0",
   "libcudf-cu12>=26.12.0a0",
   "libcugraph-cu12>=26.12.0a0",
   "libcuml-cu12>=26.12.0a0",
@@ -116,6 +126,7 @@ overrides.name."rapids_prerelease-13$".extra-dependencies = [
   "cuvs-cu13>=26.12.0a0",
   "dask-cudf-cu13>=26.12.0a0",
   "distributed-ucxx-cu13>=0.53.0a0",
+  "kvikio-cu13>=26.12.0a0",
   "libcudf-cu13>=26.12.0a0",
   "libcugraph-cu13>=26.12.0a0",
   "libcuml-cu13>=26.12.0a0",

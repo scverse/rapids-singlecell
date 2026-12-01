@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+from importlib.util import find_spec
+from unittest.mock import Mock
+
+import anndata as ad
+import cupyx.scipy.sparse as cpx
+import numpy as np
+import pytest
+import zarr
+from distributed import futures_of
+from scipy import sparse
+from zarr.codecs import BloscCodec
+
+import rapids_singlecell as rsc
+from rapids_singlecell.dask._cluster import _devices
+from rapids_singlecell.io._config import PIPELINE_PATH
+
+needs_zarr_kvikio = pytest.mark.skipif(find_spec("zarr_kvikio") is None, reason="needs zarr-kvikio")
+
+# small pools: other dask tests may share the GPU
+CLUSTER_KW = {
+    "gpus": [0],
+    "threads_per_worker": 2,
+    "protocol": "tcp",
+    "max_pool_size": "2GB",
+}
+
+
+@pytest.fixture
+def client():
+    client = rsc.dask.start_cluster(**CLUSTER_KW)
+    yield client
+    client.close()
+    client.cluster.close()
+
+
+def test_start_cluster(client):
+    def sizeof_cupyx_csr():
+        from dask.sizeof import sizeof
+
+        return sizeof(cpx.random(10, 30, density=0.1, format="csr", dtype=np.float32))
+
+    assert client.cluster.rmm_async
+    assert client.cluster.rmm_pool_size is None
+    assert len(client.scheduler_info()["workers"]) == 1
+    # Dask itself counts 48 bytes for any cupyx sparse matrix (30 values, indices; 11 indptr)
+    expected = {(30 + 30 + 11) * 4}
+    assert set(client.run(sizeof_cupyx_csr).values()) == {sizeof_cupyx_csr()} == expected
+    client.restart()
+    assert set(client.run(sizeof_cupyx_csr).values()) == expected
+
+
+@pytest.mark.parametrize(
+    ("pool_size", "options", "expected_max"),
+    [
+        ("0 B", {}, 0.75),
+        ("1MiB", {}, 0.75),
+        ("1MiB", {"rmm_managed_memory": True}, None),
+        ("1MiB", {"rmm_managed_memory": True, "max_pool_size": "2GB"}, "2GB"),
+    ],
+)
+def test_initial_pool_size(pool_size, options, expected_max):
+    client = rsc.dask.start_cluster(gpus=[0], protocol="tcp", gpu_reads=False, pool_size=pool_size, **options)
+    with client.cluster as cluster, client:
+        assert cluster.rmm_async == (pool_size == "0 B")
+        assert cluster.rmm_pool_size == (None if cluster.rmm_async else pool_size)
+        assert cluster.rmm_maximum_pool_size == expected_max
+
+
+def test_async_with_initial_pool():
+    with pytest.raises(ValueError, match="pool_size requires rmm_async=False"):
+        rsc.dask.start_cluster(**CLUSTER_KW, pool_size="1MiB", rmm_async=True)
+
+
+@needs_zarr_kvikio
+def test_read_lazy_and_persist(tmp_path, client):
+    rng = np.random.default_rng(0)
+    X = sparse.random(1000, 200, density=0.1, format="csr", dtype=np.float32, rng=rng)
+    ad.io.write_zarr(tmp_path / "src.zarr", ad.AnnData(X), compressors=[BloscCodec()])
+    rsc.io.convert_zarr(tmp_path / "src.zarr", tmp_path / "dst.zarr", chunk_bytes=4096)
+
+    adata = rsc.io.read_lazy(tmp_path / "dst.zarr", chunks=250)
+    assert isinstance(adata.X._meta, cpx.csr_matrix)
+    adata.X = adata.X.persist()
+    assert futures_of(adata.X)
+    assert (adata.X.compute().get() != X).nnz == 0
+
+
+@needs_zarr_kvikio
+def test_read_lazy_without_gpu_reads_on_workers(tmp_path):
+    X = sparse.random(500, 100, density=0.1, format="csr", dtype=np.float32)
+    ad.io.write_zarr(tmp_path / "src.zarr", ad.AnnData(X), compressors=[BloscCodec()])
+    rsc.io.convert_zarr(tmp_path / "src.zarr", tmp_path / "dst.zarr", chunk_bytes=4096)
+
+    client = rsc.dask.start_cluster(**CLUSTER_KW, gpu_reads=False)
+    try:
+        # chunks are decoded on the CPU and copied to the GPU
+        pipelines = client.run(lambda: __import__("zarr").config.get("codec_pipeline.path"))
+        assert PIPELINE_PATH not in pipelines.values()
+        adata = rsc.io.read_lazy(tmp_path / "dst.zarr", chunks=100)
+        assert (adata.X.compute().get() != X).nnz == 0
+    finally:
+        client.close()
+        client.cluster.close()
+
+
+@pytest.mark.parametrize(("store", "gpu_reads"), [("converted", True), ("blosc", "auto")])
+def test_worker_gpu_reads(tmp_path, store, gpu_reads, monkeypatch):
+    from anndata.experimental import read_elem_lazy
+
+    zarr_kvikio = pytest.importorskip("zarr_kvikio")
+    if not zarr_kvikio.available():
+        pytest.skip("needs KvikIO and nvCOMP on the workers")
+
+    X = sparse.random(500, 100, density=0.1, format="csr", dtype=np.float32)
+    ad.io.write_zarr(tmp_path / "src.zarr", ad.AnnData(X), compressors=[BloscCodec()])
+    path = tmp_path / "src.zarr"
+    if store == "converted":
+        rsc.io.convert_zarr(path, tmp_path / "dst.zarr", chunk_bytes=4096)
+        path = tmp_path / "dst.zarr"
+
+    # Only the workers need the GPU I/O dependencies.
+    monkeypatch.setattr(zarr_kvikio, "available", lambda: False)
+    client = rsc.dask.start_cluster(**CLUSTER_KW, gpu_reads=gpu_reads)
+    with client.cluster, client:
+        X_lazy = read_elem_lazy(zarr.open_group(path, mode="r")["X"], chunks=(100, -1))
+        # the workers read every chunk into GPU memory, whatever the store
+        assert isinstance(X_lazy.blocks[0].compute(), cpx.csr_matrix)
+        assert (rsc.get.X_to_GPU(X_lazy).compute().get() != X).nnz == 0
+
+
+@needs_zarr_kvikio
+def test_missing_worker_gpu_dependencies(monkeypatch):
+    monkeypatch.setattr("zarr_kvikio.dask.enable", Mock(side_effect=ImportError("worker lacks nvCOMP")))
+    with pytest.raises(ImportError, match="worker lacks nvCOMP"):
+        rsc.dask.start_cluster(**CLUSTER_KW, gpu_reads=True)
+    with pytest.warns(UserWarning, match="worker lacks nvCOMP"):
+        client = rsc.dask.start_cluster(**CLUSTER_KW)
+    with client.cluster, client:
+        pipelines = client.run(lambda: __import__("zarr").config.get("codec_pipeline.path"))
+        assert PIPELINE_PATH not in pipelines.values()
+
+
+def test_cluster_in_spawned_process(monkeypatch):
+    # what an unguarded `start_cluster()` in a script does in the workers it starts
+    import multiprocessing
+
+    monkeypatch.setattr(multiprocessing.current_process(), "_inheriting", True, raising=False)
+    with pytest.raises(RuntimeError, match=r"if __name__ == '__main__':"):
+        rsc.dask.start_cluster(**CLUSTER_KW)
+
+
+def test_cluster_missing_workers(monkeypatch):
+    from distributed import Client
+
+    def no_workers(self, n_workers, timeout=None):
+        raise TimeoutError
+
+    monkeypatch.setattr(Client, "wait_for_workers", no_workers)
+    with pytest.raises(RuntimeError, match=r"of 1 Dask workers started"):
+        rsc.dask.start_cluster(**CLUSTER_KW)
+
+
+def test_cluster_closed_if_client_fails(monkeypatch):
+    cluster = Mock()
+    monkeypatch.setattr("dask_cuda.LocalCUDACluster", lambda **kwargs: cluster)
+    monkeypatch.setattr("distributed.Client", Mock(side_effect=ConnectionError("scheduler unavailable")))
+    with pytest.raises(ConnectionError, match="scheduler unavailable"):
+        rsc.dask.start_cluster(**CLUSTER_KW)
+    cluster.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize(("gpus", "expected"), [("0,1", [0, 1]), ([2, 3], [2, 3]), ((1,), [1])])
+def test_devices(gpus, expected):
+    assert _devices(gpus) == expected
