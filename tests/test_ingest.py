@@ -414,6 +414,7 @@ def test_knn_classify_preserves_categories_and_ignores_missing() -> None:
     assert pd.isna(result[3])
 
 
+@pytest.mark.timeout(300)  # scanpy's reference JIT-compiles umap-learn's layout on a cold numba cache
 def test_umap_mapping_uses_reference_state() -> None:
     ref, query = _clustered_data()
     rsc.pp.neighbors(ref, n_neighbors=8, use=A.X)
