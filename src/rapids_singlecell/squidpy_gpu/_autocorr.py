@@ -398,15 +398,13 @@ def spatial_autocorr(
     if mode not in ("moran", "geary"):
         raise ValueError(f"Invalid mode: {mode}")
 
-    def matrices(table):
-        return _get_obs_rep(table, layer=layer, use_raw=use_raw), table.obsp[connectivity_key]
-
-    # AnnData slices its parent's arrays when a view's matrices are accessed.
-    source, weights = matrices(adata._adata_ref if adata.is_view else adata)
-    if not all(isinstance(matrix, (CPU_ARRAY_TYPE, GPU_ARRAY_TYPE)) for matrix in (source, weights)):
-        raise TypeError("spatial_autocorr requires in-memory expression and connectivity matrices.")
-    if adata.is_view:
-        source, weights = matrices(adata)
+    # Even with isbacked=False, a view can read an HDF5 array when its matrices are accessed.
+    tables = (adata._adata_ref, adata) if adata.is_view else (adata,)
+    for table in tables:
+        source = _get_obs_rep(table, layer=layer, use_raw=use_raw)
+        weights = table.obsp[connectivity_key]
+        if not all(isinstance(matrix, (CPU_ARRAY_TYPE, GPU_ARRAY_TYPE)) for matrix in (source, weights)):
+            raise TypeError("spatial_autocorr requires in-memory expression and connectivity matrices.")
     compute_dtype = np.dtype(dtype) if dtype is not None else np.dtype(source.dtype)
     if compute_dtype not in (np.float32, np.float64):
         compute_dtype = np.dtype(np.float32)

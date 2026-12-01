@@ -505,11 +505,12 @@ def test_autocorr_wide_sparse(mode, matrix_type, owner, n_perms, monkeypatch):
     neighbor = (cells + 1) % (n // 2) + cells // (n // 2) * (n // 2)
     w = sparse.csr_matrix((rng.uniform(0.1, 2, n), (cells, neighbor)), shape=(n, n))
     values = matrix_type(x)
-    cols = np.arange(n_genes) if values.format == "csr" else np.arange(1, n_genes, 3)[::-1]
+    cols = np.arange(n_genes) if values.format == "csr" and owner is None else np.arange(1, n_genes, 3)[::-1]
     devices = [0, 1] if owner == 1 else [0]
     adata = AnnData(values if owner is None else X_to_GPU(values, device=owner))
     if owner == 0:
         adata.X.data = cp.repeat(adata.X.data, 2)[::2]
+        monkeypatch.setattr("rapids_singlecell.squidpy_gpu._autocorr._csr_fits", lambda *args, **kwargs: False)
     adata.obsp["spatial_connectivities"] = w
     genes = adata.var_names[cols]
 
@@ -552,9 +553,11 @@ def test_autocorr_analytic_variance(mode, stat):
 def test_autocorr_rejects_backed_input(monkeypatch):
     backed = read_h5ad(Path(__file__).parent / "_data/dummy.h5ad", backed="r")
     try:
+        tables = (backed, AnnData(backed.X, obsp=backed.obsp))
         monkeypatch.setattr("h5py.Dataset.__getitem__", lambda *_: pytest.fail("read from a backed dataset"))
-        with pytest.raises(TypeError, match="in-memory"):
-            spatial_autocorr(backed[:2])
+        for table in tables:
+            with pytest.raises(TypeError, match="in-memory"):
+                spatial_autocorr(table[:2])
     finally:
         backed.file.close()
 
