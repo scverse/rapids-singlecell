@@ -510,7 +510,7 @@ def test_autocorr_wide_sparse(mode, matrix_type, owner, n_perms, monkeypatch):
     adata = AnnData(values if owner is None else X_to_GPU(values, device=owner))
     if owner == 0:
         adata.X.data = cp.repeat(adata.X.data, 2)[::2]
-        monkeypatch.setattr("rapids_singlecell.squidpy_gpu._autocorr._csr_fits", lambda *args, **kwargs: False)
+        monkeypatch.setattr("rapids_singlecell.squidpy_gpu._autocorr._is_csr", lambda matrix: False)
     adata.obsp["spatial_connectivities"] = w
     genes = adata.var_names[cols]
 
@@ -527,6 +527,20 @@ def test_autocorr_wide_sparse(mode, matrix_type, owner, n_perms, monkeypatch):
     stat = "I" if mode == "moran" else "C"
     np.testing.assert_allclose(df.loc[genes, stat], expected[cols], atol=1e-12, rtol=1e-10)
     np.testing.assert_allclose(df.loc[adata.var_names[1], stat], expected[1], atol=0, rtol=1e-10)
+
+
+def test_autocorr_capped_pool(cupy_pool):
+    n = 1024
+    adata = AnnData(sparse.random(n, 97, density=0.5, format="csr", random_state=41))
+    adata.obsp["spatial_connectivities"] = sparse.eye(n, k=1, format="csr")
+    kwargs = {"n_perms": 1, "seed": 17, "multi_gpu": False, "copy": True}
+    limit = 384 << 10
+    assert adata.X.data.nbytes > limit
+    cupy_pool.set_limit(size=limit)
+    result = spatial_autocorr(adata, **kwargs)
+    cupy_pool.set_limit(size=0)
+    expected = spatial_autocorr(adata, **kwargs)
+    pd.testing.assert_frame_equal(result, expected, rtol=1e-10, atol=1e-12)
 
 
 @pytest.mark.parametrize(("mode", "stat"), [("moran", "I"), ("geary", "C")])
