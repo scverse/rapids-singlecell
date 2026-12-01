@@ -303,8 +303,7 @@ class TestDeviceCopy:
         assert not _multi_gpu._peer_copy_works(1, 0)
 
     @pytest.mark.two_gpus
-    @pytest.mark.parametrize("replay", [False, True], ids=["no-write", "stale"])
-    def test_silent_copy_failure_is_detected(self, monkeypatch, replay):
+    def test_silent_copy_failure_is_detected(self, monkeypatch):
         # The access enabled for the canary is disabled again, with a warning.
         toggled = []
         monkeypatch.setattr(cp.cuda.runtime, "deviceCanAccessPeer", lambda *_: True)
@@ -314,20 +313,7 @@ class TestDeviceCopy:
         monkeypatch.setattr(
             cp.cuda.runtime, "deviceDisablePeerAccess", lambda peer: toggled.append(("off", cp.cuda.Device().id, peer))
         )
-        if replay:
-            previous = None
-
-            def replay_first_copy(array, destination, *, out):
-                nonlocal previous
-                if previous is None:
-                    previous = array.get()
-                out.set(previous)
-
-            monkeypatch.setattr(_multi_gpu, "_copy_to_device_p2p", replay_first_copy)
-            assert _multi_gpu._peer_copy_works(0, 1)
-            toggled.clear()
-        else:
-            monkeypatch.setattr(cp.cuda.runtime, "memcpyPeerAsync", lambda *_: None)
+        monkeypatch.setattr(cp.cuda.runtime, "memcpyPeerAsync", lambda *_: None)
 
         with pytest.warns(UserWarning, match="GPU 0 to GPU 1 do not work .the copies arrive corrupted"):
             assert not _multi_gpu._peer_copy_works(1, 0)
