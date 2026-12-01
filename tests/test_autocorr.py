@@ -539,7 +539,11 @@ def test_autocorr_capped_pool(cupy_pool):
     cupy_pool.set_limit(size=limit)
     result = spatial_autocorr(adata, **kwargs)
     cupy_pool.set_limit(size=0)
-    expected = spatial_autocorr(adata, **kwargs)
+    used = cupy_pool.used_bytes()
+    # Check that the private pool releases its scratch to the caller's allocator.
+    with cp.cuda.using_allocator(lambda size: cupy_pool.malloc(size)):
+        expected = spatial_autocorr(adata, **kwargs)
+    assert cupy_pool.used_bytes() == used
     pd.testing.assert_frame_equal(result, expected, rtol=1e-10, atol=1e-12)
 
 

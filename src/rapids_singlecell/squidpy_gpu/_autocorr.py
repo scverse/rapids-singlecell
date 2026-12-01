@@ -208,10 +208,6 @@ def _score_gene_shard(source, gene_mask, start, stop, *, width, low_memory, devi
 
             source = _device_column_shard(source, start, stop, device, dtype=weights.dtype)
             start, stop = 0, stop - start
-        allocator = cp.cuda.get_allocator()
-        if not low_memory and not isinstance(getattr(allocator, "__self__", None), cp.cuda.MemoryPool):
-            # cudaFree on the default RMM resource synchronizes the device between blocks.
-            allocator = cp.cuda.MemoryPool(allocator).malloc
         keys = None if keys is None else cp.asarray(keys)
         permutation = None
         if keys is not None and len(keys) == 1 and not low_memory:
@@ -220,7 +216,7 @@ def _score_gene_shard(source, gene_mask, start, stop, *, width, low_memory, devi
         blocks = _gene_blocks(source, gene_mask, start, stop, width=width, dtype=weights.dtype, low_memory=low_memory)
 
     for first in result_columns:
-        with cp.cuda.Device(device), cp.cuda.using_allocator(allocator):
+        with cp.cuda.Device(device):
             observed, changes = _block_scores(
                 next(blocks),
                 (indptr, indices, weights),
@@ -300,27 +296,35 @@ def _score_genes(source, gene_mask, adjacency, row_weights, col_weights, *, tota
     n_statistics = 1 if not n_perms else 2 if n_perms == 1 else 4
     results = np.empty((n_statistics, n_genes), dtype=np.float64)
     low_memory = False
+    allocator = cp.cuda.get_allocator()
+    pool = None
+    if not isinstance(getattr(allocator, "__self__", None), cp.cuda.MemoryPool):
+        # Reuse temporaries without synchronizing cudaFree between scoring blocks.
+        pool = cp.cuda.MemoryPool(allocator)
+        with _data_device(source):
+            pool_devices = set(devices) | {cp.cuda.Device().id}
     while True:
         try:
-            for start, statistics in _score_shards(
-                source,
-                gene_mask,
-                remaining,
-                graphs,
-                keys,
-                width=width,
-                low_memory=low_memory,
-                total=total,
-                uniform=uniform,
-                geary=mode == "geary",
-            ):
-                with statistics.device as device:
-                    host = statistics.get()
-                _check_precision_issues(host[0], adjacency.dtype)
-                stop = start + host.shape[1]
-                results[:, start:stop] = host
-                remaining[device.id] = range(stop, remaining[device.id].stop)
-                del statistics
+            with cp.cuda.using_allocator(pool.malloc if pool is not None and not low_memory else allocator):
+                for start, statistics in _score_shards(
+                    source,
+                    gene_mask,
+                    remaining,
+                    graphs,
+                    keys,
+                    width=width,
+                    low_memory=low_memory,
+                    total=total,
+                    uniform=uniform,
+                    geary=mode == "geary",
+                ):
+                    with statistics.device as device:
+                        host = statistics.get()
+                    _check_precision_issues(host[0], adjacency.dtype)
+                    stop = start + host.shape[1]
+                    results[:, start:stop] = host
+                    remaining[device.id] = range(stop, remaining[device.id].stop)
+                    del statistics
             break
         except MemoryError:
             width = min(width, max(map(len, remaining.values())))
@@ -330,6 +334,11 @@ def _score_genes(source, gene_mask, adjacency, row_weights, col_weights, *, tota
                 width //= 2
             else:
                 raise
+        finally:
+            if pool is not None:
+                for device in pool_devices:
+                    with cp.cuda.Device(device):
+                        pool.free_all_blocks()
 
     score = results[0]
     if n_perms == 1:
