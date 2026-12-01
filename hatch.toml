@@ -47,6 +47,10 @@ overrides.matrix.deps.extra-dependencies = [
   { if = [
     "dev",
   ], value = "scanpy @ git+https://github.com/scverse/scanpy.git" },
+  # mudata 0.4.1 fails to import with anndata main (anndata#2750)
+  { if = [
+    "dev",
+  ], value = "mudata @ git+https://github.com/scverse/mudata.git" },
   # numpy 2.5 dropped `np.row_stack`, which numba-cuda calls (NVIDIA/numba-cuda#907)
   { if = [
     "stable",
