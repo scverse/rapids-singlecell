@@ -239,9 +239,10 @@ def _regress_out_categorical_dask(X, categorical_series):
         cp.add.at(partial, codes_part, X_part)
         return partial
 
-    global_sums = _sum_dask_partials(X, 0, _partial_sums, codes_dask[..., None], n_sums=n_cats)
+    # Computed now: lazy sums would keep every block in memory until the last one is reduced
+    global_sums = _sum_dask_partials(X, 0, _partial_sums, codes_dask[..., None], n_sums=n_cats).compute()
     counts = cp.bincount(codes_cp, minlength=n_cats).reshape(-1, 1)
-    means = (global_sums / counts).astype(X.dtype)
+    means = da.from_array((global_sums / counts).astype(X.dtype), chunks=(-1, X.chunks[1]))
 
     # Phase 2: Subtract group means per chunk
     def _subtract_means(X_part, codes_part, means_part):
@@ -280,13 +281,12 @@ def _regress_out_continuous_dask(X, cov):
     def _partial_rtx(X_part, R_part):
         return (R_part.T @ X_part).astype(cp.float64)
 
-    global_rtx = _sum_dask_partials(X, 0, _partial_rtx, regressors_dask, n_sums=dim_regressor)
+    # Computed now: a lazy sum would keep every block in memory until the last one is reduced
+    global_rtx = _sum_dask_partials(X, 0, _partial_rtx, regressors_dask, n_sums=dim_regressor).compute()
 
     # Solve the normal equations for the coefficients
-    def _solve(rtx):
-        return cp.linalg.solve(gram, rtx)
-
-    coeff = global_rtx.map_blocks(_solve, meta=global_rtx._meta).astype(X.dtype)
+    coeff = cp.linalg.solve(gram, global_rtx).astype(X.dtype, copy=False)
+    coeff = da.from_array(coeff, chunks=(-1, X.chunks[1]))
 
     # Phase 2: Subtract R @ coeff per chunk
     def _subtract_fit(X_part, R_part, coeff_part):

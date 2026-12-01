@@ -19,6 +19,7 @@ from rapids_singlecell._compat import (
     _meta_sparse_csc_cpu,
     _meta_sparse_csr_cpu,
 )
+from rapids_singlecell._utils import _copy_to_device
 
 from ._utils import _get_obs_rep, _set_obs_rep
 
@@ -112,15 +113,22 @@ def X_to_GPU(
     dtype
         Value dtype for in-memory inputs. The default preserves the input dtype.
     """
-    if isinstance(X, GPU_ARRAY_TYPE):
-        pass
-    elif isinstance(X, DaskArray):
+    if isinstance(X, DaskArray):
+        if device is not None or dtype is not None:
+            raise TypeError("The device and dtype arguments require an in-memory array.")
         if isinstance(X._meta, CPU_ARRAY_TYPE):
             X = X.map_blocks(X_to_GPU, meta=X_to_GPU(X._meta))
-    elif isinstance(X, csr_array_cpu | csr_matrix_cpu):
-        X = csr_matrix_gpu((X_to_GPU(X.data), X_to_GPU(X.indices), X_to_GPU(X.indptr)), shape=X.shape)
-    elif isinstance(X, csc_array_cpu | csc_matrix_cpu):
-        X = csc_matrix_gpu((X_to_GPU(X.data), X_to_GPU(X.indices), X_to_GPU(X.indptr)), shape=X.shape)
+        return X
+
+    if isinstance(X, GPU_ARRAY_TYPE):
+        owner = X.device.id if isinstance(X, cp.ndarray) else X.data.device.id
+        device = owner if device is None else device
+        if device == owner and (dtype is None or dtype == X.dtype):
+            return X
+        if isinstance(X, cp.ndarray):
+            with X.device:
+                values = X.astype(dtype) if dtype is not None and dtype != X.dtype else X
+            return _copy_to_device(values, device)
     elif isinstance(X, np.ndarray):
         with cp.cuda.Device(device):
             return cp.array(X, dtype=dtype)

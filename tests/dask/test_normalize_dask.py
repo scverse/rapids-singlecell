@@ -65,7 +65,7 @@ def test_normalize_total_csc(client, target_sum, dtype):
     source = da.from_array(cusparse.csc_matrix(x), chunks=chunks, asarray=False).persist()
     adata = sc.AnnData(source)
 
-    with dask.config.set(scheduler="synchronous" if target_sum is None else _fail_on_compute):
+    with dask.config.set(scheduler="synchronous"):  # gene chunks take a first pass for the row sums
         normalized, factor = rsc.pp.normalize_total(adata, target_sum=target_sum, out=True)
     assert normalized.chunks == chunks
     assert factor.chunks == (chunks[0],)

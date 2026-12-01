@@ -13,6 +13,7 @@ import scipy.sparse as sp
 from rapids_singlecell._compat import DaskArray
 from rapids_singlecell.get import X_to_GPU
 from rapids_singlecell.get._aggregated import Aggregate
+from rapids_singlecell.preprocessing._utils import _sum_sparse_duplicates
 
 from ._utils import (
     EPS,
@@ -34,7 +35,7 @@ def _apply_expm1_preserving_sparsity(X, scale: float):
             _apply_expm1_preserving_sparsity, scale, meta=_apply_expm1_preserving_sparsity(X._meta, scale)
         )
     if sp.issparse(X) or cpsp.issparse(X):
-        result = _canonicalize_sparse(X.copy())
+        result = _sum_sparse_duplicates(X).copy()
         xp = np if sp.issparse(result) else cp
         result.data = xp.expm1(result.data * scale)
         return result

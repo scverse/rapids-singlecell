@@ -322,11 +322,17 @@ def _normalize_total_dense(
 
 
 def _normalize_total_dask(X: DaskArray, target_sum: float | None, *, copy: bool) -> DaskArray:
-    if target_sum is None:
-        target_sum = _get_target_sum_dask(X)
+    counts = _row_sums(X)
+    if target_sum is None or X.numblocks[1] > 1:
+        import dask.array as da
+
+        # First pass: lazy row sums would keep every gene chunk in memory until the last one is summed.
+        totals = counts.compute()
+        if target_sum is None:
+            target_sum = float(cp.median(totals[totals > 0]))
+        counts = da.from_array(totals, chunks=counts.chunks)
 
     if isinstance(X._meta, sparse.csc_matrix):
-        counts = _row_sums(X)
 
         def row_scales(counts):
             scales = _counts_to_scales(counts, target_sum)
@@ -417,12 +423,6 @@ def _row_sums(X: ArrayTypesDask) -> cp.ndarray | DaskArray:
         chunks=(X.chunks[0],),
         drop_axis=1,
     )
-
-
-def _get_target_sum_dask(X: DaskArray) -> float:
-    counts_per_cell = _row_sums(X).compute()
-    counts_per_cell = counts_per_cell[counts_per_cell > 0]
-    return float(cp.median(counts_per_cell))
 
 
 def _calc_log1p(X: ArrayTypesDask, base: float | None = None) -> ArrayTypesDask:
@@ -852,6 +852,10 @@ def normalize_shifted_clr(
 
             logged = X.map_blocks(log_counts, meta=X._meta)
             offsets = (_row_sums(logged.astype(cp.float64)) / X.shape[1]).astype(X.dtype)
+            if X.numblocks[1] > 1:  # first pass, as in normalize_total
+                import dask.array as da
+
+                offsets = da.from_array(offsets.compute(), chunks=offsets.chunks)
             X = logged.map_blocks(
                 lambda block, offset: _sparse_to_dense(block) - offset, offsets[:, None], meta=_meta_dense(X.dtype)
             )

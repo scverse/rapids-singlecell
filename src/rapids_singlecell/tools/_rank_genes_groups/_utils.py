@@ -12,7 +12,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from rapids_singlecell._compat import DaskArray
-from rapids_singlecell.preprocessing._utils import _canonicalize_sparse_block, _has_canonical_format
+from rapids_singlecell.preprocessing._utils import _has_canonical_format, _sum_sparse_duplicates
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -84,7 +84,7 @@ def _canonicalize_sparse(X):
     Fast Wilcoxon ranks stored nnz once, so it expects scanpy's summed view.
     """
     if isinstance(X, DaskArray) and getattr(X._meta, "format", None) in {"csr", "csc"}:
-        return X.map_blocks(_canonicalize_sparse_block, meta=X._meta)
+        return X.map_blocks(_sum_sparse_duplicates, meta=X._meta)
     if not (sp.issparse(X) or cpsp.issparse(X)) or getattr(X, "format", None) not in {"csr", "csc"}:
         return X
     if not _has_canonical_format(X):
