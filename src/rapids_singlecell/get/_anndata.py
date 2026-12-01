@@ -19,7 +19,6 @@ from rapids_singlecell._compat import (
     _meta_sparse_csc_cpu,
     _meta_sparse_csr_cpu,
 )
-from rapids_singlecell._utils import _copy_to_device
 
 from ._utils import _get_obs_rep, _set_obs_rep
 
