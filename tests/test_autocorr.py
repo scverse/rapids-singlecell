@@ -404,7 +404,7 @@ def test_autocorr_one_permutation_sparse(mode, stat, on_gpu, monkeypatch):
     getitem = type(adata.X).__getitem__
 
     def record_slice(matrix, key):
-        if matrix is adata.X:
+        if matrix is adata.X and isinstance(key[1], np.ndarray) and key[1].dtype == bool:
             matrix_slices.append(np.count_nonzero(key[1]))
         return getitem(matrix, key)
 
@@ -577,8 +577,10 @@ def test_autocorr_rejects_backed_input(monkeypatch):
 
 
 @pytest.mark.skipif(not MULTI_GPU_AVAILABLE, reason="Requires >= 2 GPUs")
-@pytest.mark.parametrize(("gpu_csr", "all_genes"), [(False, True), (True, True), (True, False)])
-def test_autocorr_independent_gene_shards(gpu_csr, all_genes, monkeypatch):
+@pytest.mark.parametrize(
+    ("host_type", "all_genes"), [(sparse.csr_matrix, True), (sparse.csc_matrix, True), (None, True), (None, False)]
+)
+def test_autocorr_independent_gene_shards(host_type, all_genes, monkeypatch):
     from unittest.mock import Mock
 
     from rapids_singlecell.squidpy_gpu import _autocorr
@@ -587,23 +589,32 @@ def test_autocorr_independent_gene_shards(gpu_csr, all_genes, monkeypatch):
     rng = np.random.default_rng(41)
     x = sparse.random(128, 161, density=0.25, format="csr", dtype=np.float64, random_state=rng)
     adata = AnnData(x.toarray())
-    adata.obsp["spatial_connectivities"] = sparse.eye(x.shape[0], k=1, format="csr")
+    adata.obsp["spatial_connectivities"] = X_to_GPU(sparse.eye(x.shape[0], k=1, format="csr"))
     cols = np.arange(x.shape[1]) if all_genes else np.arange(2, 161, 2)
     kwargs = {"genes": adata.var_names[cols], "n_perms": 13, "seed": 17, "copy": True}
     expected = spatial_autocorr(adata, multi_gpu=False, **kwargs)
 
     csr = _duplicate_entries(x)
-    adata.X = X_to_GPU(csr, device=1) if gpu_csr else csr
+    adata.X = X_to_GPU(csr, device=1) if host_type is None else host_type(csr)
     score = Mock(wraps=_autocorr._block_scores)
-    transfer = Mock(wraps=_wilcoxon_host.X_to_GPU)
+    transfer = Mock(wraps=X_to_GPU)
+    device_shard = Mock(wraps=_wilcoxon_host._device_column_shard)
     monkeypatch.setattr(_autocorr, "_block_scores", score)
-    monkeypatch.setattr(_wilcoxon_host, "X_to_GPU", transfer)
+    monkeypatch.setattr(_wilcoxon_host if host_type is None else _autocorr, "X_to_GPU", transfer)
+    monkeypatch.setattr(_wilcoxon_host, "_device_column_shard", device_shard)
     with cp.cuda.Device(0), cp.cuda.Stream(non_blocking=True):
         result = spatial_autocorr(adata, multi_gpu=[1, 0], **kwargs)
     blocks = [call.args[0] for call in score.call_args_list]
     widths = [sum(block.shape[1] for block in blocks if block.device.id == i) for i in (0, 1)]
     assert all(widths) and sum(widths) == len(cols)
-    if all_genes and (gpu_csr or _autocorr._peer_copy_works(0, 1)):
+    if host_type is not None:
+        device_shard.assert_not_called()
+        transferred = [0, 0]
+        for call in transfer.call_args_list:
+            if sparse.issparse(matrix := call.args[0]):
+                transferred[call.kwargs["device"]] += matrix.shape[1]
+        assert transferred == widths
+    elif all_genes:
         remote_widths = [call.args[0].shape[1] for call in transfer.call_args_list if call.kwargs["device"] == 0]
         assert remote_widths == [widths[0]]
     assert adata.X.nnz == 2 * x.nnz

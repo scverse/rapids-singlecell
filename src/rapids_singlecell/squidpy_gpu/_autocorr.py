@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from itertools import zip_longest
+from itertools import batched, zip_longest
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -9,13 +9,13 @@ from typing import (
 import cupy as cp
 import numpy as np
 import pandas as pd
+from cupyx import empty_pinned
 from cupyx.scipy import sparse as sparse_gpu
 from scipy import sparse
 from statsmodels.stats.multitest import multipletests
 
 from rapids_singlecell._cuda import _autocorr_cuda as _ac
 from rapids_singlecell._utils import parse_device_ids
-from rapids_singlecell._utils._multi_gpu import _peer_copy_works
 from rapids_singlecell.get import X_to_GPU, _get_obs_rep
 from rapids_singlecell.get._anndata import CPU_ARRAY_TYPE, GPU_ARRAY_TYPE
 from rapids_singlecell.preprocessing._utils import _sparse_to_dense
@@ -35,12 +35,11 @@ def _is_csr(matrix):
     return isinstance(matrix, (sparse.csr_matrix, sparse.csr_array, sparse_gpu.csr_matrix)) and matrix.shape[1] < 2**31
 
 
-def _can_load_csr_shard(matrix, target):
-    if not isinstance(matrix, sparse_gpu.csr_matrix) or matrix.data.device == target:
-        return False
-    with matrix.data.device:
+def _can_pack_csr(matrix):
+    """Input layout accepted by the shared host and device CSR range loaders."""
+    with _data_device(matrix):
         return (
-            matrix.shape[1] < 2**31
+            _is_csr(matrix)
             and matrix.dtype in (np.float32, np.float64)
             and matrix.indices.dtype == matrix.indptr.dtype
             and matrix.indices.dtype in (np.int32, np.int64)
@@ -50,37 +49,76 @@ def _can_load_csr_shard(matrix, target):
         )
 
 
-def _gene_blocks(matrix, gene_mask, start, stop, *, width, dtype, panel_bytes=None):
-    """Read selected genes in the row-major layout used by the scoring kernels."""
-    device = cp.cuda.Device()
-    n_cells = matrix.shape[0]
-    if panel_bytes is None and _is_csr(matrix):
-        matrix = X_to_GPU(matrix, device=device.id, dtype=dtype)
-        indptr = cp.ascontiguousarray(matrix.indptr)
-        indices = cp.ascontiguousarray(matrix.indices, dtype=cp.int32)
-        data = cp.ascontiguousarray(matrix.data)
-        canonical = (
-            matrix.indptr.flags.c_contiguous and matrix.indices.flags.c_contiguous and matrix.has_canonical_format
+def _csr_blocks(matrix, gene_mask, start, stop, width):
+    """Expand device CSR into row-major scoring blocks."""
+    n_cells, dtype = matrix.shape[0], matrix.dtype
+    indptr = cp.ascontiguousarray(matrix.indptr)
+    indices = cp.ascontiguousarray(matrix.indices, dtype=cp.int32)
+    data = cp.ascontiguousarray(matrix.data)
+    canonical = matrix.indptr.flags.c_contiguous and matrix.indices.flags.c_contiguous and matrix.has_canonical_format
+    # The prefix sum maps a source column to its position among selected genes.
+    offsets = None if gene_mask is None else cp.asarray(np.pad(gene_mask.cumsum(dtype=np.int32), (1, 0)))
+    # Expand several adjacent blocks per CSR scan, up to 128 MiB per tile.
+    blocks_per_tile = max(1, (128 << 20) // (n_cells * width * dtype.itemsize))
+    for first in range(start, stop, blocks_per_tile * width):
+        count = min(stop - first, blocks_per_tile * width)
+        tile = cp.zeros(((count + width - 1) // width, n_cells, width), dtype=dtype)
+        _ac.csr_blocks(
+            indptr,
+            indices,
+            data,
+            first=first,
+            gene_offsets=offsets,
+            out=tile,
+            canonical=canonical,
+            stream=cp.cuda.get_current_stream().ptr,
         )
-        # The prefix sum maps a source column to its position among selected genes.
-        offsets = None if gene_mask is None else cp.asarray(np.pad(gene_mask.cumsum(dtype=np.int32), (1, 0)))
-        # Expand several adjacent blocks per CSR scan, up to 128 MiB per tile.
-        blocks_per_tile = max(1, (128 << 20) // (n_cells * width * dtype.itemsize))
-        for first in range(start, stop, blocks_per_tile * width):
-            count = min(stop - first, blocks_per_tile * width)
-            tile = cp.zeros(((count + width - 1) // width, n_cells, width), dtype=dtype)
-            _ac.csr_blocks(
-                indptr,
-                indices,
-                data,
-                first=first,
-                gene_offsets=offsets,
-                out=tile,
-                canonical=canonical,
-                stream=cp.cuda.get_current_stream().ptr,
-            )
-            for index, block in enumerate(tile):
-                yield cp.ascontiguousarray(block[:, : count - index * width])
+        for index, block in enumerate(tile):
+            yield cp.ascontiguousarray(block[:, : count - index * width])
+
+
+def _empty_host_panel(size, dtype):
+    try:
+        return empty_pinned(size, dtype)
+    except cp.cuda.runtime.CUDARuntimeError as error:
+        if error.status != cp.cuda.runtime.errorMemoryAllocation:
+            raise
+        return np.empty(size, dtype)
+
+
+def _host_sparse_panel(matrix, columns):
+    if isinstance(columns, slice):
+        start, stop = columns.start, columns.stop
+    else:
+        start, stop = int(columns[0]), int(columns[-1]) + 1
+        if stop - start != len(columns):
+            return matrix[:, columns]
+    if start == 0 and stop == matrix.shape[1]:
+        return matrix
+    if matrix.format == "csc":
+        from rapids_singlecell.tools._rank_genes_groups._wilcoxon_host import _csc_column_shard
+
+        return _csc_column_shard(matrix, start, stop)
+    if _can_pack_csr(matrix):
+        from rapids_singlecell._cuda import _wilcoxon_cuda as _wc
+
+        arrays = _wc.csr_column_range_gather_host(
+            matrix.data, matrix.indices, matrix.indptr, start, stop, empty=_empty_host_panel
+        )
+        panel = sparse.csr_matrix(arrays, shape=(matrix.shape[0], stop - start), copy=False)
+        if getattr(matrix, "_has_canonical_format", False):
+            panel.has_canonical_format = True
+        return panel
+    return matrix[:, start:stop]
+
+
+def _gene_blocks(matrix, gene_mask, start, stop, *, width, dtype, low_memory):
+    """Stream gene panels to the scoring GPU; reuse CSR already on the device."""
+    device = cp.cuda.Device().id
+    host_sparse = sparse.issparse(matrix)
+    if not host_sparse and not low_memory and _is_csr(matrix):
+        matrix = X_to_GPU(matrix, device=device, dtype=dtype)
+        yield from _csr_blocks(matrix, gene_mask, start, stop, width)
         return
 
     columns = None if gene_mask is None else np.flatnonzero(gene_mask)
@@ -90,27 +128,27 @@ def _gene_blocks(matrix, gene_mask, start, stop, *, width, dtype, panel_bytes=No
         and any(not a.flags.c_contiguous for a in (matrix.data, matrix.indices, matrix.indptr))
     )
     panel_width = width
-    if panel_bytes and isinstance(matrix, (sparse.csr_matrix, sparse.csr_array)):
-        # Stage a host CSR panel once for several scoring blocks.
+    if host_sparse and matrix.format == "csr" and not low_memory:
         storage = max(1, matrix.nnz * (dtype.itemsize + matrix.indices.itemsize))
-        estimated = matrix.shape[1] * panel_bytes // storage
-        panel_width = max(width, estimated // width * width)
+        estimated = matrix.shape[1] * (64 << 20) // storage
+        panel_width = max(width, min(2048, estimated) // width * width)
     for first in range(start, stop, panel_width):
         genes = slice(first, min(first + panel_width, stop))
         selected = genes if columns is None else columns[genes]
-        with _data_device(matrix):
-            if strided_csr:
-                # CuPy's fancy CSR indexer reads raw pointers; a range slice packs the buffers first.
-                panel = matrix[:, selected[0] : selected[-1] + 1][:, selected - selected[0]]
-            else:
-                panel = matrix[:, selected]
-        if panel.shape[1] > width and _is_csr(panel):
-            yield from _gene_blocks(panel, None, 0, panel.shape[1], width=width, dtype=dtype)
-            continue
-        for offset in range(0, panel.shape[1], width):
-            block = panel if panel.shape[1] <= width else panel[:, offset : offset + width]
-            block = X_to_GPU(block, device=device.id, dtype=dtype)
-            yield _sparse_to_dense(block, order="C") if sparse_gpu.issparse(block) else cp.ascontiguousarray(block)
+        if host_sparse:
+            panel = _host_sparse_panel(matrix, selected)
+        else:
+            with _data_device(matrix):
+                if strided_csr:
+                    # CuPy's fancy CSR indexer reads raw pointers; a range slice packs the buffers first.
+                    panel = matrix[:, selected[0] : selected[-1] + 1][:, selected - selected[0]]
+                else:
+                    panel = matrix[:, selected]
+        panel = X_to_GPU(panel, device=device, dtype=dtype)
+        if panel.shape[1] > width:
+            yield from _csr_blocks(panel, None, 0, panel.shape[1], width)
+        else:
+            yield _sparse_to_dense(panel, order="C") if sparse_gpu.issparse(panel) else cp.ascontiguousarray(panel)
 
 
 def _block_scores(expression, graph, row_weights, col_weights, keys, *, total, uniform, geary, permutation=None):
@@ -154,28 +192,32 @@ def _block_scores(expression, graph, row_weights, col_weights, keys, *, total, u
     return observed, change
 
 
-def _score_gene_shard(
-    source, gene_mask, start, stop, *, width, panel_bytes, device, graph, keys, total, uniform, geary
-):
+def _score_gene_shard(source, gene_mask, start, stop, *, width, low_memory, device, graph, keys, total, uniform, geary):
     """Queue one score block at a time on this GPU's current stream."""
     result_columns = range(start, stop, width)
     with cp.cuda.Device(device) as target:
         indptr, indices, weights, row_weights, col_weights = graph
-        if panel_bytes is None and gene_mask is None and _can_load_csr_shard(source, target):
+        if (
+            not low_memory
+            and gene_mask is None
+            and isinstance(source, sparse_gpu.csr_matrix)
+            and source.data.device != target
+            and _can_pack_csr(source)
+        ):
             from rapids_singlecell.tools._rank_genes_groups._wilcoxon_host import _device_column_shard
 
             source = _device_column_shard(source, start, stop, device, dtype=weights.dtype)
             start, stop = 0, stop - start
         allocator = cp.cuda.get_allocator()
-        if panel_bytes is None and not isinstance(getattr(allocator, "__self__", None), cp.cuda.MemoryPool):
+        if not low_memory and not isinstance(getattr(allocator, "__self__", None), cp.cuda.MemoryPool):
             # cudaFree on the default RMM resource synchronizes the device between blocks.
             allocator = cp.cuda.MemoryPool(allocator).malloc
         keys = None if keys is None else cp.asarray(keys)
         permutation = None
-        if keys is not None and len(keys) == 1 and panel_bytes is None:
+        if keys is not None and len(keys) == 1 and not low_memory:
             permutation = cp.empty(row_weights.size, dtype=cp.int32)
             _ac.permutation(keys[0], out=permutation, stream=cp.cuda.get_current_stream().ptr)
-        blocks = _gene_blocks(source, gene_mask, start, stop, width=width, dtype=weights.dtype, panel_bytes=panel_bytes)
+        blocks = _gene_blocks(source, gene_mask, start, stop, width=width, dtype=weights.dtype, low_memory=low_memory)
 
     for first in result_columns:
         with cp.cuda.Device(device), cp.cuda.using_allocator(allocator):
@@ -200,11 +242,8 @@ def _score_gene_shard(
         yield first, statistics
 
 
-def _score_shards(source, gene_mask, remaining, graphs, keys, *, width, panel_bytes, total, uniform, geary):
+def _score_shards(source, gene_mask, remaining, graphs, keys, *, width, low_memory, total, uniform, geary):
     devices = [device for device, genes in remaining.items() if genes]
-    if panel_bytes is None and len(devices) > 1 and _is_csr(source) and sparse.issparse(source):
-        if all(_peer_copy_works(device, devices[0]) for device in devices[1:]):
-            source = X_to_GPU(source, device=devices[0], dtype=graphs[devices[0]][2].dtype)
     shards = [
         _score_gene_shard(
             source,
@@ -212,7 +251,7 @@ def _score_shards(source, gene_mask, remaining, graphs, keys, *, width, panel_by
             remaining[device].start,
             remaining[device].stop,
             width=min(width, len(remaining[device])),
-            panel_bytes=panel_bytes,
+            low_memory=low_memory,
             device=device,
             graph=graphs[device],
             keys=keys,
@@ -222,9 +261,11 @@ def _score_shards(source, gene_mask, remaining, graphs, keys, *, width, panel_by
         )
         for device in devices
     ]
-    # Submit work on each GPU before collecting any of their results.
-    for blocks in zip_longest(*shards):
-        yield from (block for block in blocks if block is not None)
+    # Queue scoring before downloading results so the CPU can pack the next host panel while the GPU runs.
+    rounds = 64 if sparse.issparse(source) and not low_memory else 1
+    for batch in batched(zip_longest(*shards), rounds, strict=False):
+        for blocks in batch:
+            yield from (block for block in blocks if block is not None)
 
 
 def _score_genes(source, gene_mask, adjacency, row_weights, col_weights, *, total, mode, n_perms, seed, devices):
@@ -258,7 +299,7 @@ def _score_genes(source, gene_mask, adjacency, row_weights, col_weights, *, tota
         remaining[device] = range(start, stop)
     n_statistics = 1 if not n_perms else 2 if n_perms == 1 else 4
     results = np.empty((n_statistics, n_genes), dtype=np.float64)
-    panel_bytes = None
+    low_memory = False
     while True:
         try:
             for start, statistics in _score_shards(
@@ -268,7 +309,7 @@ def _score_genes(source, gene_mask, adjacency, row_weights, col_weights, *, tota
                 graphs,
                 keys,
                 width=width,
-                panel_bytes=panel_bytes,
+                low_memory=low_memory,
                 total=total,
                 uniform=uniform,
                 geary=mode == "geary",
@@ -282,13 +323,9 @@ def _score_genes(source, gene_mask, adjacency, row_weights, col_weights, *, tota
                 del statistics
             break
         except MemoryError:
-            # Retry unfinished genes: first stage host CSR panels, then load one block at a time.
-            max_genes = max(map(len, remaining.values()))
-            width = min(width, max_genes)
-            if panel_bytes is None:
-                panel_bytes = 512 << 20 if sparse.issparse(source) and _is_csr(source) and max_genes > width else 0
-            elif panel_bytes:
-                panel_bytes = 0
+            width = min(width, max(map(len, remaining.values())))
+            if not low_memory:
+                low_memory = True
             elif width > 1:
                 width //= 2
             else:
