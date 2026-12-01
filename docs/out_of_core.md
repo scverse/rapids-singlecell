@@ -82,8 +82,9 @@ import rapids_singlecell as rsc
 
 rsc.get.anndata_to_GPU(adata)
 # Normalize and transform
-rsc.pp.normalize_total(adata)
+rsc.pp.normalize_total(adata, target_sum=10_000)
 rsc.pp.log1p(adata)
+rsc.tl.rank_genes_groups(adata, "cell_type", method="wilcoxon", use="X", tie_correct=True, pts=True)
 
 # HVG selection
 rsc.pp.highly_variable_genes(adata)
@@ -107,7 +108,7 @@ X_gpu = adata.X.compute()
 
 ## Persist and chunk sizes
 
-- Persist after major transformations or filtering to materialize results in worker memory and shorten later graphs.
+- Persist a transformed matrix only if it fits across workers. For out-of-core Wilcoxon, pass the lazy matrix directly.
 - Recompute chunk sizes to help Dask plan evenly across workers.
 
 ```python
@@ -143,7 +144,7 @@ The functions below are implemented to run on Dask‑backed `AnnData` with GPU a
 - {func}`~.tl.score_genes_cell_cycle`
 - `tl.louvain` (deprecated; set `use_dask=True` to distribute graph clustering)
 - {func}`~.tl.leiden` (set `use_dask=True` to distribute graph clustering)
-- {func}`~.tl.rank_genes_groups` (methods: `logreg`, `t-test`, `t-test_overestim_var`, `wilcoxon_binned`; not exact `wilcoxon`)
+- {func}`~.tl.rank_genes_groups` (all methods, including exact `wilcoxon`)
 - {func}`~rapids_singlecell.get.aggregate`
 - {func}`~rapids_singlecell.dcg.aucell`, {func}`~rapids_singlecell.dcg.gsea`, {func}`~rapids_singlecell.dcg.mlm`, {func}`~rapids_singlecell.dcg.ora`, {func}`~rapids_singlecell.dcg.ulm`, {func}`~rapids_singlecell.dcg.waggr` and {func}`~rapids_singlecell.dcg.zscore`
 - {func}`~rapids_singlecell.dcg.gsva` (computes Dask input into memory first)
@@ -152,6 +153,15 @@ For Dask inputs, {func}`~.pp.normalize_total` does not support
 `exclude_highly_expressed=True`. {func}`~.pp.pca` uses the
 `covariance_eigh` solver by default; `chunked=True`, `lanczos`, and `randomized` are not
 supported.
+
+(out-of-core-wilcoxon)=
+## Exact Wilcoxon on log-normalized dense or CSR data
+
+Start from raw counts as above, or skip both transformations for log-normalized data. Use row chunks such as `chunks=(100_000, -1)` whose reads and normalization temporaries fit on one GPU. For sharded Zstd stores, import `zarr_kvikio.dask`, set `zarr.config.set({"kvikio.fetch": "kvikio", "kvikio.decoders": 2, "kvikio.max_decode_bytes": 2**30})` and call `zarr_kvikio.dask.enable(client)` before reading. The Replogle CSR benchmark at 100,000 rows and 10 GB per GPU used [AnnData’s full-width CSR reader fix](https://github.com/scverse/anndata/pull/2676).
+
+`rank_genes_groups` evaluates the lazy input in row chunks. Dask `map_blocks` collects values and group labels for a window of genes. Workers check the packed size before copying records to host RAM. If a window exceeds the budget, workers retry fewer genes. A nonfinite value can trigger a reread for its gene. Completed windows stay in the result. The GPU ranks each gene across all cells in its comparison, including implicit CSR zeros, and assigns ties their average rank. P-values use the two-sided normal approximation. Set `return_u_values=True` to get Mann–Whitney U in `scores` and `pts=True` for expression fractions. The cell labels and group-by-gene results must fit on the client. Inputs must have fewer than `2**31` cells. Float64 U can round half-integers above `2**52`.
+
+To cap each RMM pool at 10 GB, set `rmm_pool_size="10 GB"` and `rmm_maximum_pool_size="10 GB"` on `LocalCUDACluster`, with CuPy using RMM. Wilcoxon allows up to 30% of the pool and 25% of device memory for sorting, and up to a quarter of each worker’s host memory allowance for records, subject to available node RAM. CUDA and I/O can allocate outside the pool. The 11.44-million-cell atlas used two workers, `protocol="ucx"`, `threads_per_worker=7` and 82 GiB per GPU. Override the automatic budgets with `rapids-singlecell.wilcoxon.batch-size` for GPU sorting and `rapids-singlecell.wilcoxon.host-batch-size` for host records (`0` keeps records on the GPU). Host arrays and local schedulers use `array.chunk-size`.
 
 ## Troubleshooting
 
