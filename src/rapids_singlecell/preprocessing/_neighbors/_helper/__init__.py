@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 import cupy as cp
@@ -112,10 +113,18 @@ def _check_metrics(algorithm: _Algorithms, metric: _Metrics) -> bool:
 _MAX_QUERY_VALUES = 2**31
 
 
-def _batched_search(search, Y: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray]:
-    """``search(Y)`` (returning distances, neighbors), in batches of queries small enough for cuVS."""
-    rows = max(1, _MAX_QUERY_VALUES // Y.shape[1])
-    parts = [search(Y[start : start + rows]) for start in range(0, Y.shape[0], rows)]
+def _batched_search(search, Y, *, limit_query_size=False, resources=None) -> tuple[cp.ndarray, cp.ndarray]:
+    """Search an array or a stream of query batches against the same index."""
+    batches = Y if isinstance(Y, Iterator) else (Y,)
+    parts = []
+    for batch in batches:
+        if limit_query_size and batch.size > _MAX_QUERY_VALUES:
+            rows = max(1, _MAX_QUERY_VALUES // batch.shape[1])
+            parts.extend(search(batch[start : start + rows]) for start in range(0, batch.shape[0], rows))
+        else:
+            parts.append(search(batch))
+        if resources is not None:
+            resources.sync()
     if len(parts) == 1:
         return parts[0]
     return (
