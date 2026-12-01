@@ -39,11 +39,14 @@ overrides.matrix.deps.env-vars = [
   ], key = "UV_EXTRA_INDEX_URL", value = "https://pypi.anaconda.org/rapidsai-wheels-nightly/simple" },
 ]
 
-# Dev: use upstream heads for anndata/scanpy
+# Dev: keep MuData's accessor API in sync with upstream AnnData.
 overrides.matrix.deps.extra-dependencies = [
   { if = [
     "dev",
   ], value = "anndata @ git+https://github.com/scverse/anndata.git" },
+  { if = [
+    "dev",
+  ], value = "mudata @ git+https://github.com/scverse/mudata.git" },
   { if = [
     "dev",
   ], value = "scanpy @ git+https://github.com/scverse/scanpy.git" },
