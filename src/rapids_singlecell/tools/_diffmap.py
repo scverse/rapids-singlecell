@@ -166,6 +166,10 @@ def diffmap(
         Where to write the embedding, e.g. `A.obsm['dm']`; the eigenvalues go to `.uns['dm']['evals']`.
         If `True`, the embedding is returned instead.
         If `False`, it is written to the default places below.
+    neighbors_key
+        Key of the neighbors metadata in `.uns` that identifies the connectivities matrix in `.obsp`.
+    key_added
+        Key for the embedding in `.obsm` and its eigenvalues in `.uns`, e.g. `out=A.obsm['dm']`.
 
     Returns
     -------
