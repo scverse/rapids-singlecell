@@ -151,19 +151,20 @@ The functions below are implemented to run on Dask‑backed `AnnData` with GPU a
 - {func}`~.tl.rank_genes_groups` (methods: `logreg`, `t-test`, `t-test_overestim_var`, `wilcoxon_binned`; not exact `wilcoxon`)
 - {func}`~rapids_singlecell.get.aggregate`
 - {func}`~rapids_singlecell.dcg.aucell`, {func}`~rapids_singlecell.dcg.gsea`, {func}`~rapids_singlecell.dcg.mlm`, {func}`~rapids_singlecell.dcg.ora`, {func}`~rapids_singlecell.dcg.ulm`, {func}`~rapids_singlecell.dcg.viper`, {func}`~rapids_singlecell.dcg.waggr` and {func}`~rapids_singlecell.dcg.zscore`
-- {func}`~rapids_singlecell.dcg.gsva` (computes Dask input into memory first)
 
 The preprocessing and gene-scoring functions listed above accept CuPy CSC chunks along genes, with all cells in each chunk.
 Grouped aggregation, t-tests, and binned Wilcoxon also accept this layout. Binned Wilcoxon requires nonnegative sparse data.
-For logistic regression and all decoupler methods, including GSVA, use CSR or dense chunks along cells.
-Centered scaling, shifted CLR normalization, and regression produce dense chunks. Covariance PCA keeps the gene-by-gene covariance matrix on one GPU.
-For gene chunks, covariance PCA reads the data in several passes, one per band of cells sized to the free GPU memory; the scores of all cells then form one chunk.
+For logistic regression and the listed decoupler methods, use CSR or dense chunks along cells. {func}`~rapids_singlecell.dcg.gsva` accepts in-memory input or backed AnnData and rejects Dask arrays before reading them.
+Centered scaling, shifted CLR normalization, and regression produce dense chunks. Choose a gene chunk width that leaves room for a dense block of that width and all its cells.
+Covariance PCA keeps the gene-by-gene covariance matrix and eigensolver workspace on one GPU. It reads gene chunks in bands of cells and returns large score arrays in row chunks that can be written to disk independently.
 {func}`~.pp.normalize_total` and {func}`~.pp.normalize_shifted_clr` read gene chunks once for the per-cell totals when called and scale lazily afterwards.
 
 For Dask inputs, {func}`~.pp.normalize_total` does not support
 `exclude_highly_expressed=True`. {func}`~.pp.pca` uses the
 `covariance_eigh` solver by default; `chunked=True`, `lanczos`, and `randomized` are not
 supported.
+
+For row-chunked inputs, cuML logistic regression and dense PCA with `svd_solver="full"` require each worker’s input partitions to fit together in memory. Leiden and Louvain distribute an already constructed graph and require memory for its edge list.
 
 ## Troubleshooting
 

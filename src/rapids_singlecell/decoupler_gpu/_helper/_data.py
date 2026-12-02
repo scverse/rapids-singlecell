@@ -196,7 +196,8 @@ def _extract(data: DataType, *, raw=None, layer=None, pre_load=False):
     """
     if isinstance(data, list):
         m, r, c = data
-        m = np.array(m, dtype=float)
+        if not isinstance(m, DaskArray):
+            m = np.array(m, dtype=float)
         r = np.array(r, dtype="U")
         c = np.array(c, dtype="U")
     elif isinstance(data, pd.DataFrame) or isinstance(data, cudf.DataFrame):
@@ -243,7 +244,7 @@ def extract(
     verbose: bool = False,
     bsize: int = 250_000,
     pre_load: bool = False,
-    materialize: bool = False,
+    allow_dask: bool = True,
 ) -> tuple[DataType_matrix, np.ndarray, np.ndarray] | tuple[tuple[DataType_matrix, np.ndarray], np.ndarray, np.ndarray]:
     """
     Extracts matrix, rownames and colnames from data.
@@ -256,8 +257,8 @@ def extract(
     %(empty)s
     %(verbose)s
     %(pre_load)s
-    materialize
-        Compute Dask input before validation for observation-global methods.
+    allow_dask
+        Whether the method can score Dask input by observation chunks.
 
     Returns
     -------
@@ -265,15 +266,13 @@ def extract(
     """
     # Extract
     mat, row, col = _extract(data, layer=layer, raw=raw, pre_load=pre_load)
-    # Global transforms must validate and filter before shuffling features,
-    # just as for an equivalent in-memory matrix.
     if isinstance(mat, DaskArray):
+        if not allow_dask:
+            raise ValueError("This method requires in-memory or backed input and does not support Dask arrays.")
         if getattr(mat._meta, "format", None) == "csc":
             raise ValueError(
                 "Dask arrays with CSC chunks are not supported. Use CSR or dense chunks along observations."
             )
-        if materialize:
-            mat = mat.compute()
     # Validate
     if not pd.Index(col).is_unique:
         raise ValueError("mat contains repeated feature names, please make them unique")
