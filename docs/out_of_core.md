@@ -152,12 +152,7 @@ The functions below are implemented to run on Dask‑backed `AnnData` with GPU a
 - {func}`~rapids_singlecell.get.aggregate`
 - {func}`~rapids_singlecell.dcg.aucell`, {func}`~rapids_singlecell.dcg.gsea`, {func}`~rapids_singlecell.dcg.mlm`, {func}`~rapids_singlecell.dcg.ora`, {func}`~rapids_singlecell.dcg.ulm`, {func}`~rapids_singlecell.dcg.viper`, {func}`~rapids_singlecell.dcg.waggr` and {func}`~rapids_singlecell.dcg.zscore`
 
-The preprocessing and gene-scoring functions listed above accept CuPy CSC chunks along genes, with all cells in each chunk.
-Grouped aggregation, t-tests, and binned Wilcoxon also accept this layout. Binned Wilcoxon requires nonnegative sparse data.
-For {func}`~.pp.pca`, logistic regression and the listed decoupler methods, use CSR or dense chunks along cells. {func}`~rapids_singlecell.dcg.gsva` accepts in-memory input or backed AnnData and rejects Dask arrays before reading them.
-Centered scaling, shifted CLR normalization, and regression produce dense chunks. Choose a gene chunk width that leaves room for a dense block of that width and all its cells.
-Covariance PCA keeps the gene-by-gene covariance matrix and eigensolver workspace on one GPU.
-{func}`~.pp.normalize_total` and {func}`~.pp.normalize_shifted_clr` read gene chunks once for the per-cell totals when called and scale lazily afterwards.
+PCA, `logreg`, and the listed decoupler methods require CSR or dense chunks along cells.
 
 For Dask inputs, {func}`~.pp.normalize_total` does not support
 `exclude_highly_expressed=True`. {func}`~.pp.pca` uses the
