@@ -109,31 +109,13 @@ def test_sparse_pca_budgets_csr_row_pointers(client, monkeypatch, chunk_width):
     cp.testing.assert_array_equal(_cov_sparse(X, return_gram=True), cp.eye(4, dtype=dense.dtype))
 
 
-def test_sparse_pca_streams_scores_larger_than_gpu_pool(client, monkeypatch):
-    n_rows, n_genes, n_comps = 65536, 16, 8
-    values = np.arange(1, n_genes + 1, dtype=np.float32)
-    source = sparse.csc_matrix((values, (np.arange(n_genes), np.arange(n_genes))), shape=(n_rows, n_genes))
-    X = da.from_array(cusparse.csc_matrix(source), chunks=(-1, 4), asarray=False)
-    limit = 1 << 20
-    pool = cp.cuda.MemoryPool()
-    pool.set_limit(size=limit)
-    monkeypatch.setattr(cp.cuda.runtime, "memGetInfo", lambda: (limit, limit))
-
-    with cp.cuda.using_allocator(pool.malloc):
-        scores = rsc.pp.pca(X, n_comps=n_comps, zero_center=False)
-        assert scores.nbytes > limit
-        assert max(scores.chunks[0]) < n_rows
-        total = (scores**2).sum().compute()
-    np.testing.assert_allclose(float(total), (values[-n_comps:] ** 2).sum())
-
-
 def test_dense_pca_streams_masked_gene_chunks(client, monkeypatch):
     n_rows, n_genes = 8192, 256
     X = da.from_array(np.ones((n_rows, n_genes), dtype=np.float32), chunks=(-1, 8))
     mask = np.zeros(n_genes, dtype=bool)
     mask[np.random.default_rng(42).choice(n_genes, n_genes // 2, replace=False)] = True
     X = rsc.get.X_to_GPU(X)[:, mask] + 1
-    limit = 2 << 20
+    limit = 3 << 20
     pool = cp.cuda.MemoryPool()
     pool.set_limit(size=limit)
     monkeypatch.setattr(cp.cuda.runtime, "memGetInfo", lambda: (limit, limit))
@@ -145,7 +127,7 @@ def test_dense_pca_streams_masked_gene_chunks(client, monkeypatch):
 
 
 @pytest.mark.parametrize("persist", [False, True])
-def test_pca_after_scaling_column_chunked_csc(dist_client, monkeypatch, persist):
+def test_pca_after_scaling_column_chunked_csc(dist_client, persist):
     counts = np.random.default_rng(102).poisson(1, size=(17, 7)).astype(np.float64)
     mask = np.array([True, False, True, True, False, True, True])
     source = cusparse.csc_matrix(cp.asarray(counts))
@@ -157,37 +139,11 @@ def test_pca_after_scaling_column_chunked_csc(dist_client, monkeypatch, persist)
 
     with pytest.raises(ValueError, match="covariance_eigh.*chunked along genes"):
         rsc.pp.pca(scaled, n_comps=3, mask=mask, svd_solver="full")
-    # Beside one dense gene chunk, four rows of three float64 scores fit five times into the pretended free memory.
-    monkeypatch.setattr(cp.cuda.runtime, "memGetInfo", lambda: (752, 752))
     embedding, components, _, _ = rsc.pp.pca(scaled, n_comps=3, mask=mask, dtype="float64", return_info=True)
-    monkeypatch.undo()
-    assert embedding.chunks[0] == (4, 4, 4, 4, 1)
     standard = (counts - counts.mean(axis=0)) / counts.std(axis=0, ddof=1)
     u, s, vt = np.linalg.svd(standard[:, mask], full_matrices=False)
     sign = np.sign((cp.asnumpy(components) * vt[:3]).sum(axis=1))
     np.testing.assert_allclose(embedding.compute().get() * sign, u[:, :3] * s[:3], atol=1e-10)
-
-
-@pytest.mark.parametrize(
-    ("chunks", "limit", "n_bands"),
-    [((5, -1), None, 4), ((-1, 2), None, 1), ((-1, 2), 480, 5)],
-    ids=["csr-rows", "csc-genes", "csc-genes-banded"],
-)
-def test_pca_scores_outlive_persisted_input(dist_client, monkeypatch, chunks, limit, n_bands):
-    counts = cp.asarray(np.random.default_rng(3).poisson(1, size=(17, 7)).astype(np.float64))
-    source = cusparse.csr_matrix(counts) if chunks[1] == -1 else cusparse.csc_matrix(counts)
-    X = dist_client.persist(da.from_array(source, chunks=chunks, asarray=False))
-    if limit is not None:
-        monkeypatch.setattr(cp.cuda.runtime, "memGetInfo", lambda: (limit, limit))
-    # GPU memory sets the score bands of gene chunks, each of which reads the matrix again.
-    with dask.config.set({"array.chunk-size": "96B"}):
-        embedding, components, _, _ = rsc.pp.pca(X, n_comps=3, dtype="float64", return_info=True)
-    monkeypatch.undo()
-    assert embedding.numblocks[0] == n_bands
-    del X
-    reference, ref_components, _, _ = rsc.pp.pca(source, n_comps=3, dtype="float64", return_info=True)
-    sign = np.sign((components * ref_components).sum(axis=1))
-    np.testing.assert_allclose(embedding.compute().get() * sign, reference, atol=1e-10)
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

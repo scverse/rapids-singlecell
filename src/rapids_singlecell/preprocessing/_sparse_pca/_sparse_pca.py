@@ -9,8 +9,6 @@ import dask
 import dask.array as da
 import numpy as np
 from cupyx.scipy.sparse import csc_matrix, csr_matrix, spmatrix
-from dask._task_spec import DataNode, Task, convert_legacy_graph, cull
-from dask.delayed import Delayed
 
 from rapids_singlecell._compat import (
     DaskArray,
@@ -102,13 +100,11 @@ class PCA_sparse:
             part = block @ components.T
             return part if scores is None else cp.add(scores, part, out=part)
 
-        # Each row block adds its gene chunks to a running sum, one chunk at a time.
-        # A tree reduction would hold a score array per chunk, and array operations would fuse into one task.
-        stops = cp.cumsum(cp.asarray(X.chunks[1])).tolist()
-        # Each loading tile owns its storage so the graph can release the full eigenvector matrix.
-        loadings = [dask.delayed(self.components_[:, lo:hi].copy()) for lo, hi in zip([0, *stops], stops, strict=False)]
+        # Each row block adds its gene chunks to a running sum, so only two score arrays are held at a time.
+        stops = np.cumsum(X.chunks[1]).tolist()
+        loadings = [dask.delayed(self.components_[:, lo:hi]) for lo, hi in zip([0, *stops], stops, strict=False)]
         rows = []
-        for n_rows, blocks in _projection_blocks(X, self.n_components_):
+        for n_rows, blocks in zip(X.chunks[0], X.to_delayed(), strict=True):
             scores = None
             for block, components in zip(blocks, loadings, strict=True):
                 scores = project(scores, block, components)
@@ -123,43 +119,6 @@ class PCA_sparse:
             # Sparse dot products sum duplicates in place on their operands.
             X = X.map_blocks(_canonicalize_sparse_block, meta=X._meta)
         return self.fit(X).transform(X)
-
-
-def _projection_blocks(x, n_components):
-    if x.numblocks[0] == 1 and (x.numblocks[1] > 1 or isinstance(x._meta, csc_matrix)):
-        free = cp.cuda.runtime.memGetInfo()[0]
-        if isinstance(x._meta, cp.ndarray):
-            source_bytes = x.shape[0] * max(x.chunks[1]) * x.dtype.itemsize
-            if source_bytes < free:
-                free -= source_bytes
-        # Every score band reads all gene chunks again, so only GPU memory limits its size.
-        band_rows = max(1, free // (_BAND_COPIES * max(n_components, 1) * x.dtype.itemsize))
-        if band_rows < x.shape[0]:
-            for lo in range(0, x.shape[0], band_rows):
-                band = _independent_row_band(x, lo, min(x.shape[0], lo + band_rows))
-                yield band.shape[0], band.to_delayed(optimize_graph=False)[0]
-            return
-    # An optimized graph drops the futures of a persisted input, which the lazy scores must keep alive.
-    yield from zip(x.chunks[0], x.to_delayed(optimize_graph=False), strict=True)
-
-
-def _independent_row_band(x, lo, hi):
-    # Fuse reads and slices per tile so a shared shuffle cannot pin intermediates across genes or score bands.
-    blocks = x[lo:hi].to_delayed(optimize_graph=False)[0]
-    source = blocks[0].dask.to_dict()
-    graph = convert_legacy_graph(source)
-    columns = []
-    for block, width in zip(blocks, x.chunks[1], strict=True):
-        tile = cull(graph, [block.key])
-        tasks = [node for node in tile.values() if not isinstance(node, DataNode)]
-        if tasks:
-            inputs = {key: node for key, node in tile.items() if isinstance(node, DataNode)}
-            inputs[block.key] = fused = Task.fuse(*tasks, key=block.key)
-            # The futures of a persisted input are not graph nodes, so the band has to carry them itself.
-            inputs.update({key: source[key] for key in fused.dependencies if key not in tile and key in source})
-            block = Delayed(block.key, inputs)
-        columns.append(da.from_delayed(block, (hi - lo, width), meta=x._meta))
-    return da.concatenate(columns, axis=1)
 
 
 @overload
@@ -261,7 +220,7 @@ def _gram_by_row_bands(x, *, need_mean):
     while lo < n_rows:
         hi = min(n_rows, lo + band_rows)
         try:
-            band = _independent_row_band(x, lo, hi).rechunk({1: -1}, method="tasks")
+            band = x[lo:hi].rechunk({1: -1}, method="tasks")
             partial = _create_gram_matrix(band).compute()
         except MemoryError:
             if hi - lo <= 1:
