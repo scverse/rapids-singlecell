@@ -126,12 +126,13 @@ class Aggregate:
         if "count_nonzero" in funcs:
             results["count_nonzero"] = counts.astype(cp.int32)
         if "mean" in funcs or "var" in funcs:
-            means = sums / self.n_cells
+            n_cells = cp.asnumpy(self.n_cells) if isinstance(sums, np.ndarray) else self.n_cells
+            means = sums / n_cells
             if "mean" in funcs:
                 results["mean"] = means
             if "var" in funcs:
-                var = sq_sums / self.n_cells - means**2
-                var *= self.n_cells / (self.n_cells - dof)
+                var = sq_sums / n_cells - means**2
+                var *= n_cells / (n_cells - dof)
                 results["var"] = var
         return results
 
@@ -203,7 +204,7 @@ class Aggregate:
             _rss.aggr_dense_host(X, self.groupby, **kw)
         return self._build_result(funcs, sums=sums, counts=counts, sq_sums=sq_sums, dof=dof)
 
-    def count_mean_var_dask(self, funcs=None, *, dof: int = 1, split_every: int = 2):
+    def count_mean_var_dask(self, funcs=None, *, dof: int = 1, split_every: int = 2, to_host: bool = False):
         """Calculate the sum, mean, and variance of the data matrix.
 
         It automatically detects sparse vs dense matrices and uses the appropriate
@@ -302,7 +303,10 @@ class Aggregate:
         )
 
         # Compute final aggregated results
-        out = out.sum(axis=0, split_every=split_every).compute()
+        out = out[0] if self.data.numblocks[0] == 1 else out.sum(axis=0, split_every=split_every)
+        if to_host:
+            out = out.map_blocks(cp.asnumpy, meta=np.empty((0, 0, 0), dtype=out.dtype))
+        out = out.compute()
         sums = out[i_sum] if need_sum else None
         counts = out[i_count] if need_count else None
         sq_sums = out[i_sqsum] if need_sqsum else None

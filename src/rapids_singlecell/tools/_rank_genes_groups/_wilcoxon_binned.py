@@ -300,9 +300,7 @@ def wilcoxon_binned(
 
     is_host_csr = sp.issparse(X) and X.format == "csr"
     is_host_csc = sp.issparse(X) and X.format == "csc"
-    for start in range(0, n_genes, chunk_width):
-        stop = min(start + chunk_width, n_genes)
-
+    for block, offset, start, stop in _gene_batches(X, chunk_width):
         if use_multi_stream:
             # CSR aggregation covers all genes, so fuse it only into the first
             # histogram window. Dense/CSC aggregation follows the gene windows.
@@ -343,15 +341,15 @@ def wilcoxon_binned(
                     if group_nnz_ext is not None:
                         group_nnz_ext += nnz_b
         else:
-            z_b, p_b = process_gene_batch(X, start=start, stop=stop, **batch_kwargs)
+            z_b, p_b = process_gene_batch(block, start=start, stop=stop, **batch_kwargs)
             if is_host_csr and fuse_means and start == 0:
                 # The CSR fused aggregation traverses every stored value, not
                 # only the histogram window. Do not add it again next batch.
                 batch_kwargs["group_sums"] = None
                 batch_kwargs["group_nnz"] = None
 
-        all_z[:, start:stop] = cp.asnumpy(z_b)
-        all_p[:, start:stop] = cp.asnumpy(p_b)
+        all_z[:, offset + start : offset + stop] = cp.asnumpy(z_b)
+        all_p[:, offset + start : offset + stop] = cp.asnumpy(p_b)
 
     if fuse_means:
         _fill_binned_means(rg, group_sums_ext, group_nnz_ext, n_cells)
@@ -361,6 +359,17 @@ def wilcoxon_binned(
         for group_index in range(n_groups)
         if group_index != ireference
     ]
+
+
+def _gene_batches(X, width):
+    blocks = (
+        (X.blocks[:, j] for j in range(X.numblocks[1])) if isinstance(X, DaskArray) and X.numblocks[1] > 1 else (X,)
+    )
+    offset = 0
+    for block in blocks:
+        for start in range(0, block.shape[1], width):
+            yield block, offset, start, min(start + width, block.shape[1])
+        offset += block.shape[1]
 
 
 def process_gene_batch(
@@ -892,7 +901,7 @@ def _process_dask(
     bin_low: float,
     inv_bin_width: float,
 ) -> cp.ndarray:
-    """Reduce row-block histograms within each gene partition overlapping the window."""
+    """Reduce row-block histograms for a window within one gene partition."""
     import dask.array as da
 
     def hist_block(block, codes, *, gene_start, gene_stop):
@@ -906,21 +915,13 @@ def _process_dask(
         return hist[None, ...]
 
     codes = da.from_array(group_codes, chunks=(X.chunks[0],))[:, None]
-    boundaries = np.cumsum((0, *X.chunks[1]))
-    first = np.searchsorted(boundaries, start, side="right") - 1
-    last = np.searchsorted(boundaries, stop, side="left")
-    histograms = []
-    for j in range(first, last):
-        lo = max(start - boundaries[j], 0)
-        hi = min(stop - boundaries[j], X.chunks[1][j])
-        partials = X.blocks[:, j].map_blocks(
-            hist_block,
-            codes,
-            gene_start=lo,
-            gene_stop=hi,
-            new_axis=(2, 3),
-            chunks=((1,) * X.numblocks[0], (hi - lo,), (n_hist_groups,), (n_bins + 1,)),
-            meta=cp.empty((0, 0, 0, 0), dtype=cp.uint32),
-        )
-        histograms.append(partials.sum(axis=0) if X.numblocks[0] > 1 else partials[0])
-    return da.concatenate(histograms, axis=0).compute()
+    partials = X.map_blocks(
+        hist_block,
+        codes,
+        gene_start=start,
+        gene_stop=stop,
+        new_axis=(2, 3),
+        chunks=((1,) * X.numblocks[0], (stop - start,), (n_hist_groups,), (n_bins + 1,)),
+        meta=cp.empty((0, 0, 0, 0), dtype=cp.uint32),
+    )
+    return (partials.sum(axis=0) if X.numblocks[0] > 1 else partials[0]).compute()

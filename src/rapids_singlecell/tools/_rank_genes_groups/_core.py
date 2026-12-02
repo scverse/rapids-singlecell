@@ -149,7 +149,7 @@ class _RankGenes:
 
     def _accumulate_planes(
         self,
-    ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray | None]:
+    ) -> tuple[cp.ndarray | NDArray, cp.ndarray | NDArray, cp.ndarray | NDArray | None]:
         """Sum / sq_sum / (count_nonzero) over groups plus the remainder.
 
         Host input (numpy / scipy) streams blocks to the GPU (no full copy);
@@ -163,7 +163,11 @@ class _RankGenes:
         funcs = {"sum", "sq_sum"}
         if self.comp_pts:
             funcs.add("count_nonzero")
-        result = agg.count_mean_var(funcs, dof=1)
+        if isinstance(X, DaskArray) and X.numblocks[1] > 1:
+            # Ranking and p-value correction use host arrays across all genes.
+            result = agg.count_mean_var_dask(funcs, to_host=True)
+        else:
+            result = agg.count_mean_var(funcs, dof=1)
         return (
             result["sum"],
             result["sq_sum"],
@@ -196,14 +200,15 @@ class _RankGenes:
         finally:
             self.X = original_X
 
+        xp = cp.get_array_module(sums_all)
         n_groups = len(self.groups_order)
-        n = cp.asarray(self.group_sizes, dtype=cp.float64)[:, None]
+        n = xp.asarray(self.group_sizes, dtype=cp.float64)[:, None]
         sums = sums_all[:n_groups]
         sq_sums = sq_sums_all[:n_groups]
 
         means = sums / n
         group_ss = sq_sums - n * means**2
-        vars_ = cp.maximum(group_ss / cp.maximum(n - 1, 1), 0)
+        vars_ = xp.maximum(group_ss / xp.maximum(n - 1, 1), 0)
 
         if self.comp_pts:
             pts = nnz_all[:n_groups].astype(cp.float64) / n
@@ -217,7 +222,7 @@ class _RankGenes:
             n_rest = n_total - n
             means_rest = (sums_all.sum(axis=0) - sums) / n_rest
             rest_ss = (sq_sums_all.sum(axis=0) - sq_sums) - n_rest * means_rest**2
-            vars_rest = cp.maximum(rest_ss / cp.maximum(n_rest - 1, 1), 0)
+            vars_rest = xp.maximum(rest_ss / xp.maximum(n_rest - 1, 1), 0)
 
             self.means_rest = cp.asnumpy(means_rest)
             self.vars_rest = cp.asnumpy(vars_rest)
