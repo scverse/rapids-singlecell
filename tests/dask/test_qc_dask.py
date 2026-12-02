@@ -108,6 +108,45 @@ def test_signed_sparse_qc_detection(client, storage, chunked):
         np.testing.assert_array_equal(keep, expected[field] >= 2)
 
 
+def test_qc_reduces_gene_chunks_with_bounded_scratch(client):
+    n = 1 << 15
+    groups, width = 32, 8
+    indices = np.tile(np.arange(0, n, 4, dtype=np.int32), groups)
+    indptr = np.arange(groups * width + 1, dtype=np.int32) * (n // (4 * width))
+    source = sparse.csc_matrix((np.ones(indices.size, dtype=np.float32), indices, indptr), shape=(n, groups * width))
+    x = rsc.get.X_to_GPU(da.from_array(source, chunks=(-1, width), asarray=False))
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(size=6 << 20)
+    with cp.cuda.using_allocator(pool.malloc):
+        result = rsc.pp.calculate_qc_metrics(AnnData(x), out=True)
+    np.testing.assert_array_equal(result.obs["total_counts"], np.tile([groups, 0, 0, 0], n // 4))
+    np.testing.assert_array_equal(result.var["total_counts"], n // (4 * width))
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_filter_counts_reduces_only_requested_axis(client, axis):
+    n = 1 << 20
+    source = sparse.csc_matrix(([5.0, 3.0], [n - 1, 2], [0, 1, 1, 2]), shape=(n, 3))
+    if axis == 1:
+        source = source.T
+    x = rsc.get.X_to_GPU(da.from_array(source, chunks=(-1, 1) if axis == 0 else (1, -1), asarray=False))
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(size=1 << 20)
+    filter_counts = rsc.pp.filter_genes if axis == 0 else rsc.pp.filter_cells
+    with cp.cuda.using_allocator(pool.malloc):
+        keep, counts = filter_counts(x, min_counts=4, verbose=False)
+    np.testing.assert_array_equal(counts, [5, 0, 3])
+    np.testing.assert_array_equal(keep, [True, False, False])
+
+
+def test_filter_counts_accumulates_in_float64(client):
+    source = sparse.csc_matrix(np.array([[2**24, 1, 1]], dtype=np.float32))
+    x = rsc.get.X_to_GPU(da.from_array(source, chunks=(-1, 1), asarray=False))
+    keep, counts = rsc.pp.filter_cells(x, min_counts=2**24 + 2, verbose=False)
+    np.testing.assert_array_equal(keep, [True])
+    np.testing.assert_array_equal(counts, [2**24 + 2])
+
+
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])
 def test_qc_metrics(client, data_kind):
     adata = pbmc3k()

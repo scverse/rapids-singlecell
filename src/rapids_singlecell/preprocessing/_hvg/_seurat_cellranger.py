@@ -10,7 +10,7 @@ from cupyx.scipy.sparse import issparse
 
 from rapids_singlecell._compat import DaskArray
 from rapids_singlecell.get import _get_obs_rep
-from rapids_singlecell.preprocessing._qc import _basic_qc
+from rapids_singlecell.preprocessing._qc import _filter_counts
 from rapids_singlecell.preprocessing._utils import (
     _check_gpu_X,
     _get_mean_var,
@@ -185,7 +185,7 @@ def _highly_variable_genes_batched(
 
         X = _get_obs_rep(adata_subset, layer=layer)
         _check_gpu_X(X, allow_dask=True)
-        _, _, _, n_cells_per_gene = _basic_qc(X=X)
+        n_cells_per_gene = _filter_counts(X, 0, detected=True)
         filt = (n_cells_per_gene > 0).get()
         adata_subset = adata_subset[:, filt]
 

@@ -219,10 +219,10 @@ def _qc_block(X, axis):
     from rapids_singlecell._cuda import _qc_dask_cuda as _qcd
 
     length = X.shape[1 - axis]
-    if 0 in X.shape:
-        return cp.zeros((2, length), dtype=cp.float64)
     sums = cp.zeros(length, dtype=X.dtype)
     detected = cp.zeros(length, dtype=cp.int32)
+    if 0 in X.shape:
+        return sums, detected
     stream = cp.cuda.get_current_stream().ptr
     if sparse.issparse(X):
         # The CSR kernels reduce compressed segments or scatter by index.
@@ -244,7 +244,25 @@ def _qc_block(X, axis):
             _qcd.sparse_qc_dense_cells(
                 X, sums_cells=sums, cell_ex=detected, n_cells=X.shape[0], n_genes=X.shape[1], stream=stream
             )
-    return cp.stack([sums, detected], dtype=cp.float64)
+    return sums, detected
+
+
+def _filter_counts(X, axis, *, detected):
+    X = _as_float_counts(X)
+    dtype = cp.int32 if detected else X.dtype
+    # Match the wide accumulation of full QC for totals split across chunks.
+    accumulation = cp.float64 if isinstance(X, DaskArray) and X.numblocks[axis] > 1 and not detected else dtype
+
+    def filter_block(block):
+        if sparse.issparse(block):
+            block = _sum_sparse_duplicates(block)
+        values = _qc_block(block, axis)[int(detected)]
+        return values[None, :].astype(accumulation, copy=False)
+
+    if isinstance(X, DaskArray):
+        counts = _sum_dask_partials(X, axis, filter_block, n_sums=1, dtype=accumulation)
+        return counts[0].compute().astype(dtype, copy=False)
+    return filter_block(X)[0]
 
 
 def _basic_qc_dask(
@@ -252,9 +270,12 @@ def _basic_qc_dask(
 ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray]:
     import dask
 
+    def block_sums(block, axis):
+        return cp.stack(_qc_block(block, axis), dtype=cp.float64)
+
     cells, genes = dask.compute(
-        _sum_dask_partials(X, 1, _qc_block, 1),
-        _sum_dask_partials(X, 0, _qc_block, 0),
+        _sum_dask_partials(X, 1, block_sums, 1),
+        _sum_dask_partials(X, 0, block_sums, 0),
     )
     return cells[0].astype(X.dtype), genes[0].astype(X.dtype), cells[1].astype(cp.int32), genes[1].astype(cp.int32)
 

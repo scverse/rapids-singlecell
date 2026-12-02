@@ -272,7 +272,23 @@ def _sum_dask_partials(X, axis, block_sums, *args, n_sums=2, dtype=cp.float64):
     )
     if X.numblocks[axis] == 1:
         return partials.squeeze(axis=axis + 1)
-    return partials.sum(axis=axis + 1)
+    import dask.array as da
+
+    def add(parts, **kwargs):
+        return sum(parts[1:], parts[0]) if isinstance(parts, list) else parts
+
+    # Combine two partials directly without a concatenated copy of the inputs.
+    return da.reduction(
+        partials,
+        add,
+        add,
+        axis=axis + 1,
+        keepdims=True,
+        split_every=2,
+        concatenate=False,
+        dtype=dtype,
+        meta=partials._meta,
+    ).squeeze(axis=axis + 1)
 
 
 def _mean_var_dense_dask(X, axis, *, correction=1):
