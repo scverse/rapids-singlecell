@@ -145,7 +145,7 @@ def test_dense_pca_streams_masked_gene_chunks(client, monkeypatch):
 
 
 @pytest.mark.parametrize("persist", [False, True])
-def test_pca_after_scaling_column_chunked_csc(dist_client, persist):
+def test_pca_after_scaling_column_chunked_csc(dist_client, monkeypatch, persist):
     counts = np.random.default_rng(102).poisson(1, size=(17, 7)).astype(np.float64)
     mask = np.array([True, False, True, True, False, True, True])
     source = cusparse.csc_matrix(cp.asarray(counts))
@@ -157,13 +157,37 @@ def test_pca_after_scaling_column_chunked_csc(dist_client, persist):
 
     with pytest.raises(ValueError, match="covariance_eigh.*chunked along genes"):
         rsc.pp.pca(scaled, n_comps=3, mask=mask, svd_solver="full")
-    with dask.config.set({"array.chunk-size": "96B"}):
-        embedding, components, _, _ = rsc.pp.pca(scaled, n_comps=3, mask=mask, dtype="float64", return_info=True)
+    # Beside one dense gene chunk, four rows of three float64 scores fit five times into the pretended free memory.
+    monkeypatch.setattr(cp.cuda.runtime, "memGetInfo", lambda: (752, 752))
+    embedding, components, _, _ = rsc.pp.pca(scaled, n_comps=3, mask=mask, dtype="float64", return_info=True)
+    monkeypatch.undo()
     assert embedding.chunks[0] == (4, 4, 4, 4, 1)
     standard = (counts - counts.mean(axis=0)) / counts.std(axis=0, ddof=1)
     u, s, vt = np.linalg.svd(standard[:, mask], full_matrices=False)
     sign = np.sign((cp.asnumpy(components) * vt[:3]).sum(axis=1))
     np.testing.assert_allclose(embedding.compute().get() * sign, u[:, :3] * s[:3], atol=1e-10)
+
+
+@pytest.mark.parametrize(
+    ("chunks", "limit", "n_bands"),
+    [((5, -1), None, 4), ((-1, 2), None, 1), ((-1, 2), 480, 5)],
+    ids=["csr-rows", "csc-genes", "csc-genes-banded"],
+)
+def test_pca_scores_outlive_persisted_input(dist_client, monkeypatch, chunks, limit, n_bands):
+    counts = cp.asarray(np.random.default_rng(3).poisson(1, size=(17, 7)).astype(np.float64))
+    source = cusparse.csr_matrix(counts) if chunks[1] == -1 else cusparse.csc_matrix(counts)
+    X = dist_client.persist(da.from_array(source, chunks=chunks, asarray=False))
+    if limit is not None:
+        monkeypatch.setattr(cp.cuda.runtime, "memGetInfo", lambda: (limit, limit))
+    # GPU memory sets the score bands of gene chunks, each of which reads the matrix again.
+    with dask.config.set({"array.chunk-size": "96B"}):
+        embedding, components, _, _ = rsc.pp.pca(X, n_comps=3, dtype="float64", return_info=True)
+    monkeypatch.undo()
+    assert embedding.numblocks[0] == n_bands
+    del X
+    reference, ref_components, _, _ = rsc.pp.pca(source, n_comps=3, dtype="float64", return_info=True)
+    sign = np.sign((components * ref_components).sum(axis=1))
+    np.testing.assert_allclose(embedding.compute().get() * sign, reference, atol=1e-10)
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

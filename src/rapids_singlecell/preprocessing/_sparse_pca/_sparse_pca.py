@@ -132,27 +132,31 @@ def _projection_blocks(x, n_components):
             source_bytes = x.shape[0] * max(x.chunks[1]) * x.dtype.itemsize
             if source_bytes < free:
                 free -= source_bytes
-        target = min(dask.utils.parse_bytes(dask.config.get("array.chunk-size")), free // _BAND_COPIES)
-        band_rows = max(1, target // (max(n_components, 1) * x.dtype.itemsize))
+        # Every score band reads all gene chunks again, so only GPU memory limits its size.
+        band_rows = max(1, free // (_BAND_COPIES * max(n_components, 1) * x.dtype.itemsize))
         if band_rows < x.shape[0]:
             for lo in range(0, x.shape[0], band_rows):
                 band = _independent_row_band(x, lo, min(x.shape[0], lo + band_rows))
-                yield band.shape[0], band.to_delayed()[0]
+                yield band.shape[0], band.to_delayed(optimize_graph=False)[0]
             return
-    yield from zip(x.chunks[0], x.to_delayed(), strict=True)
+    # An optimized graph drops the futures of a persisted input, which the lazy scores must keep alive.
+    yield from zip(x.chunks[0], x.to_delayed(optimize_graph=False), strict=True)
 
 
 def _independent_row_band(x, lo, hi):
     # Fuse reads and slices per tile so a shared shuffle cannot pin intermediates across genes or score bands.
-    blocks = x[lo:hi].to_delayed()[0]
-    graph = convert_legacy_graph(blocks[0].dask.to_dict())
+    blocks = x[lo:hi].to_delayed(optimize_graph=False)[0]
+    source = blocks[0].dask.to_dict()
+    graph = convert_legacy_graph(source)
     columns = []
     for block, width in zip(blocks, x.chunks[1], strict=True):
         tile = cull(graph, [block.key])
         tasks = [node for node in tile.values() if not isinstance(node, DataNode)]
         if tasks:
             inputs = {key: node for key, node in tile.items() if isinstance(node, DataNode)}
-            inputs[block.key] = Task.fuse(*tasks, key=block.key)
+            inputs[block.key] = fused = Task.fuse(*tasks, key=block.key)
+            # The futures of a persisted input are not graph nodes, so the band has to carry them itself.
+            inputs.update({key: source[key] for key in fused.dependencies if key not in tile and key in source})
             block = Delayed(block.key, inputs)
         columns.append(da.from_delayed(block, (hi - lo, width), meta=x._meta))
     return da.concatenate(columns, axis=1)
