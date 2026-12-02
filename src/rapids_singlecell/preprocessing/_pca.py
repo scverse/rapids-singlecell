@@ -228,10 +228,10 @@ def pca(
         X = data
         mask = _mask_arg(mask, mask_var, dim="var")
         mask = None if isinstance(mask, Default) else _check_mask(X, mask, "var")
-        X = X[:, mask] if mask is not None else X
         pca_func, X_pca, _ = _pca_compute(
             X,
             n_comps,
+            mask=mask,
             zero_center=zero_center,
             svd_solver=svd_solver,
             rng=rng,
@@ -270,11 +270,11 @@ def pca(
         hvg = not multi and "highly_variable" in adata.var.columns
         mask = _mask_arg(None, "highly_variable", dim="var") if hvg else None
     mask_param, mask_var = _ref_to_json(mask), _check_mask(adata, mask, "var")
-    X = X[:, mask_var] if mask_var is not None else X
 
     pca_func, X_pca, n_comps = _pca_compute(
         X,
         n_comps,
+        mask=mask_var,
         zero_center=zero_center,
         svd_solver=svd_solver,
         rng=rng,
@@ -311,6 +311,7 @@ def _pca_compute(
     X,
     n_comps,
     *,
+    mask: np.ndarray | None,
     zero_center: bool,
     svd_solver: str | None,
     rng: np.random.Generator,
@@ -319,6 +320,17 @@ def _pca_compute(
     dtype: str,
     kwargs: dict,
 ):
+    if isinstance(X, DaskArray):
+        if chunked:
+            raise ValueError("Dask arrays are not supported for chunked PCA computation.")
+        if isspmatrix_csc(X._meta) or X.numblocks[1] != 1:
+            raise ValueError(
+                "PCA requires Dask arrays with CSR or dense chunks along cells and all genes in each chunk."
+            )
+        _check_gpu_X(X, allow_dask=True)
+    if mask is not None:
+        X = X[:, mask]
+
     if n_comps is None:
         min_dim = min(X.shape[0], X.shape[1])
         if settings.N_PCS >= min_dim:
@@ -337,11 +349,6 @@ def _pca_compute(
             svd_solver = "covariance_eigh"
 
     if isinstance(X, DaskArray):
-        if chunked:
-            raise ValueError("Dask arrays are not supported for chunked PCA computation.")
-        _check_gpu_X(X, allow_dask=True)
-        if isspmatrix_csc(X._meta):
-            raise ValueError("PCA does not support Dask arrays with CSC chunks. Use CSR or dense chunks along cells.")
         if svd_solver in ("lanczos", "randomized"):
             raise NotImplementedError(
                 f"'{svd_solver}' SVD solver does not support Dask arrays. Use svd_solver='covariance_eigh' instead."
