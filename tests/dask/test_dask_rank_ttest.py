@@ -22,6 +22,14 @@ A = pytest.importorskip("anndata.acc").A
 pytestmark = pytest.mark.filterwarnings("ignore:invalid value encountered in log2:RuntimeWarning")
 
 
+@pytest.mark.parametrize("method", ["t-test", "t-test_overestim_var", "wilcoxon_binned"])
+def test_rank_genes_rejects_tiled_csc(client, method):
+    adata = AnnData(da.from_array(sparse.eye(6, format="csc"), chunks=(3, 2)))
+    adata.obs["group"] = ["a", "b"] * 3
+    with pytest.raises(ValueError, match="chunked only along variables"):
+        rsc.tl.rank_genes_groups(adata, "group", method=method)
+
+
 @pytest.mark.parametrize("method", ["t-test", "t-test_overestim_var"])
 @pytest.mark.parametrize("mean_in_log_space", [True, False])
 def test_ttest_csc(client, method, mean_in_log_space):

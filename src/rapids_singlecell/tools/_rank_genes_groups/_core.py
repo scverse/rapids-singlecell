@@ -13,7 +13,7 @@ import scipy.sparse as sp
 from rapids_singlecell._compat import DaskArray
 from rapids_singlecell.get import X_to_GPU
 from rapids_singlecell.get._aggregated import Aggregate
-from rapids_singlecell.preprocessing._utils import _sum_sparse_duplicates
+from rapids_singlecell.preprocessing._utils import _check_gpu_X, _sum_sparse_duplicates
 
 from ._utils import (
     EPS,
@@ -302,6 +302,8 @@ class _RankGenes:
             # Host input streams (no full copy); device / Dask move to the GPU.
             if not (isinstance(self.X, np.ndarray) or sp.issparse(self.X)):
                 self.X = X_to_GPU(self.X)
+            if isinstance(self.X, DaskArray):
+                _check_gpu_X(self.X, allow_dask=True)
 
         n_genes = self.X.shape[1]
         if n_genes_user is None:

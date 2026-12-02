@@ -38,7 +38,7 @@ def test_dask_csc_aggregate(client, axis):
 @pytest.mark.parametrize("dtype", [np.float64, np.bool_])
 @pytest.mark.parametrize("metrics", [("sum", "mean"), ("count_nonzero", "sq_sum")])
 def test_sparse_aggregate_duplicates_and_zeros(client, fmt, dtype, metrics, monkeypatch):
-    values = np.array([1, 2, -2, 3, 4, 0], dtype=dtype)
+    values = np.array([-1, 2, -2, 3, 4, 0], dtype=dtype)
     X = sparse.csc_matrix((values, [0, 1, 1, 1, 3, 2], [0, 3, 6]), shape=(4, 2)).asformat(fmt)
     dense = X.toarray().astype(float)
     expected = {

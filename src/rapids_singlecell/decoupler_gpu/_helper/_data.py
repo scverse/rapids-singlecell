@@ -268,12 +268,12 @@ def extract(
     # Global transforms must validate and filter before shuffling features,
     # just as for an equivalent in-memory matrix.
     if isinstance(mat, DaskArray):
-        if materialize:
-            mat = mat.compute()
-        elif getattr(mat._meta, "format", None) == "csc":
+        if getattr(mat._meta, "format", None) == "csc":
             raise ValueError(
                 "Dask arrays with CSC chunks are not supported. Use CSR or dense chunks along observations."
             )
+        if materialize:
+            mat = mat.compute()
     # Validate
     if not pd.Index(col).is_unique:
         raise ValueError("mat contains repeated feature names, please make them unique")

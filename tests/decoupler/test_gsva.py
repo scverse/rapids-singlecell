@@ -99,6 +99,17 @@ def test_dask_rejects_nonfinite_values(value, sparse):
         dc.gsva(adata, net, tmin=0, kcdf=None)
 
 
+def test_gsva_rejects_dask_csc_before_compute(adata, net, monkeypatch):
+    import dask.array as da
+
+    from rapids_singlecell.get import X_to_GPU
+
+    adata.X = X_to_GPU(da.from_array(sps.csc_matrix(adata.X), chunks=(-1, 7)))
+    monkeypatch.setattr(da.Array, "compute", lambda *args, **kwargs: pytest.fail("computed CSC input"))
+    with pytest.raises(ValueError, match="CSC chunks are not supported"):
+        dc.gsva(adata, net, tmin=0)
+
+
 def test_sparse_anndata_and_dask_match_dense():
     import dask.array as da
 

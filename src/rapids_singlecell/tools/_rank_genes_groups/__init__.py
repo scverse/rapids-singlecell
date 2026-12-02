@@ -111,8 +111,9 @@ def rank_genes_groups(
 
     .. note::
         **Dask support:** `'t-test'`, `'t-test_overestim_var'`,
-        `'wilcoxon_binned'`, and `'logreg'` support Dask arrays. The
-        `'wilcoxon'` method does not support Dask arrays.
+        `'wilcoxon_binned'`, and `'logreg'` accept dense or CSR chunks along cells.
+        The t-tests and binned Wilcoxon also accept CSC chunks along genes.
+        Exact `'wilcoxon'` requires in-memory input.
 
     .. note::
         **Wilcoxon ranking precision:** `'wilcoxon'` and `'wilcoxon_binned'`
