@@ -38,7 +38,7 @@ def test_pca_dask_csc(client, zero_center):
 def test_pca_dask_gene_chunks_row_bands(client, monkeypatch, zero_center, sparse):
     from rapids_singlecell.preprocessing._sparse_pca import _sparse_pca
 
-    # No usable memory: the Gram matrix takes as many passes as there are gene chunks.
+    # No usable memory: the passes are capped at five per gene chunk, here more than there are rows.
     monkeypatch.setattr(_sparse_pca, "_BAND_MEMORY_FRACTION", 0)
     counts = cp.asarray(np.random.default_rng(7).poisson(0.6, size=(13, 7)).astype(np.float64))
     source = cusparse.csc_matrix(counts) if sparse else counts
@@ -53,7 +53,7 @@ def test_pca_dask_gene_chunks_row_bands(client, monkeypatch, zero_center, sparse
             lambda x: isinstance(x, da.Array) and passes.append(x.shape[0]) or create(x),
         )
         embedding, components, _, variance = rsc.pp.pca(X, **kwargs)
-    assert passes == [3, 3, 3, 4]
+    assert passes == [1] * 13
     reference, ref_components, _, ref_variance = rsc.pp.pca(cusparse.csc_matrix(counts), **kwargs)
 
     sign = np.sign((components * ref_components).sum(axis=1))

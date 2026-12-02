@@ -111,7 +111,7 @@ def score_genes(
     use_raw = _check_use_raw(adata, src.get("layer", use), use_raw=use_raw)
     X = _get_arr(adata, use_raw=use_raw, **src)
     X = X_to_GPU(X)
-    _check_gpu_X(X._meta if isinstance(X, DaskArray) else X)
+    _check_gpu_X(X, allow_dask=True)
     rng = np.random.default_rng(rng)
     rng = _if_legacy_apply_global(rng)
 

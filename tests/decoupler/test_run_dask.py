@@ -31,6 +31,7 @@ def test_gene_chunked_csc_matches_row_chunked_csr(adata, net, method, kwargs):
     adata.X = X_to_GPU(da.from_array(sparse.csc_matrix(adata.X), chunks=(-1, 7)))
     for data in (baseline, adata):
         getattr(dc, method)(data, net, tmin=0, bsize=9, **kwargs)
+    assert f"score_{method}" in baseline.obsm
     for key in (f"score_{method}", f"padj_{method}"):
         if key in baseline.obsm:
             pd.testing.assert_frame_equal(adata.obsm[key], baseline.obsm[key], rtol=2e-5, atol=1e-6)

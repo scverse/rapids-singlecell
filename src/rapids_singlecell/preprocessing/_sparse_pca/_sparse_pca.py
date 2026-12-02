@@ -213,8 +213,9 @@ def _gram_by_row_bands(x, *, need_mean):
     fixed = 2 * int(largest) * value_bytes + 2 * n_genes * n_genes * x.dtype.itemsize
     usable = int(cp.cuda.runtime.memGetInfo()[0] * _BAND_MEMORY_FRACTION) - fixed
     # A band is held as its sliced pieces, the joined block and, for CSC, a CSR copy with its temporaries.
-    # A gene chunk has to fit anyway, so a band never needs to hold less than the average chunk.
-    n_bands = min(x.numblocks[1], x.shape[0], -(-_BAND_COPIES * int(total) * value_bytes // max(usable, 1)))
+    # A gene chunk has to fit anyway, so the copies of a band never need to be smaller than the average chunk.
+    most = min(_BAND_COPIES * x.numblocks[1], x.shape[0])
+    n_bands = min(most, -(-_BAND_COPIES * int(total) * value_bytes // max(usable, 1)))
     if n_bands <= 1:
         return None, mean
     gram = cp.zeros((n_genes, n_genes), dtype=x.dtype)

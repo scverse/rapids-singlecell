@@ -669,7 +669,7 @@ def aggregate(
         data = X_to_GPU(data)
         is_host = False
     if not is_host:
-        _check_gpu_X(data._meta if isinstance(data, DaskArray) else data)
+        _check_gpu_X(data, allow_dask=True)
 
     values = _get_vec(adata, by_refs, dim=axis_name)
     dim_df = pd.DataFrame(
