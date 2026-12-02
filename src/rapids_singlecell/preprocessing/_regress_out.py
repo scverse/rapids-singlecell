@@ -239,15 +239,19 @@ def _regress_out_categorical_dask(X, categorical_series):
         cp.add.at(partial, codes_part, X_part)
         return partial
 
-    # Computed now: lazy sums would keep every block in memory until the last one is reduced
-    global_sums = _sum_dask_partials(X, 0, _partial_sums, codes_dask[..., None], n_sums=n_cats).compute()
+    sums = _sum_dask_partials(X, 0, _partial_sums, codes_dask[..., None], n_sums=n_cats)
     counts = cp.bincount(codes_cp, minlength=n_cats).reshape(-1, 1)
-    means = da.from_array((global_sums / counts).astype(X.dtype), chunks=(-1, X.chunks[1]))
+    if X.numblocks[1] > 1:
+        means = (sums / counts).astype(X.dtype)
+    else:
+        # Finish the row reduction before revisiting its input chunks.
+        means = da.from_array((sums.compute() / counts).astype(X.dtype), chunks=(-1, X.chunks[1]))
 
     # Phase 2: Subtract group means per chunk
     def _subtract_means(X_part, codes_part, means_part):
         codes_part = codes_part.ravel()
-        return X_part - means_part[codes_part]
+        fitted = means_part[codes_part]
+        return cp.subtract(X_part, fitted, out=fitted)
 
     return da.map_blocks(
         _subtract_means,
@@ -281,16 +285,20 @@ def _regress_out_continuous_dask(X, cov):
     def _partial_rtx(X_part, R_part):
         return (R_part.T @ X_part).astype(cp.float64)
 
-    # Computed now: a lazy sum would keep every block in memory until the last one is reduced
-    global_rtx = _sum_dask_partials(X, 0, _partial_rtx, regressors_dask, n_sums=dim_regressor).compute()
+    rtx = _sum_dask_partials(X, 0, _partial_rtx, regressors_dask, n_sums=dim_regressor)
 
-    # Solve the normal equations for the coefficients
-    coeff = cp.linalg.solve(gram, global_rtx).astype(X.dtype, copy=False)
-    coeff = da.from_array(coeff, chunks=(-1, X.chunks[1]))
+    def solve(part):
+        return cp.linalg.solve(gram, part).astype(X.dtype, copy=False)
+
+    if X.numblocks[1] > 1:
+        coeff = rtx.map_blocks(solve, meta=_meta_dense(X.dtype))
+    else:
+        coeff = da.from_array(solve(rtx.compute()), chunks=(-1, X.chunks[1]))
 
     # Phase 2: Subtract R @ coeff per chunk
     def _subtract_fit(X_part, R_part, coeff_part):
-        return X_part - R_part @ coeff_part
+        fitted = R_part @ coeff_part
+        return cp.subtract(X_part, fitted, out=fitted)
 
     return da.map_blocks(
         _subtract_fit,

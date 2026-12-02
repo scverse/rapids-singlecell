@@ -40,12 +40,22 @@ def test_regress_out_csc(client, covariates):
     source = cusparse.csc_matrix(
         (cp.repeat(source.data / 2, 2), cp.repeat(source.indices, 2), source.indptr * 2), shape=x.shape
     )
-    adata.X = da.from_array(source, chunks=(-1, (2, 4, 1)), asarray=False)
+    reads = []
 
+    def record_read(block, block_info):
+        reads.append(block_info[0]["chunk-location"][1])
+        return block
+
+    panels = da.from_array(source, chunks=(-1, (2, 4, 1)), asarray=False).persist()
+    adata.X = panels.map_blocks(record_read, meta=panels._meta)
     result = rsc.pp.regress_out(adata, covariates, out=True)
     assert result.chunks == adata.X.chunks
     assert isinstance(result._meta, cp.ndarray)
+    assert reads == []
+    cp.testing.assert_allclose(result.blocks[0, 1].compute(), expected[:, 2:6], atol=1e-6)
+    assert reads == [1]
     cp.testing.assert_allclose(result.compute(), expected, atol=1e-6)
+    np.testing.assert_array_equal(panels.compute().get().toarray(), x.get())
 
 
 @pytest.mark.parametrize("use_csc", [True, False], ids=["csc", "dense"])

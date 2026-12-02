@@ -20,13 +20,14 @@ def test_shifted_clr_csc(client, alpha):
     from cupyx.scipy.sparse import csc_matrix
 
     x = cp.array(_counts())
-    source = da.from_array(csc_matrix(x), chunks=(-1, 11), asarray=False)
+    source = da.from_array(csc_matrix(x), chunks=(-1, 11), asarray=False).persist()
     with pytest.warns(UserWarning, match="zero counts"):
         expected = rsc.pp.normalize_shifted_clr(AnnData(x), alpha=alpha, out=True)
     result = rsc.pp.normalize_shifted_clr(AnnData(source), alpha=alpha, out=True)
     assert result.chunks == source.chunks
     assert isinstance(result._meta, cp.ndarray)
     cp.testing.assert_allclose(result.compute(), expected, rtol=1e-12, atol=1e-12)
+    cp.testing.assert_array_equal(source.compute().get().toarray(), x)
 
 
 @needs_scanpy_shifted_clr

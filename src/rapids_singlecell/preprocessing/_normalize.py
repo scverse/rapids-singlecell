@@ -857,9 +857,13 @@ def normalize_shifted_clr(
                 import dask.array as da
 
                 offsets = da.from_array(offsets.compute(), chunks=offsets.chunks)
-            X = logged.map_blocks(
-                lambda block, offset: _sparse_to_dense(block) - offset, offsets[:, None], meta=_meta_dense(X.dtype)
-            )
+
+            def center_block(block, offset):
+                dense = _sparse_to_dense(block, order="C")
+                dense -= offset
+                return dense
+
+            X = logged.map_blocks(center_block, offsets[:, None], meta=_meta_dense(X.dtype))
         else:
             X = X.map_blocks(_shifted_clr, scale, meta=_meta_dense(X.dtype), dtype=X.dtype)
     else:
