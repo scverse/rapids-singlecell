@@ -581,9 +581,11 @@ def aggregate(
     acc
         Former name of `use`.
     layer
+        Key of the layer to aggregate, e.g. `layer='counts'` is `use=A.layers['counts']`.
     obsm
+        Key of the observation matrix to aggregate, e.g. `obsm='pca'` is `use=A.obsm['pca']`.
     varm
-        If not None, key for aggregation data.
+        Key of the variable matrix to aggregate. For example, group `use=A.varm['PCs']` by `A.var['group']`.
     return_sparse
         Whether to return a sparse matrix. Only works for device-resident sparse
         input. In-memory host input is not streamed for sparse output; it is
