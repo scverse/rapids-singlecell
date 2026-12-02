@@ -35,9 +35,8 @@ def test_extract(
     X, obs, var = dc._helper._data.extract(sadata, pre_load=True)
     assert isinstance(X, csps.csr_matrix)
     sadata.X = da.from_array(sps.csc_matrix(adata.X), chunks=(-1, 7))
-    X, _, _ = dc._helper._data.extract(sadata, bsize=9)
-    assert max(X.chunks[0]) == 9
-    assert X.chunks[1] == (adata.n_vars,)
+    with pytest.raises(ValueError, match="CSC chunks are not supported"):
+        dc._helper._data.extract(sadata)
     X, obs, var = dc._helper._data.extract(adata, pre_load=True)
     assert isinstance(X, cp.ndarray)
     eadata = adata.copy()

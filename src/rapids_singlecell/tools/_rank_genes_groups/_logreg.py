@@ -50,9 +50,9 @@ def logreg(rg: _RankGenes, **kwds) -> list[tuple[int, NDArray, None]]:
         import dask.array as da
         from cuml.dask.linear_model import LogisticRegression
 
-        if X.numblocks[1] > 1:
-            # cuML needs all genes per partition. Dask's peer-to-peer shuffle assumes dense blocks.
-            X = X.rechunk({0: "auto", 1: -1}, method="tasks")
+        if getattr(X._meta, "format", None) == "csc":
+            # cuML fits on partitions that hold all genes of their cells.
+            raise ValueError("`method='logreg'` does not support Dask arrays with CSC chunks.")
         grouping_logreg = da.from_array(
             grouping_logreg,
             chunks=(X.chunks[0]),

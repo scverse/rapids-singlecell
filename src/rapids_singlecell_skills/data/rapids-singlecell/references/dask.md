@@ -39,7 +39,7 @@ adata = ad.AnnData(
 rsc.get.anndata_to_GPU(adata)
 ```
 
-For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocessing, gene and cell-cycle scoring, grouped aggregation, differential expression and decoupler accept CSC chunks. Logistic regression and batched decoupler methods gather all genes per row batch.
+For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocessing, gene and cell-cycle scoring, grouped aggregation and differential expression accept CSC chunks. Logistic regression and the decoupler methods need CSR or dense chunks along cells.
 
 ## Supported steps
 

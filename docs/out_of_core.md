@@ -155,8 +155,7 @@ The functions below are implemented to run on Dask‑backed `AnnData` with GPU a
 
 The expression-matrix functions listed above accept CuPy CSC chunks along genes. Each chunk must hold all cells, as each CSR or dense chunk holds all genes.
 Grouped aggregation, t-tests, and binned Wilcoxon reduce gene chunks directly. As with CSR, binned Wilcoxon requires nonnegative sparse data.
-Logistic regression rechunks feature-split input into full-gene row partitions for cuML. Each worker must fit its assigned partitions in GPU memory.
-The batched decoupler methods also need all genes per batch. Use `bsize` to limit how many cells they gather at once from gene-chunked CSC.
+Logistic regression and the decoupler methods work on whole cells and need CSR or dense chunks along cells.
 Centered scaling, shifted CLR normalization, and regression produce dense chunks. Covariance PCA keeps the gene-by-gene covariance matrix on one GPU.
 For gene chunks, covariance PCA reads the data in several passes, one per band of cells sized to the free GPU memory; the scores of all cells then form one chunk.
 {func}`~.pp.normalize_total` and {func}`~.pp.normalize_shifted_clr` read gene chunks once for the per-cell totals when called and scale lazily afterwards.
