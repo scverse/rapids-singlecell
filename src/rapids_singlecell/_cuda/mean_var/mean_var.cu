@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include <nanobind/stl/optional.h>
 #include <vector>
 #include "../nb_types.h"
 
@@ -12,22 +13,24 @@ template <typename T, typename IdxT>
 static inline void launch_mean_var_major(const IdxT* indptr,
                                          const IdxT* indices, const T* data,
                                          double* means, double* vars, int major,
-                                         int minor, cudaStream_t stream) {
+                                         int minor, cudaStream_t stream,
+                                         const double* center, double* counts) {
     dim3 block(BLOCK_SIZE_MAJOR);
     dim3 grid(major);
     mean_var_major_kernel<T, IdxT><<<grid, block, 0, stream>>>(
-        indptr, indices, data, means, vars, major, minor);
+        indptr, indices, data, means, vars, major, minor, center, counts);
     CUDA_CHECK_LAST_ERROR(mean_var_major_kernel);
 }
 
 template <typename T, typename IdxT>
 static inline void launch_mean_var_minor(const IdxT* indices, const T* data,
                                          double* means, double* vars,
-                                         long long nnz, cudaStream_t stream) {
+                                         long long nnz, cudaStream_t stream,
+                                         const double* center, double* counts) {
     int block = BLOCK_SIZE_MINOR;
     unsigned int grid = strided_grid(nnz, block);
-    mean_var_minor_kernel<T, IdxT>
-        <<<grid, block, 0, stream>>>(indices, data, means, vars, nnz);
+    mean_var_minor_kernel<T, IdxT><<<grid, block, 0, stream>>>(
+        indices, data, means, vars, nnz, center, counts);
     CUDA_CHECK_LAST_ERROR(mean_var_minor_kernel);
 }
 
@@ -39,13 +42,18 @@ void def_mean_var_major(nb::module_& m) {
            gpu_array_c<const IdxT, Device> indices,
            gpu_array_c<const T, Device> data, gpu_array_c<double, Device> means,
            gpu_array_c<double, Device> vars, int major, int minor,
-           std::uintptr_t stream) {
+           std::uintptr_t stream,
+           std::optional<gpu_array_c<const double, Device>> center,
+           std::optional<gpu_array_c<double, Device>> counts) {
             launch_mean_var_major<T, IdxT>(
                 indptr.data(), indices.data(), data.data(), means.data(),
-                vars.data(), major, minor, (cudaStream_t)stream);
+                vars.data(), major, minor, (cudaStream_t)stream,
+                center ? center->data() : nullptr,
+                counts ? counts->data() : nullptr);
         },
         "indptr"_a, "indices"_a, "data"_a, "means"_a, "vars"_a, nb::kw_only(),
-        "major"_a, "minor"_a, "stream"_a = 0);
+        "major"_a, "minor"_a, "stream"_a = 0, "center"_a = nb::none(),
+        "counts"_a = nb::none());
 }
 
 template <typename T, typename IdxT, typename Device>
@@ -55,13 +63,16 @@ void def_mean_var_minor(nb::module_& m) {
         [](gpu_array_c<const IdxT, Device> indices,
            gpu_array_c<const T, Device> data, gpu_array_c<double, Device> means,
            gpu_array_c<double, Device> vars, long long nnz,
-           std::uintptr_t stream) {
-            launch_mean_var_minor<T, IdxT>(indices.data(), data.data(),
-                                           means.data(), vars.data(), nnz,
-                                           (cudaStream_t)stream);
+           std::uintptr_t stream,
+           std::optional<gpu_array_c<const double, Device>> center,
+           std::optional<gpu_array_c<double, Device>> counts) {
+            launch_mean_var_minor<T, IdxT>(
+                indices.data(), data.data(), means.data(), vars.data(), nnz,
+                (cudaStream_t)stream, center ? center->data() : nullptr,
+                counts ? counts->data() : nullptr);
         },
         "indices"_a, "data"_a, "means"_a, "vars"_a, nb::kw_only(), "nnz"_a,
-        "stream"_a = 0);
+        "stream"_a = 0, "center"_a = nb::none(), "counts"_a = nb::none());
 }
 
 template <typename Index, typename Device>

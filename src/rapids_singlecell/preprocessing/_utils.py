@@ -147,7 +147,7 @@ def _as_float_counts(X, dtype=cp.float64):
     return out
 
 
-def _sparse_sums(X, axis):
+def _sparse_sums(X, axis, *, center=None, counts=None):
     """Sum values and squared values along one axis of a CSR or CSC matrix."""
     from rapids_singlecell._cuda import _mean_var_cuda as _mv
 
@@ -155,7 +155,6 @@ def _sparse_sums(X, axis):
     sums = cp.zeros((2, length), dtype=cp.float64)
     if X.nnz == 0:
         return sums
-    X = _sum_sparse_duplicates(X)
 
     compressed_axis = 0 if isspmatrix_csr(X) else 1
     if axis != compressed_axis:
@@ -168,6 +167,8 @@ def _sparse_sums(X, axis):
             major=length,
             minor=X.shape[axis],
             stream=cp.cuda.get_current_stream().ptr,
+            center=center,
+            counts=counts,
         )
     else:
         _mv.mean_var_minor(
@@ -177,8 +178,81 @@ def _sparse_sums(X, axis):
             sums[1],
             nnz=X.nnz,
             stream=cp.cuda.get_current_stream().ptr,
+            center=center,
+            counts=counts,
         )
     return sums
+
+
+def _sparse_moments(X, axis, *, keepdims=True, computing_meta=False):
+    """Return count, origin, and the sums of deviations and squared deviations from it."""
+    if computing_meta:
+        return cp.empty((0, 0), dtype=cp.float64)
+    axis = axis[0]
+    X = _sum_sparse_duplicates(X)
+    n = X.shape[axis]
+    sums, squared = _sparse_sums(X, axis)
+    origin = None
+    if n == 1 and X.nnz:
+        finite = cp.isfinite(sums)
+        origin = cp.where(finite, sums, 0)
+        sums = cp.where(finite, 0, sums)
+        squared = cp.where(finite, 0, squared)
+    elif n > 1 and X.nnz:
+        # Keep raw sums for ordinary features. Shift near-constant ones around
+        # an observed value before subtracting almost equal second moments.
+        mean = sums / n
+        near = (squared > 0) & (squared - sums * mean <= 8 * n * np.finfo(np.float64).eps * squared)
+        if bool(near.any()):
+            if (axis == 0) == isspmatrix_csc(X):
+                first = X.data[cp.minimum(X.indptr[:-1], X.nnz - 1)]
+            else:
+                stop = int(X.indptr[1])
+                first = cp.zeros_like(sums)
+                first[X.indices[:stop]] = X.data[:stop]
+            origin = cp.where(near, cp.where(first != 0, first, mean), 0)
+            counts = cp.zeros_like(sums)
+            shifts, squared_shifts = _sparse_sums(X, axis, center=origin, counts=counts)
+            missing = n - counts
+            sums = cp.where(near, shifts - missing * origin, sums)
+            squared = cp.where(near, squared_shifts + missing * origin**2, squared)
+    return n, origin, sums, squared
+
+
+def _merge_sparse_moments(blocks, axis, *, keepdims=True):
+    if not isinstance(blocks, list):
+        return blocks
+    if len(blocks) == 1:
+        return blocks[0]
+    n = sum(block[0] for block in blocks)
+    origin = None
+    if all(block[1] is not None for block in blocks):
+        # A shared nearby origin retains sub-ULP differences between chunk means.
+        first = blocks[0][1]
+        tolerance = np.sqrt(8 * n * np.finfo(np.float64).eps) * cp.abs(first)
+        close = cp.ones(first.size, dtype=cp.bool_)
+        for _, other, _, _ in blocks[1:]:
+            close &= cp.abs(other - first) <= tolerance
+        origin = cp.where(close, first, 0)
+    sums = cp.zeros_like(blocks[0][2])
+    squared = cp.zeros_like(sums)
+    for count, other, partial, squared_partial in blocks:
+        sums += partial
+        squared += squared_partial
+        if other is not None:
+            delta = other if origin is None else other - origin
+            sums += count * delta
+            squared += delta * (2 * partial + count * delta)
+    return n, origin, sums, squared
+
+
+def _finish_sparse_moments(moments, correction):
+    n, origin, sums, squared = moments
+    mean = sums / n
+    var = cp.maximum(squared - sums * mean, 0) / (n - correction)
+    if origin is not None:
+        mean += origin
+    return mean, var
 
 
 def _sum_dask_partials(X, axis, block_sums, *args, n_sums=2, dtype=cp.float64):
@@ -231,11 +305,27 @@ def _get_mean_var(X, axis=0, *, correction=1):
     if isspmatrix_csr(meta) or isspmatrix_csc(meta):
         if axis not in (0, 1):
             raise ValueError("axis must be either 0 or 1")
-        sums, squared_sums = _sum_dask_partials(X, axis, _sparse_sums, axis) if is_dask else _sparse_sums(X, axis)
-        n = X.shape[axis]
-        mean = sums / n
-        # A constant feature can have a slightly negative sum of squared deviations after rounding.
-        var = np.maximum(squared_sums - sums * mean, 0) / (n - correction)
+        if not is_dask:
+            return _finish_sparse_moments(_sparse_moments(X, (axis,)), correction)
+        import dask.array as da
+
+        def aggregate(blocks, axis, keepdims):
+            moments = _merge_sparse_moments(blocks, axis, keepdims=keepdims)
+            return cp.stack(_finish_sparse_moments(moments, correction), axis=axis[0])
+
+        result = da.reduction(
+            X,
+            _sparse_moments,
+            aggregate,
+            combine=_merge_sparse_moments,
+            axis=axis,
+            keepdims=True,
+            output_size=2,
+            concatenate=False,
+            dtype=np.float64,
+            meta=cp.empty((0, 0), dtype=cp.float64),
+        )
+        mean, var = result if axis == 0 else result.T
         return mean, var
     if is_dask:
         if isinstance(meta, cp.ndarray):

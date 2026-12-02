@@ -10,10 +10,13 @@ __global__ void mean_var_major_kernel(const IdxT* __restrict__ indptr,
                                       const T* __restrict__ data,
                                       double* __restrict__ means,
                                       double* __restrict__ vars, int major,
-                                      int /*minor*/) {
+                                      int /*minor*/, const double* center,
+                                      double* counts) {
     int major_idx = blockIdx.x;
     if (major_idx >= major) return;
 
+    const double origin = center ? center[major_idx] : 0.0;
+    if (center && origin == 0.0) return;
     IdxT start_idx = indptr[major_idx];
     IdxT stop_idx = indptr[major_idx + 1];
 
@@ -26,7 +29,7 @@ __global__ void mean_var_major_kernel(const IdxT* __restrict__ indptr,
 
     for (IdxT minor_idx = start_idx + threadIdx.x; minor_idx < stop_idx;
          minor_idx += blockDim.x) {
-        double value = static_cast<double>(data[minor_idx]);
+        double value = static_cast<double>(data[minor_idx]) - origin;
         mean_place[threadIdx.x] += value;
         var_place[threadIdx.x] += value * value;
     }
@@ -40,6 +43,7 @@ __global__ void mean_var_major_kernel(const IdxT* __restrict__ indptr,
         __syncthreads();
     }
     if (threadIdx.x == 0) {
+        if (counts) counts[major_idx] = stop_idx - start_idx;
         means[major_idx] = mean_place[0];
         vars[major_idx] = var_place[0];
     }
@@ -49,13 +53,16 @@ template <typename T, typename IdxT>
 __global__ void mean_var_minor_kernel(const IdxT* __restrict__ indices,
                                       const T* __restrict__ data,
                                       double* __restrict__ means,
-                                      double* __restrict__ vars,
-                                      long long nnz) {
+                                      double* __restrict__ vars, long long nnz,
+                                      const double* center, double* counts) {
     const long long stride = (long long)blockDim.x * gridDim.x;
     for (long long idx = (long long)blockDim.x * blockIdx.x + threadIdx.x;
          idx < nnz; idx += stride) {
-        double value = static_cast<double>(data[idx]);
         IdxT minor_pos = indices[idx];
+        const double origin = center ? center[minor_pos] : 0.0;
+        if (center && origin == 0.0) continue;
+        double value = static_cast<double>(data[idx]) - origin;
+        if (counts) atomicAdd(&counts[minor_pos], 1.0);
         atomicAdd(&means[minor_pos], value);
         atomicAdd(&vars[minor_pos], value * value);
     }

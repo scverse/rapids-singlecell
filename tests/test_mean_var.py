@@ -77,3 +77,14 @@ def test_unsorted_unique_sparse_reduction_memory():
     p = per_row / n
     cp.testing.assert_allclose(mean, p)
     cp.testing.assert_allclose(var, p * (1 - p))
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_constant_sparse_reduction_memory(axis):
+    x = gpu_csr_matrix(cp.full((1024, 1024), 0.1)).T
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(size=1 << 20)
+    with cp.cuda.using_allocator(pool.malloc):
+        mean, var = rsc_get_mean_var(x, axis=axis)
+    cp.testing.assert_array_equal(mean, 0.1)
+    cp.testing.assert_array_equal(var, 0)

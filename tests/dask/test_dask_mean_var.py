@@ -91,6 +91,49 @@ def test_constant_csc_variance(client):
     cp.testing.assert_allclose(rsc.pp.scale(chunked, zero_center=True).compute(), 0, atol=1e-15)
 
 
+@pytest.mark.parametrize("fmt", ["csr", "csc"])
+@pytest.mark.parametrize("axis", [0, 1])
+def test_nearly_constant_sparse_variance(client, fmt, axis):
+    import dask.array as da
+
+    value = 0.1
+    adjacent = np.nextafter(value, np.inf)
+    values = np.column_stack(([value] * 5, [value, adjacent, adjacent, adjacent, adjacent], [0, 3, 0, 0, 0]))
+    if axis == 1:
+        values = values.T
+    x = getattr(cusparse, f"{fmt}_matrix")(cp.asarray(values))
+    chunked = da.from_array(x, chunks=(2, -1) if fmt == "csr" else (-1, 2), asarray=False)
+    expected = (values - np.take(values, [0], axis=axis)).var(axis=axis, ddof=1)
+    cp.testing.assert_allclose(_get_mean_var(x, axis=axis)[1], expected, atol=0)
+    cp.testing.assert_allclose(_get_mean_var(chunked, axis=axis)[1].compute(), expected, atol=0)
+    if axis == 0:
+        scaled = rsc.pp.scale(chunked, zero_center=False).compute()
+        cp.testing.assert_array_equal(scaled[:, 0].data, values[:, 0])
+
+
+def test_sparse_row_variance_memory(client):
+    import dask
+    import dask.array as da
+
+    n = 1 << 16
+    rows = cp.arange(0, n, 4, dtype=cp.int32)
+    indptr = cp.arange(17, dtype=cp.int32) * (rows.size // 16)
+    parts = []
+    for j in range(5):
+        data = cp.full(rows.size, j + 1, dtype=cp.float32)
+        block = cusparse.csc_matrix((data, rows + j % 4, indptr), shape=(n, 16))
+        parts.append(da.from_array(block, chunks=block.shape, asarray=False))
+    x = da.concatenate(parts, axis=1)
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(size=12 << 20)
+    with cp.cuda.using_allocator(pool.malloc):
+        mean, var = dask.compute(*_get_mean_var(x, axis=1))
+    expected_mean = np.tile([6, 2, 3, 4], n // 4) / 80
+    expected_squared = np.tile([26, 4, 9, 16], n // 4)
+    cp.testing.assert_allclose(mean, expected_mean)
+    cp.testing.assert_allclose(var, (expected_squared - 80 * expected_mean**2) / 79)
+
+
 @pytest.mark.parametrize("array_type", ["csr", "dense"])
 @pytest.mark.parametrize("percent_nan", [0, 0.3])
 def test_sparse_nanmean(client, array_type, percent_nan):
