@@ -217,7 +217,6 @@ def leiden(
             sample annotation, tuple needs to contain
             `(obs_key, list_of_categories)`.
 
-
         n_iterations
             This controls the maximum number of levels/iterations of the
             Leiden algorithm. When specified, the algorithm will terminate
@@ -244,6 +243,16 @@ def leiden(
             If `True`, the labels are returned instead (a dict by resolution for several resolutions).
             If `False`, they are written to `.obs['leiden']` and `.uns['leiden']` (`'leiden_R'` with `restrict_to`).
             Several resolutions are written to `.obs[f'{key}_{resolution}']`.
+        key_added
+            Base key for the cluster labels in `.obs` and clustering parameters in `.uns`.
+        adjacency
+            Adjacency matrix to cluster.
+        neighbors_key
+            Key of the neighbors metadata in `.uns` that identifies the connectivities matrix in `.obsp`.
+        obsp
+            Key of the adjacency matrix in `.obsp`. For example, `obsp='graph'` selects `use=A.obsp['graph']`.
+        copy
+            If `True`, return a modified copy of `adata`.
     """
     # Adjacency graph
 
@@ -364,7 +373,6 @@ def louvain(
             sample annotation, tuple needs to contain
             `(obs_key, list_of_categories)`.
 
-
         n_iterations
             This controls the maximum number of levels/iterations of the
             Louvain algorithm. When specified the algorithm will terminate
@@ -398,6 +406,16 @@ def louvain(
             If `True`, the labels are returned instead (a dict by resolution for several resolutions).
             If `False`, they are written to `.obs['louvain']` and `.uns['louvain']` (`'louvain_R'` with `restrict_to`).
             Several resolutions are written to `.obs[f'{key}_{resolution}']`.
+        key_added
+            Base key for the cluster labels in `.obs` and clustering parameters in `.uns`.
+        adjacency
+            Adjacency matrix to cluster.
+        neighbors_key
+            Key of the neighbors metadata in `.uns` that identifies the connectivities matrix in `.obsp`.
+        obsp
+            Key of the adjacency matrix in `.obsp`. For example, `obsp='graph'` selects `use=A.obsp['graph']`.
+        copy
+            If `True`, return a modified copy of `adata`.
 
     """
     # Adjacency graph
@@ -513,6 +531,12 @@ def kmeans(
         out
             Where to write the cluster labels, e.g. `A.obs['clusters']`.
             If `True`, the labels are returned instead. If `False`, they are written to `.obs['kmeans']`.
+        use_rep
+            Name of the representation in `.obsm`, or `'X'` for `adata.X`.
+        key_added
+            Column for the cluster labels in `.obs`, e.g. `out=A.obs['clusters']`.
+        copy
+            If `True`, return a modified copy of `adata`.
         **kwargs
             Additional keyword arguments for KMeans.
 

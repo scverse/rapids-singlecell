@@ -114,10 +114,19 @@ def normalize_total(
             e.g. `{'normalized': A.layers['norm'], 'norm_factor': A.obs['nf']}`.
             If `True`, they are returned as a :class:`~rapids_singlecell.pp.NormalizeTotalResult`.
             If `False`, `normalized` is written to the place `use` reads from and `norm_factor` isn't written.
+        key_added
+            Column of `.obs` in which to store the per-cell normalization factors.
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
+        inplace
+            If `False`, return a dictionary with `'X'` (the normalized matrix) and `'norm_factor'` (the per-cell factors).
+        copy
+            If `True`, return a modified copy of the input :class:`~anndata.AnnData`.
 
     Returns
     -------
-        `None`, or a :class:`~rapids_singlecell.pp.NormalizeTotalResult` if `out=True`.
+        A :class:`~rapids_singlecell.pp.NormalizeTotalResult` for `out=True`, a dictionary for `inplace=False`,
+        a modified copy for `copy=True`, or `None` when writing in place.
     """
     out = _legacy_out(out, "inplace", None if inplace else True)
     src = _use_args(use, layer=layer)
@@ -477,10 +486,19 @@ def log1p(
             Where to write the result, e.g. `A.layers['k']` (or `'layers.k'`).
             If `True`, the result is returned instead of written.
             If `False`, it is written to the place `use` reads from.
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
+        obsm
+            Key of a matrix in `.obsm`, e.g. `obsm='pca'` is equivalent to `use=A.obsm['pca']`.
+        inplace
+            If `False`, return the transformed matrix.
+        copy
+            If `True`, return a modified copy of the input :class:`~anndata.AnnData`.
 
     Returns
     -------
-    The transformed matrix if a matrix is passed or `out=True`, else `None`.
+    The transformed matrix for array input, `out=True`, or `inplace=False`. When writing to AnnData,
+    returns the modified copy for `copy=True` or `None` when writing in place.
 
     """
     if not isinstance(data, AnnData):
@@ -548,10 +566,19 @@ def sqrt(
             Where to write the result, e.g. `A.layers['k']` (or `'layers.k'`).
             If `True`, the result is returned instead of written.
             If `False`, it is written to the place `use` reads from.
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
+        obsm
+            Key of a matrix in `.obsm`, e.g. `obsm='pca'` is equivalent to `use=A.obsm['pca']`.
+        inplace
+            If `False`, return the transformed matrix.
+        copy
+            If `True`, return a modified copy of the input :class:`~anndata.AnnData`.
 
     Returns
     -------
-    The transformed matrix if a matrix is passed or `out=True`, else `None`.
+    The transformed matrix for array input, `out=True`, or `inplace=False`. When writing to AnnData,
+    returns the modified copy for `copy=True` or `None` when writing in place.
 
     """
     if not isinstance(data, AnnData):
@@ -614,11 +641,18 @@ def normalize_pearson_residuals(
             Where to write the result, e.g. `A.layers['k']` (or `'layers.k'`).
             If `True`, the result is returned instead of written.
             If `False`, it is written to the place `use` reads from.
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
+        inplace
+            If `False`, return the matrix of Pearson residuals.
+        copy
+            If `True`, return a modified copy of the input :class:`~anndata.AnnData`.
 
     Returns
     -------
-        The normalized matrix if `out=True`. Otherwise writes it to `out` and the settings to
-        `.uns['pearson_residuals_normalization']` (or `.uns[k]` for `out=A.layers[k]`).
+        The normalized matrix for `out=True` or `inplace=False`. Otherwise writes the matrix and stores the settings
+        in `.uns['pearson_residuals_normalization']` (or `.uns[k]` for `out=A.layers[k]`).
+        Returns the modified copy for `copy=True` or `None` when writing in place.
 
     """
     out = _legacy_out(out, "inplace", None if inplace else True)
@@ -820,10 +854,17 @@ def normalize_shifted_clr(
             Where to write the result, e.g. `A.layers['k']` (or `'layers.k'`).
             If `True`, the result is returned instead of written.
             If `False`, it is written to the place `use` reads from.
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
+        inplace
+            If `False`, return a dictionary with the normalized matrix under `'X'`.
+        copy
+            If `True`, return a modified copy of the input :class:`~anndata.AnnData`.
 
     Returns
     -------
-    The normalized matrix if `out=True`, else `None`.
+    The normalized matrix for `out=True`, a dictionary for `inplace=False`, a modified copy for `copy=True`,
+    or `None` when writing in place.
     """
     out = _legacy_out(out, "inplace", None if inplace else True)
     src = _use_args(use, layer=layer)

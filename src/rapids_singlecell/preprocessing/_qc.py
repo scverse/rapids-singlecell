@@ -81,6 +81,8 @@ def calculate_qc_metrics(
             e.g. `{'obs': A.obsm['qc']}`.
             If `True`, they are returned as a :class:`~rapids_singlecell.pp.QcMetricsResult`.
             Defaults to `True` if :attr:`rapids_singlecell.settings.preset` is `ScanpyV1`, else `False`.
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
 
     Returns
     -------

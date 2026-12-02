@@ -115,10 +115,22 @@ def scale(
             to a certain set of observations: a boolean array or a reference like `A.obs['m']`
             (strings are resolved, e.g. `'obs.m'`). Masked scaling without zero centering
             converts an in-memory CSC matrix to CSR and preserves CSC on Dask chunks.
+        copy
+            If `True`, return a scaled copy of the input AnnData or matrix.
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
+        obsm
+            Key of a matrix in `.obsm`, e.g. `obsm='pca'` is equivalent to `use=A.obsm['pca']`.
+        mask_obs
+            Boolean observation mask or name of a column in `.obs`, e.g. `mask_obs='selected'` selects
+            `mask=A.obs['selected']`.
+        inplace
+            If `False`, return the scaled matrix. For AnnData input, `scale(data, out=True).scaled` returns this matrix.
 
     Returns
     -------
-    The scaled matrix if a matrix is passed, a :class:`~rapids_singlecell.pp.ScaleResult` if `out=True`, else `None`.
+    The scaled matrix for array input or `inplace=False`, a :class:`~rapids_singlecell.pp.ScaleResult` for `out=True`,
+    a modified AnnData copy for `copy=True`, or `None` when writing in place.
 
     """
     zero_center = resolve_default(zero_center)

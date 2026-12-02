@@ -152,10 +152,17 @@ def umap(
         If `True`, the embedding is returned instead.
         If `False`, it is written to `.obsm['X_umap']` and `.uns['umap']`
         (`'umap'` for both if ``rapids_singlecell.settings.preset`` is `scanpy-v2-preview`).
+    key_added
+        Key for the embedding in `.obsm` and its parameters in `.uns`, e.g. `out=A.obsm['embedding']`.
+    neighbors_key
+        Key of the neighbors metadata in `.uns` that identifies the connectivities matrix in `.obsp`.
+    copy
+        If `True`, return a modified copy of `adata`.
 
     Returns
     -------
-    The embedding if `out=True`, else `None`. By default sets (see `out` for other keys):
+    Returns the embedding with `out=True`, a modified copy of `adata` with `copy=True`, or `None`.
+    By default sets (see `out` for other keys):
 
         `adata.obsm['X_umap']` : :class:`~numpy.ndarray` (dtype `float`)
             UMAP coordinates of data.

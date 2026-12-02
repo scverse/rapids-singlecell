@@ -95,13 +95,20 @@ def score_genes(
     rng
         Random seed or :class:`~numpy.random.Generator` for sampling.
         The superseded `random_state` argument is still accepted.
+    score_name
+        Column for the scores in `.obs`, e.g. `out=A.obs['signature']`.
+    copy
+        If `True`, return a modified copy of `adata`.
+    layer
+        Name of the expression layer to read. For example, `layer='counts'` selects `use=A.layers['counts']`.
     use_raw
         Whether to use `raw` attribute of `adata`. Defaults to `True` if `.raw` is present
         and neither `use` nor `layer` is given.
 
     Returns
     -------
-    The scores as a :class:`~pandas.Series` if `out=True`, else `None`.
+    Returns the scores as a :class:`~pandas.Series` with `out=True`, a modified copy of `adata` with `copy=True`,
+    or `None`.
     By default sets `adata.obs['score']` (see `out`).
     """
     if score_name is not None:
@@ -269,13 +276,16 @@ def score_genes_cell_cycle(
         e.g. `{'phase': A.obs['cc_phase']}` (see :class:`~rapids_singlecell.tl.CellCycleOut`).
         If `True`, the outputs are returned as a :class:`~rapids_singlecell.tl.CellCycleResult`.
         If `False`, they are written to `.obs['S_score']`, `.obs['G2M_score']` and `.obs['phase']`.
+    copy
+        If `True`, return a modified copy of `adata`.
     **kwargs
         Are passed to :func:`~rapids_singlecell.tl.score_genes`. `ctrl_size` is not
         possible, as it's set as `min(len(s_genes), len(g2m_genes))`.
 
     Returns
     -------
-    The outputs as a :class:`~rapids_singlecell.tl.CellCycleResult` if `out=True`, else `None`.
+    Returns a :class:`~rapids_singlecell.tl.CellCycleResult` with `out=True`, a modified copy of `adata` with
+    `copy=True`, or `None`.
     By default sets the following fields:
 
     `adata.obs['S_score']` : :class:`pandas.Series` (dtype `object`)

@@ -83,10 +83,20 @@ def regress_out(
 
         verbose
             Print debugging information
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
+        inplace
+            If `False`, return the corrected matrix.
+        copy
+            If `True`, return a modified copy of the input :class:`~anndata.AnnData`.
+        keys
+            Names of the `.obs` columns to regress out, e.g. `keys=['n_counts']` selects
+            `covariates=[A.obs['n_counts']]`.
 
     Returns
     -------
-    The corrected matrix if `out=True`, else `None`.
+    The corrected matrix for `out=True` or `inplace=False`, a modified copy for `copy=True`,
+    or `None` when writing in place.
     """
     if batchsize != "all" and type(batchsize) not in [int, type(None)]:
         raise ValueError("batchsize must be `int`, `None` or `'all'`")

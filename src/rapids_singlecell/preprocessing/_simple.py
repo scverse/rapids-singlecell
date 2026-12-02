@@ -99,11 +99,13 @@ def filter_genes(
         Whether to subset and return a copy of `data` instead of modifying it.
     verbose
         Print number of discarded genes
+    inplace
+        If `False`, return the gene mask and per-gene counts.
 
     Returns
     -------
-    With `out=True` or array input, returns the following arrays, else subsets
-    and annotates the data matrix
+    With `out=True`, `inplace=False`, or array input, returns the following arrays.
+    Otherwise subsets and annotates `data` in place, or returns the subset with `copy=True`.
 
     gene_subset
         Boolean index mask that does filtering. `True` means that the
@@ -202,11 +204,13 @@ def filter_cells(
         Whether to subset and return a copy of `data` instead of modifying it.
     verbose
         Print number of discarded cells
+    inplace
+        If `False`, return the cell mask and per-cell counts.
 
     Returns
     -------
-    With `out=True` or array input, returns the following arrays, else subsets
-    and annotates the data matrix:
+    With `out=True`, `inplace=False`, or array input, returns the following arrays.
+    Otherwise subsets and annotates `data` in place, or returns the subset with `copy=True`.
 
     cells_subset
         Boolean index mask that does filtering. `True` means that the
