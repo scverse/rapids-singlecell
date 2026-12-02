@@ -102,11 +102,13 @@ class PCA_sparse:
         # Each row block adds its gene chunks to a running sum, one chunk at a time.
         # A tree reduction would hold a score array per chunk, and array operations would fuse into one task.
         stops = cp.cumsum(cp.asarray(X.chunks[1])).tolist()
+        # One graph entry per gene chunk, shared by all row blocks.
+        loadings = [dask.delayed(self.components_[:, lo:hi]) for lo, hi in zip([0, *stops], stops, strict=False)]
         rows = []
         for n_rows, blocks in zip(X.chunks[0], X.to_delayed(), strict=True):
             scores = None
-            for start, stop, block in zip([0, *stops], stops, blocks, strict=False):
-                scores = project(scores, block, self.components_[:, start:stop])
+            for block, components in zip(blocks, loadings, strict=True):
+                scores = project(scores, block, components)
             rows.append(da.from_delayed(scores, (n_rows, self.n_components_), meta=_meta_dense(X.dtype)))
         scores = da.concatenate(rows)
         if self.zero_center:
@@ -211,7 +213,8 @@ def _gram_by_row_bands(x, *, need_mean):
     fixed = 2 * int(largest) * value_bytes + 2 * n_genes * n_genes * x.dtype.itemsize
     usable = int(cp.cuda.runtime.memGetInfo()[0] * _BAND_MEMORY_FRACTION) - fixed
     # A band is held as its sliced pieces, the joined block and, for CSC, a CSR copy with its temporaries.
-    n_bands = min(x.shape[0], -(-_BAND_COPIES * int(total) * value_bytes // max(usable, 1)))
+    # A gene chunk has to fit anyway, so a band never needs to hold less than the average chunk.
+    n_bands = min(x.numblocks[1], x.shape[0], -(-_BAND_COPIES * int(total) * value_bytes // max(usable, 1)))
     if n_bands <= 1:
         return None, mean
     gram = cp.zeros((n_genes, n_genes), dtype=x.dtype)

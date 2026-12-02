@@ -324,13 +324,14 @@ def _normalize_total_dense(
 def _normalize_total_dask(X: DaskArray, target_sum: float | None, *, copy: bool) -> DaskArray:
     counts = _row_sums(X)
     if target_sum is None or X.numblocks[1] > 1:
-        import dask.array as da
-
         # First pass: lazy row sums would keep every gene chunk in memory until the last one is summed.
         totals = counts.compute()
         if target_sum is None:
             target_sum = float(cp.median(totals[totals > 0]))
-        counts = da.from_array(totals, chunks=counts.chunks)
+        if X.numblocks[1] > 1:
+            import dask.array as da
+
+            counts = da.from_array(totals, chunks=counts.chunks)
 
     if isinstance(X._meta, sparse.csc_matrix):
 
