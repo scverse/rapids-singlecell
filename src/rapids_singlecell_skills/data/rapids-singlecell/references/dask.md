@@ -39,7 +39,7 @@ adata = ad.AnnData(
 rsc.get.anndata_to_GPU(adata)
 ```
 
-For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocessing, gene and cell-cycle scoring, grouped aggregation, t-tests and binned Wilcoxon accept this layout. Binned Wilcoxon requires nonnegative sparse data. Logistic regression and Dask-enabled decoupler methods accept CSR or dense chunks along cells.
+For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocessing, gene and cell-cycle scoring, grouped aggregation, t-tests and binned Wilcoxon accept this layout. Binned Wilcoxon requires nonnegative sparse data. PCA, logistic regression and Dask-enabled decoupler methods accept CSR or dense chunks along cells.
 
 ## Supported steps
 

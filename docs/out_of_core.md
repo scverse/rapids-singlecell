@@ -76,7 +76,7 @@ adata = ad.AnnData(
 ```
 
 For CSC-encoded `X`, set the chunk size along genes, e.g. `chunks=(-1, 128)`.
-{func}`~.get.anndata_to_GPU` preserves the CSC format and chunk layout. The preprocessing pipeline below works with these gene chunks.
+{func}`~.get.anndata_to_GPU` preserves the CSC format and chunk layout. The preprocessing pipeline below works with these gene chunks up to PCA, which needs chunks along cells.
 For integer sparse counts, cast lazily before GPU transfer with `adata.X = adata.X.astype("float32")`. Use `float64` when the counts require more precision.
 
 ## Example: out-of-core preprocessing pipeline
@@ -154,9 +154,9 @@ The functions below are implemented to run on Dask‑backed `AnnData` with GPU a
 
 The preprocessing and gene-scoring functions listed above accept CuPy CSC chunks along genes, with all cells in each chunk.
 Grouped aggregation, t-tests, and binned Wilcoxon also accept this layout. Binned Wilcoxon requires nonnegative sparse data.
-For logistic regression and the listed decoupler methods, use CSR or dense chunks along cells. {func}`~rapids_singlecell.dcg.gsva` accepts in-memory input or backed AnnData and rejects Dask arrays before reading them.
+For {func}`~.pp.pca`, logistic regression and the listed decoupler methods, use CSR or dense chunks along cells. {func}`~rapids_singlecell.dcg.gsva` accepts in-memory input or backed AnnData and rejects Dask arrays before reading them.
 Centered scaling, shifted CLR normalization, and regression produce dense chunks. Choose a gene chunk width that leaves room for a dense block of that width and all its cells.
-Covariance PCA keeps the gene-by-gene covariance matrix and eigensolver workspace on one GPU. It reads gene chunks in bands of cells and returns large score arrays in row chunks that can be written to disk independently.
+Covariance PCA keeps the gene-by-gene covariance matrix and eigensolver workspace on one GPU.
 {func}`~.pp.normalize_total` and {func}`~.pp.normalize_shifted_clr` read gene chunks once for the per-cell totals when called and scale lazily afterwards.
 
 For Dask inputs, {func}`~.pp.normalize_total` does not support

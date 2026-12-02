@@ -6,21 +6,16 @@ from typing import Literal, Self, overload
 
 import cupy as cp
 import dask
-import dask.array as da
-import numpy as np
-from cupyx.scipy.sparse import csc_matrix, csr_matrix, spmatrix
+from cupyx.scipy.sparse import csr_matrix, spmatrix
 
 from rapids_singlecell._compat import (
     DaskArray,
     _meta_dense,
 )
 from rapids_singlecell._cuda import _spca_cuda as _spca
-from rapids_singlecell.preprocessing._utils import _canonicalize_sparse_block, _get_mean_var
+from rapids_singlecell.preprocessing._utils import _get_mean_var
 
 from ._helper import _check_matrix_for_zero_genes, _compute_cov, _copy_gram
-
-_BAND_MEMORY_FRACTION = 0.60  # as for the gene windows of binned Wilcoxon
-_BAND_COPIES = 5
 
 
 class PCA_sparse:
@@ -95,29 +90,31 @@ class PCA_sparse:
         return X_transformed.get()
 
     def _transform_dask(self, X: DaskArray) -> DaskArray:
-        @dask.delayed
-        def project(scores, block, components):
-            part = block @ components.T
-            return part if scores is None else cp.add(scores, part, out=part)
-
-        # Each row block adds its gene chunks to a running sum, so only two score arrays are held at a time.
-        stops = np.cumsum(X.chunks[1]).tolist()
-        loadings = [dask.delayed(self.components_[:, lo:hi]) for lo, hi in zip([0, *stops], stops, strict=False)]
-        rows = []
-        for n_rows, blocks in zip(X.chunks[0], X.to_delayed(), strict=True):
-            scores = None
-            for block, components in zip(blocks, loadings, strict=True):
-                scores = project(scores, block, components)
-            rows.append(da.from_delayed(scores, (n_rows, self.n_components_), meta=_meta_dense(X.dtype)))
-        scores = da.concatenate(rows)
         if self.zero_center:
-            scores -= self.mean_ @ self.components_.T
-        return scores
+
+            def _transform(X_part, mean_, components_):
+                pre_mean = mean_ @ components_.T
+                mean_impact = cp.ones((X_part.shape[0], 1), dtype=X_part.dtype) @ pre_mean.reshape(1, -1)
+                X_transformed = X_part.dot(components_.T) - mean_impact
+                return X_transformed
+        else:
+
+            def _transform(X_part, mean_, components_):
+                X_transformed = X_part.dot(components_.T)
+                return X_transformed
+
+        X_pca = X.map_blocks(
+            _transform,
+            mean_=self.mean_,
+            components_=self.components_,
+            dtype=X.dtype,
+            chunks=(X.chunks[0], self.n_components_),
+            meta=_meta_dense(X.dtype),
+        )
+
+        return X_pca
 
     def fit_transform(self, X, y=None):
-        if isinstance(X, DaskArray) and isinstance(X._meta, csc_matrix):
-            # Sparse dot products sum duplicates in place on their operands.
-            X = X.map_blocks(_canonicalize_sparse_block, meta=X._meta)
         return self.fit(X).transform(X)
 
 
@@ -160,77 +157,28 @@ def _cov_sparse(x: spmatrix | DaskArray, *, return_gram: bool = False) -> cp.nda
             cov(X, X), gram(X, X), mean(X), mean(X)
             when return_gram is True and return_mean is True
     """
-    mean_x = None
-    if isinstance(x, DaskArray):
-        if x.numblocks[1] > 1 or (x.numblocks[0] == 1 and isinstance(x._meta, csc_matrix)):
-            gram_matrix, mean_x = _gram_by_row_bands(x, need_mean=not return_gram)
-        else:
-            if not return_gram:
-                mean_x = _get_mean_var(x, axis=0)[0]
-            gram_matrix, mean_x = dask.compute(_create_gram_matrix(x), mean_x)
-    else:
-        gram_matrix = _create_gram_matrix(x)
-        if not return_gram:
-            mean_x = _get_mean_var(x, axis=0)[0]
-    if _check_sparse_meta(x) or isinstance(x, csr_matrix):
-        gram_matrix = _copy_gram(gram_matrix, x.shape[1])
+    gram_matrix = _create_gram_matrix(x)
 
     if return_gram:
-        return gram_matrix
+        if isinstance(x, DaskArray):
+            gram_matrix = gram_matrix.compute()
+        if _check_csr_meta(x) or isinstance(x, csr_matrix):
+            return _copy_gram(gram_matrix, x.shape[1])
+        else:
+            return gram_matrix
     else:
+        mean_x, _ = _get_mean_var(x, axis=0)
+        if isinstance(x, DaskArray):
+            gram_matrix, mean_x = dask.compute(gram_matrix, mean_x)
+        if _check_csr_meta(x) or isinstance(x, csr_matrix):
+            gram_matrix = _copy_gram(gram_matrix, x.shape[1])
+
         mean_x = mean_x.astype(x.dtype)
         gram_matrix *= 1 / x.shape[0]
 
         cov_result = gram_matrix
         cov_result = _compute_cov(cov_result, gram_matrix, mean_x)
         return cov_result, mean_x
-
-
-def _gram_by_row_bands(x, *, need_mean):
-    """Accumulate the Gram matrix over row bands that gather all genes."""
-    n_rows, n_genes = x.shape
-    # Allocate the accumulator before reading source chunks so a small Gram cannot pin a large pool block.
-    gram = cp.zeros((n_genes, n_genes), dtype=x.dtype)
-    mean = _get_mean_var(x, axis=0)[0] if need_mean else None
-    if isinstance(x._meta, csc_matrix):
-
-        def storage(block):
-            size = block.data.nbytes + block.indices.nbytes + block.indptr.nbytes
-            return np.array([[block.nnz], [size], [max(block.indices.itemsize, block.indptr.itemsize)]], dtype=np.int64)
-
-        stats = x.map_blocks(storage, chunks=((3,), (1,) * x.numblocks[1]), meta=np.empty((0, 0), dtype=np.int64))
-        (counts, sizes, widths), mean = dask.compute(stats, mean)
-        nnz = int(counts.sum())
-        largest = int(sizes.max())
-        index_bytes = int(widths.max()) if max(n_rows, n_genes, nnz) <= np.iinfo(np.int32).max else 8
-        # The joined CSC band becomes CSR, with one pointer per row even for nearly empty data.
-        band_bytes = nnz * (x.dtype.itemsize + index_bytes) + (n_rows + 1) * index_bytes
-    else:
-        largest = n_rows * max(x.chunks[1]) * x.dtype.itemsize
-        band_bytes = x.nbytes
-        if need_mean:
-            mean = mean.compute()
-
-    fixed = 2 * largest + 2 * n_genes * n_genes * x.dtype.itemsize
-    usable = int(cp.cuda.runtime.memGetInfo()[0] * _BAND_MEMORY_FRACTION) - fixed
-    # When the fixed estimate exhausts the budget, start with a band about the size of one source chunk.
-    band_rows = n_rows * usable // max(_BAND_COPIES * band_bytes, 1) if usable > 0 else -(-n_rows // x.numblocks[1])
-    band_rows = max(1, band_rows)
-    lo = 0
-    while lo < n_rows:
-        hi = min(n_rows, lo + band_rows)
-        try:
-            band = x[lo:hi].rechunk({1: -1}, method="tasks")
-            partial = _create_gram_matrix(band).compute()
-        except MemoryError:
-            if hi - lo <= 1:
-                raise
-            band_rows = (hi - lo) // 2
-            continue
-        gram += partial
-        del partial
-        lo = hi
-    return gram, mean
 
 
 def _create_gram_matrix(x):
@@ -246,28 +194,44 @@ def _create_gram_matrix(x):
             stream=cp.cuda.get_current_stream().ptr,
         )
     elif isinstance(x, DaskArray):
+        n_cols = x.shape[1]
+        if isinstance(x._meta, csr_matrix):
+            # Gram matrix for CSR matrix
+            def __gram_block(x_part):
+                gram_matrix = cp.zeros((n_cols, n_cols), dtype=x.dtype)
 
-        def gram_block(block):
-            if isinstance(block, csc_matrix):
-                block = block.tocsr()
-            gram = _create_gram_matrix(block) if isinstance(block, csr_matrix) else block.T @ block
-            return gram[None, :, :]
+                _spca.gram_csr_upper(
+                    x_part.indptr,
+                    x_part.indices,
+                    x_part.data,
+                    nrows=x_part.shape[0],
+                    ncols=n_cols,
+                    out=gram_matrix,
+                    stream=cp.cuda.get_current_stream().ptr,
+                )
+                return gram_matrix[None, ...]  # need new axis for summing
+        else:
+            # Gram matrix for DaskArray of CuPy NDArray
+            def __gram_block(x_part):
+                gram_matrix = x_part.T.dot(x_part)
+                return gram_matrix[None, ...]
 
-        partials = x.map_blocks(
-            gram_block,
-            new_axis=1,
-            chunks=((1,) * x.numblocks[0], (x.shape[1],), (x.shape[1],)),
-            meta=_meta_dense(x.dtype),
-        )
-        gram_matrix = partials.sum(axis=0) if x.numblocks[0] > 1 else partials[0, :, :]
+        n_blocks = x.blocks.size
+        gram_matrix = x.map_blocks(
+            __gram_block,
+            new_axis=(1,),
+            chunks=((1,) * n_blocks, (x.shape[1],), (x.shape[1],)),
+            meta=cp.array([]),
+            dtype=x.dtype,
+        ).sum(axis=0)
     else:
         raise ValueError(f"Unsupported matrix type: {type(x)}")
     return gram_matrix
 
 
-def _check_sparse_meta(x):
-    # Sparse blocks fill only the upper triangle of the Gram matrix
+def _check_csr_meta(x):
+    # Check if the meta of the DaskArray is a CSR matrix
     if isinstance(x, DaskArray):
-        return isinstance(x._meta, csr_matrix | csc_matrix)
+        return isinstance(x._meta, csr_matrix)
     else:
         return False

@@ -9,7 +9,7 @@ import numpy as np
 from anndata import AnnData
 from cupyx.scipy.sparse import issparse as cpissparse
 from cupyx.scipy.sparse import issparse as issparse_cupy
-from cupyx.scipy.sparse import isspmatrix_csr
+from cupyx.scipy.sparse import isspmatrix_csc, isspmatrix_csr
 from scipy.sparse import issparse
 from scverse_misc import Deprecation, deprecated_arg
 
@@ -339,7 +339,9 @@ def _pca_compute(
     if isinstance(X, DaskArray):
         if chunked:
             raise ValueError("Dask arrays are not supported for chunked PCA computation.")
-        _check_gpu_X(X, allow_dask=True, allow_dense_gene_chunks=True)
+        _check_gpu_X(X, allow_dask=True)
+        if isspmatrix_csc(X._meta):
+            raise ValueError("PCA does not support Dask arrays with CSC chunks. Use CSR or dense chunks along cells.")
         if svd_solver in ("lanczos", "randomized"):
             raise NotImplementedError(
                 f"'{svd_solver}' SVD solver does not support Dask arrays. Use svd_solver='covariance_eigh' instead."
@@ -347,10 +349,6 @@ def _pca_compute(
         if svd_solver is None:
             svd_solver = "covariance_eigh"
         if isinstance(X._meta, cp.ndarray) and svd_solver != "covariance_eigh" and zero_center:
-            if X.numblocks[1] > 1:
-                raise ValueError(
-                    f"Use svd_solver='covariance_eigh' for Dask arrays chunked along genes instead of {svd_solver!r}."
-                )
             pca_func, X_pca = _run_cuml_pca_dask(X, n_comps, svd_solver=svd_solver)
         else:
             pca_func, X_pca = _run_covariance_pca(X, n_comps, zero_center)

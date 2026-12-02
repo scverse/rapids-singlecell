@@ -59,7 +59,7 @@ def test_regress_out_csc(client, covariates):
 
 
 @pytest.mark.parametrize("use_csc", [True, False], ids=["csc", "dense"])
-def test_regress_scale_pca_gene_chunks(client, use_csc):
+def test_regress_scale_gene_chunks(client, use_csc):
     adata = _make_adata(n_obs=13, n_genes=7, dtype="float64")
     x = cp.asarray(adata.X.toarray())
     adata.X = x
@@ -72,13 +72,6 @@ def test_regress_scale_pca_gene_chunks(client, use_csc):
     rsc.pp.scale(adata, zero_center=True)
     assert adata.X.chunks == chunks
     cp.testing.assert_allclose(adata.X.compute(), expected, atol=1e-10)
-
-    scores = rsc.pp.pca(adata.X, n_comps=2, dtype="float64")
-    assert scores.chunks == (chunks[0], (2,))
-    u, s, _ = np.linalg.svd(expected, full_matrices=False)
-    reference = u[:, :2] * s[:2]
-    scores = scores.compute().get()
-    np.testing.assert_allclose(scores @ scores.T, reference @ reference.T, atol=1e-10)
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])
