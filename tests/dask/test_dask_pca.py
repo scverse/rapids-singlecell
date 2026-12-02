@@ -109,18 +109,57 @@ def test_sparse_pca_budgets_csr_row_pointers(client, monkeypatch, chunk_width):
     cp.testing.assert_array_equal(_cov_sparse(X, return_gram=True), cp.eye(4, dtype=dense.dtype))
 
 
-@pytest.mark.parametrize("solver", ["covariance_eigh", "full"])
-def test_pca_after_scaling_column_chunked_csc(dist_client, solver):
+def test_sparse_pca_streams_scores_larger_than_gpu_pool(client, monkeypatch):
+    n_rows, n_genes, n_comps = 65536, 16, 8
+    values = np.arange(1, n_genes + 1, dtype=np.float32)
+    source = sparse.csc_matrix((values, (np.arange(n_genes), np.arange(n_genes))), shape=(n_rows, n_genes))
+    X = da.from_array(cusparse.csc_matrix(source), chunks=(-1, 4), asarray=False)
+    limit = 1 << 20
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(size=limit)
+    monkeypatch.setattr(cp.cuda.runtime, "memGetInfo", lambda: (limit, limit))
+
+    with cp.cuda.using_allocator(pool.malloc):
+        scores = rsc.pp.pca(X, n_comps=n_comps, zero_center=False)
+        assert scores.nbytes > limit
+        assert max(scores.chunks[0]) < n_rows
+        total = (scores**2).sum().compute()
+    np.testing.assert_allclose(float(total), (values[-n_comps:] ** 2).sum())
+
+
+def test_dense_pca_streams_masked_gene_chunks(client, monkeypatch):
+    n_rows, n_genes = 8192, 256
+    X = da.from_array(np.ones((n_rows, n_genes), dtype=np.float32), chunks=(-1, 8))
+    mask = np.zeros(n_genes, dtype=bool)
+    mask[np.random.default_rng(42).choice(n_genes, n_genes // 2, replace=False)] = True
+    X = rsc.get.X_to_GPU(X)[:, mask] + 1
+    limit = 2 << 20
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(size=limit)
+    monkeypatch.setattr(cp.cuda.runtime, "memGetInfo", lambda: (limit, limit))
+
+    with cp.cuda.using_allocator(pool.malloc), dask.config.set({"array.chunk-size": "128KiB"}):
+        scores = rsc.pp.pca(X, n_comps=16, zero_center=False)
+        total = (scores**2).sum().compute()
+    np.testing.assert_allclose(float(total), 4 * n_rows * mask.sum(), rtol=1e-6)
+
+
+@pytest.mark.parametrize("persist", [False, True])
+def test_pca_after_scaling_column_chunked_csc(dist_client, persist):
     counts = np.random.default_rng(102).poisson(1, size=(17, 7)).astype(np.float64)
     mask = np.array([True, False, True, True, False, True, True])
     source = cusparse.csc_matrix(cp.asarray(counts))
     X = da.from_array(source, chunks=(-1, 2), asarray=False)
     scaled = rsc.pp.scale(X, zero_center=True)
     assert scaled.chunks == X.chunks
+    if persist:
+        scaled = dist_client.persist(scaled)
 
-    embedding, components, _, _ = rsc.pp.pca(
-        scaled, n_comps=3, mask=mask, svd_solver=solver, dtype="float64", return_info=True
-    )
+    with pytest.raises(ValueError, match="covariance_eigh.*chunked along genes"):
+        rsc.pp.pca(scaled, n_comps=3, mask=mask, svd_solver="full")
+    with dask.config.set({"array.chunk-size": "96B"}):
+        embedding, components, _, _ = rsc.pp.pca(scaled, n_comps=3, mask=mask, dtype="float64", return_info=True)
+    assert embedding.chunks[0] == (4, 4, 4, 4, 1)
     standard = (counts - counts.mean(axis=0)) / counts.std(axis=0, ddof=1)
     u, s, vt = np.linalg.svd(standard[:, mask], full_matrices=False)
     sign = np.sign((cp.asnumpy(components) * vt[:3]).sum(axis=1))

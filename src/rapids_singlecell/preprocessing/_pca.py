@@ -348,7 +348,9 @@ def _pca_compute(
             svd_solver = "covariance_eigh"
         if isinstance(X._meta, cp.ndarray) and svd_solver != "covariance_eigh" and zero_center:
             if X.numblocks[1] > 1:
-                X = X.rechunk({0: "auto", 1: -1})
+                raise ValueError(
+                    f"Use svd_solver='covariance_eigh' for Dask arrays chunked along genes instead of {svd_solver!r}."
+                )
             pca_func, X_pca = _run_cuml_pca_dask(X, n_comps, svd_solver=svd_solver)
         else:
             pca_func, X_pca = _run_covariance_pca(X, n_comps, zero_center)
