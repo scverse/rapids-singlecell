@@ -7,6 +7,7 @@ from typing import Literal, Self, overload
 import cupy as cp
 import dask
 import dask.array as da
+import numpy as np
 from cupyx.scipy.sparse import csc_matrix, csr_matrix, spmatrix
 
 from rapids_singlecell._compat import (
@@ -161,14 +162,14 @@ def _cov_sparse(x: spmatrix | DaskArray, *, return_gram: bool = False) -> cp.nda
             cov(X, X), gram(X, X), mean(X), mean(X)
             when return_gram is True and return_mean is True
     """
-    gram_matrix = mean_x = None
+    mean_x = None
     if isinstance(x, DaskArray):
-        if x.numblocks[1] > 1:
+        if x.numblocks[1] > 1 or (x.numblocks[0] == 1 and isinstance(x._meta, csc_matrix)):
             gram_matrix, mean_x = _gram_by_row_bands(x, need_mean=not return_gram)
-        if gram_matrix is None:
-            if mean_x is None and not return_gram:
-                mean_x = _get_mean_var(_row_bands(x), axis=0)[0]
-            gram_matrix, mean_x = dask.compute(_create_gram_matrix(_row_bands(x)), mean_x)
+        else:
+            if not return_gram:
+                mean_x = _get_mean_var(x, axis=0)[0]
+            gram_matrix, mean_x = dask.compute(_create_gram_matrix(x), mean_x)
     else:
         gram_matrix = _create_gram_matrix(x)
         if not return_gram:
@@ -187,41 +188,50 @@ def _cov_sparse(x: spmatrix | DaskArray, *, return_gram: bool = False) -> cp.nda
         return cov_result, mean_x
 
 
-def _row_bands(x):
-    """One block per row band, so bands stream. Dask's peer-to-peer shuffle assumes dense blocks."""
-    return x.rechunk({1: -1}, method="tasks") if x.numblocks[1] > 1 else x
-
-
 def _gram_by_row_bands(x, *, need_mean):
-    """Gram matrix of gene chunks, one pass per row band that fits in GPU memory.
-
-    Every pair of gene chunks has to meet, so a single pass would hold the whole matrix.
-    The first pass counts the stored values (and takes the mean). Returns no Gram matrix when one band is enough.
-    """
-    sparse = isinstance(x._meta, spmatrix)
-    n_genes = x.shape[1]
-
-    def stored(block):
-        return cp.full((1, 1), block.nnz if sparse else block.size, dtype=cp.int64)
-
-    counts = x.map_blocks(stored, chunks=((1,), (1,) * x.numblocks[1]), meta=_meta_dense(cp.int64))
-    mean = _get_mean_var(x, axis=0)[0] if need_mean else None
-    total, largest, mean = dask.compute(counts.sum(), counts.max(), mean)
-
-    value_bytes = x.dtype.itemsize + 4 * sparse
-    # A source chunk and its slice, the band's Gram matrix and the running sum stay resident next to a band.
-    fixed = 2 * int(largest) * value_bytes + 2 * n_genes * n_genes * x.dtype.itemsize
-    usable = int(cp.cuda.runtime.memGetInfo()[0] * _BAND_MEMORY_FRACTION) - fixed
-    # A band is held as its sliced pieces, the joined block and, for CSC, a CSR copy with its temporaries.
-    # A gene chunk has to fit anyway, so the copies of a band never need to be smaller than the average chunk.
-    most = min(_BAND_COPIES * x.numblocks[1], x.shape[0])
-    n_bands = min(most, -(-_BAND_COPIES * int(total) * value_bytes // max(usable, 1)))
-    if n_bands <= 1:
-        return None, mean
+    """Accumulate the Gram matrix over row bands that gather all genes."""
+    n_rows, n_genes = x.shape
+    # Allocate the accumulator before reading source chunks so a small Gram cannot pin a large pool block.
     gram = cp.zeros((n_genes, n_genes), dtype=x.dtype)
-    bounds = [x.shape[0] * i // n_bands for i in range(n_bands + 1)]
-    for lo, hi in zip(bounds[:-1], bounds[1:], strict=True):
-        gram += _create_gram_matrix(_row_bands(x[lo:hi])).compute()
+    mean = _get_mean_var(x, axis=0)[0] if need_mean else None
+    if isinstance(x._meta, csc_matrix):
+
+        def storage(block):
+            size = block.data.nbytes + block.indices.nbytes + block.indptr.nbytes
+            return np.array([[block.nnz], [size], [max(block.indices.itemsize, block.indptr.itemsize)]], dtype=np.int64)
+
+        stats = x.map_blocks(storage, chunks=((3,), (1,) * x.numblocks[1]), meta=np.empty((0, 0), dtype=np.int64))
+        (counts, sizes, widths), mean = dask.compute(stats, mean)
+        nnz = int(counts.sum())
+        largest = int(sizes.max())
+        index_bytes = int(widths.max()) if max(n_rows, n_genes, nnz) <= np.iinfo(np.int32).max else 8
+        # The joined CSC band becomes CSR, with one pointer per row even for nearly empty data.
+        band_bytes = nnz * (x.dtype.itemsize + index_bytes) + (n_rows + 1) * index_bytes
+    else:
+        largest = n_rows * max(x.chunks[1]) * x.dtype.itemsize
+        band_bytes = x.nbytes
+        if need_mean:
+            mean = mean.compute()
+
+    fixed = 2 * largest + 2 * n_genes * n_genes * x.dtype.itemsize
+    usable = int(cp.cuda.runtime.memGetInfo()[0] * _BAND_MEMORY_FRACTION) - fixed
+    # When the fixed estimate exhausts the budget, start with a band about the size of one source chunk.
+    band_rows = n_rows * usable // max(_BAND_COPIES * band_bytes, 1) if usable > 0 else -(-n_rows // x.numblocks[1])
+    band_rows = max(1, band_rows)
+    lo = 0
+    while lo < n_rows:
+        hi = min(n_rows, lo + band_rows)
+        try:
+            band = x[lo:hi].rechunk({1: -1}, method="tasks")
+            partial = _create_gram_matrix(band).compute()
+        except MemoryError:
+            if hi - lo <= 1:
+                raise
+            band_rows = (hi - lo) // 2
+            continue
+        gram += partial
+        del partial
+        lo = hi
     return gram, mean
 
 

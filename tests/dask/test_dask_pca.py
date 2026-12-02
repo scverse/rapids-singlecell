@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask
 import dask.array as da
 import numpy as np
 import pytest
@@ -38,7 +39,6 @@ def test_pca_dask_csc(client, zero_center):
 def test_pca_dask_gene_chunks_row_bands(client, monkeypatch, zero_center, sparse):
     from rapids_singlecell.preprocessing._sparse_pca import _sparse_pca
 
-    # No usable memory: the passes are capped at five per gene chunk, here more than there are rows.
     monkeypatch.setattr(_sparse_pca, "_BAND_MEMORY_FRACTION", 0)
     counts = cp.asarray(np.random.default_rng(7).poisson(0.6, size=(13, 7)).astype(np.float64))
     source = cusparse.csc_matrix(counts) if sparse else counts
@@ -47,18 +47,66 @@ def test_pca_dask_gene_chunks_row_bands(client, monkeypatch, zero_center, sparse
     with monkeypatch.context() as patch:
         passes = []
         create = _sparse_pca._create_gram_matrix
-        patch.setattr(
-            _sparse_pca,
-            "_create_gram_matrix",
-            lambda x: isinstance(x, da.Array) and passes.append(x.shape[0]) or create(x),
-        )
+
+        def gram(band):
+            if isinstance(band, da.Array):
+                passes.append(band.shape[0])
+                if len(passes) == 2:
+                    raise MemoryError("band does not fit")
+            return create(band)
+
+        patch.setattr(_sparse_pca, "_create_gram_matrix", gram)
         embedding, components, _, variance = rsc.pp.pca(X, **kwargs)
-    assert passes == [1] * 13
+    assert passes == [4, 4, 2, 2, 2, 2, 1]
     reference, ref_components, _, ref_variance = rsc.pp.pca(cusparse.csc_matrix(counts), **kwargs)
 
     sign = np.sign((components * ref_components).sum(axis=1))
     np.testing.assert_allclose(embedding.compute().get() * sign, reference, atol=1e-10)
     np.testing.assert_allclose(variance, ref_variance)
+
+
+@pytest.mark.parametrize("limit", [32 << 20, 7 << 18], ids=["one-band", "retry"])
+def test_dense_pca_gram_memory(client, monkeypatch, limit):
+    from rapids_singlecell.preprocessing._sparse_pca._sparse_pca import _cov_sparse
+
+    rows, width = 8192, 32
+    reads = []
+
+    @dask.delayed
+    def read(value):
+        reads.append(value)
+        return cp.full((rows, width), value, dtype=cp.float32)
+
+    meta = cp.empty((0, 0), dtype=cp.float32)
+    X = da.concatenate([da.from_delayed(read(i), (rows, width), meta=meta) for i in (1, 2)], axis=1)
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(size=limit)
+    monkeypatch.setattr(cp.cuda.runtime, "memGetInfo", lambda: (limit, limit))
+    with cp.cuda.using_allocator(pool.malloc), dask.config.set(scheduler="synchronous"):
+        gram = _cov_sparse(X, return_gram=True).get()
+
+    values = np.repeat([1, 2], width)
+    np.testing.assert_array_equal(gram, rows * np.outer(values, values))
+    if limit == 32 << 20:
+        assert sorted(reads) == [1, 2]
+
+
+@pytest.mark.parametrize("chunk_width", [2, 4])
+def test_sparse_pca_budgets_csr_row_pointers(client, monkeypatch, chunk_width):
+    from rapids_singlecell.preprocessing._sparse_pca._sparse_pca import _cov_sparse
+
+    dense = cp.zeros((8192, 4), dtype=cp.float32)
+    dense[:4] = cp.eye(4, dtype=dense.dtype)
+    X = da.from_array(cusparse.csc_matrix(dense), chunks=(-1, chunk_width), asarray=False)
+    monkeypatch.setattr(cp.cuda.runtime, "memGetInfo", lambda: (32768, 32768))
+    tocsr = cusparse.csc_matrix.tocsr
+
+    def convert(band, *args, **kwargs):
+        assert band.shape[0] < dense.shape[0]
+        return tocsr(band, *args, **kwargs)
+
+    monkeypatch.setattr(cusparse.csc_matrix, "tocsr", convert)
+    cp.testing.assert_array_equal(_cov_sparse(X, return_gram=True), cp.eye(4, dtype=dense.dtype))
 
 
 @pytest.mark.parametrize("solver", ["covariance_eigh", "full"])
