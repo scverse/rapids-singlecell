@@ -135,6 +135,8 @@ def neighbors(
         Strings are resolved by :meth:`anndata.acc.AdAcc.resolve`, e.g. `'obsm.pca'`.
         If `None`, `.X` is used for `.n_vars < 50`, otherwise the PCA embedding
         (under the key the active ``rapids_singlecell.settings.preset`` uses), computed if missing.
+    use_rep
+        Input representation, either `'X'` or an `.obsm` key such as `'X_pca'`.
     rng
         Random seed or :class:`~numpy.random.Generator` for reproducibility.
         The superseded `random_state` argument is still accepted.
@@ -232,10 +234,15 @@ def neighbors(
         e.g. `{'connectivities': A.obsp['conns']}`.
         If `True`, they are returned as a :class:`~rapids_singlecell.pp.NeighborsResult`.
         If `False`, they are written to `.obsp['connectivities']`, `.obsp['distances']` and `.uns['neighbors']`.
+    key_added
+        With `key_added='k'`, graphs go in `.obsp['k_connectivities']` and `.obsp['k_distances']`,
+        and their metadata goes in `.uns['k']`.
+    copy
+        Whether to return a copy of `adata` with the neighbor graph.
 
     Returns
     -------
-    A :class:`~rapids_singlecell.pp.NeighborsResult` if `out=True`, else `None`.
+    A :class:`~rapids_singlecell.pp.NeighborsResult` with `out=True`, a modified copy with `copy=True`, or `None`.
     See `out` for where these are written:
 
         **connectivities** : sparse matrix of dtype `float32`.
@@ -355,8 +362,12 @@ def bbknn(
         Use this many PCs. If `n_pcs==0` and `use is None`, use `.X`.
     batches
         The batch labels to balance, e.g. `A.obs['batch']` (or `'obs.batch'`). Required.
+    batch_key
+        Name of the column in `.obs` that identifies each cell's batch.
     use
         The representation to use, see :func:`~rapids_singlecell.pp.neighbors`.
+    use_rep
+        Input representation, either `'X'` or an `.obsm` key such as `'X_pca'`.
     rng
         Random seed or :class:`~numpy.random.Generator` for reproducibility.
         The superseded `random_state` argument is still accepted.
@@ -417,10 +428,14 @@ def bbknn(
         Set to 0 to skip.
     out
         Where to write the graphs, see :func:`~rapids_singlecell.pp.neighbors`.
+    key_added
+        Key for the graph metadata in `.uns` and prefix for the graph keys in `.obsp`.
+    copy
+        Whether to return a copy of `adata` with the batch-balanced neighbor graph.
 
     Returns
     -------
-    A :class:`~rapids_singlecell.pp.NeighborsResult` if `out=True`, else `None`.
+    A :class:`~rapids_singlecell.pp.NeighborsResult` with `out=True`, a modified copy with `copy=True`, or `None`.
     See `out` for where these are written:
 
     connectivities : sparse matrix of dtype `float32`.

@@ -178,6 +178,19 @@ def leiden(
     use_dask
         Deprecated. If ``True``, run cuGraph's Dask implementation on all GPUs
         (this implies ``flavor='cugraph'``).
+    key_added
+        Base key for the cluster labels in ``.obs`` and clustering parameters
+        in ``.uns``.
+    adjacency
+        Adjacency matrix to cluster.
+    neighbors_key
+        Key of the neighbors metadata in ``.uns`` that identifies the
+        connectivities matrix in ``.obsp``.
+    obsp
+        Key of the adjacency matrix in ``.obsp``. For example,
+        ``obsp='graph'`` selects ``use=A.obsp['graph']``.
+    copy
+        If ``True``, return a modified copy of ``adata``.
     **clustering_args
         Further arguments for the clustering. ``flavor='rapids'`` accepts
         ``beta`` (randomness of the refinement, theta in :cite:t:`Traag2019`;

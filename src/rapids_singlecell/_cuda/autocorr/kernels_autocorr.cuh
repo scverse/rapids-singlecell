@@ -2,210 +2,278 @@
 
 #include <cuda_runtime.h>
 
-// Moran's I - dense numerator
+// Permuting the rows of W permutes its spatial lag z = W x and row sums r.
+// With x translated by a per-gene offset, the change from the observed score
+// needs only sum_i x_i (z_pi(i) - z_i) and sum_i x_i^e (r_pi(i) - r_i),
+// where e is one for Moran and two for Geary.
+
+constexpr int AUTOCORR_ROUNDS = 6;
+constexpr int AUTOCORR_BATCH = 16;
+
+__device__ __forceinline__ unsigned int autocorr_fmix32(unsigned int h) {
+    h ^= h >> 16;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+    h *= 0xC2B2AE35u;
+    return h ^ (h >> 16);
+}
+
+// A bijection of [0, size), size >= 2: a Feistel network on the bits covering
+// size (halves of unequal width when odd; widths swap every round, an even
+// number of rounds restores them), cycle-walked into range.
+__device__ __forceinline__ unsigned int autocorr_permute(
+    unsigned int x, unsigned int size, const unsigned int* keys) {
+    const int bits = 32 - __clz(size - 1);
+    const int w_right = bits / 2;
+    do {
+        int wl = bits - w_right;
+        int wr = w_right;
+        unsigned int l = x >> wr;
+        unsigned int r = x & ((1u << wr) - 1u);
+        for (int round = 0; round < AUTOCORR_ROUNDS; ++round) {
+            const unsigned int f =
+                autocorr_fmix32(r ^ keys[round]) & ((1u << wl) - 1u);
+            const unsigned int next = l ^ f;
+            l = r;
+            r = next;
+            const int w = wl;
+            wl = wr;
+            wr = w;
+        }
+        x = (l << wr) | r;
+    } while (x >= size);
+    return x;
+}
+
+__global__ void autocorr_permutation_kernel(const unsigned int* keys, int n,
+                                            int* out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = autocorr_permute(i, n, keys);
+}
+
+// Each grid row scores up to BATCH permutations with their own round keys.
+template <typename T, bool GEARY, bool UNIFORM, int BATCH>
+__global__ void autocorr_sums_kernel(const T* __restrict__ x,
+                                     const double* __restrict__ z,
+                                     const double* __restrict__ r,
+                                     const T* __restrict__ offsets, int n,
+                                     int n_genes, const unsigned int* keys,
+                                     const int* permutation, int n_scores,
+                                     int start, double* __restrict__ out) {
+    constexpr int terms = UNIFORM ? 1 : 2;
+    constexpr int stride = terms * 32;
+    __shared__ double block_sums[BATCH * stride];
+    const int first = start + blockIdx.y * BATCH;
+    const int batch = BATCH == 1 ? 1 : min(n_scores - first, BATCH);
+    for (int t = threadIdx.x; t < batch * stride; t += blockDim.x)
+        block_sums[t] = 0.0;
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int gene = blockIdx.z * 32 + lane;
+    const double offset = gene < n_genes ? offsets[gene] : 0;
+    double a[BATCH] = {}, b[BATCH] = {};
+    const int warps = (gridDim.x * blockDim.x) >> 5;
+    for (long long i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; i < n;
+         i += warps) {
+        const double xv = gene < n_genes ? x[i * n_genes + gene] - offset : 0;
+        if (!__any_sync(0xFFFFFFFFu, xv != 0)) continue;
+        const double zi = xv != 0 ? z[i * n_genes + gene] : 0;
+        const double ri = UNIFORM ? 0 : r[i];
+        int mine = i;
+        if constexpr (BATCH == 1) {
+            mine = permutation[i];
+        } else if (lane < batch) {
+            // Lane p computes a source row shared by every gene in the warp.
+            const long long score = (long long)first + lane;
+            mine = autocorr_permute(i, n, keys + score * AUTOCORR_ROUNDS);
+        }
+#pragma unroll
+        for (int p = 0; p < BATCH; ++p) {
+            const int j = BATCH == 1 ? mine : __shfl_sync(0xFFFFFFFFu, mine, p);
+            if (p < batch && xv != 0) {
+                a[p] += xv * (z[(long long)j * n_genes + gene] - zi);
+                if constexpr (!UNIFORM)
+                    b[p] += (GEARY ? xv * xv : xv) * (r[j] - ri);
+            }
+        }
+    }
+#pragma unroll
+    for (int p = 0; p < BATCH; ++p) {
+        if (p < batch && gene < n_genes) {
+            atomicAdd(&block_sums[p * stride + lane], a[p]);
+            if constexpr (!UNIFORM)
+                atomicAdd(&block_sums[p * stride + 32 + lane], b[p]);
+        }
+    }
+    __syncthreads();
+    for (int t = threadIdx.x; t < batch * stride; t += blockDim.x) {
+        const int g = blockIdx.z * 32 + t % 32;
+        if (g < n_genes)
+            atomicAdd(&out[((long long)first * terms + t / 32) * n_genes + g],
+                      block_sums[t]);
+    }
+}
+
+// A warp scatters one CSR row into blocks of selected genes.
+template <typename T, typename P>
+__global__ void autocorr_csr_blocks_kernel(const P* indptr, const int* indices,
+                                           const T* data, int n, int first,
+                                           int blocks, int width,
+                                           const int* gene_offsets, T* out,
+                                           bool canonical) {
+    const long long row =
+        ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (row >= n) return;
+    const int lane = threadIdx.x & 31;
+    const P end = indptr[row + 1];
+    P lo = indptr[row];
+    if (canonical && lane == 0 && first) {
+        P hi = end;
+        while (lo < hi) {
+            const P mid = lo + (hi - lo) / 2;
+            const int col = indices[mid];
+            if ((gene_offsets ? gene_offsets[col] : col) < first)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+    }
+    lo = __shfl_sync(0xFFFFFFFFu, lo, 0);
+    for (long long k = (long long)lo + lane; k < end; k += 32) {
+        const int col = indices[k];
+        const int rank = gene_offsets ? gene_offsets[col] : col;
+        const int g = rank - first;
+        if (g < 0 || g >= (long long)blocks * width) {
+            if (canonical) break;
+            continue;
+        }
+        if (gene_offsets && rank == gene_offsets[col + 1]) continue;
+        const int block = width == 32 ? g >> 5 : g / width;
+        T* dest =
+            out + ((long long)block * n + row) * width + (g - block * width);
+        if (canonical)
+            *dest = data[k];
+        else
+            atomicAdd(dest, data[k]);
+    }
+}
+
+template <typename T, typename P>
+__global__ void autocorr_normalize_kernel(const P* indptr, const T* weights,
+                                          int n, T* normalized) {
+    for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        const P begin = indptr[i], end = indptr[i + 1];
+        double sum = 0;
+        for (P e = begin; e < end; ++e) sum += weights[e];
+        const double scale = sum == 0 ? 0 : 1.0 / sum;
+        for (P e = begin; e < end; ++e) normalized[e] = weights[e] * scale;
+    }
+}
+
+// Preserve structural zeros. Fully nonzero genes use the first value as
+// origin to retain small variations on large expression offsets.
 template <typename T>
-__global__ void morans_I_num_dense_kernel(const T* __restrict__ data_centered,
-                                          const int* __restrict__ adj_row_ptr,
-                                          const int* __restrict__ adj_col_ind,
-                                          const T* __restrict__ adj_data,
-                                          T* __restrict__ num, size_t n_samples,
-                                          size_t n_features) {
-    const size_t feature_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    const size_t sample_stride = static_cast<size_t>(gridDim.y) * blockDim.y;
-    for (size_t f = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         f < n_features; f += feature_stride) {
-        for (size_t i =
-                 static_cast<size_t>(blockIdx.y) * blockDim.y + threadIdx.y;
-             i < n_samples; i += sample_stride) {
-            int k_start = adj_row_ptr[i];
-            int k_end = adj_row_ptr[i + 1];
-            for (int k = k_start; k < k_end; ++k) {
-                int j = adj_col_ind[k];
-                T w = adj_data[k];
-                T prod = data_centered[i * n_features + f] *
-                         data_centered[static_cast<size_t>(j) * n_features + f];
-                atomicAdd(&num[f], w * prod);
+__global__ void autocorr_offsets_kernel(const T* x, int n, int n_genes,
+                                        T* out) {
+    const int g = blockIdx.x;
+    T offset = x[g];
+    for (long long start = 0; offset != 0 && start < n; start += blockDim.x) {
+        const long long i = start + threadIdx.x;
+        if (__syncthreads_or(i < n && x[i * n_genes + g] == 0)) offset = 0;
+    }
+    if (threadIdx.x == 0) out[g] = offset;
+}
+
+// A warp spans 32 genes of one cell. Compute the observed numerator
+// directly from the edges. Only permutation tests need a stored spatial lag.
+template <typename T, typename P, bool GEARY, bool SAVE_LAG>
+__global__ void autocorr_observed_kernel(
+    const P* __restrict__ indptr, const int* __restrict__ indices,
+    const T* __restrict__ weights, const T* __restrict__ x,
+    const double* __restrict__ row, const double* __restrict__ col,
+    const T* __restrict__ offsets, int n, int n_genes, double* __restrict__ z,
+    double* __restrict__ stats) {
+    const int lane = threadIdx.x & 31;
+    const int gene = blockIdx.z * 32 + lane;
+    const int warps = (gridDim.x * blockDim.x) >> 5;
+    double s[4] = {};
+    if (gene < n_genes) {
+        const double offset = offsets[gene];
+        for (long long i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; i < n;
+             i += warps) {
+            const double v = x[i * n_genes + gene] - offset;
+            const auto score_neighbors = [&](double origin) {
+                double lag = 0;
+                for (P e = indptr[i]; e < indptr[i + 1]; ++e) {
+                    const double other =
+                        x[(long long)indices[e] * n_genes + gene] - origin;
+                    const double w = weights[e];
+                    if constexpr (SAVE_LAG || !GEARY) lag += w * other;
+                    if constexpr (GEARY)
+                        s[3] += w * ((v - other) * (v - other));
+                }
+                return lag;
+            };
+            // A zero origin skips an FP64 subtraction on every edge.
+            const double lag =
+                offset == 0 ? score_neighbors(0.0) : score_neighbors(offset);
+            if constexpr (SAVE_LAG) z[i * n_genes + gene] = lag;
+            s[0] += v;
+            s[1] += v * v;
+            if constexpr (!GEARY) {
+                s[2] += (row[i] + col[i]) * v;
+                s[3] += v * lag;
             }
         }
     }
+    __shared__ double block_sums[4 * 32];
+    if (threadIdx.x < 4 * 32) block_sums[threadIdx.x] = 0.0;
+    __syncthreads();
+    if (gene < n_genes)
+        for (int t = 0; t < 4; ++t) atomicAdd(&block_sums[t * 32 + lane], s[t]);
+    __syncthreads();
+    if (threadIdx.x < 4 * 32 && gene < n_genes)
+        atomicAdd(&stats[(threadIdx.x / 32) * n_genes + gene],
+                  block_sums[threadIdx.x]);
 }
 
-// Moran's I - sparse numerator
-template <typename T, typename AdjIdxT, typename DataIdxT>
-__global__ void morans_I_num_sparse_kernel(
-    const AdjIdxT* __restrict__ adj_row_ptr,
-    const AdjIdxT* __restrict__ adj_col_ind, const T* __restrict__ adj_data,
-    const DataIdxT* __restrict__ data_row_ptr,
-    const DataIdxT* __restrict__ data_col_ind,
-    const T* __restrict__ data_values, int n_samples, int n_features,
-    const T* __restrict__ mean_array, T* __restrict__ num) {
-    int i = blockIdx.x;
-    if (i >= n_samples) {
-        return;
-    }
-    int numThreads = blockDim.x;
-    int threadid = threadIdx.x;
-
-    __shared__ T cell1[3072];
-    __shared__ T cell2[3072];
-    int numruns = (n_features + 3072 - 1) / 3072;
-    AdjIdxT k_start = adj_row_ptr[i];
-    AdjIdxT k_end = adj_row_ptr[i + 1];
-    for (AdjIdxT k = k_start; k < k_end; ++k) {
-        AdjIdxT raw_j = adj_col_ind[k];
-        if (raw_j < 0 || raw_j >= static_cast<AdjIdxT>(n_samples)) continue;
-        int j = static_cast<int>(raw_j);
-        T w = adj_data[k];
-        DataIdxT cell1_start = data_row_ptr[i];
-        DataIdxT cell1_stop = data_row_ptr[i + 1];
-        DataIdxT cell2_start = data_row_ptr[j];
-        DataIdxT cell2_stop = data_row_ptr[j + 1];
-        for (int run = 0; run < numruns; ++run) {
-            for (int idx = threadid; idx < 3072; idx += numThreads) {
-                cell1[idx] = T(0);
-                cell2[idx] = T(0);
+// sum w, sum w^2 and sum_ij w_ij w_ji of a canonical CSR matrix (sorted,
+// unique columns per row): each edge looks for its mirror in the target row.
+template <typename T, typename P>
+__global__ void autocorr_moments_kernel(const P* __restrict__ indptr,
+                                        const int* __restrict__ indices,
+                                        const T* __restrict__ data, int n,
+                                        double* __restrict__ row,
+                                        double* __restrict__ col,
+                                        double* __restrict__ out) {
+    double s[3] = {0.0, 0.0, 0.0};
+    for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        double sum = 0.0;
+        for (P e = indptr[i]; e < indptr[i + 1]; ++e) {
+            const double w = data[e];
+            const int j = indices[e];
+            sum += w;
+            atomicAdd(&col[j], w);
+            s[1] += w * w;
+            P lo = indptr[j], hi = indptr[j + 1];
+            while (lo < hi) {  // first column >= i in row j
+                const P mid = lo + (hi - lo) / 2;
+                if (indices[mid] < i)
+                    lo = mid + 1;
+                else
+                    hi = mid;
             }
-            __syncthreads();
-            int batch_start = 3072 * run;
-            int batch_end = 3072 * (run + 1);
-            for (DataIdxT a = cell1_start + threadid; a < cell1_stop;
-                 a += numThreads) {
-                DataIdxT g = data_col_ind[a];
-                if (g >= static_cast<DataIdxT>(batch_start) &&
-                    g < static_cast<DataIdxT>(batch_end)) {
-                    cell1[static_cast<int>(g - batch_start)] = data_values[a];
-                }
-            }
-            __syncthreads();
-            for (DataIdxT b = cell2_start + threadid; b < cell2_stop;
-                 b += numThreads) {
-                DataIdxT g = data_col_ind[b];
-                if (g >= static_cast<DataIdxT>(batch_start) &&
-                    g < static_cast<DataIdxT>(batch_end)) {
-                    cell2[static_cast<int>(g - batch_start)] = data_values[b];
-                }
-            }
-            __syncthreads();
-            for (int gene = threadid; gene < 3072; gene += numThreads) {
-                int global_gene = batch_start + gene;
-                if (global_gene < n_features) {
-                    T prod = (cell1[gene] - mean_array[global_gene]) *
-                             (cell2[gene] - mean_array[global_gene]);
-                    atomicAdd(&num[global_gene], w * prod);
-                }
-            }
+            if (lo < indptr[j + 1] && indices[lo] == i) s[2] += w * data[lo];
         }
+        row[i] = sum;
+        s[0] += sum;
     }
-}
-
-// Geary's C - dense numerator
-template <typename T>
-__global__ void gearys_C_num_dense_kernel(const T* __restrict__ data,
-                                          const int* __restrict__ adj_row_ptr,
-                                          const int* __restrict__ adj_col_ind,
-                                          const T* __restrict__ adj_data,
-                                          T* __restrict__ num, size_t n_samples,
-                                          size_t n_features) {
-    const size_t feature_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    const size_t sample_stride = static_cast<size_t>(gridDim.y) * blockDim.y;
-    for (size_t f = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         f < n_features; f += feature_stride) {
-        for (size_t i =
-                 static_cast<size_t>(blockIdx.y) * blockDim.y + threadIdx.y;
-             i < n_samples; i += sample_stride) {
-            int k_start = adj_row_ptr[i];
-            int k_end = adj_row_ptr[i + 1];
-            for (int k = k_start; k < k_end; ++k) {
-                int j = adj_col_ind[k];
-                T w = adj_data[k];
-                T diff = data[i * n_features + f] -
-                         data[static_cast<size_t>(j) * n_features + f];
-                atomicAdd(&num[f], w * diff * diff);
-            }
-        }
-    }
-}
-
-// Geary's C - sparse numerator
-template <typename T, typename AdjIdxT, typename DataIdxT>
-__global__ void gearys_C_num_sparse_kernel(
-    const AdjIdxT* __restrict__ adj_row_ptr,
-    const AdjIdxT* __restrict__ adj_col_ind, const T* __restrict__ adj_data,
-    const DataIdxT* __restrict__ data_row_ptr,
-    const DataIdxT* __restrict__ data_col_ind,
-    const T* __restrict__ data_values, int n_samples, int n_features,
-    T* __restrict__ num) {
-    int i = blockIdx.x;
-    int numThreads = blockDim.x;
-    int threadid = threadIdx.x;
-    __shared__ T cell1[3072];
-    __shared__ T cell2[3072];
-    int numruns = (n_features + 3072 - 1) / 3072;
-    if (i >= n_samples) {
-        return;
-    }
-    AdjIdxT k_start = adj_row_ptr[i];
-    AdjIdxT k_end = adj_row_ptr[i + 1];
-    for (AdjIdxT k = k_start; k < k_end; ++k) {
-        AdjIdxT raw_j = adj_col_ind[k];
-        if (raw_j < 0 || raw_j >= static_cast<AdjIdxT>(n_samples)) continue;
-        int j = static_cast<int>(raw_j);
-        T w = adj_data[k];
-        DataIdxT cell1_start = data_row_ptr[i];
-        DataIdxT cell1_stop = data_row_ptr[i + 1];
-        DataIdxT cell2_start = data_row_ptr[j];
-        DataIdxT cell2_stop = data_row_ptr[j + 1];
-        for (int run = 0; run < numruns; ++run) {
-            for (int idx = threadid; idx < 3072; idx += numThreads) {
-                cell1[idx] = T(0);
-                cell2[idx] = T(0);
-            }
-            __syncthreads();
-            int batch_start = 3072 * run;
-            int batch_end = 3072 * (run + 1);
-            for (DataIdxT a = cell1_start + threadid; a < cell1_stop;
-                 a += numThreads) {
-                DataIdxT g = data_col_ind[a];
-                if (g >= static_cast<DataIdxT>(batch_start) &&
-                    g < static_cast<DataIdxT>(batch_end)) {
-                    cell1[static_cast<int>(g - batch_start)] = data_values[a];
-                }
-            }
-            __syncthreads();
-            for (DataIdxT b = cell2_start + threadid; b < cell2_stop;
-                 b += numThreads) {
-                DataIdxT g = data_col_ind[b];
-                if (g >= static_cast<DataIdxT>(batch_start) &&
-                    g < static_cast<DataIdxT>(batch_end)) {
-                    cell2[static_cast<int>(g - batch_start)] = data_values[b];
-                }
-            }
-            __syncthreads();
-            for (int gene = threadid; gene < 3072; gene += numThreads) {
-                int global_gene = batch_start + gene;
-                if (global_gene < n_features) {
-                    T diff = cell1[gene] - cell2[gene];
-                    atomicAdd(&num[global_gene], w * diff * diff);
-                }
-            }
-        }
-    }
-}
-
-// Pre-denominator for sparse paths
-template <typename T, typename IdxT>
-__global__ void pre_den_sparse_kernel(const IdxT* __restrict__ data_col_ind,
-                                      const T* __restrict__ data_values,
-                                      long long nnz,
-                                      const T* __restrict__ mean_array,
-                                      T* __restrict__ den,
-                                      int* __restrict__ counter) {
-    const long long stride = (long long)blockDim.x * gridDim.x;
-    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-         i < nnz; i += stride) {
-        IdxT geneidx = data_col_ind[i];
-        T value = data_values[i] - mean_array[geneidx];
-        atomicAdd(&counter[geneidx], 1);
-        atomicAdd(&den[geneidx], value * value);
+    for (int t = 0; t < 3; ++t) {
+        double v = s[t];
+        for (int o = 16; o > 0; o >>= 1)
+            v += __shfl_down_sync(0xFFFFFFFFu, v, o);
+        if ((threadIdx.x & 31) == 0) atomicAdd(&out[t], v);
     }
 }
