@@ -9,8 +9,9 @@ from scanpy.datasets import pbmc3k, pbmc68k_reduced
 from scipy import sparse
 
 import rapids_singlecell as rsc
+from rapids_singlecell._cuda import _mean_var_cuda as _mv
 from rapids_singlecell.preprocessing._utils import _get_mean_var as rsc_get_mean_var
-from rapids_singlecell.preprocessing._utils import _sum_sparse_duplicates
+from rapids_singlecell.preprocessing._utils import _has_sparse_duplicates, _sum_sparse_duplicates
 
 
 @pytest.mark.parametrize("data_kind", ["csc", "csr", "dense"])
@@ -88,3 +89,88 @@ def test_constant_sparse_reduction_memory(axis):
         mean, var = rsc_get_mean_var(x, axis=axis)
     cp.testing.assert_array_equal(mean, 0.1)
     cp.testing.assert_array_equal(var, 0)
+
+
+@pytest.mark.parametrize("dtype", [cp.int32, cp.int64])
+def test_duplicate_indices_validation(dtype):
+    stream = cp.cuda.get_current_stream().ptr
+    indptr = cp.array([0, 2], dtype=dtype)
+    indices = cp.array([0, 0], dtype=dtype)
+    seen = cp.zeros((1, 1), dtype=cp.uint32)
+    duplicate = cp.zeros(1, dtype=cp.int32)
+
+    for bad_args in [
+        (indptr.reshape(1, 2), indices, seen, duplicate),
+        (indptr, indices.reshape(1, 2), seen, duplicate),
+        (cp.empty(0, dtype=dtype), indices, seen, duplicate),
+        (indptr, indices, cp.zeros(1, dtype=cp.uint32), duplicate),
+        (indptr, indices, cp.zeros((0, 1), dtype=cp.uint32), duplicate),
+        (indptr, indices, cp.zeros((1, 0), dtype=cp.uint32), duplicate),
+        (indptr, indices, seen, cp.zeros(0, dtype=cp.int32)),
+        (indptr, indices, seen, cp.zeros((1, 1), dtype=cp.int32)),
+    ]:
+        with pytest.raises(ValueError, match="duplicate_indices"):
+            _mv.duplicate_indices(*bad_args, stream)
+
+    for empty_ptr in (cp.array([0], dtype=dtype), cp.array([0, 0, 0], dtype=dtype)):
+        dup = cp.zeros(1, dtype=cp.int32)
+        _mv.duplicate_indices(empty_ptr, cp.empty(0, dtype=dtype), seen, dup, stream)
+        assert int(dup[0]) == 0
+
+
+@pytest.mark.parametrize("dtype", [np.int32, np.int64])
+def test_duplicate_indices_host_validation(dtype):
+    for indptr, indices, words in [
+        (np.empty(0, dtype=dtype), np.empty(0, dtype=dtype), 1),
+        (np.array([-1, 0], dtype=dtype), np.empty(0, dtype=dtype), 1),
+        (np.array([2, 1], dtype=dtype), np.array([0, 1], dtype=dtype), 1),
+        (np.array([0, 3], dtype=dtype), np.array([0, 1], dtype=dtype), 1),
+        (np.array([0, 1], dtype=dtype), np.array([-1], dtype=dtype), 1),
+        (np.array([0, 1], dtype=dtype), np.array([32], dtype=dtype), 1),
+        (np.array([0, 1], dtype=dtype), np.array([0], dtype=dtype), 0),
+    ]:
+        with pytest.raises(ValueError, match="duplicate_indices_host"):
+            _mv.duplicate_indices_host(indptr, indices, words)
+
+    assert _mv.duplicate_indices_host(np.array([0], dtype=dtype), np.empty(0, dtype=dtype), 0) is False
+    assert _mv.duplicate_indices_host(np.array([0, 0, 0], dtype=dtype), np.empty(0, dtype=dtype), 0) is False
+
+
+@pytest.mark.parametrize("fmt", ["csr", "csc"])
+@pytest.mark.parametrize("gpu", [False, True])
+def test_has_sparse_duplicates_mixed_index_dtypes(fmt, gpu, monkeypatch):
+    matrix = sparse.csr_matrix if fmt == "csr" else sparse.csc_matrix
+    shape = (2, 4) if fmt == "csr" else (4, 2)
+    xp = cp if gpu else np
+
+    def make_mixed(indices):
+        X = matrix(
+            (np.array([1.0, 2.0, 3.0]), np.array(indices, dtype=np.int32), np.array([0, 2, 3], dtype=np.int64)),
+            shape=shape,
+        )
+        if gpu:
+            X = rsc.get.X_to_GPU(X)
+        X.indptr = X.indptr.astype(xp.int64)
+        X.indices = X.indices.astype(xp.int32)
+        if hasattr(X, "_has_canonical_format"):
+            del X._has_canonical_format
+        return X
+
+    X_canon = make_mixed([0, 2, 1])
+    X_canon.has_canonical_format = True
+
+    def fail_lexsort(*args, **kwargs):
+        raise AssertionError("batched sort fallback should not run for canonical matrices")
+
+    monkeypatch.setattr(xp, "lexsort", fail_lexsort)
+    assert _has_sparse_duplicates(X_canon) is False
+    monkeypatch.undo()
+
+    X_dup = make_mixed([1, 1, 0])
+    assert _has_sparse_duplicates(X_dup) is True
+    X_dup.has_canonical_format = False
+    assert _has_sparse_duplicates(X_dup) is True
+
+    X_uniq = make_mixed([2, 0, 1])
+    X_uniq.has_canonical_format = False
+    assert _has_sparse_duplicates(X_uniq) is False

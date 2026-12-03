@@ -23,6 +23,13 @@ def logreg(rg: _RankGenes, **kwds) -> list[tuple[int, NDArray, None]]:
         msg = "Cannot perform logistic regression on a single cluster."
         raise ValueError(msg)
 
+    if isinstance(rg.X, DaskArray) and (getattr(rg.X._meta, "format", None) == "csc" or rg.X.numblocks[1] != 1):
+        # cuML fits on partitions that hold all genes of their cells.
+        raise ValueError(
+            "`method='logreg'` requires Dask arrays with CSR or dense chunks along cells "
+            "and all genes in each chunk; CSC chunks are not supported."
+        )
+
     n_groups = len(rg.groups_order)
     selected = rg.group_codes < n_groups
     device = cp.cuda.Device().id
@@ -50,9 +57,6 @@ def logreg(rg: _RankGenes, **kwds) -> list[tuple[int, NDArray, None]]:
         import dask.array as da
         from cuml.dask.linear_model import LogisticRegression
 
-        if getattr(X._meta, "format", None) == "csc":
-            # cuML fits on partitions that hold all genes of their cells.
-            raise ValueError("`method='logreg'` does not support Dask arrays with CSC chunks.")
         grouping_logreg = da.from_array(
             grouping_logreg,
             chunks=(X.chunks[0]),

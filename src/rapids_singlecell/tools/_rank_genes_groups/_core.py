@@ -35,7 +35,9 @@ def _apply_expm1_preserving_sparsity(X, scale: float):
             _apply_expm1_preserving_sparsity, scale, meta=_apply_expm1_preserving_sparsity(X._meta, scale)
         )
     if sp.issparse(X) or cpsp.issparse(X):
-        result = _sum_sparse_duplicates(X).copy()
+        result = _sum_sparse_duplicates(X)
+        if result is X:
+            result = result.copy()
         xp = np if sp.issparse(result) else cp
         result.data = xp.expm1(result.data * scale)
         return result

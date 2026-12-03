@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
@@ -8,6 +9,12 @@ from anndata import AnnData
 from scipy import sparse
 
 from rapids_singlecell.pertpy_gpu import Distance
+from rapids_singlecell.pertpy_gpu._metrics._utils._pseudobulk import (
+    paired_abs_mean,
+    paired_squared,
+    pairwise_abs_mean,
+    pairwise_squared,
+)
 
 PSEUDOBULK_METRICS = (
     "euclidean",
@@ -188,8 +195,6 @@ def test_pseudobulk_input_variants(input_kind: str) -> None:
         adata.X = sparse.csr_matrix(X)
         layer_key = "X"
     elif input_kind == "X_dask_csc":
-        import dask.array as da
-
         adata.X = da.from_array(sparse.csc_matrix(X), chunks=(-1, 2))
         layer_key = "X"
     elif input_kind == "obsm_numpy":
@@ -267,10 +272,6 @@ _KERNEL_FEATURE_SIZES = [1, 3, 8, 17, 64, 257]
 @pytest.mark.parametrize("n_features", _KERNEL_FEATURE_SIZES)
 @pytest.mark.parametrize("dtype", [cp.float32, cp.float64])
 def test_paired_squared_kernel_matches_cupy(n_features: int, dtype) -> None:
-    from rapids_singlecell.pertpy_gpu._metrics._utils._pseudobulk import (
-        paired_squared,
-    )
-
     rng = cp.random.default_rng(0)
     X = rng.standard_normal((5, n_features), dtype=dtype)
     Y = rng.standard_normal((5, n_features), dtype=dtype)
@@ -281,10 +282,6 @@ def test_paired_squared_kernel_matches_cupy(n_features: int, dtype) -> None:
 @pytest.mark.parametrize("n_features", _KERNEL_FEATURE_SIZES)
 @pytest.mark.parametrize("dtype", [cp.float32, cp.float64])
 def test_pairwise_squared_kernel_matches_cupy(n_features: int, dtype) -> None:
-    from rapids_singlecell.pertpy_gpu._metrics._utils._pseudobulk import (
-        pairwise_squared,
-    )
-
     rng = cp.random.default_rng(0)
     X = rng.standard_normal((4, n_features), dtype=dtype)
     Y = rng.standard_normal((6, n_features), dtype=dtype)
@@ -295,10 +292,6 @@ def test_pairwise_squared_kernel_matches_cupy(n_features: int, dtype) -> None:
 @pytest.mark.parametrize("n_features", _KERNEL_FEATURE_SIZES)
 @pytest.mark.parametrize("dtype", [cp.float32, cp.float64])
 def test_paired_abs_mean_kernel_matches_cupy(n_features: int, dtype) -> None:
-    from rapids_singlecell.pertpy_gpu._metrics._utils._pseudobulk import (
-        paired_abs_mean,
-    )
-
     rng = cp.random.default_rng(0)
     X = rng.standard_normal((5, n_features), dtype=dtype)
     Y = rng.standard_normal((5, n_features), dtype=dtype)
@@ -309,10 +302,6 @@ def test_paired_abs_mean_kernel_matches_cupy(n_features: int, dtype) -> None:
 @pytest.mark.parametrize("n_features", _KERNEL_FEATURE_SIZES)
 @pytest.mark.parametrize("dtype", [cp.float32, cp.float64])
 def test_pairwise_abs_mean_kernel_matches_cupy(n_features: int, dtype) -> None:
-    from rapids_singlecell.pertpy_gpu._metrics._utils._pseudobulk import (
-        pairwise_abs_mean,
-    )
-
     rng = cp.random.default_rng(0)
     X = rng.standard_normal((4, n_features), dtype=dtype)
     Y = rng.standard_normal((6, n_features), dtype=dtype)

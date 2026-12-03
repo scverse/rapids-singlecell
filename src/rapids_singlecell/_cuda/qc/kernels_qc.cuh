@@ -70,7 +70,7 @@ __global__ void qc_dense_kernel(const T* __restrict__ data,
     if (cell >= n_cells || gene >= n_genes) return;
     long long idx = (long long)cell * n_genes + gene;
     T v = data[idx];
-    if (v > T(0)) {
+    if (v != T(0)) {
         atomicAdd(&sums_genes[gene], v);
         atomicAdd(&sums_cells[cell], v);
         atomicAdd(&gene_ex[gene], 1);

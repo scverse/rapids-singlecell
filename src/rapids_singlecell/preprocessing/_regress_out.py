@@ -251,7 +251,7 @@ def _regress_out_categorical_dask(X, categorical_series):
 
     sums = _sum_dask_partials(X, 0, _partial_sums, codes_dask[..., None], n_sums=n_cats)
     counts = cp.bincount(codes_cp, minlength=n_cats).reshape(-1, 1)
-    if X.numblocks[1] > 1:
+    if X.numblocks[0] == 1:
         means = (sums / counts).astype(X.dtype)
     else:
         # Finish the row reduction before revisiting its input chunks.
@@ -300,7 +300,7 @@ def _regress_out_continuous_dask(X, cov):
     def solve(part):
         return cp.linalg.solve(gram, part).astype(X.dtype, copy=False)
 
-    if X.numblocks[1] > 1:
+    if X.numblocks[0] == 1:
         coeff = rtx.map_blocks(solve, meta=_meta_dense(X.dtype))
     else:
         coeff = da.from_array(solve(rtx.compute()), chunks=(-1, X.chunks[1]))

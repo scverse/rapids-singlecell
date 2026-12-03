@@ -269,9 +269,10 @@ def extract(
     if isinstance(mat, DaskArray):
         if not allow_dask:
             raise ValueError("This method requires in-memory or backed input and does not support Dask arrays.")
-        if getattr(mat._meta, "format", None) == "csc":
+        if getattr(mat._meta, "format", None) == "csc" or (cp_issparse(mat._meta) and mat.numblocks[1] != 1):
             raise ValueError(
-                "Dask arrays with CSC chunks are not supported. Use CSR or dense chunks along observations."
+                "Dask arrays with gene-chunked CuPy sparse or CSC chunks are not supported. "
+                "Use CSR or dense chunks along observations."
             )
     # Validate
     if not pd.Index(col).is_unique:

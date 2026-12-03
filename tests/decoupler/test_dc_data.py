@@ -82,3 +82,11 @@ def test_extract_rejects_nonadjacent_duplicate_names(kind, tmp_path):
     finally:
         if kind.startswith("backed"):
             data.file.close()
+
+
+@pytest.mark.parametrize("chunks", [(-1, 7), (9, 7)], ids=["gene_only", "tiled"])
+def test_extract_rejects_gene_chunked_cupy_csr(adata, chunks):
+    sadata = adata.copy()
+    sadata.X = da.from_array(csps.csr_matrix(cp.asarray(adata.X)), chunks=chunks, asarray=False)
+    with pytest.raises(ValueError, match="gene-chunked CuPy sparse"):
+        dc._helper._data.extract(sadata)

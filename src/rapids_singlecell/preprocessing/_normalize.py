@@ -148,7 +148,7 @@ def normalize_total(
     elif detached:
         X = X.copy()
     need_factor = dests is True or dests[1].norm_factor is not None
-    if need_factor:
+    if need_factor and not isinstance(X, DaskArray):
         before = _row_sums(X)
 
     if sparse.isspmatrix_csc(X):
@@ -160,8 +160,9 @@ def normalize_total(
         if not 0 < max_fraction < 1:
             raise ValueError(f"`max_fraction` must be between 0 and 1, got {max_fraction}.")
 
+    norm_factor = None
     if isinstance(X, DaskArray):
-        X = _normalize_total_dask(X, target_sum, copy=detached or need_factor)
+        X, norm_factor = _normalize_total_dask(X, target_sum, copy=detached or need_factor, return_factor=need_factor)
     elif isinstance(X, sparse.csr_matrix):
         X = _normalize_total_csr(
             X,
@@ -179,8 +180,7 @@ def normalize_total(
     else:
         raise ValueError(f"Cannot normalize {type(X)}")
 
-    norm_factor = None
-    if need_factor:  # each row was scaled uniformly, so the ratio of row sums is the factor
+    if need_factor and norm_factor is None:  # each row was scaled uniformly, so the ratio of row sums is the factor
         after = _row_sums(X)
         norm_factor = before / (after + (after == 0)) * (after != 0)
     vals = NormalizeTotalResult(X, norm_factor)
@@ -198,6 +198,15 @@ def _counts_to_scales(counts_per_cell: cp.ndarray, target_sum: float | None = No
     scales = cp.zeros_like(counts_per_cell)
     scales[nonzero] = cp.array(target_sum, dtype=counts_per_cell.dtype) / counts_per_cell[nonzero]
     return scales
+
+
+def _counts_to_norm_factor(counts_per_cell: cp.ndarray, target_sum: float) -> cp.ndarray:
+    """Compute per-cell normalization factors matching `before / after` (0 for zero-count rows)."""
+    dtype = counts_per_cell.dtype
+    if target_sum > 0:
+        target = cp.array(target_sum, dtype=dtype)
+        return cp.where(counts_per_cell < 0, dtype.type(1), counts_per_cell / target)
+    return cp.where(cp.isnan(counts_per_cell), counts_per_cell, (counts_per_cell != 0).astype(dtype))
 
 
 def _normalize_total_csr(
@@ -330,17 +339,21 @@ def _normalize_total_dense(
     return X
 
 
-def _normalize_total_dask(X: DaskArray, target_sum: float | None, *, copy: bool) -> DaskArray:
-    counts = _row_sums(X)
+def _normalize_total_dask(
+    X: DaskArray, target_sum: float | None, *, copy: bool, return_factor: bool = False
+) -> tuple[DaskArray, DaskArray | None]:
+    need_counts = target_sum is None or X.numblocks[1] > 1 or return_factor or isinstance(X._meta, sparse.csc_matrix)
+    counts = _row_sums(X) if need_counts else None
     if target_sum is None or X.numblocks[1] > 1:
         # First pass: lazy row sums would keep every gene chunk in memory until the last one is summed.
         totals = counts.compute()
         if target_sum is None:
             target_sum = float(cp.median(totals[totals > 0]))
-        if X.numblocks[1] > 1:
-            import dask.array as da
+        import dask.array as da
 
-            counts = da.from_array(totals, chunks=counts.chunks)
+        counts = da.from_array(totals, chunks=counts.chunks)
+
+    norm_factor = counts.map_blocks(_counts_to_norm_factor, target_sum, meta=counts._meta) if return_factor else None
 
     if isinstance(X._meta, sparse.csc_matrix):
 
@@ -390,7 +403,7 @@ def _normalize_total_dask(X: DaskArray, target_sum: float | None, *, copy: bool)
         X = X.map_blocks(__mul, meta=_meta_dense(X.dtype))
     else:
         raise ValueError(f"Cannot normalize {type(X)}")
-    return X
+    return X, norm_factor
 
 
 def _row_sums(X: ArrayTypesDask) -> cp.ndarray | DaskArray:
@@ -887,10 +900,12 @@ def normalize_shifted_clr(
         if sparse.isspmatrix_csc(X._meta):
 
             def log_counts(block):
-                block = _sum_sparse_duplicates(block).copy()
-                block.data *= scale
-                cp.log1p(block.data, out=block.data)
-                return block
+                out = _sum_sparse_duplicates(block)
+                if out is block:
+                    out = out.copy()
+                out.data *= scale
+                cp.log1p(out.data, out=out.data)
+                return out
 
             logged = X.map_blocks(log_counts, meta=X._meta)
             offsets = (_row_sums(logged.astype(cp.float64)) / X.shape[1]).astype(X.dtype)

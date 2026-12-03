@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
+import numpy as np
+import pandas as pd
 import pytest
+from anndata import AnnData
+from cupyx.scipy.sparse import csc_matrix
 from scanpy.datasets import pbmc3k, pbmc68k_reduced
 
 import rapids_singlecell as rsc
@@ -12,12 +17,6 @@ from testing.rapids_singlecell._helper import (
 
 
 def test_score_genes_csc(client):
-    import dask.array as da
-    import numpy as np
-    import pandas as pd
-    from anndata import AnnData
-    from cupyx.scipy.sparse import csc_matrix
-
     x = np.random.default_rng(7).poisson(1.5, size=(11, 24)).astype(np.float32)
     x[2, ::4] = np.nan
     eager = AnnData(cp.asarray(x))

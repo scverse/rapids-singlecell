@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import cupy as cp
+import dask
 import dask.array as da
 import numpy as np
 import pandas as pd
@@ -56,6 +57,27 @@ def test_regress_out_csc(client, covariates):
     assert reads == [1]
     cp.testing.assert_allclose(result.compute(), expected, atol=1e-6)
     np.testing.assert_array_equal(panels.compute().get().toarray(), x.get())
+
+
+@pytest.mark.parametrize("storage", ["csr", "csc", "dense"])
+@pytest.mark.parametrize("covariates", [["batch"], ["n_counts", "percent_mito"]])
+def test_regress_out_single_chunk_lazy(client, storage, covariates):
+    adata = _make_adata(n_obs=12, n_genes=7)
+    x = cp.array(adata.X.toarray())
+    adata.X = x
+    expected = rsc.pp.regress_out(adata, covariates, out=True)
+    source = x if storage == "dense" else getattr(cusparse, f"{storage}_matrix")(x)
+    adata.X = da.from_array(source, chunks=(-1, -1), asarray=False)
+    assert adata.X.numblocks == (1, 1)
+
+    def fail_on_compute(*args, **kwargs):
+        pytest.fail("regress_out computed a single-chunk Dask array")
+
+    with dask.config.set(scheduler=fail_on_compute):
+        result = rsc.pp.regress_out(adata, covariates, out=True)
+    assert result.chunks == adata.X.chunks
+    assert isinstance(result._meta, cp.ndarray)
+    cp.testing.assert_allclose(result.compute(), expected, atol=1e-6)
 
 
 @pytest.mark.parametrize("use_csc", [True, False], ids=["csc", "dense"])

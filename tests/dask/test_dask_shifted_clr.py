@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
 import pytest
 from anndata import AnnData
+from cupyx.scipy.sparse import csc_matrix
 
 import rapids_singlecell as rsc
 from rapids_singlecell._compat import DaskArray
@@ -16,9 +18,6 @@ from ..test_shifted_clr import _counts, _scanpy_shifted_clr, needs_scanpy_shifte
 
 @pytest.mark.parametrize("alpha", [None, 0.3], ids=["estimated", "explicit"])
 def test_shifted_clr_csc(client, alpha):
-    import dask.array as da
-    from cupyx.scipy.sparse import csc_matrix
-
     x = cp.array(_counts())
     source = da.from_array(csc_matrix(x), chunks=(-1, 11), asarray=False).persist()
     with pytest.warns(UserWarning, match="zero counts"):

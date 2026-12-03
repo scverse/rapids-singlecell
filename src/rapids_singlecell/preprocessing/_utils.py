@@ -14,6 +14,10 @@ from rapids_singlecell._compat import DaskArray
 if TYPE_CHECKING:
     from anndata import AnnData
 
+_DUPLICATE_BITMAP_MAX_WORDS = (8 << 20) // 4
+_DUPLICATE_MAX_BLOCKS = 1024
+_DUPLICATE_SORT_BATCH_NNZ = 1 << 18
+
 
 def _sparse_to_dense(X: spmatrix, order: Literal["C", "F"] | None = None) -> cp.ndarray:
     if order is None:
@@ -66,11 +70,14 @@ def _sanitize_column(adata: AnnData, column: str):
 
 
 def _has_canonical_format(X):
-    if (
-        not issparse(X)
-        and not hasattr(X, "_has_canonical_format")
+    same_index_dtype = X.indptr.dtype == X.indices.dtype
+    if issparse(X):
+        if not same_index_dtype and X.nnz > 0 and not hasattr(X, "_has_canonical_format"):
+            return False
+    elif (
+        not hasattr(X, "_has_canonical_format")
+        and same_index_dtype
         and X.indptr.dtype in (np.int32, np.int64)
-        and X.indices.dtype == X.indptr.dtype
         and X.indptr.flags.c_contiguous
         and X.indices.flags.c_contiguous
     ):
@@ -94,18 +101,16 @@ def _canonicalize_sparse_block(X):
 
 def _has_sparse_duplicates(X):
     """Check compressed segments for repeated indices without changing their order."""
-    same_index_dtype = X.indptr.dtype == X.indices.dtype
-    if X.nnz < 2 or (same_index_dtype and _has_canonical_format(X)):
+    if X.nnz < 2 or _has_canonical_format(X):
         return False
     from rapids_singlecell._cuda import _mean_var_cuda as _mv
 
     major, minor = X.shape if X.format == "csr" else X.shape[::-1]
     words = (minor + 31) // 32
-    max_words = (8 << 20) // 4
-    if words <= max_words and same_index_dtype:
+    if words <= _DUPLICATE_BITMAP_MAX_WORDS and X.indptr.dtype == X.indices.dtype:
         if not issparse(X):
             return _mv.duplicate_indices_host(X.indptr, X.indices, words)
-        blocks = min(major, 1024, max_words // words)
+        blocks = min(major, _DUPLICATE_MAX_BLOCKS, _DUPLICATE_BITMAP_MAX_WORDS // words)
         seen = cp.zeros((blocks, words), dtype=cp.uint32)
         duplicate = cp.zeros(1, dtype=cp.int32)
         _mv.duplicate_indices(X.indptr, X.indices, seen, duplicate, cp.cuda.get_current_stream().ptr)
@@ -116,7 +121,7 @@ def _has_sparse_duplicates(X):
     xp = cp if issparse(X) else np
     start = 0
     while start < X.nnz:
-        stop = min(start + (1 << 18), X.nnz)
+        stop = min(start + _DUPLICATE_SORT_BATCH_NNZ, X.nnz)
         if stop < X.nnz:
             stop = int(X.indptr[xp.searchsorted(X.indptr, stop)])
         segments = xp.searchsorted(X.indptr, xp.arange(start, stop), side="right")
@@ -189,6 +194,10 @@ def _sparse_moments(X, axis, *, keepdims=True, computing_meta=False):
     if computing_meta:
         return cp.empty((0, 0), dtype=cp.float64)
     axis = axis[0]
+    if X.dtype.kind in "biu":
+        X = _as_float_counts(X)
+    elif X.dtype.kind == "f" and X.dtype not in (cp.float32, cp.float64):
+        X = X.astype(cp.float64)
     X = _sum_sparse_duplicates(X)
     n = X.shape[axis]
     sums, squared = _sparse_sums(X, axis)
@@ -222,27 +231,41 @@ def _sparse_moments(X, axis, *, keepdims=True, computing_meta=False):
 def _merge_sparse_moments(blocks, axis, *, keepdims=True):
     if not isinstance(blocks, list):
         return blocks
-    if len(blocks) == 1:
+    non_empty = [block for block in blocks if block[0] > 0]
+    if not non_empty:
         return blocks[0]
-    n = sum(block[0] for block in blocks)
+    if len(non_empty) == 1:
+        return non_empty[0]
+    n = sum(block[0] for block in non_empty)
+    ref = None
+    for _, other, _, _ in non_empty:
+        if other is not None:
+            ref = other if ref is None else cp.where(ref != 0, ref, other)
     origin = None
-    if all(block[1] is not None for block in blocks):
+    if ref is not None:
         # A shared nearby origin retains sub-ULP differences between chunk means.
-        first = blocks[0][1]
-        tolerance = np.sqrt(8 * n * np.finfo(np.float64).eps) * cp.abs(first)
-        close = cp.ones(first.size, dtype=cp.bool_)
-        for _, other, _, _ in blocks[1:]:
-            close &= cp.abs(other - first) <= tolerance
-        origin = cp.where(close, first, 0)
-    sums = cp.zeros_like(blocks[0][2])
+        tolerance = np.sqrt(8 * n * np.finfo(np.float64).eps) * cp.abs(ref)
+        close = ref != 0
+        for count, other, partial, _ in non_empty:
+            mean_shift = partial / count
+            diff = mean_shift - ref if other is None else (other - ref) + mean_shift
+            close &= cp.abs(diff) <= tolerance
+        if bool(close.any()):
+            origin = cp.where(close, ref, 0)
+    sums = cp.zeros_like(non_empty[0][2])
     squared = cp.zeros_like(sums)
-    for count, other, partial, squared_partial in blocks:
+    for count, other, partial, squared_partial in non_empty:
         sums += partial
         squared += squared_partial
-        if other is not None:
-            delta = other if origin is None else other - origin
+        if other is not None or origin is not None:
+            if other is None:
+                delta = -origin
+            elif origin is None:
+                delta = other
+            else:
+                delta = other - origin
             sums += count * delta
-            squared += delta * (2 * partial + count * delta)
+            squared += cp.where(delta != 0, delta * (2 * partial + count * delta), 0)
     return n, origin, sums, squared
 
 

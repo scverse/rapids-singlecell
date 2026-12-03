@@ -275,7 +275,10 @@ def _scale_array(X, *, mask_obs=None, zero_center=True, inplace=True, max_value=
 
 def _scale_sparse_csc(X, *, mask_obs=None, zero_center=True, inplace=True, max_value=None):
     if not zero_center and max_value is not None:
-        X = _sum_sparse_duplicates(X)
+        summed = _sum_sparse_duplicates(X)
+        if summed is not X:
+            X = summed
+            inplace = True
     if zero_center:
         X = _sparse_to_dense(X, order="C")
         # inplace is True because we copied with `toarray`
@@ -330,6 +333,11 @@ def _scale_sparse_csr(X, *, mask_obs=None, zero_center=True, inplace=True, max_v
             max_value=max_value,
         )
     else:
+        if max_value is not None:
+            summed = _sum_sparse_duplicates(X)
+            if summed is not X:
+                X = summed
+                inplace = True
         if not inplace:
             X = X.copy()
         if mask_obs is None:
@@ -361,8 +369,6 @@ def _scale_sparse_csr(X, *, mask_obs=None, zero_center=True, inplace=True, max_v
 
 
 def _scale_dask(X, *, mask_obs=None, zero_center=True, max_value=None):
-    if sparse.issparse(X._meta):
-        X = X.map_blocks(_sum_sparse_duplicates, meta=X._meta)
     mean, var = dask.compute(*_get_mean_var(X if mask_obs is None else X[mask_obs, :]))
     std = cp.sqrt(var)
     std[std == 0] = 1
@@ -395,17 +401,22 @@ def _scale_block(block, mask, mean, std, *, zero_center, masked, max_value):
     if zero_center and sparse.issparse(block):
         block = _sparse_to_dense(block, order="C")
     elif sparse.isspmatrix_csc(block):
-        result = block.copy()
+        result = _sum_sparse_duplicates(block) if max_value != np.inf else block
+        orig_data = result.data.copy() if masked and result is not block else (block.data if masked else None)
+        if result is block:
+            result = block.copy()
         if result.nnz == 0:
             return result
         _sc.csc_scale_diff(result.indptr, result.data, std, ncols=result.shape[1], stream=stream)
         if max_value != np.inf:
             cp.minimum(result.data, max_value, out=result.data)
         if masked:
-            cp.copyto(result.data, block.data, where=mask[block.indices] == 0)
+            cp.copyto(result.data, orig_data, where=mask[result.indices] == 0)
         return result
     elif sparse.isspmatrix_csr(block):
-        result = block.copy()
+        result = _sum_sparse_duplicates(block) if max_value != np.inf else block
+        if result is block:
+            result = block.copy()
         _sc.csr_scale_diff(
             result.indptr,
             result.indices,

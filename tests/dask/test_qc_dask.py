@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask
 import dask.array as da
 import numpy as np
 import pandas as pd
@@ -22,8 +23,6 @@ from testing.rapids_singlecell._helper import (
 
 @pytest.mark.parametrize("chunks", [None, (-1, 2)], ids=["eager", "columns"])
 def test_boolean_csc_counts(client, chunks):
-    import dask
-
     source = sparse.csc_matrix(([True, True, False, True, True, True], [0, 0, 2, 0, 1, 0], [0, 3, 5, 6]), shape=(3, 3))
     values = source.toarray().astype(np.float64)
     X = rsc.get.X_to_GPU(source if chunks is None else da.from_array(source, chunks=chunks))
@@ -87,25 +86,42 @@ def test_csc_requires_gene_chunks(client, chunks):
         rsc.pp.calculate_qc_metrics(AnnData(X))
 
 
-@pytest.mark.parametrize("storage", ["csr", "csc"])
+@pytest.mark.parametrize("storage", ["dense", "csr", "csc"])
 @pytest.mark.parametrize("chunked", [False, True], ids=["eager", "dask"])
-def test_signed_sparse_qc_detection(client, storage, chunked):
-    counts = sparse.csr_matrix(
+def test_signed_qc_detection(client, storage, chunked):
+    raw = sparse.csr_matrix(
         ([1.0, -2.0, 0.0, -3.0, 0.0, 2.0, -1.0], [0, 1, 2, 0, 1, 1, 2], [0, 3, 5, 7, 7]), shape=(4, 3)
-    ).asformat(storage)
+    )
+    counts = raw.toarray() if storage == "dense" else raw.asformat(storage)
     obs, var = sc.pp.calculate_qc_metrics(AnnData(counts.copy()), percent_top=None, log1p=False)
-    chunks = (2, -1) if storage == "csr" else (-1, 2)
+    chunks = (-1, 2) if storage == "csc" else (2, -1)
     X = rsc.get.X_to_GPU(da.from_array(counts, chunks=chunks) if chunked else counts)
     actual = rsc.pp.calculate_qc_metrics(AnnData(X), out=True, log1p=False)
-    for result, expected, field, filter_func, threshold in [
-        (actual.obs, obs, "n_genes_by_counts", rsc.pp.filter_cells, {"min_genes": 2}),
-        (actual.var, var, "n_cells_by_counts", rsc.pp.filter_genes, {"min_cells": 2}),
+    for result, expected, field, rsc_filter, sc_filter, thresholds in [
+        (
+            actual.obs,
+            obs,
+            "n_genes_by_counts",
+            rsc.pp.filter_cells,
+            sc.pp.filter_cells,
+            ({"min_genes": 1}, {"min_counts": 0}),
+        ),
+        (
+            actual.var,
+            var,
+            "n_cells_by_counts",
+            rsc.pp.filter_genes,
+            sc.pp.filter_genes,
+            ({"min_cells": 1}, {"min_counts": 0}),
+        ),
     ]:
         np.testing.assert_array_equal(result["total_counts"], expected["total_counts"])
         np.testing.assert_array_equal(result[field], expected[field])
-        keep, detected = filter_func(X, **threshold, out=True, verbose=False)
-        np.testing.assert_array_equal(detected, expected[field])
-        np.testing.assert_array_equal(keep, expected[field] >= 2)
+        for threshold in thresholds:
+            expected_keep, expected_number = sc_filter(counts.copy(), **threshold)
+            keep, number = rsc_filter(X, **threshold, out=True, verbose=False)
+            np.testing.assert_array_equal(number, expected_number)
+            np.testing.assert_array_equal(keep, expected_keep)
 
 
 def test_qc_reduces_gene_chunks_with_bounded_scratch(client):

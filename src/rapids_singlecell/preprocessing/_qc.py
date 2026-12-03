@@ -216,7 +216,7 @@ def _basic_qc(
     return sums_cells, sums_genes, genes_per_cell, cells_per_gene
 
 
-def _qc_block(X, axis):
+def _qc_block(X, axis, *, positive_only=False):
     """Compute total counts and detection counts along one axis of a block."""
     from rapids_singlecell._cuda import _qc_dask_cuda as _qcd
 
@@ -232,19 +232,46 @@ def _qc_block(X, axis):
         segment_axis = 0 if sparse.isspmatrix_csc(X) else 1
         if axis == segment_axis:
             _qcd.sparse_qc_csr_cells(
-                X.indptr, X.indices, X.data, sums_cells=sums, cell_ex=detected, n_cells=length, stream=stream
+                X.indptr,
+                X.indices,
+                X.data,
+                sums_cells=sums,
+                cell_ex=detected,
+                n_cells=length,
+                positive_only=positive_only,
+                stream=stream,
             )
         else:
-            _qcd.sparse_qc_csr_genes(X.indices, X.data, sums_genes=sums, gene_ex=detected, nnz=X.nnz, stream=stream)
+            _qcd.sparse_qc_csr_genes(
+                X.indices,
+                X.data,
+                sums_genes=sums,
+                gene_ex=detected,
+                nnz=X.nnz,
+                positive_only=positive_only,
+                stream=stream,
+            )
     else:
         X = cp.asarray(X, order="C")
         if axis == 0:
             _qcd.sparse_qc_dense_genes(
-                X, sums_genes=sums, gene_ex=detected, n_cells=X.shape[0], n_genes=X.shape[1], stream=stream
+                X,
+                sums_genes=sums,
+                gene_ex=detected,
+                n_cells=X.shape[0],
+                n_genes=X.shape[1],
+                positive_only=positive_only,
+                stream=stream,
             )
         else:
             _qcd.sparse_qc_dense_cells(
-                X, sums_cells=sums, cell_ex=detected, n_cells=X.shape[0], n_genes=X.shape[1], stream=stream
+                X,
+                sums_cells=sums,
+                cell_ex=detected,
+                n_cells=X.shape[0],
+                n_genes=X.shape[1],
+                positive_only=positive_only,
+                stream=stream,
             )
     return sums, detected
 
@@ -258,7 +285,7 @@ def _filter_counts(X, axis, *, detected):
     def filter_block(block):
         if sparse.issparse(block):
             block = _sum_sparse_duplicates(block)
-        values = _qc_block(block, axis)[int(detected)]
+        values = _qc_block(block, axis, positive_only=detected)[int(detected)]
         return values[None, :].astype(accumulation, copy=False)
 
     if isinstance(X, DaskArray):

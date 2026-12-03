@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask
+import dask.array as da
 import decoupler as dc_cpu
 import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sps
-from anndata import AnnData
+from anndata import AnnData, read_h5ad
+from cupyx.scipy.sparse import csr_matrix
 
 import rapids_singlecell.decoupler_gpu as dc
 from rapids_singlecell.decoupler_gpu import _method_gsva as g
+from rapids_singlecell.decoupler_gpu._helper._Method import Method
+from rapids_singlecell.get import X_to_GPU
 
 
 def _data(kcdf):
@@ -27,8 +32,6 @@ def _data(kcdf):
 
 
 def test_gsva_standard_registration_preserves_metadata():
-    from rapids_singlecell.decoupler_gpu._helper._Method import Method
-
     assert type(dc.gsva) is Method
     assert type(dc.aucell) is Method
     assert dc.gsva._method is g._gsva
@@ -98,11 +101,6 @@ def test_rejects_nonfinite_values(value, sparse):
 @pytest.mark.parametrize("storage", [np.asarray, sps.csr_matrix, sps.csc_matrix], ids=["dense", "csr", "csc"])
 @pytest.mark.parametrize("gpu", [False, True])
 def test_gsva_rejects_dask_before_compute(adata, net, storage, gpu):
-    import dask
-    import dask.array as da
-
-    from rapids_singlecell.get import X_to_GPU
-
     chunks = (-1, 7) if storage is sps.csc_matrix else (7, -1)
     mat = da.from_array(storage(adata.X), chunks=chunks)
     adata.X = X_to_GPU(mat) if gpu else mat
@@ -133,8 +131,6 @@ def test_sparse_anndata_matches_dense(storage):
 @pytest.mark.parametrize("nobs", [1, 9])
 @pytest.mark.parametrize("kcdf", ["gaussian", "poisson", None])
 def test_sparse_conversion_preserves_duplicate_values(nobs, kcdf, monkeypatch):
-    from cupyx.scipy.sparse import csr_matrix
-
     frame, _ = _data("poisson")
     mat = sps.csr_matrix(frame.iloc[:nobs].to_numpy())
     duplicated = csr_matrix(
@@ -189,8 +185,6 @@ def test_anndata_representation_and_return(raw, layer):
 @pytest.mark.parametrize("backed", [False, True])
 @pytest.mark.parametrize("bsize", [1, 2, 9])
 def test_sparse_anndata_batching_matches_decoupler(backed, bsize, tmp_path):
-    from anndata import read_h5ad
-
     frame, net = _data("gaussian")
     adata = AnnData(sps.csr_matrix(frame.to_numpy()), var=pd.DataFrame(index=frame.columns))
     if backed:
@@ -262,8 +256,6 @@ def test_sparse_ecdf_matches_dense_with_zeros_ties_and_negative_values():
     ids=["empty_row", "all_zero", "signed_zero", "duplicate_indices"],
 )
 def test_sparse_ecdf_rank_edge_cases_match_decoupler(mat):
-    from cupyx.scipy.sparse import csr_matrix
-
     expected = dc_cpu.mt._gsva._rankmat(dc_cpu.mt._gsva._density(mat.toarray(), None))
     targets = cp.arange(mat.shape[1], dtype=cp.int32)
     dos, srs, cnct = g._rank_sparse_ecdf(csr_matrix(mat), targets)
@@ -274,8 +266,6 @@ def test_sparse_ecdf_rank_edge_cases_match_decoupler(mat):
 
 @pytest.mark.parametrize("nvar", [8193, 65537])
 def test_sparse_ecdf_outside_fast_path_matches_dense(nvar):
-    from cupyx.scipy.sparse import csr_matrix
-
     rng = np.random.default_rng(31)
     if nvar == 8193:
         mat = sps.csr_matrix(rng.uniform(1, 2, size=(2, nvar)).astype(np.float32))

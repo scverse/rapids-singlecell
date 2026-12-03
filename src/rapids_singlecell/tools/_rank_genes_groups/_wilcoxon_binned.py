@@ -149,36 +149,41 @@ def wilcoxon_binned(
     n_cells, n_genes = X.shape
     group_sizes = rg.group_sizes
 
-    # Dask sparse cannot bin negatives correctly because implicit zeros use bin 0.
-    # Refuse instead of silently mis-ranking; in-memory sparse uses dense fallback.
-    data_range = None
-    if isinstance(X, DaskArray) and cpsp.issparse(X._meta):
-        data_range = _data_range(X)
-        if data_range[0] < 0:
-            raise ValueError(
-                "wilcoxon_binned does not support negative values in Dask "
-                "sparse input; the binned approximation mis-ranks implicit "
-                "zeros. Densify the data or use a nonnegative representation."
-            )
-
     # group_codes use n_groups as sentinel for unselected cells.
     # vs-rest bins sentinels for totals; vs-reference kernels skip them.
     group_codes_np = rg.group_codes
     has_unselected = bool(np.any(group_codes_np == n_groups))
 
     # One-vs-one only ranks selected groups; filter in-memory rows.
-    # Dask keeps rows but kernels skip sentinels, avoiding dummy-group atomics.
+    # Dask keeps rows for the histogram kernels (which skip sentinels, avoiding
+    # dummy-group atomics), while range and sign checks only inspect selected rows.
+    range_X = X
+    data_range = None
+    sparse_negative_fallback = rg._sparse_negative_fallback
     if ireference is not None and has_unselected:
+        selected = group_codes_np != n_groups
         if isinstance(X, DaskArray):
-            if bin_range == "auto":
-                data_range = _data_range(X[group_codes_np != n_groups, :])
-            has_unselected = False
+            range_X = X[selected, :]
         else:
-            selected = group_codes_np != n_groups
             X = X[selected]
+            range_X = X
             group_codes_np = group_codes_np[selected]
             n_cells = int(group_sizes.sum())
-            has_unselected = False
+            if sparse_negative_fallback:
+                data_range = _data_range(X)
+                sparse_negative_fallback = data_range[0] < 0
+        has_unselected = False
+
+    # Dask sparse cannot bin negatives correctly because implicit zeros use bin 0.
+    # Refuse instead of silently mis-ranking; in-memory sparse uses dense fallback.
+    if isinstance(X, DaskArray) and cpsp.issparse(X._meta):
+        data_range = _data_range(range_X)
+        if data_range[0] < 0:
+            raise ValueError(
+                "wilcoxon_binned does not support negative values in Dask "
+                "sparse input; the binned approximation mis-ranks implicit "
+                "zeros. Densify the data or use a nonnegative representation."
+            )
 
     if has_unselected:
         n_dummy = n_cells - group_sizes.sum()
@@ -216,7 +221,7 @@ def wilcoxon_binned(
 
     # The fixed log1p range assumes nonnegative data.
     # Signed sparse fallback needs data-driven auto range to avoid clamping.
-    if rg._sparse_negative_fallback and bin_range == "log1p":
+    if sparse_negative_fallback and bin_range == "log1p":
         warnings.warn(
             "bin_range='log1p' is invalid for sparse input with negative values "
             "(the fixed [0, 15] range would clamp them); using bin_range='auto'.",
@@ -227,7 +232,7 @@ def wilcoxon_binned(
 
     # Prepare GPU arrays and bin arithmetic
     if bin_range == "auto":
-        bin_low, bin_high = _data_range(X) if data_range is None else data_range
+        bin_low, bin_high = _data_range(range_X) if data_range is None else data_range
     else:
         bin_low, bin_high = _LOG1P_RANGE
     n_bins_total = n_bins + 1
@@ -253,7 +258,7 @@ def wilcoxon_binned(
         "tie_correct": tie_correct,
         "use_continuity": use_continuity,
         "ireference": ireference,
-        "force_dense": rg._sparse_negative_fallback,
+        "force_dense": sparse_negative_fallback,
     }
 
     # Pre-allocate output
@@ -267,7 +272,7 @@ def wilcoxon_binned(
     is_host = isinstance(X, np.ndarray) or sp.issparse(X)
     fuse_means = (
         is_host
-        and not rg._sparse_negative_fallback
+        and not sparse_negative_fallback
         and (isinstance(X, np.ndarray) or (sp.issparse(X) and X.format in {"csr", "csc"}))
     )
     n_hist_groups = n_cells_per_group_hist.shape[0]
@@ -295,7 +300,7 @@ def wilcoxon_binned(
         ireference=ireference,
         tie_correct=tie_correct,
         gathers_multi_gpu=use_multi_stream,
-        dense_bytes=_densified_gene_bytes(X, n_cells) if rg._sparse_negative_fallback else 0,
+        dense_bytes=_densified_gene_bytes(X, n_cells) if sparse_negative_fallback else 0,
     )
 
     is_host_csr = sp.issparse(X) and X.format == "csr"
@@ -350,6 +355,7 @@ def wilcoxon_binned(
 
         all_z[:, offset + start : offset + stop] = cp.asnumpy(z_b)
         all_p[:, offset + start : offset + stop] = cp.asnumpy(p_b)
+        block = None
 
     if fuse_means:
         _fill_binned_means(rg, group_sums_ext, group_nnz_ext, n_cells)
@@ -362,14 +368,20 @@ def wilcoxon_binned(
 
 
 def _gene_batches(X, width):
-    blocks = (
-        (X.blocks[:, j] for j in range(X.numblocks[1])) if isinstance(X, DaskArray) and X.numblocks[1] > 1 else (X,)
-    )
-    offset = 0
-    for block in blocks:
-        for start in range(0, block.shape[1], width):
-            yield block, offset, start, min(start + width, block.shape[1])
-        offset += block.shape[1]
+    if isinstance(X, DaskArray) and X.numblocks[0] == 1:
+        offset = 0
+        for j in range(X.numblocks[1]):
+            block = X.blocks[:, j]
+            ncols = block.shape[1]
+            if ncols > width:
+                block = block.compute()
+            for start in range(0, ncols, width):
+                yield block, offset, start, min(start + width, ncols)
+            del block
+            offset += ncols
+        return
+    for start in range(0, X.shape[1], width):
+        yield X, 0, start, min(start + width, X.shape[1])
 
 
 def process_gene_batch(

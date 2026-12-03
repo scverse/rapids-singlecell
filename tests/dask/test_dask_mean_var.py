@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask
+import dask.array as da
 import numpy as np
 import pytest
 from cupyx.scipy import sparse as cusparse
 from scanpy.datasets import pbmc3k, pbmc68k_reduced
 
 import rapids_singlecell as rsc
-from rapids_singlecell.preprocessing._utils import _get_mean_var
+from rapids_singlecell.preprocessing._utils import _get_mean_var, _merge_sparse_moments, _sparse_moments
+from rapids_singlecell.tools._utils import _nan_mean
 from testing.rapids_singlecell._helper import (
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
@@ -45,9 +48,6 @@ def test_mean_var(client, data_kind, axis, dtype, correction):
 @pytest.mark.parametrize("axis", [0, 1])
 @pytest.mark.parametrize("correction", [0, 1])
 def test_mean_var_csc(client, axis, correction):
-    import dask
-    import dask.array as da
-
     x = np.array([[0, 0, 0, 0, 0], [2, 0, 1, 5, 0], [0, 4, 0, 0, 0], [1, 0, 0, 0, 0]], dtype=np.float32)
     X = da.from_array(cusparse.csc_matrix(cp.asarray(x)), chunks=(-1, 2), asarray=False)
 
@@ -64,9 +64,6 @@ def test_mean_var_csc(client, axis, correction):
 
 
 def test_mean_var_csc_duplicate_entries(client):
-    import dask
-    import dask.array as da
-
     data = cp.array([1.5, 2.0, -0.5, 4.0], dtype=cp.float64)
     indices = cp.array([0, 0, 2, 1], dtype=cp.int32)
     indptr = cp.array([0, 3, 4], dtype=cp.int32)
@@ -81,8 +78,6 @@ def test_mean_var_csc_duplicate_entries(client):
 
 
 def test_constant_csc_variance(client):
-    import dask.array as da
-
     values = cp.full((3, 1), 0.7885489358200289, dtype=cp.float64)
     x = cusparse.csc_matrix(values)
     chunked = da.from_array(x, chunks=(-1, 1), asarray=False)
@@ -94,8 +89,6 @@ def test_constant_csc_variance(client):
 @pytest.mark.parametrize("fmt", ["csr", "csc"])
 @pytest.mark.parametrize("axis", [0, 1])
 def test_nearly_constant_sparse_variance(client, fmt, axis):
-    import dask.array as da
-
     value = 0.1
     adjacent = np.nextafter(value, np.inf)
     values = np.column_stack(([value] * 5, [value, adjacent, adjacent, adjacent, adjacent], [0, 3, 0, 0, 0]))
@@ -112,9 +105,6 @@ def test_nearly_constant_sparse_variance(client, fmt, axis):
 
 
 def test_sparse_row_variance_memory(client):
-    import dask
-    import dask.array as da
-
     n = 1 << 16
     rows = cp.arange(0, n, 4, dtype=cp.int32)
     indptr = cp.arange(17, dtype=cp.int32) * (rows.size // 16)
@@ -138,8 +128,6 @@ def test_sparse_row_variance_memory(client):
 @pytest.mark.parametrize("percent_nan", [0, 0.3])
 def test_sparse_nanmean(client, array_type, percent_nan):
     """Needs to be fixed"""
-    from rapids_singlecell.tools._utils import _nan_mean
-
     R, C = 100, 50
 
     # sparse matrix with nan
@@ -155,3 +143,93 @@ def test_sparse_nanmean(client, array_type, percent_nan):
 
     cp.testing.assert_allclose(_nan_mean(A, 1).ravel(), (_nan_mean(S, 1)).ravel().compute())
     cp.testing.assert_allclose(_nan_mean(A, 0).ravel(), (_nan_mean(S, 0)).ravel().compute())
+
+
+def test_merge_sparse_moments_empty_and_zero_chunks(client):
+    empty_block = _sparse_moments(cusparse.csr_matrix((0, 3), dtype=cp.float64), (0,))
+    merged_empty = _merge_sparse_moments([empty_block, empty_block], (0,))
+    assert merged_empty[0] == 0
+    assert merged_empty[1] is None
+    assert merged_empty[2].shape == merged_empty[3].shape == (3,)
+    assert merged_empty[2].dtype == merged_empty[3].dtype == cp.float64
+
+    val = 1e8 + 0.1
+    x_with_empty = da.concatenate(
+        [
+            da.from_array(cusparse.csr_matrix((0, 2), dtype=cp.float64), chunks=(0, 2), asarray=False),
+            da.from_array(cusparse.csr_matrix(cp.full((5, 2), val, dtype=cp.float64)), chunks=(5, 2), asarray=False),
+        ],
+        axis=0,
+    )
+    mean, var = _get_mean_var(x_with_empty, axis=0)
+    cp.testing.assert_array_equal(mean.compute(), [val, val])
+    cp.testing.assert_array_equal(var.compute(), [0.0, 0.0])
+
+    x_zero_and_const = da.concatenate(
+        [
+            da.from_array(cusparse.csr_matrix((5, 2), dtype=cp.float64), chunks=(5, 2), asarray=False),
+            da.from_array(cusparse.csr_matrix(cp.full((5, 2), 1e8, dtype=cp.float64)), chunks=(5, 2), asarray=False),
+        ],
+        axis=0,
+    )
+    mean, var = _get_mean_var(x_zero_and_const, axis=0)
+    expected = np.vstack([np.zeros((5, 2)), np.full((5, 2), 1e8)])
+    cp.testing.assert_allclose(mean.compute(), expected.mean(axis=0))
+    cp.testing.assert_allclose(var.compute(), expected.var(axis=0, ddof=1))
+
+    shifted = cusparse.csr_matrix(cp.full((100_000, 1), 1e8, dtype=cp.float64))
+    unshifted = cusparse.csr_matrix(cp.array([[1e8], [1e8 + 100.0]], dtype=cp.float64))
+    assert _sparse_moments(unshifted, (0,))[1] is None
+    x_mixed_origin = da.concatenate(
+        [
+            da.from_array(shifted, chunks=shifted.shape, asarray=False),
+            da.from_array(unshifted, chunks=unshifted.shape, asarray=False),
+        ],
+        axis=0,
+    )
+    mean, var = _get_mean_var(x_mixed_origin, axis=0)
+    true_var = (100.0**2 * (1.0 - 1.0 / 100_002.0)) / 100_001.0
+    cp.testing.assert_allclose(mean.compute(), [1e8 + 100.0 / 100_002.0])
+    cp.testing.assert_allclose(var.compute(), [true_var], rtol=1e-3)
+
+
+@pytest.mark.parametrize(("fmt", "axis"), [("csr", 0), ("csc", 1)])
+def test_merge_sparse_moments_mixed_features(client, fmt, axis):
+    next_val = np.nextafter(1e8, np.inf)
+    part1 = np.array(
+        [
+            [1e8, 1e8, 1e8, 1.0, 0.0, np.inf],
+            [1e8, next_val, 1e8, 2.0, 0.0, 1.0],
+            [1e8, 1e8, 1e8, 3.0, 0.0, 2.0],
+        ],
+        dtype=np.float64,
+    )
+    part2 = np.array(
+        [
+            [1e8, 1e8, 0.0, 4.0, 0.0, 3.0],
+            [1e8, next_val, 0.0, 5.0, 0.0, 4.0],
+        ],
+        dtype=np.float64,
+    )
+    if axis == 1:
+        part1, part2 = part1.T, part2.T
+    empty_shape = (0, part1.shape[1]) if axis == 0 else (part1.shape[0], 0)
+    cls = cusparse.csr_matrix if fmt == "csr" else cusparse.csc_matrix
+    X = da.concatenate(
+        [
+            da.from_array(cls(empty_shape, dtype=cp.float64), chunks=empty_shape, asarray=False),
+            da.from_array(cls(cp.asarray(part1)), chunks=part1.shape, asarray=False),
+            da.from_array(cls(cp.asarray(part2)), chunks=part2.shape, asarray=False),
+        ],
+        axis=axis,
+    )
+    mean, var = _get_mean_var(X, axis=axis)
+    mean, var = mean.compute(), var.compute()
+    full = np.concatenate([part1, part2], axis=axis)
+    finite = full[:, :5] if axis == 0 else full[:5, :]
+    ref_mean = finite.mean(axis=axis)
+    ref_var = (finite - np.take(finite, [0], axis=axis)).var(axis=axis, ddof=1)
+    cp.testing.assert_allclose(mean[:5], ref_mean)
+    cp.testing.assert_allclose(var[:5], ref_var, atol=0)
+    assert var[0] == 0.0
+    assert cp.isinf(mean[5])

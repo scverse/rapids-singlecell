@@ -121,10 +121,33 @@ def test_scale_promotes_dense_integers(dtype):
     cp.testing.assert_allclose(adata.X, X_centered_original)
 
 
-def test_scale_csc_clips_duplicate_entries():
-    X = csc_matrix(([1.0, 1.0], [0, 0], [0, 2]), shape=(3, 1))
-    result = rsc.pp.scale(rsc.get.X_to_GPU(X), zero_center=False, max_value=1)
-    cp.testing.assert_allclose(result.toarray(), [[1], [0], [0]])
+@pytest.mark.parametrize("fmt", ["csc", "csr"])
+@pytest.mark.parametrize("copy", [False, True])
+def test_scale_sparse_clips_duplicate_entries(fmt, copy):
+    if fmt == "csc":
+        X = csc_matrix(([1.0, 1.0], [0, 0], [0, 2]), shape=(3, 1), dtype=np.float32)
+    else:
+        X = csr_matrix(([1.0, 1.0], [0, 0], [0, 2, 2, 2]), shape=(3, 1), dtype=np.float32)
+    expected = rsc.pp.scale(cp.asarray(X.toarray()), zero_center=False, max_value=1)
+
+    X_gpu = rsc.get.X_to_GPU(X)
+    orig = X_gpu.toarray().copy()
+    adata = AnnData(X_gpu)
+    if copy:
+        with pytest.warns(FutureWarning, match="copy"):
+            out = rsc.pp.scale(adata, zero_center=False, max_value=1, copy=True)
+        cp.testing.assert_allclose(out.X.toarray(), expected)
+        cp.testing.assert_array_equal(adata.X.toarray(), orig)
+    else:
+        rsc.pp.scale(adata, zero_center=False, max_value=1)
+        cp.testing.assert_allclose(adata.X.toarray(), expected)
+
+    if copy:
+        with pytest.warns(FutureWarning, match="copy"):
+            arr_out = rsc.pp.scale(rsc.get.X_to_GPU(X), zero_center=False, max_value=1, copy=True)
+    else:
+        arr_out = rsc.pp.scale(rsc.get.X_to_GPU(X), zero_center=False, max_value=1)
+    cp.testing.assert_allclose(arr_out.toarray(), expected)
 
 
 def test_scale_obsm_does_not_write_var_statistics():
