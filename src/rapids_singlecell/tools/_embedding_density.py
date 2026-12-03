@@ -80,6 +80,10 @@ def embedding_density(
         the parameters then go to `.uns['k_params']`.
         If `True`, the densities are returned instead of written.
         If `False`, they are written to `.obs['[basis]_density_[groupby]']`.
+    basis
+        Name of the embedding used for density estimation, e.g. `'umap'` for the UMAP embedding.
+    key_added
+        Column for the densities in `.obs`, e.g. `out=A.obs['density']`.
 
     Returns
     -------

@@ -131,6 +131,9 @@ def pca(
         Which matrix to run PCA on, e.g. `A.X`, `A.layers['counts']` or `A.obsm['x']`.
         Strings are resolved by :meth:`anndata.acc.AdAcc.resolve`, e.g. `'layers.counts'`.
 
+    layer
+        Input layer name. For example, `layer='counts'` is equivalent to `use=A.layers['counts']`.
+
     zero_center
         If `True`, compute standard PCA from covariance matrix.
         If `False`, omit zero-centering variables (truncated SVD).
@@ -166,6 +169,9 @@ def pca(
         `A.var['selected']`. Strings are resolved by :meth:`anndata.acc.AdAcc.resolve`, e.g. `'var.selected'`.
         By default, uses `.var['highly_variable']` if available, else everything.
 
+    mask_var
+        Boolean gene mask or name of a column in `.var`, e.g. `mask_var='selected'` is `mask=A.var['selected']`.
+
     dtype
         Numpy data type string to which to convert the result.
 
@@ -192,6 +198,12 @@ def pca(
         `.varm['PCs']` (`'pca'` under the v2 preset). If `use` points to `.obsm`, the loadings
         are stored in the `.uns` entry instead.
 
+    key_added
+        Key for the PCA results, e.g. `key_added='p'` is equivalent to `out=A.obsm['p']`.
+
+    copy
+        Whether to return a modified copy of the input :class:`~anndata.AnnData`.
+
     **kwargs
         Additional arguments for specific SVD solvers.
         For `svd_solver='randomized'`:
@@ -205,8 +217,8 @@ def pca(
     -------
         If a matrix is passed and `return_info=False`, the PCA representation is returned. If a matrix is passed and `return_info=True`, a tuple of ``(X_pca, components, variance_ratio, variance)`` is returned.
 
-        If an AnnData object is passed, returns a :class:`~rapids_singlecell.pp.PcaResult` if `out=True`,
-        else `None`. By default sets (see `out` for others):
+        For AnnData input, `out=True` returns a :class:`~rapids_singlecell.pp.PcaResult` and `copy=True`
+        returns a modified copy. By default, returns `None` and sets the following fields (see `out` for others):
 
             `.obsm['X_pca']`
                 PCA representation of data.
