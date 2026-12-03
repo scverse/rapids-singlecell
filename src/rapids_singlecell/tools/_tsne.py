@@ -109,10 +109,17 @@ def tsne(
             If `True`, the embedding is returned instead of written.
             If `False`, it is written to `.obsm['X_tsne']` and the parameters to `.uns['tsne']`
             (`'tsne'` for both under the scanpy v2 preset).
+        key_added
+            Key for the embedding in `.obsm` and its parameters in `.uns`, e.g. `out=A.obsm['embedding']`.
+        copy
+            If `True`, return a modified copy of `adata`.
+        use_rep
+            Name of the representation in `.obsm`, or `'X'` for `adata.X`.
 
     Returns
     -------
-        The embedding if `out=True`, else `None`. By default sets the following fields:
+        Returns the embedding with `out=True`, a modified copy of `adata` with `copy=True`, or `None`.
+        By default sets the following fields:
 
             `adata.obsm['X_tsne']` : :class:`~cupy.ndarray` (dtype `float`)
                 tSNE coordinates of data.

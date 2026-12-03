@@ -211,6 +211,19 @@ def leiden(
         identical to the single-GPU result. Graphs with at most ``2**16``
         cells and ``2**18`` counted entries run as replicas on one GPU and
         issue a warning when a split is requested.
+    key_added
+        Base key for the cluster labels in ``.obs`` and clustering parameters
+        in ``.uns``.
+    adjacency
+        Adjacency matrix to cluster.
+    neighbors_key
+        Key of the neighbors metadata in ``.uns`` that identifies the
+        connectivities matrix in ``.obsp``.
+    obsp
+        Key of the adjacency matrix in ``.obsp``. For example,
+        ``obsp='graph'`` selects ``use=A.obsp['graph']``.
+    copy
+        If ``True``, return a modified copy of ``adata``.
     **clustering_args
         Further arguments for the clustering. ``flavor='rapids'`` accepts
         ``beta`` (randomness of the refinement, theta in :cite:t:`Traag2019`;
