@@ -15,6 +15,9 @@ from testing.rapids_singlecell._helper import sc_use
 
 A = pytest.importorskip("anndata.acc").A
 
+# the first scanpy reference call JIT-compiles pynndescent/umap-learn on a cold numba cache
+pytestmark = pytest.mark.timeout(300)
+
 N_FEATURES = 8
 N_COMPONENTS = 5
 N_NEIGHBORS = 5

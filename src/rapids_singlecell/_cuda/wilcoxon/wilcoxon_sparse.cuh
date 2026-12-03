@@ -857,15 +857,12 @@ static CsrRangeBatchPlan plan_csr_range_batches(const IndexT* h_indices,
 
 // Count one range batch before materializing it so the compact row offsets can
 // be copied once while values/indices are transferred in bounded row blocks.
-template <typename IndexT, typename IndptrT>
-static int prepare_csr_range_batch(const IndexT* h_indices,
-                                   const IndptrT* row_starts,
-                                   const IndptrT* row_stops, int n_rows,
-                                   int col_start, int col_end, IndptrT* cursor,
-                                   int* fallback_row_counts,
-                                   const int* planned_row_counts,
-                                   int* compact_indptr, const char* what) {
-    const int* row_counts = planned_row_counts;
+template <typename IndexT, typename IndptrT, typename CompactT>
+static CompactT prepare_csr_range_batch(
+    const IndexT* h_indices, const IndptrT* row_starts,
+    const IndptrT* row_stops, int n_rows, int col_start, int col_end,
+    IndptrT* cursor, const CompactT* row_counts, CompactT* compact_indptr,
+    const char* what) {
     if (row_counts == nullptr) {
         host_parallel_ranges(n_rows, [&](int r0, int r1) {
             for (int r = r0; r < r1; r++) {
@@ -876,17 +873,21 @@ static int prepare_csr_range_batch(const IndexT* h_indices,
                     lo = std::lower_bound(lo, hi, (IndexT)col_start);
                     cursor[r] = (IndptrT)(lo - row_base);
                 }
-                fallback_row_counts[r] =
-                    (int)(interp_lower_bound(lo, hi, (IndexT)col_end) - lo);
+                compact_indptr[r + 1] =
+                    (CompactT)(interp_lower_bound(lo, hi, (IndexT)col_end) -
+                               lo);
             }
         });
-        row_counts = fallback_row_counts;
+        row_counts = compact_indptr + 1;
     }
 
     compact_indptr[0] = 0;
     for (int r = 0; r < n_rows; r++) {
-        compact_indptr[r + 1] = checked_int_span(
-            (size_t)compact_indptr[r] + (size_t)row_counts[r], what);
+        size_t next = (size_t)compact_indptr[r] + (size_t)row_counts[r];
+        if constexpr (sizeof(CompactT) == sizeof(int)) {
+            checked_int_span(next, what);
+        }
+        compact_indptr[r + 1] = (CompactT)next;
     }
     return compact_indptr[n_rows];
 }
@@ -894,22 +895,23 @@ static int prepare_csr_range_batch(const IndexT* h_indices,
 // Materialize a row-aligned slice of a prepared range batch. Column counts are
 // derived from the compacted device indices so this host pass only copies and
 // rebases each item.
-template <typename StageIndexT, typename InT, typename IndexT, typename IndptrT>
+template <typename StageIndexT, typename InT, typename IndexT, typename IndptrT,
+          typename CompactT>
 static void materialize_csr_range_row_block(
     const InT* h_data, const IndexT* h_indices, const IndptrT* row_starts,
     int row_begin, int row_end, int stage_col_offset, IndptrT* cursor,
-    const int* row_counts, const int* compact_indptr, int block_nnz_begin,
-    InT* stage_vals, StageIndexT* stage_cols) {
+    const CompactT* compact_indptr, size_t block_nnz_begin, InT* stage_vals,
+    StageIndexT* stage_cols) {
     auto materialize_rows = [&](int r0, int r1) {
         for (int r = r0; r < r1; r++) {
             IndptrT base = row_starts[r] + cursor[r];
             size_t dst = (size_t)(compact_indptr[r] - block_nnz_begin);
-            int count = row_counts[r];
+            CompactT count = compact_indptr[r + 1] - compact_indptr[r];
             std::memcpy(stage_vals + dst, h_data + base,
                         (size_t)count * sizeof(InT));
             const IndexT* __restrict__ source_cols = h_indices + base;
             StageIndexT* __restrict__ dest_cols = stage_cols + dst;
-            for (int k = 0; k < count; k++) {
+            for (CompactT k = 0; k < count; k++) {
                 dest_cols[k] =
                     (StageIndexT)(source_cols[k] - (IndexT)stage_col_offset);
             }
@@ -928,8 +930,7 @@ static void materialize_csr_range_row_block(
     // offsets provide an exact nnz prefix; adding one work unit per row keeps
     // the prefix strictly increasing across empty rows. Snap equal-work targets
     // to row boundaries so every worker's writes remain disjoint.
-    int block_nnz_end = compact_indptr[row_end];
-    size_t block_nnz = (size_t)(block_nnz_end - block_nnz_begin);
+    size_t block_nnz = (size_t)compact_indptr[row_end] - block_nnz_begin;
     size_t total_work = block_nnz + (size_t)block_rows;
     std::vector<int> worker_row_bounds;
     worker_row_bounds.reserve((size_t)n_workers + 1);
@@ -1089,8 +1090,6 @@ static void sparse_csr_host_typed(const InT* h_data, const IndexT* h_indices,
     // One ascending column pass; sorted-row cursors make transfer one-shot.
     // Threaded gather counts row runs, prefix-sums, then copies disjoint
     // ranges. The GPU derives CSC column offsets from the staged column ids.
-    std::vector<int> g_count;
-    if (range_batches.row_counts.empty()) g_count.resize(n_rows);
     size_t range_stage_sequence = 0;
 
     int col = 0;
@@ -1114,19 +1113,14 @@ static void sparse_csr_host_typed(const InT* h_data, const IndexT* h_indices,
             range_batches.row_counts.empty()
                 ? nullptr
                 : range_batches.row_counts.data() + (size_t)b * (size_t)n_rows;
-        int* fallback_row_counts = g_count.empty() ? nullptr : g_count.data();
-
         int batch_nnz = prepare_csr_range_batch(
             h_indices, row_starts, row_stops, n_rows, input_col, input_col_end,
-            cursor.data(), fallback_row_counts, planned_row_counts,
-            h_gather_indptr, "rowstream range gather nnz");
+            cursor.data(), planned_row_counts, h_gather_indptr,
+            "rowstream range gather nnz");
         if ((size_t)batch_nnz != batches.nnz[b]) {
             throw std::runtime_error(
                 "rowstream planned and materialized batch nnz differ");
         }
-        const int* batch_row_counts = planned_row_counts != nullptr
-                                          ? planned_row_counts
-                                          : fallback_row_counts;
 
         int row_begin = 0;
         while (row_begin < n_rows && batch_nnz > 0) {
@@ -1154,9 +1148,8 @@ static void sparse_csr_host_typed(const InT* h_data, const IndexT* h_indices,
                     gather_stage.template get<1>(stage_slot);
                 materialize_csr_range_row_block<StageIndexT>(
                     h_data, h_indices, row_starts, row_begin, row_end,
-                    input_col_start, cursor.data(), batch_row_counts,
-                    h_gather_indptr, block_nnz_begin, h_gather_vals,
-                    h_gather_cols);
+                    input_col_start, cursor.data(), h_gather_indptr,
+                    block_nnz_begin, h_gather_vals, h_gather_cols);
                 cuda_check(cudaMemcpyAsync(gather_vals + block_nnz_begin,
                                            h_gather_vals,
                                            (size_t)block_nnz * sizeof(InT),
