@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
+import numpy as np
+import pandas as pd
 import pytest
+from anndata import AnnData
+from cupyx.scipy.sparse import csc_matrix
 from scanpy.datasets import pbmc3k, pbmc68k_reduced
 
 import rapids_singlecell as rsc
@@ -9,6 +14,25 @@ from testing.rapids_singlecell._helper import (
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
+
+
+def test_score_genes_csc(client):
+    x = np.random.default_rng(7).poisson(1.5, size=(11, 24)).astype(np.float32)
+    x[2, ::4] = np.nan
+    eager = AnnData(cp.asarray(x))
+    chunked = AnnData(da.from_array(csc_matrix(eager.X), chunks=(-1, 5), asarray=False))
+    pool = eager.var_names[::2]
+    genes = pool[[0, 3, 8]]
+    kwargs = {"gene_list": genes, "n_bins": 3, "ctrl_size": len(pool), "ctrl_as_ref": False, "rng": 42, "out": True}
+    expected = rsc.tl.score_genes(eager, gene_pool=pool, **kwargs)
+    scores = rsc.tl.score_genes(chunked, gene_pool=pool[::-1], **kwargs)
+    pd.testing.assert_series_equal(scores, expected)
+
+    kwargs = {"s_genes": genes, "g2m_genes": pool[[2, 5, 9]], "n_bins": 3, "ctrl_as_ref": False, "rng": 42, "out": True}
+    for actual, expected in zip(
+        rsc.tl.score_genes_cell_cycle(chunked, **kwargs), rsc.tl.score_genes_cell_cycle(eager, **kwargs), strict=True
+    ):
+        pd.testing.assert_series_equal(actual, expected)
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

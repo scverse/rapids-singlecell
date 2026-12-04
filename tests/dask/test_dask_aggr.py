@@ -1,18 +1,41 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
 from anndata import AnnData
 from cupyx.scipy import sparse as cusparse
 from scanpy.datasets import pbmc3k_processed
+from scipy import sparse
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
+
+
+@pytest.mark.parametrize("axis", ["obs", "var"])
+def test_dask_csc_aggregate(client, axis):
+    values = np.arange(56, dtype=np.float32).reshape(8, 7) % 5
+    X = sparse.csc_matrix(values)
+    X.data[0] = 0.0  # explicit stored zero must not count toward count_nonzero
+    adata = AnnData(rsc.get.X_to_GPU(da.from_array(X, chunks=(-1, 2))))
+    reference = AnnData(rsc.get.X_to_GPU(X))
+    dense_ref = AnnData(cp.asarray(X.toarray()))
+    for data in (adata, reference, dense_ref):
+        frame = getattr(data, axis)
+        frame["group"] = pd.Categorical(np.arange(len(frame)) % 2)
+        frame["selected"] = np.arange(len(frame)) % 3 != 0
+    opts = {"by": "group", "axis": axis, "func": ["sum", "sq_sum", "count_nonzero", "mean", "var"], "mask": "selected"}
+    result = rsc.get.aggregate(adata, **opts, dof=0, split_every=3)
+    expected = rsc.get.aggregate(reference, **opts, dof=0)
+    expected_dense = rsc.get.aggregate(dense_ref, **opts, dof=0)
+    for name in opts["func"]:
+        cp.testing.assert_allclose(result.layers[name], expected.layers[name])
+        cp.testing.assert_allclose(result.layers[name], expected_dense.layers[name])
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

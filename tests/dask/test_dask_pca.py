@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
 import numpy as np
 import pytest
+from anndata import AnnData
 from cupyx.scipy import sparse as cusparse
+from dask.callbacks import Callback
 from scanpy.datasets import pbmc3k, pbmc3k_processed
 from scipy import sparse
 
@@ -12,6 +15,27 @@ from testing.rapids_singlecell._helper import (
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
+
+
+@pytest.mark.parametrize("use_csc", [True, False], ids=["csc", "dense"])
+def test_pca_dask_gene_chunks_raise(client, use_csc):
+    x = cp.asarray(np.random.default_rng(0).poisson(1, size=(13, 7)).astype(np.float64))
+    X = da.from_array(cusparse.csc_matrix(x) if use_csc else x, chunks=(-1, 2), asarray=False)
+    with pytest.raises(ValueError, match="CSR or dense chunks along cells"):
+        rsc.pp.pca(X, n_comps=2)
+
+
+def test_pca_rejects_gene_chunks_before_masking(client):
+    X = rsc.get.X_to_GPU(da.ones((12, 8), chunks=(-1, 4), dtype=np.float32))
+    mask = np.array([True, False, False, False] * 2)
+    adata = AnnData(X)
+    adata.var["highly_variable"] = mask
+
+    with Callback(pretask=lambda *_: pytest.fail("PCA read a chunk before checking the layout")):
+        with pytest.raises(ValueError, match="CSR or dense chunks along cells"):
+            rsc.pp.pca(X, mask=mask, n_comps=1)
+        with pytest.raises(ValueError, match="CSR or dense chunks along cells"):
+            rsc.pp.pca(adata, n_comps=1)
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

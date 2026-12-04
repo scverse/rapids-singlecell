@@ -15,9 +15,7 @@ from scipy.sparse import csr_array as csr_array_cpu
 from scipy.sparse import csr_matrix as csr_matrix_cpu
 
 from rapids_singlecell._compat import (
-    _meta_dense,
     _meta_dense_cpu,
-    _meta_sparse,
     _meta_sparse_csc_cpu,
     _meta_sparse_csr_cpu,
 )
@@ -29,7 +27,7 @@ if TYPE_CHECKING:
     from anndata import AnnData
 
 GPU_ARRAY_TYPE = Union[cp.ndarray, csr_matrix_gpu, csc_matrix_gpu, coo_matrix_gpu]  # noqa: UP007
-CPU_ARRAY_TYPE = Union[np.ndarray, csr_matrix_cpu, csr_array_cpu, csc_matrix_cpu, csc_array_cpu]  # noqa: UP007
+CPU_ARRAY_TYPE = Union[np.ndarray, csr_matrix_cpu, csc_matrix_cpu, csr_array_cpu, csc_array_cpu]  # noqa: UP007
 
 
 def anndata_to_GPU(
@@ -118,9 +116,8 @@ def X_to_GPU(
     if isinstance(X, DaskArray):
         if device is not None or dtype is not None:
             raise TypeError("The device and dtype arguments require an in-memory array.")
-        if isinstance(X._meta, csr_matrix_cpu | csr_array_cpu | np.ndarray):
-            meta = _meta_sparse if isinstance(X._meta, csr_matrix_cpu | csr_array_cpu) else _meta_dense
-            X = X.map_blocks(X_to_GPU, meta=meta(X.dtype))
+        if isinstance(X._meta, CPU_ARRAY_TYPE):
+            X = X.map_blocks(X_to_GPU, meta=X_to_GPU(X._meta))
         return X
 
     if isinstance(X, GPU_ARRAY_TYPE):

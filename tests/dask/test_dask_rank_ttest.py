@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
 import numpy as np
+import pandas as pd
 import pytest
+from anndata import AnnData
 from scanpy.datasets import pbmc3k_processed, pbmc68k_reduced
+from scipy import sparse
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
@@ -16,6 +20,57 @@ from testing.rapids_singlecell._helper import (
 A = pytest.importorskip("anndata.acc").A
 
 pytestmark = pytest.mark.filterwarnings("ignore:invalid value encountered in log2:RuntimeWarning")
+
+
+@pytest.mark.parametrize("method", ["t-test", "t-test_overestim_var", "wilcoxon_binned"])
+def test_rank_genes_rejects_tiled_csc(client, method):
+    adata = AnnData(da.from_array(sparse.eye(6, format="csc"), chunks=(3, 2)))
+    adata.obs["group"] = ["a", "b"] * 3
+    with pytest.raises(ValueError, match="chunked only along variables"):
+        rsc.tl.rank_genes_groups(adata, "group", method=method)
+
+
+@pytest.mark.parametrize(("method", "cap"), [("t-test", 256 << 10), ("wilcoxon_binned", 4 << 20)])
+def test_rank_csc_chunk_memory(client, method, cap):
+    # Sixteen gene chunks fit individually, while collecting all grouped
+    # summaries or histograms on the GPU would exceed the cap.
+    x = sparse.random(256, 1024, density=0.1, format="csc", dtype=np.float32, random_state=42)
+    adata = AnnData(da.from_array(x, chunks=(-1, 64)))
+    adata.obs["group"] = pd.Categorical(np.arange(adata.n_obs) % 8).rename_categories(str)
+    adata.uns["log1p"] = {"base": None}
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(size=cap)
+    with cp.cuda.using_allocator(pool.malloc):
+        result = rsc.tl.rank_genes_groups(adata, "group", method=method, n_genes=10, out=True)
+    assert result["names"].shape == (10,)
+
+
+@pytest.mark.parametrize("method", ["t-test", "t-test_overestim_var"])
+@pytest.mark.parametrize("mean_in_log_space", [True, False])
+def test_ttest_csc(client, method, mean_in_log_space):
+    rng = np.random.default_rng(23)
+    values = np.log1p(rng.random((34, 17)) * (rng.random((34, 17)) > 0.6))
+    adata = AnnData(sparse.csc_matrix(values))
+    adata.obs["group"] = pd.Categorical(np.arange(adata.n_obs) % 3).rename_categories(["a", "b", "c"])
+    lazy = AnnData(da.from_array(adata.X, chunks=(-1, 4)), obs=adata.obs.copy())
+    adata.X = cp.asarray(values)
+    kwargs = {
+        "groupby": "group",
+        "mask": np.arange(adata.n_vars) % 3 != 0,
+        "groups": ["a", "b"],
+        "method": method,
+        "mean_in_log_space": mean_in_log_space,
+        "pts": True,
+        "out": True,
+    }
+    expected = rsc.tl.rank_genes_groups(adata, **kwargs)
+    actual = rsc.tl.rank_genes_groups(lazy, **kwargs)
+    for group in expected["names"].dtype.names:
+        np.testing.assert_array_equal(actual["names"][group], expected["names"][group])
+        for key in ("scores", "pvals", "pvals_adj", "logfoldchanges"):
+            np.testing.assert_allclose(actual[key][group], expected[key][group], atol=1e-7)
+    for key in ("pts", "pts_rest"):
+        pd.testing.assert_frame_equal(actual[key], expected[key])
 
 
 def _compare_top_genes(result1, result2, top_n=10, min_overlap=9):

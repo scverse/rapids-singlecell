@@ -327,9 +327,9 @@ def _func_gsva(
 
     Notes
     -----
-    In-memory and Dask inputs use all observations together for density
-    estimation. Backed inputs use ``bsize`` observations per batch, matching
-    Decoupler; changing that batch size can change the scores.
+    GSVA uses all observations together for density estimation on in-memory input.
+    Backed AnnData uses ``bsize`` observations per batch, so changing the batch
+    size can change the scores. Dask arrays are unsupported.
 
     %(returns)s
     """

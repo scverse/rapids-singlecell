@@ -8,7 +8,7 @@ from scverse_misc import deprecated_arg
 
 from rapids_singlecell.get._out import DEPR_INPLACE, _legacy_out, _out_key
 
-from ._qc import _basic_qc
+from ._qc import _filter_counts
 from ._utils import _check_gpu_X
 
 if TYPE_CHECKING:
@@ -128,10 +128,9 @@ def filter_genes(
         X = data  # proceed with processing the data matrix
 
     _check_gpu_X(X, allow_dask=True)
-    _, sums_genes, _, n_cells_per_gene = _basic_qc(X=X)
     min_number = min_counts if min_cells is None else min_cells
     max_number = max_counts if max_cells is None else max_cells
-    number_per_gene = n_cells_per_gene if (min_cells is not None or max_cells is not None) else sums_genes
+    number_per_gene = _filter_counts(X, 0, detected=min_cells is not None or max_cells is not None)
     if min_number is not None:
         gene_subset = number_per_gene >= min_number
     if max_number is not None:
@@ -266,10 +265,9 @@ def filter_cells(
         X = data
 
     _check_gpu_X(X, allow_dask=True)
-    sums_cells, _, n_genes_per_cell, _ = _basic_qc(X=X)
     min_number = min_counts if min_genes is None else min_genes
     max_number = max_counts if max_genes is None else max_genes
-    number_per_cell = n_genes_per_cell if (min_genes is not None or max_genes is not None) else sums_cells
+    number_per_cell = _filter_counts(X, 1, detected=min_genes is not None or max_genes is not None)
 
     if min_number is not None:
         cell_subset = number_per_cell >= min_number

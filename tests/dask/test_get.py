@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
 import numpy as np
 import pytest
+from cupyx.scipy.sparse import csc_matrix as gpu_csc_matrix
 from scanpy.datasets import pbmc3k_processed
 from scipy import sparse
 
@@ -11,6 +13,35 @@ from testing.rapids_singlecell._helper import (
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
+
+
+@pytest.mark.parametrize("csc_type", [sparse.csc_matrix, sparse.csc_array])
+def test_csc_transfer(client, csc_type):
+    values = np.array([[0, 2, 0, 0, 3], [1, 0, 0, 0, 0]], dtype=np.float32)
+    x = da.from_array(csc_type(values), chunks=(-1, 2))
+
+    gpu = rsc.get.X_to_GPU(x)
+    assert gpu.chunks == x.chunks
+    assert isinstance(gpu._meta, gpu_csc_matrix)
+    assert gpu._meta.dtype == x.dtype
+    for block in gpu.to_delayed().ravel():
+        assert isinstance(block.compute(), gpu_csc_matrix)
+
+    cpu = rsc.get.X_to_CPU(gpu)
+    assert cpu.chunks == x.chunks
+    assert isinstance(cpu._meta, sparse.csc_matrix)
+    result = cpu.compute()
+    assert isinstance(result, sparse.csc_matrix)
+    np.testing.assert_array_equal(result.toarray(), values, strict=True)
+
+
+def test_csc_mask_and_concatenate(client):
+    values = np.arange(63, dtype=np.float64).reshape(9, 7)
+    x = rsc.get.X_to_GPU(da.from_array(sparse.csc_matrix(values), chunks=(-1, 2)))
+    mask = np.arange(9) % 2 == 0
+    result = x[mask].compute()
+    assert isinstance(result, gpu_csc_matrix)
+    np.testing.assert_array_equal(result.get().toarray(), values[mask])
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

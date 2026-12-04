@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask
+import dask.array as da
 import pytest
 import scanpy as sc
 from cupyx.scipy import sparse as cusparse
@@ -52,7 +54,48 @@ def _norm_factor_case(data_kind, target_sum):
 
 
 def _fail_on_compute(*args, **kwargs):
-    raise AssertionError("normalize_total computed a Dask array")
+    raise AssertionError("Unexpected Dask computation")
+
+
+@pytest.mark.parametrize(("target_sum", "dtype"), [(None, cp.float32), (10, cp.float64)])
+def test_normalize_total_csc(client, target_sum, dtype):
+    x = cp.array([[0, 0, 0, 0, 0], [1, 0, 0, 1, 0], [0, 2, 6, 0, 0], [0, 0, 4, 0, 0], [0, 0, 1, 2, 3]], dtype=dtype)
+    chunks = ((5,), (2, 3))
+    source = da.from_array(cusparse.csc_matrix(x), chunks=chunks, asarray=False).persist()
+    adata = sc.AnnData(source)
+
+    with dask.config.set(scheduler="synchronous"):  # gene chunks take a first pass for the row sums
+        normalized, factor = rsc.pp.normalize_total(adata, target_sum=target_sum, out=True)
+    assert normalized.chunks == chunks
+    assert factor.chunks == (chunks[0],)
+    assert normalized.dtype == factor.dtype == x.dtype
+    assert cusparse.isspmatrix_csc(normalized._meta)
+    normalized, factor, block = dask.compute(normalized, factor, normalized.blocks[0, 1])
+    assert cusparse.isspmatrix_csc(block)
+
+    expected_factor = cp.array([0, 2, 8, 4, 6], dtype=x.dtype) / (5 if target_sum is None else target_sum)
+    cp.testing.assert_allclose(factor, expected_factor)
+    cp.testing.assert_allclose(normalized.toarray(), x / cp.where(expected_factor == 0, 1, expected_factor)[:, None])
+    cp.testing.assert_array_equal(adata.X.compute().toarray(), x)
+
+
+def test_log1p_sqrt_csc(client):
+    values = cp.array([[0, 3, 0, 15, 1], [7, 0, 0, 0, 0]], dtype=cp.float32)
+    block = cusparse.csc_matrix(values)
+    source = da.from_array(block, chunks=(-1, 2), asarray=False)
+    adata = sc.AnnData(source)
+    with dask.config.set(scheduler=_fail_on_compute):
+        rsc.pp.log1p(adata, base=2)
+        result = rsc.pp.sqrt(adata.X)
+    assert adata.uns["log1p"]["base"] == 2
+    for array in (adata.X, result):
+        assert array.chunks == source.chunks
+        assert cusparse.isspmatrix_csc(array._meta)
+    computed = result.compute()
+    assert cusparse.isspmatrix_csc(computed)
+    cp.testing.assert_allclose(computed.toarray(), cp.sqrt(cp.log2(1 + values)))
+    cp.testing.assert_allclose(rsc.pp.sqrt(source).compute().toarray(), cp.sqrt(values))
+    assert block.nnz == cp.count_nonzero(values)
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])
@@ -186,3 +229,58 @@ def test_normalize_total_exclude_dask_not_implemented(client):
 
     with pytest.raises(NotImplementedError, match="`exclude_highly_expressed`"):
         rsc.pp.normalize_total(adata, exclude_highly_expressed=True)
+
+
+@pytest.mark.parametrize("target_sum", [None, 10])
+def test_normalize_total_csc_factor_no_redundant_pass(client, target_sum):
+    x = cp.array(
+        [[0, 0, 0, 0, 0], [1, 0, 0, 1, 0], [0, 2, 6, 0, 0], [0, 0, 4, 0, 0], [0, 0, 1, 2, 3]],
+        dtype=cp.float32,
+    )
+    chunks = ((5,), (2, 3))
+    expected_rsc = rsc.pp.normalize_total(sc.AnnData(x.copy()), target_sum=target_sum, out=True)
+    with pytest.warns(UserWarning, match="zero counts"):
+        expected_sc = sc.pp.normalize_total(sc.AnnData(x.get()), target_sum=target_sum, out=True)
+
+    def make_counted_adata():
+        reads = 0
+
+        def count_read(block):
+            nonlocal reads
+            reads += 1
+            return block
+
+        source = da.from_array(cusparse.csc_matrix(x), chunks=chunks, asarray=False).map_blocks(
+            count_read, meta=cusparse.csc_matrix((0, 0), dtype=x.dtype)
+        )
+        return sc.AnnData(source), lambda: reads
+
+    with dask.config.set(scheduler="synchronous"):
+        adata, get_reads = make_counted_adata()
+        with pytest.warns(FutureWarning, match="inplace"):
+            res = rsc.pp.normalize_total(adata, target_sum=target_sum, inplace=False)
+        assert get_reads() == adata.X.npartitions
+
+        factor_only = res["norm_factor"].compute()
+        assert get_reads() == adata.X.npartitions
+
+        normalized, factor = dask.compute(res["X"], res["norm_factor"])
+        assert get_reads() == 2 * adata.X.npartitions
+
+        cp.testing.assert_allclose(factor_only, expected_rsc.norm_factor)
+        cp.testing.assert_allclose(factor, expected_sc.norm_factor)
+        cp.testing.assert_allclose(normalized.toarray(), expected_rsc.normalized)
+        cp.testing.assert_allclose(normalized.toarray(), expected_sc.normalized)
+
+        adata_key, get_reads_key = make_counted_adata()
+        with pytest.warns(FutureWarning, match="key_added"):
+            rsc.pp.normalize_total(adata_key, target_sum=target_sum, key_added="nf")
+        assert get_reads_key() == adata_key.X.npartitions
+        cp.testing.assert_allclose(adata_key.obs["nf"].to_numpy(), expected_sc.norm_factor)
+
+        normalized_key = adata_key.X.compute()
+        assert get_reads_key() == 2 * adata_key.X.npartitions
+        cp.testing.assert_allclose(normalized_key.toarray(), expected_sc.normalized)
+
+        with pytest.raises(NotImplementedError, match="`exclude_highly_expressed`"):
+            rsc.pp.normalize_total(adata, target_sum=target_sum, exclude_highly_expressed=True)

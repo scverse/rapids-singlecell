@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
+import numpy as np
 import pytest
+from anndata import AnnData
 from scanpy.datasets import pbmc3k_processed, pbmc68k_reduced
+from scipy import sparse
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
@@ -11,6 +15,27 @@ from testing.rapids_singlecell._helper import (
 )
 
 A = pytest.importorskip("anndata.acc").A
+
+
+def test_logreg_dask_csc_raises():
+    adata = AnnData(rsc.get.X_to_GPU(da.from_array(sparse.random(12, 6, density=0.5, format="csc"), chunks=(-1, 3))))
+    adata.obs["group"] = ["0", "1"] * 6
+    with pytest.raises(ValueError, match="CSC chunks"):
+        rsc.tl.rank_genes_groups(adata, "group", method="logreg")
+
+
+@pytest.mark.parametrize("kind", ["dense", "csr"])
+@pytest.mark.parametrize("chunks", [(-1, 3), (6, 3)], ids=["gene_only", "tiled"])
+def test_logreg_dask_gene_chunks_raise(kind, chunks):
+    raw = (
+        np.ones((12, 6), dtype=np.float32)
+        if kind == "dense"
+        else sparse.random(12, 6, density=0.5, format="csr", dtype=np.float32)
+    )
+    adata = AnnData(rsc.get.X_to_GPU(da.from_array(raw, chunks=chunks)))
+    adata.obs["group"] = ["0", "1"] * 6
+    with pytest.raises(ValueError, match="CSR or dense chunks along cells"):
+        rsc.tl.rank_genes_groups(adata, "group", method="logreg")
 
 
 def _compare_top_genes(result1, result2, top_n=10, min_overlap=9):

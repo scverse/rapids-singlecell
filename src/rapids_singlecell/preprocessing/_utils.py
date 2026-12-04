@@ -30,6 +30,8 @@ def _sparse_to_dense(X: spmatrix, order: Literal["C", "F"] | None = None) -> cp.
         raise ValueError("Input matrix must be a sparse `csc` or `csr` matrix")
 
     dense = cp.zeros(X.shape, order=order, dtype=X.dtype)
+    if X.nnz == 0:
+        return dense
     max_nnz = int(cp.diff(X.indptr).max())
     _s2d.sparse2dense(
         X.indptr,
@@ -62,145 +64,97 @@ def _sanitize_column(adata: AnnData, column: str):
         adata.obs[column] = c
 
 
-def _mean_var_major(X, major, minor, *, correction=1):
+def _as_float_counts(X, dtype=cp.float64):
+    """Promote integral or boolean counts for floating-point kernels."""
+    if X.dtype.kind not in "biu":
+        return X
+    if isinstance(X, DaskArray):
+        return X.map_blocks(_as_float_counts, dtype, meta=X._meta.astype(dtype))
+    return X.astype(dtype)
+
+
+def _sparse_sums(X, axis):
+    """Sum values and squared values along one axis of a CSR or CSC matrix."""
     from rapids_singlecell._cuda import _mean_var_cuda as _mv
 
-    mean = cp.zeros(major, dtype=cp.float64)
-    var = cp.zeros(major, dtype=cp.float64)
-    _mv.mean_var_major(
-        X.indptr,
-        X.indices,
-        X.data,
-        mean,
-        var,
-        major=major,
-        minor=minor,
-        stream=cp.cuda.get_current_stream().ptr,
-    )
-    mean = mean / minor
-    var = var / minor
-    var -= cp.power(mean, 2)
-    var *= minor / (minor - correction)
-    return mean, var
+    length = X.shape[1 - axis]
+    sums = cp.zeros((2, length), dtype=cp.float64)
+    if X.nnz == 0 or 0 in X.shape:
+        return sums
 
-
-def _mean_var_minor(X, major, minor, *, correction=1):
-    from rapids_singlecell._cuda import _mean_var_cuda as _mv
-
-    mean = cp.zeros(minor, dtype=cp.float64)
-    var = cp.zeros(minor, dtype=cp.float64)
-    _mv.mean_var_minor(
-        X.indices,
-        X.data,
-        mean,
-        var,
-        nnz=X.nnz,
-        stream=cp.cuda.get_current_stream().ptr,
-    )
-    mean /= major
-    var /= major
-    var -= mean**2
-    var *= major / (major - correction)
-    return mean, var
-
-
-def _mean_var_minor_dask(X, major, minor, *, correction=1):
-    """Implements sum operation for dask array when the backend is cupy sparse csr matrix"""
-    from rapids_singlecell._cuda import _mean_var_cuda as _mv
-
-    def __mean_var(X_part):
-        mean = cp.zeros(minor, dtype=cp.float64)
-        var = cp.zeros(minor, dtype=cp.float64)
-        _mv.mean_var_minor(
-            X_part.indices,
-            X_part.data,
-            mean,
-            var,
-            nnz=X_part.nnz,
-            stream=cp.cuda.get_current_stream().ptr,
-        )
-        return cp.vstack([mean, var])[None, ...]  # new axis for summing
-
-    n_blocks = X.blocks.size
-    mean, var = X.map_blocks(
-        __mean_var,
-        new_axis=(1,),
-        chunks=((1,) * n_blocks, (2,), (minor,)),
-        dtype=cp.float64,
-        meta=cp.array([]),
-    ).sum(axis=0)
-    mean /= major
-    var /= major
-    var = (var - mean**2) * (major / (major - correction))
-    return mean, var
-
-
-# todo: Implement this dynamically for csc matrix as well
-def _mean_var_major_dask(X, major, minor, *, correction=1):
-    """Implements sum operation for dask array when the backend is cupy sparse csr matrix"""
-    from rapids_singlecell._cuda import _mean_var_cuda as _mv
-
-    def __mean_var(X_part):
-        mean = cp.zeros(X_part.shape[0], dtype=cp.float64)
-        var = cp.zeros(X_part.shape[0], dtype=cp.float64)
+    X = _as_float_counts(X)
+    compressed_axis = 0 if isspmatrix_csr(X) else 1
+    if axis != compressed_axis:
         _mv.mean_var_major(
-            X_part.indptr,
-            X_part.indices,
-            X_part.data,
-            mean,
-            var,
-            major=X_part.shape[0],
-            minor=minor,
+            X.indptr,
+            X.indices,
+            X.data,
+            sums[0],
+            sums[1],
+            major=length,
+            minor=X.shape[axis],
             stream=cp.cuda.get_current_stream().ptr,
         )
-        return cp.stack([mean, var], axis=1)
+    else:
+        _mv.mean_var_minor(
+            X.indices,
+            X.data,
+            sums[0],
+            sums[1],
+            nnz=X.nnz,
+            stream=cp.cuda.get_current_stream().ptr,
+        )
+    return sums
 
-    output = X.map_blocks(
-        __mean_var,
-        chunks=(X.chunks[0], (2,)),
-        dtype=cp.float64,
-        meta=cp.array([]),
+
+def _sum_dask_partials(X, axis, block_sums, *args, n_sums=2, dtype=cp.float64):
+    """Sum arrays of shape (n_sums, block.shape[1 - axis]) across chunks of the reduced axis."""
+
+    def with_reduced_axis(block, *args):
+        return cp.expand_dims(block_sums(block, *args), axis=axis + 1)
+
+    chunks = list(X.chunks)
+    chunks[axis] = (1,) * X.numblocks[axis]
+    partials = X.map_blocks(
+        with_reduced_axis,
+        *args,
+        new_axis=0,
+        chunks=((n_sums,), *chunks),
+        meta=cp.empty((0, 0, 0), dtype=dtype),
     )
-    mean = output[:, 0]
-    var = output[:, 1]
-    mean = mean / minor
-    var = var / minor
-    var -= mean**2
-    var *= minor / (minor - correction)
-    return mean, var
+    if X.numblocks[axis] == 1:
+        return partials.squeeze(axis=axis + 1)
+    import dask.array as da
+
+    def add(parts, **kwargs):
+        return sum(parts[1:], parts[0]) if isinstance(parts, list) else parts
+
+    # Combine two partials directly without a concatenated copy of the inputs.
+    return da.reduction(
+        partials,
+        add,
+        add,
+        axis=axis + 1,
+        keepdims=True,
+        split_every=2,
+        concatenate=False,
+        dtype=dtype,
+        meta=partials._meta,
+    ).squeeze(axis=axis + 1)
 
 
 def _mean_var_dense_dask(X, axis, *, correction=1):
-    """Implements sum operation for dask array when the backend is cupy dense matrix"""
     from ._kernels._mean_var_kernel import mean_sum, sq_sum
 
-    def __mean_var(X_part):
-        var = sq_sum(X_part, axis=axis)
-        mean = mean_sum(X_part, axis=axis)
-        if axis == 0:
-            return cp.vstack([mean, var])[None, ...]
-        else:
-            return cp.stack([mean, var], axis=1)
+    def block_sums(block):
+        return cp.stack((mean_sum(block, axis=axis), sq_sum(block, axis=axis)))
 
-    n_blocks = X.blocks.size
-    mean_var = X.map_blocks(
-        __mean_var,
-        new_axis=(1,) if axis - 1 else None,
-        chunks=(X.chunks[0], (2,)) if axis else ((1,) * n_blocks, (2,), (X.shape[1],)),
-        dtype=cp.float64,
-        meta=cp.array([]),
-    )
-
-    if axis == 0:
-        mean, var = mean_var.sum(axis=0)
-    else:
-        mean = mean_var[:, 0]
-        var = mean_var[:, 1]
-
-    mean = mean / X.shape[axis]
-    var = var / X.shape[axis]
-    var -= mean**2
-    var *= X.shape[axis] / (X.shape[axis] - correction)
+    sums, squared_sums = _sum_dask_partials(X, axis, block_sums)
+    n = X.shape[axis]
+    mean = sums / n
+    var = squared_sums / n - mean**2
+    if correction and n != 1:
+        var *= n / (n - correction)
     return mean, var
 
 
@@ -212,51 +166,34 @@ def _mean_var_dense(X, axis, *, correction=1):
     mean = mean / X.shape[axis]
     var = var / X.shape[axis]
     var -= cp.power(mean, 2)
-    var *= X.shape[axis] / (X.shape[axis] - correction)
+    if correction and X.shape[axis] != 1:
+        var *= X.shape[axis] / (X.shape[axis] - correction)
     return mean, var
 
 
 def _get_mean_var(X, axis=0, *, correction=1):
-    if issparse(X):
-        if axis == 0:
-            if isspmatrix_csr(X):
-                major = X.shape[0]
-                minor = X.shape[1]
-                mean, var = _mean_var_minor(X, major, minor, correction=correction)
-            elif isspmatrix_csc(X):
-                major = X.shape[1]
-                minor = X.shape[0]
-                mean, var = _mean_var_major(X, major, minor, correction=correction)
-        elif axis == 1:
-            if isspmatrix_csr(X):
-                major = X.shape[0]
-                minor = X.shape[1]
-                mean, var = _mean_var_major(X, major, minor, correction=correction)
-            elif isspmatrix_csc(X):
-                major = X.shape[1]
-                minor = X.shape[0]
-                mean, var = _mean_var_minor(X, major, minor, correction=correction)
-        else:
+    is_dask = isinstance(X, DaskArray)
+    meta = X._meta if is_dask else X
+    if isspmatrix_csr(meta) or isspmatrix_csc(meta):
+        if axis not in (0, 1):
             raise ValueError("axis must be either 0 or 1")
-    elif isinstance(X, DaskArray):
-        if isspmatrix_csr(X._meta):
-            if axis == 0:
-                major = X.shape[0]
-                minor = X.shape[1]
-                mean, var = _mean_var_minor_dask(X, major, minor, correction=correction)
-            if axis == 1:
-                major = X.shape[0]
-                minor = X.shape[1]
-                mean, var = _mean_var_major_dask(X, major, minor, correction=correction)
-        elif isinstance(X._meta, cp.ndarray):
-            mean, var = _mean_var_dense_dask(X, axis, correction=correction)
+        n = X.shape[axis]
+        if is_dask:
+            sums, squared = _sum_dask_partials(X, axis, _sparse_sums, axis)
         else:
-            raise ValueError(
-                "Type not supported. Please provide a CuPy ndarray or a CuPy sparse matrix. Or a Dask array with a CuPy ndarray or a CuPy sparse matrix as meta."
-            )
-    else:
-        mean, var = _mean_var_dense(X, axis, correction=correction)
-    return mean, var
+            sums, squared = _sparse_sums(X, axis)
+        mean = sums / n
+        var = squared / n - mean**2
+        if correction and n != 1:
+            var *= n / (n - correction)
+        return mean, var
+    if is_dask:
+        if isinstance(meta, cp.ndarray):
+            return _mean_var_dense_dask(X, axis, correction=correction)
+        raise ValueError(
+            "Type not supported. Please provide a CuPy ndarray or a CuPy sparse matrix. Or a Dask array with a CuPy ndarray or a CuPy sparse matrix as meta."
+        )
+    return _mean_var_dense(X, axis, correction=correction)
 
 
 def _check_nonnegative_integers(X):
@@ -274,14 +211,18 @@ def _check_nonnegative_integers(X):
         return True
 
 
-def _check_gpu_X(X, *, require_cf=False, allow_dask=False, allow_csc=True):
+def _check_gpu_X(X, *, require_cf=False, allow_dask=False, allow_dense_gene_chunks=False):
     if isinstance(X, DaskArray):
         if allow_dask:
-            if X.numblocks[1] != 1:
+            # CSC chunks hold all observations of their variables, other chunks all variables of their observations.
+            axis = 0 if isspmatrix_csc(X._meta) else 1
+            dense_gene_chunks = allow_dense_gene_chunks and isinstance(X._meta, cp.ndarray) and X.numblocks[0] == 1
+            if X.numblocks[axis] != 1 and not dense_gene_chunks:
+                along = "variables" if axis == 0 else "observations"
                 raise ValueError(
-                    "Dask arrays must be chunked only along observations. Rechunk with `X.rechunk({1: -1})`."
+                    f"Dask arrays must be chunked only along {along}. Rechunk with `X.rechunk({{{axis}: -1}})`."
                 )
-            return _check_gpu_X(X._meta, allow_csc=False)
+            return _check_gpu_X(X._meta)
         else:
             raise TypeError(
                 "The input is a DaskArray. "
@@ -291,12 +232,7 @@ def _check_gpu_X(X, *, require_cf=False, allow_dask=False, allow_csc=True):
     elif isinstance(X, cp.ndarray):
         return True
     elif isspmatrix_csc(X) or isspmatrix_csr(X):
-        if not allow_csc and isspmatrix_csc(X):
-            raise TypeError(
-                "When using Dask, only CuPy ndarrays and CSR matrices are supported as "
-                "meta arrays. Please convert your data to CSR format if it is in CSC."
-            )
-        elif not require_cf:
+        if not require_cf:
             return True
         elif X.has_canonical_format:
             return True
