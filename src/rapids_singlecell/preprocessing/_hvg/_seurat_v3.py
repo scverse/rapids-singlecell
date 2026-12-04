@@ -15,7 +15,6 @@ from rapids_singlecell.preprocessing._utils import (
     _check_nonnegative_integers,
     _get_mean_var,
     _sum_dask_partials,
-    _sum_sparse_duplicates,
 )
 
 if TYPE_CHECKING:
@@ -37,7 +36,6 @@ _seurat_v3_elementwise_kernel = cp.ElementwiseKernel(
 
 def _clip_square_sum_sparse(X, clip_val):
     """Compute clipped sum and sum-of-squares for a compressed sparse matrix."""
-    X = _sum_sparse_duplicates(X)
     genes = X.tocoo(copy=False).col if isspmatrix_csc(X) else X.indices
     squared_batch_counts_sum = cp.zeros(clip_val.shape, dtype=cp.float64)
     batch_counts_sum = cp.zeros(clip_val.shape, dtype=cp.float64)

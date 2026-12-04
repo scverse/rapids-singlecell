@@ -12,8 +12,9 @@ import scipy.sparse as sp
 from rapids_singlecell._compat import DaskArray
 from rapids_singlecell._cuda import _rank_stream_cuda as _rss
 from rapids_singlecell._cuda import _wilcoxon_binned_cuda as _wb
+from rapids_singlecell.get import X_to_GPU
 
-from ._utils import MIN_GROUP_SIZE_WARNING, _get_column_block
+from ._utils import MIN_GROUP_SIZE_WARNING, _data_device, _get_column_block
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -93,27 +94,36 @@ def _fill_sparse_zero_bin(hist: cp.ndarray, group_counts: cp.ndarray) -> None:
     hist[:, :, 0] = group_counts[None, :].astype(hist.dtype) - nonzero_per_group
 
 
-def _data_range(X) -> tuple[float, float]:
-    """Compute (min, max) of the data, including implicit zeros for sparse."""
+def _data_range(X, rows=None) -> tuple[float, float]:
+    """Compute (min, max) of the data, including implicit zeros for sparse.
+
+    ``rows`` is a host boolean mask that restricts a Dask array to those cells within each chunk.
+    """
     if isinstance(X, DaskArray):
         import dask
+        import dask.array as da
 
-        if cpsp.issparse(X._meta):
+        is_sparse = cpsp.issparse(X._meta)
 
-            def block_range(block):
-                if block.nnz == 0:
-                    return cp.zeros((2, 1, 1), dtype=block.dtype)
-                return cp.stack((block.data.min(), block.data.max()))[:, None, None]
+        def block_range(block, mask=None):
+            if mask is not None:
+                block = block[cp.asarray(mask.ravel())]
+            values = block.data if is_sparse else block
+            if values.size == 0:
+                return cp.array([cp.inf, -cp.inf])[:, None, None]
+            return cp.stack((values.min(), values.max())).astype(cp.float64)[:, None, None]
 
-            ranges = X.map_blocks(
-                block_range,
-                new_axis=0,
-                chunks=((2,), (1,) * X.numblocks[0], (1,) * X.numblocks[1]),
-                meta=cp.empty((0, 0, 0), dtype=X.dtype),
-            )
-            lo, hi = dask.compute(ranges[0].min(), ranges[1].max())
+        masks = () if rows is None else (da.from_array(rows[:, None], chunks=(X.chunks[0], 1)),)
+        ranges = X.map_blocks(
+            block_range,
+            *masks,
+            new_axis=0,
+            chunks=((2,), (1,) * X.numblocks[0], (1,) * X.numblocks[1]),
+            meta=cp.empty((0, 0, 0), dtype=cp.float64),
+        )
+        lo, hi = dask.compute(ranges[0].min(), ranges[1].max())
+        if is_sparse:
             return min(0.0, float(lo)), max(0.0, float(hi))
-        lo, hi = dask.compute(X.min(), X.max())
         return float(lo), float(hi)
     if cpsp.issparse(X) or sp.issparse(X):
         if X.nnz == 0:
@@ -157,16 +167,15 @@ def wilcoxon_binned(
     # One-vs-one only ranks selected groups; filter in-memory rows.
     # Dask keeps rows for the histogram kernels (which skip sentinels, avoiding
     # dummy-group atomics), while range and sign checks only inspect selected rows.
-    range_X = X
+    range_rows = None
     data_range = None
     sparse_negative_fallback = rg._sparse_negative_fallback
     if ireference is not None and has_unselected:
         selected = group_codes_np != n_groups
         if isinstance(X, DaskArray):
-            range_X = X[selected, :]
+            range_rows = selected
         else:
             X = X[selected]
-            range_X = X
             group_codes_np = group_codes_np[selected]
             n_cells = int(group_sizes.sum())
             if sparse_negative_fallback:
@@ -177,7 +186,7 @@ def wilcoxon_binned(
     # Dask sparse cannot bin negatives correctly because implicit zeros use bin 0.
     # Refuse instead of silently mis-ranking; in-memory sparse uses dense fallback.
     if isinstance(X, DaskArray) and cpsp.issparse(X._meta):
-        data_range = _data_range(range_X)
+        data_range = _data_range(X, range_rows)
         if data_range[0] < 0:
             raise ValueError(
                 "wilcoxon_binned does not support negative values in Dask "
@@ -232,7 +241,7 @@ def wilcoxon_binned(
 
     # Prepare GPU arrays and bin arithmetic
     if bin_range == "auto":
-        bin_low, bin_high = _data_range(range_X) if data_range is None else data_range
+        bin_low, bin_high = _data_range(X, range_rows) if data_range is None else data_range
     else:
         bin_low, bin_high = _LOG1P_RANGE
     n_bins_total = n_bins + 1
@@ -241,19 +250,20 @@ def wilcoxon_binned(
         bin_width = 1.0
     inv_bin_width = float(n_bins / bin_width)
 
-    group_codes = cp.asarray(group_codes_np, dtype=cp.int32)
-    n_cells_per_group = cp.asarray(group_sizes, dtype=cp.int64)
-    n_cells_per_group_hist_gpu = cp.asarray(n_cells_per_group_hist, dtype=cp.int64)
+    whole_cell_axis = isinstance(X, DaskArray) and X.numblocks[0] == 1
+    xp = np if whole_cell_axis else cp
+    group_codes = xp.asarray(group_codes_np, dtype=np.int32)
+    n_cells_per_group = xp.asarray(group_sizes, dtype=np.int64)
+    hist_group_sizes = xp.asarray(n_cells_per_group_hist, dtype=np.int64)
 
     batch_kwargs = {
-        "group_codes": group_codes,
         "n_groups": n_groups,
         "n_bins": n_bins,
         "bin_low": bin_low,
         "inv_bin_width": inv_bin_width,
         "n_cells_per_group": n_cells_per_group,
         "n_cells_total": n_cells,
-        "n_cells_per_group_hist": n_cells_per_group_hist_gpu,
+        "n_cells_per_group_hist": hist_group_sizes,
         "total_counts_from_all": has_unselected,
         "tie_correct": tie_correct,
         "use_continuity": use_continuity,
@@ -261,20 +271,42 @@ def wilcoxon_binned(
         "force_dense": sparse_negative_fallback,
     }
 
+    def group_results(z, p):
+        return [(i, z[i], p[i]) for i in range(n_groups) if i != ireference]
+
+    if whole_cell_axis:
+        import dask.array as da
+
+        rg._basic_stats()
+        codes = da.from_array(group_codes[:, None], chunks=(X.chunks[0], 1))
+        scores = X.map_blocks(
+            _score_gene_chunk,
+            codes,
+            new_axis=0,
+            chunks=((2,), (n_groups,), X.chunks[1]),
+            meta=np.empty((0, 0, 0), dtype=np.float64),
+            **batch_kwargs,
+        )
+        return group_results(*scores.compute())
+
+    batch_kwargs["group_codes"] = group_codes
+
     # Pre-allocate output
     all_z = np.empty((n_groups, n_genes), dtype=np.float64)
     all_p = np.empty((n_groups, n_genes), dtype=np.float64)
 
-    # Fuse exact-mean accumulation into the histogram pass for host input (one
-    # transfer, not a separate _basic_stats pass). CSC/dense chunks accumulate
-    # their disjoint columns. CSR accumulates every column during the first
-    # histogram window only; later windows disable the fused planes.
+    # Fuse exact-mean accumulation into the histogram pass for host input when
+    # averaging in log space (one transfer, not a separate _basic_stats pass).
+    # CSC/dense chunks accumulate their disjoint columns. CSR accumulates every
+    # column during the first histogram window only; later windows disable the
+    # fused planes. When mean_in_log_space=False, _basic_stats applies expm1.
     is_host = isinstance(X, np.ndarray) or sp.issparse(X)
-    fuse_means = (
+    can_stream_host = (
         is_host
         and not sparse_negative_fallback
         and (isinstance(X, np.ndarray) or (sp.issparse(X) and X.format in {"csr", "csc"}))
     )
+    fuse_means = can_stream_host and rg.mean_in_log_space
     n_hist_groups = n_cells_per_group_hist.shape[0]
     from rapids_singlecell._utils._multi_gpu import resolve_stream_devices
 
@@ -287,7 +319,7 @@ def wilcoxon_binned(
     else:
         rg._basic_stats()
 
-    use_multi_stream = fuse_means and len(device_ids) > 1
+    use_multi_stream = can_stream_host and len(device_ids) > 1
     if use_multi_stream:
         from ._stream_multi_gpu import run_binned_hist_multi
 
@@ -305,11 +337,12 @@ def wilcoxon_binned(
 
     is_host_csr = sp.issparse(X) and X.format == "csr"
     is_host_csc = sp.issparse(X) and X.format == "csc"
-    for block, offset, start, stop in _gene_batches(X, chunk_width):
+    for start in range(0, n_genes, chunk_width):
+        stop = min(start + chunk_width, n_genes)
         if use_multi_stream:
             # CSR aggregation covers all genes, so fuse it only into the first
             # histogram window. Dense/CSC aggregation follows the gene windows.
-            accumulate_means = not is_host_csr or start == 0
+            accumulate_means = fuse_means and (not is_host_csr or start == 0)
             hist, sums_b, nnz_b = run_binned_hist_multi(
                 X,
                 group_codes_np,
@@ -330,7 +363,7 @@ def wilcoxon_binned(
                 n_groups=n_groups,
                 n_cells_per_group=n_cells_per_group,
                 n_cells_total=n_cells,
-                n_cells_per_group_hist=n_cells_per_group_hist_gpu,
+                n_cells_per_group_hist=hist_group_sizes,
                 total_counts_from_all=has_unselected,
                 ireference=ireference,
                 tie_correct=tie_correct,
@@ -346,42 +379,48 @@ def wilcoxon_binned(
                     if group_nnz_ext is not None:
                         group_nnz_ext += nnz_b
         else:
-            z_b, p_b = process_gene_batch(block, start=start, stop=stop, **batch_kwargs)
+            z_b, p_b = process_gene_batch(X, start=start, stop=stop, **batch_kwargs)
             if is_host_csr and fuse_means and start == 0:
                 # The CSR fused aggregation traverses every stored value, not
                 # only the histogram window. Do not add it again next batch.
                 batch_kwargs["group_sums"] = None
                 batch_kwargs["group_nnz"] = None
 
-        all_z[:, offset + start : offset + stop] = cp.asnumpy(z_b)
-        all_p[:, offset + start : offset + stop] = cp.asnumpy(p_b)
-        block = None
+        all_z[:, start:stop] = cp.asnumpy(z_b)
+        all_p[:, start:stop] = cp.asnumpy(p_b)
 
     if fuse_means:
         _fill_binned_means(rg, group_sums_ext, group_nnz_ext, n_cells)
 
-    return [
-        (group_index, all_z[group_index], all_p[group_index])
-        for group_index in range(n_groups)
-        if group_index != ireference
-    ]
+    return group_results(all_z, all_p)
 
 
-def _gene_batches(X, width):
-    if isinstance(X, DaskArray) and X.numblocks[0] == 1:
-        offset = 0
-        for j in range(X.numblocks[1]):
-            block = X.blocks[:, j]
-            ncols = block.shape[1]
-            if ncols > width:
-                block = block.compute()
-            for start in range(0, ncols, width):
-                yield block, offset, start, min(start + width, ncols)
-            del block
-            offset += ncols
-        return
-    for start in range(0, X.shape[1], width):
-        yield X, 0, start, min(start + width, X.shape[1])
+def _score_gene_chunk(block, group_codes, **kwargs):
+    """Score all histogram windows while the expression chunk is on its worker."""
+    ncols = block.shape[1]
+    scores = np.empty((2, kwargs["n_groups"], ncols), dtype=np.float64)
+    if ncols == 0:
+        return scores
+    with _data_device(block):
+        kwargs["group_codes"] = X_to_GPU(group_codes.ravel())
+        for key in ("n_cells_per_group", "n_cells_per_group_hist"):
+            kwargs[key] = X_to_GPU(kwargs[key])
+        width = _auto_chunk_width(
+            ncols,
+            kwargs["n_groups"],
+            len(kwargs["n_cells_per_group_hist"]),
+            kwargs["n_bins"] + 1,
+            device_ids=[cp.cuda.Device().id],
+            ireference=kwargs["ireference"],
+            tie_correct=kwargs["tie_correct"],
+            gathers_multi_gpu=False,
+        )
+        for start in range(0, ncols, width):
+            stop = min(start + width, ncols)
+            z, p = process_gene_batch(block, start=start, stop=stop, **kwargs)
+            scores[0, :, start:stop] = cp.asnumpy(z)
+            scores[1, :, start:stop] = cp.asnumpy(p)
+    return scores
 
 
 def process_gene_batch(

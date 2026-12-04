@@ -37,7 +37,6 @@ from ._utils import (
     _get_mean_var,
     _sparse_to_dense,
     _sum_dask_partials,
-    _sum_sparse_duplicates,
 )
 
 if TYPE_CHECKING:
@@ -408,7 +407,6 @@ def _normalize_total_dask(
 
 def _row_sums(X: ArrayTypesDask) -> cp.ndarray | DaskArray:
     """Row sums, lazy for Dask arrays (whose sparse blocks `X.sum` can't reduce)."""
-    X = _as_float_counts(X)
     if not isinstance(X, DaskArray):
         return X.sum(axis=1).ravel()
     if isinstance(X._meta, sparse.csc_matrix):
@@ -453,7 +451,7 @@ def _calc_log1p(X: ArrayTypesDask, base: float | None = None) -> ArrayTypesDask:
         X = X.map_blocks(_calc_log1p, base=base, meta=_calc_log1p(X._meta, base=base))
     else:
         if sparse.issparse(X):
-            X = _sum_sparse_duplicates(X).log1p()
+            X = X.log1p()
             if base is not None:
                 X.data /= cp.log(base)
         else:
@@ -541,7 +539,7 @@ def _calc_sqrt(X: ArrayTypesDask) -> ArrayTypesDask:
     if isinstance(X, DaskArray):
         X = X.map_blocks(_calc_sqrt, meta=_calc_sqrt(X._meta))
     elif sparse.issparse(X):
-        X = _sum_sparse_duplicates(X).sqrt()
+        X = X.sqrt()
     else:
         X = cp.sqrt(X)
     return X
@@ -897,15 +895,13 @@ def normalize_shifted_clr(
     scale = 4.0 * float(alpha)
 
     if isinstance(X, DaskArray):
-        if sparse.isspmatrix_csc(X._meta):
+        if sparse.isspmatrix_csc(X._meta) and 0 not in X.shape:
 
             def log_counts(block):
-                out = _sum_sparse_duplicates(block)
-                if out is block:
-                    out = out.copy()
-                out.data *= scale
-                cp.log1p(out.data, out=out.data)
-                return out
+                block = block.copy()
+                block.data *= scale
+                cp.log1p(block.data, out=block.data)
+                return block
 
             logged = X.map_blocks(log_counts, meta=X._meta)
             offsets = (_row_sums(logged.astype(cp.float64)) / X.shape[1]).astype(X.dtype)

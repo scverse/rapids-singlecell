@@ -13,7 +13,7 @@ from rapids_singlecell.get import _get_arr
 from rapids_singlecell.get._out import DEPR_USE, _out_dests, _use_args, _write_dests
 from rapids_singlecell.get._utils import LayerAcc
 
-from ._utils import _as_float_counts, _check_gpu_X, _sum_dask_partials, _sum_sparse_duplicates
+from ._utils import _as_float_counts, _check_gpu_X, _sum_dask_partials
 
 if TYPE_CHECKING:
     from anndata import AnnData
@@ -166,18 +166,17 @@ def _basic_qc(
 ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray]:
     X = _as_float_counts(X)
     if isinstance(X, DaskArray):
-        if sparse.issparse(X._meta):
-            X = X.map_blocks(_sum_sparse_duplicates, meta=X._meta)
         return _basic_qc_dask(X)
 
     sums_cells = cp.zeros(X.shape[0], dtype=X.dtype)
     sums_genes = cp.zeros(X.shape[1], dtype=X.dtype)
     genes_per_cell = cp.zeros(X.shape[0], dtype=cp.int32)
     cells_per_gene = cp.zeros(X.shape[1], dtype=cp.int32)
+    if 0 in X.shape:
+        return sums_cells, sums_genes, genes_per_cell, cells_per_gene
     if sparse.issparse(X):
         from rapids_singlecell._cuda import _qc_cuda as _qc
 
-        X = _sum_sparse_duplicates(X)
         if sparse.isspmatrix_csr(X):
             sparse_qc = _qc.sparse_qc_csr
             is_csr = True
@@ -283,8 +282,6 @@ def _filter_counts(X, axis, *, detected):
     accumulation = cp.float64 if isinstance(X, DaskArray) and X.numblocks[axis] > 1 and not detected else dtype
 
     def filter_block(block):
-        if sparse.issparse(block):
-            block = _sum_sparse_duplicates(block)
         values = _qc_block(block, axis, positive_only=detected)[int(detected)]
         return values[None, :].astype(accumulation, copy=False)
 

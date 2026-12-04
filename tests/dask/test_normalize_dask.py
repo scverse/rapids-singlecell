@@ -82,9 +82,6 @@ def test_normalize_total_csc(client, target_sum, dtype):
 def test_log1p_sqrt_csc(client):
     values = cp.array([[0, 3, 0, 15, 1], [7, 0, 0, 0, 0]], dtype=cp.float32)
     block = cusparse.csc_matrix(values)
-    block = cusparse.csc_matrix(
-        (cp.repeat(block.data / 2, 2), cp.repeat(block.indices, 2), 2 * block.indptr), shape=block.shape
-    )
     source = da.from_array(block, chunks=(-1, 2), asarray=False)
     adata = sc.AnnData(source)
     with dask.config.set(scheduler=_fail_on_compute):
@@ -98,12 +95,14 @@ def test_log1p_sqrt_csc(client):
     assert cusparse.isspmatrix_csc(computed)
     cp.testing.assert_allclose(computed.toarray(), cp.sqrt(cp.log2(1 + values)))
     cp.testing.assert_allclose(rsc.pp.sqrt(source).compute().toarray(), cp.sqrt(values))
-    assert block.nnz == 2 * cp.count_nonzero(values)
+    assert block.nnz == cp.count_nonzero(values)
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])
 @pytest.mark.parametrize("legacy", [False, True], ids=["out", "inplace"])
 def test_normalize_total_norm_factor(client, data_kind, legacy):
+    import dask
+
     adata, expected = _norm_factor_case(data_kind, 100)
     with dask.config.set(scheduler=_fail_on_compute):  # both outputs stay lazy
         if legacy:
@@ -144,6 +143,8 @@ def test_normalize_total_norm_factor_obs(client, data_kind, target_sum):
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])
 def test_normalize_total_keeps_source(client, data_kind):
     """Results that aren't written back to their source leave its blocks alone, also within one compute."""
+    import dask
+
     A = pytest.importorskip("anndata.acc").A
     adata, expected = _norm_factor_case(data_kind, 100)
 

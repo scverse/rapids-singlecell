@@ -277,6 +277,8 @@ def extract(
     # Validate
     if not pd.Index(col).is_unique:
         raise ValueError("mat contains repeated feature names, please make them unique")
+    if isinstance(mat, DaskArray) and mat.numblocks[0] == 1 and mat.numblocks[1] > 1:
+        raise ValueError("Dask arrays split along genes must also be chunked along cells.")
     isbacked = hasattr(data, "isbacked") and data.isbacked
     mat_tuple: tuple[np.ndarray, np.ndarray, np.ndarray] | tuple[tuple[np.ndarray, np.ndarray], np.ndarray, np.ndarray]
     if not isbacked:

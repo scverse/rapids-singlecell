@@ -21,47 +21,21 @@ from testing.rapids_singlecell._helper import (
 def test_dask_csc_aggregate(client, axis):
     values = np.arange(56, dtype=np.float32).reshape(8, 7) % 5
     X = sparse.csc_matrix(values)
+    X.data[0] = 0.0  # explicit stored zero must not count toward count_nonzero
     adata = AnnData(rsc.get.X_to_GPU(da.from_array(X, chunks=(-1, 2))))
     reference = AnnData(rsc.get.X_to_GPU(X))
-    for data in (adata, reference):
+    dense_ref = AnnData(cp.asarray(X.toarray()))
+    for data in (adata, reference, dense_ref):
         frame = getattr(data, axis)
         frame["group"] = pd.Categorical(np.arange(len(frame)) % 2)
         frame["selected"] = np.arange(len(frame)) % 3 != 0
     opts = {"by": "group", "axis": axis, "func": ["sum", "sq_sum", "count_nonzero", "mean", "var"], "mask": "selected"}
     result = rsc.get.aggregate(adata, **opts, dof=0, split_every=3)
     expected = rsc.get.aggregate(reference, **opts, dof=0)
+    expected_dense = rsc.get.aggregate(dense_ref, **opts, dof=0)
     for name in opts["func"]:
         cp.testing.assert_allclose(result.layers[name], expected.layers[name])
-
-
-@pytest.mark.parametrize("fmt", ["csr", "csc"])
-@pytest.mark.parametrize("dtype", [np.float64, np.bool_])
-@pytest.mark.parametrize("metrics", [("sum", "mean"), ("count_nonzero", "sq_sum")])
-def test_sparse_aggregate_duplicates_and_zeros(client, fmt, dtype, metrics, monkeypatch):
-    values = np.array([-1, 2, -2, 3, 4, 0], dtype=dtype)
-    X = sparse.csc_matrix((values, [0, 1, 1, 1, 3, 2], [0, 3, 6]), shape=(4, 2)).asformat(fmt)
-    dense = X.toarray().astype(float)
-    expected = {
-        "sum": dense.sum(axis=0),
-        "mean": dense.mean(axis=0),
-        "count_nonzero": np.count_nonzero(dense, axis=0),
-        "sq_sum": (dense**2).sum(axis=0),
-    }
-    gpu = rsc.get.X_to_GPU(X)
-    distributed = rsc.get.X_to_GPU(da.from_array(X, chunks=(2, -1) if fmt == "csr" else (-1, 1)))
-    if metrics == ("sum", "mean") and dtype != np.bool_:
-        monkeypatch.setattr(
-            "rapids_singlecell.get._aggregated._sum_sparse_duplicates",
-            lambda _: pytest.fail("unnecessary coalescing"),
-        )
-    for matrix, return_sparse in ((X, False), (gpu, False), (gpu, True), (distributed, False)):
-        data = AnnData(matrix)
-        data.obs["group"] = pd.Categorical(["a", "a", "a", "a"])
-        result = rsc.get.aggregate(data, "group", metrics, return_sparse=return_sparse)
-        for key in metrics:
-            value = result.layers[key]
-            cp.testing.assert_array_equal(value.toarray() if return_sparse else value, expected[key][None, :])
-    assert X.nnz == gpu.nnz == 6
+        cp.testing.assert_allclose(result.layers[name], expected_dense.layers[name])
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

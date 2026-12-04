@@ -37,10 +37,6 @@ def test_regress_out_csc(client, covariates):
     adata.X = x
     expected = rsc.pp.regress_out(adata, covariates, out=True)
     source = cusparse.csc_matrix(x)
-    # Split each value across duplicate entries to exercise block densification.
-    source = cusparse.csc_matrix(
-        (cp.repeat(source.data / 2, 2), cp.repeat(source.indices, 2), source.indptr * 2), shape=x.shape
-    )
     reads = []
 
     def record_read(block, block_info):

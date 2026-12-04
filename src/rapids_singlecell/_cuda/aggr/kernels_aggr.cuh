@@ -27,7 +27,9 @@ __global__ void csr_aggr_kernel(
         size_t idx = group * n_genes + static_cast<size_t>(index[p]);
         double v = static_cast<double>(data[p]);
         if constexpr (MASK & AGGR_SUM) atomicAdd(&out_sum[idx], v);
-        if ((MASK & AGGR_COUNT) && v != 0.0) atomicAdd(&out_count[idx], 1.0);
+        if constexpr (MASK & AGGR_COUNT) {
+            if (v != 0.0) atomicAdd(&out_count[idx], 1.0);
+        }
         if constexpr (MASK & AGGR_SQSUM) atomicAdd(&out_sqsum[idx], v * v);
     }
 }
@@ -51,7 +53,9 @@ __global__ void csc_aggr_kernel(
         size_t idx = group * n_genes + gene;
         double v = static_cast<double>(data[p]);
         if constexpr (MASK & AGGR_SUM) atomicAdd(&out_sum[idx], v);
-        if ((MASK & AGGR_COUNT) && v != 0.0) atomicAdd(&out_count[idx], 1.0);
+        if constexpr (MASK & AGGR_COUNT) {
+            if (v != 0.0) atomicAdd(&out_count[idx], 1.0);
+        }
         if constexpr (MASK & AGGR_SQSUM) atomicAdd(&out_sqsum[idx], v * v);
     }
 }

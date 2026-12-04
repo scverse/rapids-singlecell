@@ -13,7 +13,7 @@ import scipy.sparse as sp
 from rapids_singlecell._compat import DaskArray
 from rapids_singlecell.get import X_to_GPU
 from rapids_singlecell.get._aggregated import Aggregate
-from rapids_singlecell.preprocessing._utils import _check_gpu_X, _sum_sparse_duplicates
+from rapids_singlecell.preprocessing._utils import _check_gpu_X
 
 from ._utils import (
     EPS,
@@ -35,9 +35,7 @@ def _apply_expm1_preserving_sparsity(X, scale: float):
             _apply_expm1_preserving_sparsity, scale, meta=_apply_expm1_preserving_sparsity(X._meta, scale)
         )
     if sp.issparse(X) or cpsp.issparse(X):
-        result = _sum_sparse_duplicates(X)
-        if result is X:
-            result = result.copy()
+        result = X.copy()
         xp = np if sp.issparse(result) else cp
         result.data = xp.expm1(result.data * scale)
         return result
@@ -341,8 +339,6 @@ class _RankGenes:
                 n_bins=n_bins,
                 bin_range=bin_range,
             )
-            if not mean_in_log_space:
-                self._basic_stats()
         elif method == "logreg":
             test_results = self.logreg(**kwds)
         else:

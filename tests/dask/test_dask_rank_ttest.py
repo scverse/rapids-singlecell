@@ -52,10 +52,7 @@ def test_ttest_csc(client, method, mean_in_log_space):
     values = np.log1p(rng.random((34, 17)) * (rng.random((34, 17)) > 0.6))
     adata = AnnData(sparse.csc_matrix(values))
     adata.obs["group"] = pd.Categorical(np.arange(adata.n_obs) % 3).rename_categories(["a", "b", "c"])
-    # Duplicate coordinates still represent one expression value before undoing log1p.
-    x = adata.X
-    duplicated = sparse.csc_matrix((np.repeat(x.data / 2, 2), np.repeat(x.indices, 2), x.indptr * 2), shape=x.shape)
-    lazy = AnnData(da.from_array(duplicated, chunks=(-1, 4)), obs=adata.obs.copy())
+    lazy = AnnData(da.from_array(adata.X, chunks=(-1, 4)), obs=adata.obs.copy())
     adata.X = cp.asarray(values)
     kwargs = {
         "groupby": "group",

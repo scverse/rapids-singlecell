@@ -28,10 +28,6 @@ def test_csc_hvg(client, flavor, batched):
         counts = np.log1p(counts)
     matrix = sparse.csc_matrix(counts)
     reference = AnnData(rsc.get.X_to_GPU(matrix))
-    if flavor == "seurat":
-        matrix = sparse.csc_matrix(
-            (np.repeat(matrix.data / 2, 2), np.repeat(matrix.indices, 2), matrix.indptr * 2), shape=matrix.shape
-        )
     adata = AnnData(rsc.get.X_to_GPU(da.from_array(matrix, chunks=(-1, 31))))
     for data in (adata, reference):
         data.obs["batch"] = np.where(np.arange(data.n_obs) % 2, "a", "b")

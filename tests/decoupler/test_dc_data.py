@@ -90,3 +90,10 @@ def test_extract_rejects_gene_chunked_cupy_csr(adata, chunks):
     sadata.X = da.from_array(csps.csr_matrix(cp.asarray(adata.X)), chunks=chunks, asarray=False)
     with pytest.raises(ValueError, match="gene-chunked CuPy sparse"):
         dc._helper._data.extract(sadata)
+
+
+def test_extract_rejects_gene_chunked_dense(adata):
+    dadata = adata.copy()
+    dadata.X = da.from_array(np.asarray(adata.X), chunks=(-1, 7))
+    with pytest.raises(ValueError, match="split along genes"):
+        dc._helper._data.extract(dadata, allow_dask=True)

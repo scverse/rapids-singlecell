@@ -11,7 +11,7 @@ from rapids_singlecell._keys import _embedding_keys, _existing_preset_keys
 from rapids_singlecell._settings import settings
 from rapids_singlecell.get._out import _resolve_obs
 from rapids_singlecell.get._utils import GraphAcc, LayerAcc, _get_arr
-from rapids_singlecell.preprocessing._utils import _sum_dask_partials, _sum_sparse_duplicates
+from rapids_singlecell.preprocessing._utils import _sum_dask_partials
 
 from . import pca
 
@@ -133,7 +133,6 @@ def _sparse_nan_sums(X, axis, mask):
     sums = cp.zeros(length, dtype=cp.float64)
     nans = cp.zeros(length, dtype=cp.int32)
     if X.nnz:
-        X = _sum_sparse_duplicates(X)
         compressed_axis = 0 if isspmatrix_csr(X) else 1
         minor = X.shape[1 - compressed_axis]
         if mask is None:

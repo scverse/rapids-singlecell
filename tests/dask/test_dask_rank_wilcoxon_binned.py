@@ -221,12 +221,7 @@ def test_wilcoxon_binned_csc(client, reference, monkeypatch):
         "mean_in_log_space": False,
     }
     expected = rsc.tl.rank_genes_groups(adata, "group", **kwargs)
-    # A negative stored component of a positive coordinate must be summed before the sign check.
-    values = cp.repeat(x.data, 2)
-    values[::2] += 0.25
-    values[1::2] = -0.25
-    source = csc_matrix((values, cp.repeat(x.indices, 2), 2 * x.indptr), shape=x.shape)
-    adata.X = da.from_array(source, chunks=(-1, 3), asarray=False)
+    adata.X = da.from_array(x, chunks=(-1, 3), asarray=False)
     monkeypatch.setattr(_wilcoxon_binned, "_auto_chunk_width", lambda *args, **kwargs: 2)
     result = rsc.tl.rank_genes_groups(adata, "group", **kwargs)
 
@@ -314,11 +309,11 @@ def test_wilcoxon_binned_dask_reference_unselected_negatives_single_range_pass(c
     range_calls = 0
     reads_in_range = 0
 
-    def spy_data_range(X_arg):
+    def spy_data_range(*args):
         nonlocal range_calls, reads_in_range
         range_calls += 1
         before = reads
-        res = orig_data_range(X_arg)
+        res = orig_data_range(*args)
         reads_in_range += reads - before
         return res
 
@@ -337,12 +332,7 @@ def test_wilcoxon_binned_csc_wide_chunk_single_compute(client, monkeypatch):
     """A Dask CSC gene chunk wider than chunk_width is computed once and sliced
     across its sub-windows, matching single-batch results."""
     counts = np.random.default_rng(19).poisson(1.0, size=(40, 10)).astype(np.float32)
-    x = csc_matrix(cp.asarray(np.log1p(counts)))
-    # Include duplicate entries so canonicalization is exercised on the computed block.
-    values = cp.repeat(x.data, 2)
-    values[::2] += 0.25
-    values[1::2] -= 0.25
-    source_csc = csc_matrix((values, cp.repeat(x.indices, 2), 2 * x.indptr), shape=x.shape)
+    source_csc = csc_matrix(cp.asarray(np.log1p(counts)))
     labels = pd.Categorical(np.resize(["a", "b", "c"], counts.shape[0]))
 
     chunks = (-1, 5)  # 2 gene chunks of width 5 -> 3 sub-windows each at width=2
@@ -377,7 +367,7 @@ def test_wilcoxon_binned_csc_wide_chunk_single_compute(client, monkeypatch):
     single_batch, reads_single, nparts = run_with_width(10)
     sub_windowed, reads_sub, _ = run_with_width(2)
 
-    # 3 passes total (range/sign check, _basic_stats, _gene_batches): sub-windowing
+    # 3 passes total (range/sign check, _basic_stats, scoring): sub-windowing
     # must not re-compute each 5-column gene chunk across its 3 width-2 windows.
     assert reads_sub == reads_single == 3 * nparts
     _compare_scores(single_batch, sub_windowed)
