@@ -15,8 +15,10 @@ import zarr
 from dask.array import Array as DaskArray
 from scipy import sparse
 from zarr.codecs import BloscCodec
+from zarr.storage import LocalStore, MemoryStore, StorePath
 
 import rapids_singlecell.io as rio
+from rapids_singlecell.io import _read
 from rapids_singlecell.io._config import zarr_kvikio_or_none
 from rapids_singlecell.io._read import _chunk_size
 
@@ -113,22 +115,23 @@ def test_convert_complex_matrix_by_shard(tmp_path, monkeypatch):
 
 
 @needs_zarr_kvikio
-def test_convert_large_sparse_indices(tmp_path):
+@pytest.mark.parametrize("dtype", [np.float64, np.bool_])
+def test_convert_large_sparse_indices(tmp_path, dtype):
     col = 2**31
-    matrix = sparse.csr_matrix(([1.0], ([0], [col])), shape=(1, col + 1))
+    matrix = sparse.csr_matrix((np.array([1], dtype=dtype), ([0], [col])), shape=(1, col + 1))
     src = tmp_path / "src.zarr"
     ad.io.write_elem(zarr.open_group(src, mode="w"), "X", matrix)
     dst = tmp_path / "dst.zarr"
     rio.convert_zarr(src, dst)
     x = zarr.open_group(dst, mode="r")["X"]
     assert x["indices"].dtype == x["indptr"].dtype == np.int64
+    assert x["indices"].chunks[0] * x["indices"].dtype.itemsize <= 256 << 10
+    assert rio.check(dst, verbose=False)["problems"] == []
     np.testing.assert_array_equal(x["indices"][:], [col])
 
 
 @needs_zarr_kvikio
 def test_convert_zarr_separate_directories(tmp_path):
-    from zarr.storage import LocalStore, StorePath
-
     src = tmp_path / "src.zarr"
     ad.io.write_elem(zarr.open_group(src, mode="w"), "X", np.ones((2, 2)))
     alias = tmp_path / "alias"
@@ -161,8 +164,6 @@ def test_convert_rejects_invalid_settings_before_writing(tmp_path, option, value
 @needs_zarr_kvikio
 @pytest.mark.parametrize("use_uri", [False, True])
 def test_convert_store_subgroups(tmp_path, use_uri):
-    from zarr.storage import MemoryStore, StorePath
-
     if use_uri:
         parent = f"memory://{tmp_path.name}"
         src, dst, nested = (f"{parent}/{key}" for key in ("src", "src-copy", "src/child"))
@@ -194,14 +195,10 @@ def test_convert_requires_matrix(tmp_path, group, encoding):
 @pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "not_enabled"])
 @pytest.mark.parametrize("fmt", ["csr", "dense"])
 def test_read_lazy_gpu(tmp_path, enabled, fmt, monkeypatch):
-    import zarr_kvikio
-
-    from rapids_singlecell.io import _read
-
     adata = make_adata(fmt)
     dst = convert(adata, tmp_path)
     if enabled:
-        zarr_kvikio.enable()
+        zk.enable()
     pipeline = zarr.config.get("codec_pipeline.path")
 
     def unexpected_probe(*args):
@@ -232,9 +229,7 @@ def test_read_lazy_blosc(tmp_path, enabled):
     adata = make_adata()
     src = write_blosc(adata, tmp_path / "src.zarr")
     if enabled:
-        import zarr_kvikio
-
-        zarr_kvikio.enable()
+        zk.enable()
 
     lazy = rio.read_lazy(src, chunks=100)  # blosc: decoded on the CPU, then copied
     assert isinstance(lazy.X._meta, cpx.csr_matrix)
@@ -314,11 +309,9 @@ def test_read_lazy_preserves_slots(tmp_path):
 
 @gpu_io
 def test_read_lazy_auto_csr_tail(tmp_path):
-    import zarr_kvikio
-
     adata = make_adata(n_obs=20_001, n_vars=4)
     src = write_blosc(adata, tmp_path / "src.zarr")
-    with zarr_kvikio.enable():
+    with zk.enable():
         x = rio.read_lazy(src).X
         assert 1 not in x.chunks[0]
         assert (x.compute().get() != adata.X).nnz == 0
@@ -352,6 +345,19 @@ def test_check(tmp_path, capsys):
     assert report["local_fast_path"]
     assert not report["read_lazy_compatible"]
     assert "CSR matrix or a dense array" in capsys.readouterr().out
+
+
+def test_missing_X_raises(tmp_path):
+    path = tmp_path / "no_x.zarr"
+    ad.AnnData(obs=pd.DataFrame(index=["a", "b"])).write_zarr(path)
+    with pytest.raises(ValueError, match="no `X` matrix"):
+        rio.check(path, verbose=False)
+    with pytest.raises(ValueError, match="no `X` matrix"):
+        rio.read_lazy(path)
+    if find_spec("zarr_kvikio") is not None:
+        with pytest.raises(ValueError, match="no `X` matrix"):
+            rio.convert_zarr(path, tmp_path / "dst.zarr")
+        assert not (tmp_path / "dst.zarr").exists()
 
 
 @needs_zarr_kvikio

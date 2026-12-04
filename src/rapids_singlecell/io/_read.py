@@ -13,7 +13,7 @@ from dask.utils import parse_bytes
 from zarr.buffer import gpu
 from zarr.registry import get_ndbuffer_class
 
-from ._check import _describe_X, _read_lazy_problem
+from ._check import _describe_X, _open_X, _read_lazy_problem
 from ._config import PIPELINE_PATH
 
 if TYPE_CHECKING:
@@ -65,7 +65,7 @@ def read_lazy(path: StoreLike, *, chunks: int | Literal["auto"] = "auto") -> ad.
         raise ValueError(msg)
 
     g = zarr.open_group(path, mode="r")
-    x = g["X"]
+    x = _open_X(g)
     if (problem := _read_lazy_problem(x)) is not None:
         raise ValueError(problem)
 
@@ -79,7 +79,9 @@ def read_lazy(path: StoreLike, *, chunks: int | Literal["auto"] = "auto") -> ad.
         n_gpus = None
         if zarr.config.get("codec_pipeline.path") == PIPELINE_PATH:
             client = _client()
-            gpu_buffers = issubclass(get_ndbuffer_class(), gpu.NDBuffer) or client is not None
+            gpu_buffers = (
+                _worker_gpu_reads(client) if client is not None else issubclass(get_ndbuffer_class(), gpu.NDBuffer)
+            )
             if gpu_buffers and _describe_X(x)["local_fast_path"]:
                 n_gpus = _n_gpus(client)
         rows = _chunk_size(
@@ -103,6 +105,12 @@ def _client() -> Any:
         return get_client()
     except (ImportError, ValueError):  # no distributed, or no client
         return None
+
+
+def _worker_gpu_reads(client: Any) -> bool:
+    """Whether ``client``'s workers have the zarr-kvikio GPU read plugin registered."""
+    plugins = client.run_on_scheduler(lambda dask_scheduler: tuple(dask_scheduler.worker_plugins))
+    return any(name == "zarr-kvikio" or name.startswith("zarr-kvikio-") for name in plugins)
 
 
 def _n_gpus(client: Any) -> int:

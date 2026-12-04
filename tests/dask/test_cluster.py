@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import builtins
+import multiprocessing
+import warnings
 from importlib.util import find_spec
 from unittest.mock import Mock
 
@@ -8,13 +11,15 @@ import cupyx.scipy.sparse as cpx
 import numpy as np
 import pytest
 import zarr
-from distributed import futures_of
+from anndata.experimental import read_elem_lazy
+from distributed import Client, futures_of
 from scipy import sparse
 from zarr.codecs import BloscCodec
 
 import rapids_singlecell as rsc
 from rapids_singlecell.dask._cluster import _devices
-from rapids_singlecell.io._config import PIPELINE_PATH
+from rapids_singlecell.io._config import PIPELINE_PATH, enable_worker_gpu_reads
+from rapids_singlecell.io._read import _worker_gpu_reads
 
 needs_zarr_kvikio = pytest.mark.skipif(find_spec("zarr_kvikio") is None, reason="needs zarr-kvikio")
 
@@ -98,6 +103,7 @@ def test_read_lazy_without_gpu_reads_on_workers(tmp_path):
         # chunks are decoded on the CPU and copied to the GPU
         pipelines = client.run(lambda: __import__("zarr").config.get("codec_pipeline.path"))
         assert PIPELINE_PATH not in pipelines.values()
+        assert not _worker_gpu_reads(client)
         adata = rsc.io.read_lazy(tmp_path / "dst.zarr", chunks=100)
         assert (adata.X.compute().get() != X).nnz == 0
     finally:
@@ -107,8 +113,6 @@ def test_read_lazy_without_gpu_reads_on_workers(tmp_path):
 
 @pytest.mark.parametrize(("store", "gpu_reads"), [("converted", True), ("blosc", "auto")])
 def test_worker_gpu_reads(tmp_path, store, gpu_reads, monkeypatch):
-    from anndata.experimental import read_elem_lazy
-
     zarr_kvikio = pytest.importorskip("zarr_kvikio")
     if not zarr_kvikio.available():
         pytest.skip("needs KvikIO and nvCOMP on the workers")
@@ -122,12 +126,15 @@ def test_worker_gpu_reads(tmp_path, store, gpu_reads, monkeypatch):
 
     # Only the workers need the GPU I/O dependencies.
     monkeypatch.setattr(zarr_kvikio, "available", lambda: False)
+    before = zarr.config.get("codec_pipeline.path")
     client = rsc.dask.start_cluster(**CLUSTER_KW, gpu_reads=gpu_reads)
     with client.cluster, client:
+        assert _worker_gpu_reads(client)
         X_lazy = read_elem_lazy(zarr.open_group(path, mode="r")["X"], chunks=(100, -1))
         # the workers read every chunk into GPU memory, whatever the store
         assert isinstance(X_lazy.blocks[0].compute(), cpx.csr_matrix)
         assert (rsc.get.X_to_GPU(X_lazy).compute().get() != X).nnz == 0
+    assert zarr.config.get("codec_pipeline.path") == before
 
 
 @needs_zarr_kvikio
@@ -144,16 +151,12 @@ def test_missing_worker_gpu_dependencies(monkeypatch):
 
 def test_cluster_in_spawned_process(monkeypatch):
     # what an unguarded `start_cluster()` in a script does in the workers it starts
-    import multiprocessing
-
     monkeypatch.setattr(multiprocessing.current_process(), "_inheriting", True, raising=False)
     with pytest.raises(RuntimeError, match=r"if __name__ == '__main__':"):
         rsc.dask.start_cluster(**CLUSTER_KW)
 
 
 def test_cluster_missing_workers(monkeypatch):
-    from distributed import Client
-
     def no_workers(self, n_workers, timeout=None):
         raise TimeoutError
 
@@ -174,3 +177,53 @@ def test_cluster_closed_if_client_fails(monkeypatch):
 @pytest.mark.parametrize(("gpus", "expected"), [("0,1", [0, 1]), ([2, 3], [2, 3]), ((1,), [1])])
 def test_devices(gpus, expected):
     assert _devices(gpus) == expected
+
+
+@pytest.mark.parametrize("gpus", ["", " , ", []])
+def test_devices_empty(gpus):
+    with pytest.raises(ValueError, match="at least one GPU"):
+        _devices(gpus)
+
+
+@pytest.mark.parametrize("gpu_reads", ["false", 0, 1, None])
+def test_start_cluster_invalid_gpu_reads(gpu_reads):
+    with pytest.raises(ValueError, match="gpu_reads"):
+        rsc.dask.start_cluster(**CLUSTER_KW, gpu_reads=gpu_reads)
+
+
+def test_override_external_lib_list(monkeypatch):
+    seen: dict[str, object] = {}
+    cluster = Mock(worker_spec={0: {}})
+    client = Mock()
+
+    def fake_cluster(**kwargs):
+        seen.update(kwargs)
+        return cluster
+
+    monkeypatch.setattr("dask_cuda.LocalCUDACluster", fake_cluster)
+    monkeypatch.setattr("distributed.Client", lambda _: client)
+    result = rsc.dask.start_cluster(**CLUSTER_KW, gpu_reads=False, rmm_allocator_external_lib_list=["cupy", "torch"])
+    assert result is client
+    assert seen["rmm_allocator_external_lib_list"] == ["cupy", "torch"]
+
+
+def test_enable_worker_gpu_reads_broken_import(monkeypatch):
+    real_import = builtins.__import__
+
+    def broken_import(name, *args, **kwargs):
+        if name == "zarr_kvikio" or name.startswith("zarr_kvikio."):
+            msg = "incompatible zarr internals"
+            raise AttributeError(msg)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("rapids_singlecell.io._config.find_spec", lambda name: object())
+    monkeypatch.setattr(builtins, "__import__", broken_import)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(AttributeError, match="incompatible zarr internals"):
+            enable_worker_gpu_reads(Mock(), required=True)
+    assert not caught
+
+    with pytest.warns(UserWarning, match="incompatible zarr internals"):
+        assert enable_worker_gpu_reads(Mock(), required=False) is None

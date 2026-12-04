@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+
     from distributed import Client
 
 # the codec pipeline of zarr-kvikio (installed by the `io` extras)
@@ -28,18 +30,21 @@ def zarr_kvikio_or_none() -> Any:
     return zarr_kvikio
 
 
-def enable_worker_gpu_reads(client: Client, *, required: bool) -> None:
+def enable_worker_gpu_reads(client: Client, *, required: bool) -> AbstractContextManager[object] | None:
     """Configure the workers with zarr-kvikio, letting automatic mode fall back to CPU decoding."""
-    if zarr_kvikio_or_none() is None:
-        if required:
+    if required:
+        if find_spec("zarr_kvikio") is None:
             msg = "GPU reads require zarr-kvikio on the client. Install it with `pip install zarr-kvikio`."
             raise ImportError(msg)
-        return
+        from zarr_kvikio.dask import enable
+
+        return enable(client)
+    if zarr_kvikio_or_none() is None:
+        return None
     try:
         from zarr_kvikio.dask import enable
 
-        enable(client)
+        return enable(client)
     except ImportError as exc:
-        if required:
-            raise
         warnings.warn(f"{exc} The workers will decode chunks on the CPU.", skip_file_prefixes=_SKIP)
+        return None

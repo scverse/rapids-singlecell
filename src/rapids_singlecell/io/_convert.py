@@ -13,7 +13,7 @@ from zarr.abc.store import Store
 from zarr.codecs import ZstdCodec
 from zarr.storage import LocalStore, StorePath
 
-from ._check import _zarr_kvikio
+from ._check import _open_X, _zarr_kvikio
 
 if TYPE_CHECKING:
     from zarr.storage import StoreLike
@@ -77,7 +77,7 @@ def convert_zarr(
     }
     with _CONVERT_LOCK, zk.cpu_pipeline():
         src_g = zarr.open_group(src, mode="r")
-        x = src_g["X"]
+        x = _open_X(src_g)
         fmt = x.attrs.get("encoding-type")
         if not (
             (isinstance(x, zarr.Group) and fmt in _SPARSE)
@@ -153,15 +153,6 @@ def _convert_sparse(zk: Any, sx: zarr.Group, dx: zarr.Group, opts: dict) -> None
     s_data, s_idx = sx["data"], sx["indices"]
     assert isinstance(s_data, zarr.Array) and isinstance(s_idx, zarr.Array)
     dx.attrs.update({"encoding-type": fmt, "encoding-version": "0.1.0", "shape": list(shape)})
-    # the same chunks for all three arrays (`indptr` small ones too: every read of a row range
-    # reads a piece of it), so `data` and `indices` of a row range are in the same shards
-    chunks, shards = zk.layout(
-        s_data.shape,
-        s_data.dtype.itemsize,
-        chunk_bytes=opts["chunk_bytes"],
-        chunks_per_shard=opts["chunks_per_shard"],
-    )
-    kw = {**opts, "chunks": chunks, "shards": shards}
 
     def in_range(block: np.ndarray, start: int, stop: int) -> None:
         if block.size and (block.min() < 0 or block.max() >= n_minor):
@@ -169,6 +160,6 @@ def _convert_sparse(zk: Any, sx: zarr.Group, dx: zarr.Group, opts: dict) -> None
             raise ValueError(msg)
 
     index_dtype = np.int32 if max(*shape, s_data.size) <= np.iinfo(np.int32).max else np.int64
-    zk.convert_array(sx["indptr"], dx, "indptr", dtype=index_dtype, **kw)
-    zk.convert_array(s_data, dx, "data", **kw)
-    zk.convert_array(s_idx, dx, "indices", dtype=index_dtype, validate=in_range, **kw)
+    zk.convert_array(sx["indptr"], dx, "indptr", dtype=index_dtype, **opts)
+    zk.convert_array(s_data, dx, "data", **opts)
+    zk.convert_array(s_idx, dx, "indices", dtype=index_dtype, validate=in_range, **opts)

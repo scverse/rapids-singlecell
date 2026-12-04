@@ -34,7 +34,7 @@ def check(path: StoreLike, *, verbose: bool = True) -> dict[str, Any]:
     Use :func:`~rapids_singlecell.io.convert_zarr` to optimize an existing AnnData store.
     Without zarr-kvikio, local chunk eligibility is unknown (``None``).
     """
-    x = zarr.open_group(path, mode="r")["X"]
+    x = _open_X(zarr.open_group(path, mode="r"))
     problem = _read_lazy_problem(x)
     report = {**_describe_X(x), "read_lazy_compatible": problem is None, "read_lazy_problem": problem}
     if verbose:
@@ -53,6 +53,13 @@ def check(path: StoreLike, *, verbose: bool = True) -> dict[str, Any]:
         elif report["local_fast_path"]:
             print("The arrays are laid out for fast local GPU reads.")
     return report
+
+
+def _open_X(group: zarr.Group) -> zarr.Array | zarr.Group:
+    if "X" not in group:
+        msg = "The AnnData store has no `X` matrix."
+        raise ValueError(msg)
+    return group["X"]
 
 
 def _read_lazy_problem(x: zarr.Array | zarr.Group) -> str | None:

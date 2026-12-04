@@ -3,12 +3,13 @@ from __future__ import annotations
 import multiprocessing
 import os
 import warnings
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from importlib.util import find_spec
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from contextlib import AbstractContextManager
 
     from distributed import Client
 
@@ -55,7 +56,7 @@ def start_cluster(
       With CUDA managed memory (`rmm_managed_memory=True`), which UCX does not support, TCP.
     * If zarr-kvikio is installed and the workers have KvikIO and nvCOMP, the workers read eligible zarr chunks
       into GPU memory with ``zarr_kvikio.dask.enable(client)``. This process keeps zarr-kvikio's codec pipeline
-      selected (for the arrays opened here), with host buffers, also after the cluster closes.
+      selected (for the arrays opened here), with host buffers, until the client or cluster closes.
 
     Parameters
     ----------
@@ -102,6 +103,10 @@ def start_cluster(
     from rapids_singlecell.dask import _sizeof
     from rapids_singlecell.io._config import enable_worker_gpu_reads
 
+    if not (isinstance(gpu_reads, bool) or gpu_reads == "auto"):
+        msg = '`gpu_reads` must be "auto", True, or False.'
+        raise ValueError(msg)
+
     devices = _devices(gpus)
     _warn_if_busy(devices)
     managed = cluster_kwargs.get("rmm_managed_memory", False)
@@ -118,13 +123,13 @@ def start_cluster(
         # UCX does not work with CUDA managed memory
         ucx = find_spec("distributed_ucxx") is not None
         protocol = "ucx" if ucx and not managed else "tcp"
+    cluster_kwargs.setdefault("rmm_allocator_external_lib_list", ["cupy"])
     local_cluster = LocalCUDACluster(
         **({"CUDA_VISIBLE_DEVICES": ",".join(map(str, devices))} if devices is not None else {}),
         threads_per_worker=threads_per_worker,
         protocol=protocol,
         rmm_pool_size=None if use_async else pool_size or _POOL_SIZE,
         rmm_maximum_pool_size=max_pool_size,
-        rmm_allocator_external_lib_list=["cupy"],
         **cluster_kwargs,
     )
     with ExitStack() as cleanup:
@@ -133,10 +138,40 @@ def start_cluster(
         cleanup.callback(client.close)
         _wait_for_workers(client, len(local_cluster.worker_spec))
         client.register_worker_callbacks(setup=_sizeof.register)
-        if gpu_reads is not False:
-            enable_worker_gpu_reads(client, required=gpu_reads is True)
+        if (
+            gpu_reads is not False
+            and (gpu_reads_config := enable_worker_gpu_reads(client, required=gpu_reads is True)) is not None
+        ):
+            _restore_on_close(client, local_cluster, gpu_reads_config)
         cleanup.pop_all()  # the caller now owns the client and cluster
     return client
+
+
+def _restore_on_close(client: Client, cluster: Any, config_set: AbstractContextManager[object]) -> None:
+    """Undo ``zarr_kvikio.dask.enable`` when the client or cluster closes."""
+    undone = False
+
+    def undo() -> None:
+        nonlocal undone
+        if undone:
+            return
+        undone = True
+        with suppress(Exception):
+            config_set.__exit__(None, None, None)
+
+    client_close = client.close
+    cluster_close = cluster.close
+
+    def close_client(*args: Any, **kwargs: Any) -> Any:
+        undo()
+        return client_close(*args, **kwargs)
+
+    def close_cluster(*args: Any, **kwargs: Any) -> Any:
+        undo()
+        return cluster_close(*args, **kwargs)
+
+    client.close = close_client
+    cluster.close = close_cluster
 
 
 def _wait_for_workers(client: Client, n: int, timeout: float = 60) -> None:
@@ -155,9 +190,11 @@ def _wait_for_workers(client: Client, n: int, timeout: float = 60) -> None:
 def _devices(gpus: Sequence[int] | str | None) -> list[int] | None:
     if gpus is None:  # dask-cuda follows CUDA_VISIBLE_DEVICES (which may hold UUIDs)
         return None
-    if isinstance(gpus, str):
-        return [int(g) for g in gpus.split(",") if g.strip()]
-    return [int(g) for g in gpus]
+    devices = [int(g) for g in gpus.split(",") if g.strip()] if isinstance(gpus, str) else [int(g) for g in gpus]
+    if not devices:
+        msg = "`gpus` must contain at least one GPU index."
+        raise ValueError(msg)
+    return devices
 
 
 def _warn_if_busy(devices: list[int] | None) -> None:
@@ -167,6 +204,9 @@ def _warn_if_busy(devices: list[int] | None) -> None:
         return
     try:
         pynvml.nvmlInit()
+    except pynvml.NVMLError:
+        return
+    try:
         if devices is None:
             visible = os.environ.get("CUDA_VISIBLE_DEVICES")
             devices = (
@@ -185,3 +225,6 @@ def _warn_if_busy(devices: list[int] | None) -> None:
                 )
     except pynvml.NVMLError:
         return
+    finally:
+        with suppress(pynvml.NVMLError):
+            pynvml.nvmlShutdown()
