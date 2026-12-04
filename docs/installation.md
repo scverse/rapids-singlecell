@@ -291,6 +291,7 @@ apptainer exec --nv \
     rsc.sif \
     bash -c "source /opt/conda/etc/profile.d/conda.sh && conda activate base && python"
 ```
+
 Without sourcing conda first, `CONDA_PREFIX` will be unset and CuPy will fail to locate the CUDA libraries inside the container, resulting in a `TypeError: expected str, bytes or os.PathLike object, not NoneType` error.
 
 # System requirements
