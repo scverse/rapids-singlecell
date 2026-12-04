@@ -402,8 +402,9 @@ struct LevelArena {
     void restore(std::size_t mark) {
         bottom = mark;
         while (!bblocks.empty() && bblocks.back().at >= mark) {
-            grow->free(bblocks.back().p);
+            char* p = bblocks.back().p;
             bblocks.pop_back();
+            grow->free(p);
         }
     }
     void reserve_bottom(std::size_t bytes) {
@@ -453,8 +454,11 @@ struct LevelArena {
         return reinterpret_cast<T*>(t.p + t.at - nt);
     }
     void release_top() {
-        for (const Block& t : tblocks) grow->free(t.p);
-        tblocks.clear();
+        while (!tblocks.empty()) {
+            char* p = tblocks.back().p;
+            tblocks.pop_back();
+            grow->free(p);
+        }
     }
 
    private:

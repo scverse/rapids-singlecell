@@ -29,6 +29,7 @@ from rapids_singlecell._utils._random import (
     _LegacyRng,
     _seed_from_rng,
 )
+from rapids_singlecell.get import X_to_GPU
 from rapids_singlecell.get._out import DEPR_KEY_ADDED, DEPR_NEIGHBORS_KEY, DEPR_OBSP, _out_key, deprecated_copy
 
 from ._clustering import (
@@ -62,13 +63,13 @@ _MAX_RESOLUTION = 2.0**20  # bound of the integer no-overflow proof
 _CUGRAPH_MAX_ITER = 100
 # The native implementation is the default; this also starts the deprecation
 # of flavor="cugraph" and use_dask (FutureWarning).
-_DEFAULT_FLAVOR: Literal["rapids", "cugraph"] = "rapids"
+_DEFAULT_FLAVOR: Literal["rsc", "cugraph"] = "rsc"
 
 # Point warnings at the caller outside the public API's deprecation wrappers.
 _SKIP = tuple(str(Path(m.__file__).parent) for m in (rapids_singlecell, scverse_misc))
 
 _CLUSTERING_ARGS = {
-    "rapids": frozenset({"beta", "initial_membership", "objective_function"}),
+    "rsc": frozenset({"beta", "initial_membership", "objective_function"}),
     "cugraph": frozenset({"max_iter", "objective_function"}),
 }
 
@@ -88,7 +89,7 @@ def leiden(
     directed: bool | None = None,
     use_weights: bool = True,
     n_iterations: int = 2,
-    flavor: Literal["rapids", "cugraph"] = _DEFAULT_FLAVOR,
+    flavor: Literal["rsc", "cugraph"] = _DEFAULT_FLAVOR,
     theta: float | None = None,
     dtype: str | np.dtype = np.float32,
     use_dask: bool = False,
@@ -128,7 +129,7 @@ def leiden(
     use
         Neighborhood graph to cluster, e.g. ``A.obsp['k']`` or ``'obsp.k'``.
         Defaults to the connectivities written by :func:`~rapids_singlecell.pp.neighbors`.
-        ``flavor='rapids'`` sums duplicate entries, clusters
+        ``flavor='rsc'`` sums duplicate entries, clusters
         an asymmetric matrix as A + A.T (with a warning) and ignores the
         diagonal (self-loops).
     directed
@@ -146,11 +147,11 @@ def leiden(
         with a warning.
         ``flavor='cugraph'`` ignores it and runs up to 100 levels.
     flavor
-        Which implementation to use. ``'rapids'`` (default) is the native CUDA
+        Which implementation to use. ``'rsc'`` (default) is the native CUDA
         implementation of rapids-singlecell, bitwise reproducible for a given
         seed; ``'cugraph'`` (deprecated) uses :func:`cugraph.leiden` and,
         if it runs out of memory on one GPU, reruns in CUDA managed memory
-        (slower, with a warning). ``'rapids'`` needs about 140 bytes of
+        (slower, with a warning). ``'rsc'`` needs about 140 bytes of
         device memory per cell plus what its coarser levels hold, allocated
         as they need it: on k-NN graphs 14-18 bytes per stored entry at the
         peak (about 22 at 100M cells), in all 2.5-3.5x the float32 CSR.
@@ -168,7 +169,7 @@ def leiden(
         numeric resolution when several are requested.
     theta
         Deprecated. cuGraph's refinement randomness, only used by
-        ``flavor='cugraph'`` (``None`` means 1.0). ``flavor='rapids'`` ignores
+        ``flavor='cugraph'`` (``None`` means 1.0). ``flavor='rsc'`` ignores
         it with a warning; see ``beta``.
     dtype
         Weight dtype of the cuGraph graph (``'float32'`` or ``'float64'``).
@@ -192,7 +193,7 @@ def leiden(
     copy
         If ``True``, return a modified copy of ``adata``.
     **clustering_args
-        Further arguments for the clustering. ``flavor='rapids'`` accepts
+        Further arguments for the clustering. ``flavor='rsc'`` accepts
         ``beta`` (randomness of the refinement, theta in :cite:t:`Traag2019`;
         only the default 0, which merges along the best edge, is supported),
         ``initial_membership`` and ``objective_function='modularity'``.
@@ -255,8 +256,8 @@ def leiden(
             adjacency=adjacency,
         )
     try:
-        if flavor == "rapids":
-            parts = _leiden_rapids(
+        if flavor == "rsc":
+            parts = _leiden_rsc(
                 adjacency,
                 resolutions,
                 rng=rng,
@@ -315,41 +316,41 @@ def _validate_flavor(
     use_dask: bool,
     theta: float | None,
     clustering_args: dict,
-) -> Literal["rapids", "cugraph"]:
-    deprecate_cugraph = _DEFAULT_FLAVOR == "rapids"
+) -> Literal["rsc", "cugraph"]:
+    deprecate_cugraph = _DEFAULT_FLAVOR == "rsc"
     match flavor:
-        case "rapids" | "cugraph" if use_dask:
-            if deprecate_cugraph or flavor == "rapids":
-                msg = "use_dask is deprecated and runs the legacy cuGraph implementation, which will be removed in 0.20; use flavor='rapids' instead."
+        case "rsc" | "cugraph" if use_dask:
+            if deprecate_cugraph or flavor == "rsc":
+                msg = "use_dask is deprecated and runs the legacy cuGraph implementation, which will be removed in 0.20; use flavor='rsc' instead."
                 warnings.warn(msg, FutureWarning, skip_file_prefixes=_SKIP)
             flavor = "cugraph"
         case "cugraph":
             if deprecate_cugraph:
                 msg = "flavor='cugraph' is deprecated and will be removed in 0.20."
                 warnings.warn(msg, FutureWarning, skip_file_prefixes=_SKIP)
-        case "rapids":
+        case "rsc":
             if theta is not None:
-                msg = "theta is a deprecated cuGraph parameter (it had no effect there) and is ignored by flavor='rapids'; see beta."
+                msg = "theta is a deprecated cuGraph parameter (it had no effect there) and is ignored by flavor='rsc'; see beta."
                 warnings.warn(msg, FutureWarning, skip_file_prefixes=_SKIP)
         case _:
-            msg = f"flavor must be either 'rapids' or 'cugraph', but {flavor!r} was passed."
+            msg = f"flavor must be either 'rsc' or 'cugraph', but {flavor!r} was passed."
             raise ValueError(msg)
     if directed:
         msg = f"Cannot use flavor={flavor!r} with a directed graph."
         raise ValueError(msg)
-    if "partition_type" in clustering_args:
+    if clustering_args.pop("partition_type", None) is not None:
         msg = f"Do not pass in partition_type argument when using flavor={flavor!r}."
         raise ValueError(msg)
     if unknown := set(clustering_args) - _CLUSTERING_ARGS[flavor]:
         msg = f"leiden() got unexpected keyword arguments {sorted(unknown)} for flavor={flavor!r}."
         raise TypeError(msg)
-    if flavor == "rapids" and (_ld is None or not hasattr(_ld, "leiden")):
-        msg = "flavor='rapids' is not available: this build of rapids-singlecell does not include the native Leiden extension (`_leiden_cuda`). To use flavor='cugraph', install the optional cuGraph dependency."
+    if flavor == "rsc" and (_ld is None or not hasattr(_ld, "leiden")):
+        msg = "flavor='rsc' is not available: this build of rapids-singlecell does not include the native Leiden extension (`_leiden_cuda`). To use flavor='cugraph', install the optional cuGraph dependency."
         raise NotImplementedError(msg)
     return flavor
 
 
-def _validate_n_iterations(n_iterations: int, *, flavor: Literal["rapids", "cugraph"]) -> None:
+def _validate_n_iterations(n_iterations: int, *, flavor: Literal["rsc", "cugraph"]) -> None:
     if (
         isinstance(n_iterations, bool)
         or not isinstance(n_iterations, Integral)
@@ -359,7 +360,7 @@ def _validate_n_iterations(n_iterations: int, *, flavor: Literal["rapids", "cugr
         msg = f"n_iterations must be a positive integer or -1, but {n_iterations!r} was passed."
         raise ValueError(msg)
     # flavor="cugraph" ignores n_iterations (see _CUGRAPH_MAX_ITER)
-    if flavor == "rapids" and n_iterations > _N_ITER_WARN:
+    if flavor == "rsc" and n_iterations > _N_ITER_WARN:
         msg = f"n_iterations counts Leiden iterations, not cuGraph levels; values above {_N_ITER_WARN} run until stable (as -1); 2 is recommended."
         warnings.warn(msg, UserWarning, skip_file_prefixes=_SKIP)
 
@@ -381,7 +382,7 @@ def _validate_resolutions(resolution: float | Sequence[float]) -> list[float]:
     return resolutions
 
 
-def _leiden_rapids(
+def _leiden_rsc(
     adjacency,
     resolutions: list[float],
     *,
@@ -394,13 +395,13 @@ def _leiden_rapids(
 ) -> list[SimpleNamespace]:
     """Run every resolution in one native call (`_leiden_cuda.leiden`)."""
     if objective_function.lower() != "modularity":
-        msg = "flavor='rapids' supports objective_function='modularity' (CPM: planned)."
+        msg = "flavor='rsc' supports objective_function='modularity' (CPM: planned)."
         raise NotImplementedError(msg)
     if not (math.isfinite(beta) and beta >= 0):
         msg = f"beta must be finite and >= 0, but {beta!r} was passed."
         raise ValueError(msg)
     if beta > 0:
-        msg = "flavor='rapids' merges along the best edge (beta=0); randomized refinement (beta > 0) is planned."
+        msg = "flavor='rsc' merges along the best edge (beta=0); randomized refinement (beta > 0) is planned."
         raise NotImplementedError(msg)
     if n_iterations > _N_ITER_WARN:  # warned about in `leiden`
         n_iterations = -1
@@ -410,9 +411,7 @@ def _leiden_rapids(
         with cp.cuda.Device(home if source is None else source):
             csr = _as_csr(adjacency)
         if source not in (None, home):
-            from rapids_singlecell.tools._rank_genes_groups._wilcoxon_host import _copy_device_sparse_to_device
-
-            csr = _copy_device_sparse_to_device(csr, home)
+            csr = X_to_GPU(csr, device=home)
         n = csr.shape[0]
         graph, info = None, {"nnz_counted": 0}
         if csr.nnz:
@@ -663,24 +662,26 @@ def _copy_to_device(src: np.ndarray, dst: cp.ndarray, *, narrow_n=None) -> None:
     pinned = [cp.cuda.alloc_pinned_memory(step * src.itemsize) for _ in range(n_buffers)]
     staging = [cp.empty(step, dtype=src.dtype) for _ in range(n_buffers)] if narrow_n is not None else None
     copied = [None] * n_buffers  # event: the copy out of pinned[b] is done
-    for i, lo in enumerate(range(0, count, step)):
-        hi, b = min(lo + step, count), i % n_buffers
-        if copied[b] is not None:
-            copied[b].synchronize()
-        host = np.frombuffer(pinned[b], dtype=src.dtype, count=hi - lo)
-        host[...] = src[lo:hi]
-        target = dst[lo:hi] if staging is None else staging[b][: hi - lo]
-        cp.cuda.runtime.memcpyAsync(
-            target.data.ptr,
-            host.ctypes.data,
-            host.nbytes,
-            cp.cuda.runtime.memcpyHostToDevice,
-            stream.ptr,
-        )
-        if staging is not None:
-            _ld.narrow_indices(target, dst=dst[lo:hi], n=narrow_n, stream=stream.ptr)
-        copied[b] = stream.record()
-    stream.synchronize()
+    try:
+        for i, lo in enumerate(range(0, count, step)):
+            hi, b = min(lo + step, count), i % n_buffers
+            if copied[b] is not None:
+                copied[b].synchronize()
+            host = np.frombuffer(pinned[b], dtype=src.dtype, count=hi - lo)
+            host[...] = src[lo:hi]
+            target = dst[lo:hi] if staging is None else staging[b][: hi - lo]
+            cp.cuda.runtime.memcpyAsync(
+                target.data.ptr,
+                host.ctypes.data,
+                host.nbytes,
+                cp.cuda.runtime.memcpyHostToDevice,
+                stream.ptr,
+            )
+            if staging is not None:
+                _ld.narrow_indices(target, dst=dst[lo:hi], n=narrow_n, stream=stream.ptr)
+            copied[b] = stream.record()
+    finally:
+        stream.synchronize()
 
 
 def _canonicalize(graph: SimpleNamespace) -> SimpleNamespace:
@@ -737,21 +738,34 @@ with suppress(ImportError):
 
 def _workspace_cache_applies() -> bool:
     """True if the current CuPy allocator makes a cudaMalloc per allocation."""
-    if _WORKSPACE_CACHE_BYTES <= 0:
-        return False
+    return _WORKSPACE_CACHE_BYTES > 0 and _current_memory_kind() is not None
+
+
+_DLPACK_CUDA = 2
+_DLPACK_CUDA_MANAGED = 13
+
+
+def _current_memory_kind() -> int | None:
+    """DLPack device type of RMM's active non-pooling resource, if in use."""
     try:
         import rmm
         from rmm.allocators.cupy import rmm_cupy_allocator
     except ImportError:
-        return False
-    return cp.cuda.get_allocator() is rmm_cupy_allocator and type(rmm.mr.get_current_device_resource()) in (
-        rmm.mr.CudaMemoryResource,
-        rmm.mr.ManagedMemoryResource,
-    )
+        return None
+    if cp.cuda.get_allocator() is not rmm_cupy_allocator:
+        return None
+    resource = type(rmm.mr.get_current_device_resource())
+    if resource is rmm.mr.CudaMemoryResource:
+        return _DLPACK_CUDA
+    if resource is rmm.mr.ManagedMemoryResource:
+        return _DLPACK_CUDA_MANAGED
+    return None
 
 
 def _allocate_workspace(nbytes: int, kind: int | None = None) -> cp.ndarray:
-    """A workspace of at least ``nbytes``: the cached one if large enough and in memory of ``kind`` (`_memory_kind`; None: any)."""
+    """A workspace of at least ``nbytes``: the cached one if large enough and in memory of ``kind`` (`_memory_kind`; None: active allocator)."""
+    if kind is None:
+        kind = _current_memory_kind()
     buffer = _WORKSPACE_CACHE.pop(cp.cuda.Device().id, None)
     reuse = buffer is not None and buffer.nbytes >= nbytes and kind in (None, _memory_kind(buffer))
     if not (reuse and _workspace_cache_applies()):
@@ -837,7 +851,13 @@ def _leiden_cugraph(
         try:
             groups = _cugraph_groups(adjacency, resolutions, **kw, use_dask=False)
         except (MemoryError, RuntimeError) as err:
-            if not isinstance(err, MemoryError) and "out_of_memory" not in str(err):
+            is_oom = (
+                isinstance(err, MemoryError)
+                or (isinstance(err, cp.cuda.runtime.CUDARuntimeError) and err.status == 2)
+                or "out_of_memory" in str(err)
+                or "out of memory" in str(err).lower()
+            )
+            if not is_oom or _current_memory_kind() == _DLPACK_CUDA_MANAGED:
                 raise
             groups = None  # the retry starts after the failed call has been freed
         if groups is None:

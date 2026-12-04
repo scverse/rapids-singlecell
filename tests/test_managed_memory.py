@@ -109,7 +109,7 @@ def test_leiden(managed_memory, monkeypatch):
 
     def run(adjacency, **kwargs):
         rng = np.random.default_rng(0)
-        return _leiden._leiden_rapids(adjacency, [1.0], rng=rng, n_iterations=2, use_weights=True, **kwargs)[0]
+        return _leiden._leiden_rsc(adjacency, [1.0], rng=rng, n_iterations=2, use_weights=True, **kwargs)[0]
 
     monkeypatch.setattr(_leiden, "_WORKSPACE_CACHE", {})
     with cp.cuda.using_allocator(cp.get_default_memory_pool().malloc):  # CUDA, not managed, memory

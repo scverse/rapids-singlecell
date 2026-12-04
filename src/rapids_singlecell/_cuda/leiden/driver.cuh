@@ -360,6 +360,7 @@ class LeidenDriver {
             out.iters.push_back(std::move(stat));
             if (final) break;
         }
+        L_.arena.reset();
         launch_quality(P0, C);
         // ranked in place: P0 is rewritten by the next resolution (stream
         // order)

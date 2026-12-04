@@ -24,7 +24,7 @@ from rapids_singlecell.tools import _leiden
 
 HAS_NATIVE = _leiden._ld is not None and hasattr(_leiden._ld, "leiden")
 needs_native = pytest.mark.skipif(not HAS_NATIVE, reason="native Leiden extension not built")
-FLAVORS = ["cugraph", pytest.param("rapids", marks=needs_native)]
+FLAVORS = ["cugraph", pytest.param("rsc", marks=needs_native)]
 
 
 @pytest.fixture
@@ -98,8 +98,8 @@ def _graph(name):
 
 
 def native(adjacency, resolutions=(0.5, 1.0), seed=3, n_iterations=2, **kwargs):
-    """``flavor='rapids'`` with the native seed ``seed`` for every resolution."""
-    return _leiden._leiden_rapids(
+    """``flavor='rsc'`` with the native seed ``seed`` for every resolution."""
+    return _leiden._leiden_rsc(
         adjacency,
         [float(r) for r in np.atleast_1d(resolutions)],
         rng=_LegacyRng(seed),
@@ -476,11 +476,11 @@ def test_copy(adata_neighbors, monkeypatch):
 # ---------- argument handling ----------
 
 
-_FLAVOR_MSG = "flavor must be either 'rapids' or 'cugraph', but 'foo'"
+_FLAVOR_MSG = "flavor must be either 'rsc' or 'cugraph', but 'foo'"
 _N_ITER_MSG = "n_iterations must be a positive integer or -1"
 _RES_MSG = r"resolution must be finite and in \[0, 2\*\*20\]"
 _UNKNOWN_MSG = "unexpected keyword arguments"
-BOTH = ("rapids", "cugraph")
+BOTH = ("rsc", "cugraph")
 
 
 @pytest.mark.parametrize(
@@ -496,9 +496,9 @@ BOTH = ("rapids", "cugraph")
             for r in (-0.5, np.nan, np.inf, -np.inf, 2.0**21, [1.0, np.nan], ["1"], True, [0.5, False])
         ),
         (BOTH, {"resolution": [0.5, 1.0, 0.5]}, ValueError, "must not repeat"),
-        (("rapids",), {"resolution": []}, ValueError, "non-empty"),
-        (("rapids",), {"max_iter": 5}, TypeError, _UNKNOWN_MSG),
-        (("rapids",), {"foo": 1}, TypeError, _UNKNOWN_MSG),
+        (("rsc",), {"resolution": []}, ValueError, "non-empty"),
+        (("rsc",), {"max_iter": 5}, TypeError, _UNKNOWN_MSG),
+        (("rsc",), {"foo": 1}, TypeError, _UNKNOWN_MSG),
         (("cugraph",), {"beta": 0.01}, TypeError, _UNKNOWN_MSG),
         (("cugraph",), {"initial_membership": [0, 1]}, TypeError, _UNKNOWN_MSG),
     ],
@@ -523,7 +523,7 @@ def test_n_iterations_above_limit(adata_neighbors, unpatched_warn):
 
 
 @needs_native
-def test_rapids_parameter_checks(adata_neighbors):
+def test_rsc_parameter_checks(adata_neighbors):
     n = adata_neighbors.n_obs
     for beta in (-0.1, np.nan):
         with pytest.raises(ValueError, match="beta must be finite and >= 0"):
@@ -542,10 +542,10 @@ def test_rapids_parameter_checks(adata_neighbors):
 
 
 @pytest.mark.parametrize("native_module", [None, object()], ids=["absent", "stub"])
-def test_rapids_unavailable(adata_neighbors, monkeypatch, native_module):
+def test_rsc_unavailable(adata_neighbors, monkeypatch, native_module):
     monkeypatch.setattr(_leiden, "_ld", native_module)
-    with pytest.raises(NotImplementedError, match="flavor='rapids' is not available"):
-        rsc.tl.leiden(adata_neighbors, flavor="rapids")
+    with pytest.raises(NotImplementedError, match="flavor='rsc' is not available"):
+        rsc.tl.leiden(adata_neighbors, flavor="rsc")
     assert "leiden" not in adata_neighbors.obs
     # flavor='cugraph' still runs
     rsc.tl.leiden(adata_neighbors, flavor="cugraph", resolution=0.5)
@@ -589,7 +589,7 @@ def _record_flavor_calls(monkeypatch) -> list[str]:
 
         return run
 
-    monkeypatch.setattr(_leiden, "_leiden_rapids", stub("rapids"))
+    monkeypatch.setattr(_leiden, "_leiden_rsc", stub("rsc"))
     monkeypatch.setattr(_leiden, "_leiden_cugraph", stub("cugraph"))
     monkeypatch.setattr(_leiden, "_ld", SimpleNamespace(leiden=None))
     return calls
@@ -599,18 +599,18 @@ def test_default_flavor(adata_neighbors, monkeypatch):
     import inspect
 
     default = inspect.signature(rsc.tl.leiden).parameters["flavor"].default
-    assert default == _leiden._DEFAULT_FLAVOR == "rapids"
+    assert default == _leiden._DEFAULT_FLAVOR == "rsc"
     calls = _record_flavor_calls(monkeypatch)
     with warnings.catch_warnings():
         warnings.simplefilter("error", FutureWarning)
         rsc.tl.leiden(adata_neighbors)
-        rsc.tl.leiden(adata_neighbors, flavor="rapids", resolution=[0.5, 1])
+        rsc.tl.leiden(adata_neighbors, flavor="rsc", resolution=[0.5, 1])
         # the deprecations are tied to the default: with cugraph as the
         # default (as before the flip), cugraph and use_dask calls do not warn
         monkeypatch.setattr(_leiden, "_DEFAULT_FLAVOR", "cugraph")
         rsc.tl.leiden(adata_neighbors, flavor="cugraph", theta=0.5)
         rsc.tl.leiden(adata_neighbors, flavor="cugraph", use_dask=True)
-    assert calls == ["rapids"] * 2 + ["cugraph"] * 2
+    assert calls == ["rsc"] * 2 + ["cugraph"] * 2
 
 
 def test_deprecations(adata_neighbors, monkeypatch, unpatched_warn):
@@ -618,23 +618,23 @@ def test_deprecations(adata_neighbors, monkeypatch, unpatched_warn):
     with pytest.warns(FutureWarning, match=r"flavor='cugraph' is deprecated") as rec:
         rsc.tl.leiden(adata_neighbors, flavor="cugraph")
     assert rec[0].filename == __file__
-    for flavor in ("rapids", "cugraph"):
+    for flavor in ("rsc", "cugraph"):
         with pytest.warns(FutureWarning) as rec:
             rsc.tl.leiden(adata_neighbors, flavor=flavor, use_dask=True)
         # one warning: the use_dask one already names the cuGraph implementation
         assert [str(w.message)[:23] for w in rec] == ["use_dask is deprecated "]
     with pytest.warns(FutureWarning, match=r"theta is a deprecated cuGraph parameter"):
-        rsc.tl.leiden(adata_neighbors, flavor="rapids", theta=1.0)
-    assert calls == ["cugraph", "cugraph", "cugraph", "rapids"]
+        rsc.tl.leiden(adata_neighbors, flavor="rsc", theta=1.0)
+    assert calls == ["cugraph", "cugraph", "cugraph", "rsc"]
 
 
-def test_theta_warns_before_unavailable_rapids(adata_neighbors, monkeypatch):
+def test_theta_warns_before_unavailable_rsc(adata_neighbors, monkeypatch):
     monkeypatch.setattr(_leiden, "_ld", None)
     with (
         pytest.warns(FutureWarning, match="theta"),
         pytest.raises(NotImplementedError),
     ):
-        rsc.tl.leiden(adata_neighbors, flavor="rapids", theta=1.0)
+        rsc.tl.leiden(adata_neighbors, flavor="rsc", theta=1.0)
 
 
 # ---------- seeds ----------
