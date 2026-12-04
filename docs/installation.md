@@ -132,6 +132,30 @@ No CUDA-X Data Science C++ package is needed at build time, so the default isola
 on both CUDA 12 and CUDA 13 without `--no-build-isolation`.
 ```
 
+(gpu-io-install)=
+### Reading data straight into GPU memory (optional)
+
+For out-of-core analysis, {mod}`rapids_singlecell.io` can read zarr data straight into GPU memory and decompress it there,
+with [zarr-kvikio](https://pypi.org/project/zarr-kvikio/), KvikIO and nvCOMP (see {doc}`out_of_core`).
+Install the CUDA wheel with the `rapids` and `io` extras together. For CUDA 13, run
+
+```bash
+pip install --extra-index-url=https://pypi.nvidia.com 'rapids-singlecell-cu13[rapids,io]'
+```
+
+For CUDA 12, use `rapids-singlecell-cu12[rapids,io]`. Source installs provide the matching
+`io-cu12` and `io-cu13` extras. These extras install AnnData ≥ 0.13 for GPU-backed sparse reads.
+With pip-installed CUDA-X Data Science, GPU I/O needs version 26.06 or newer (for nvCOMP ≥ 5.2).
+
+To add GPU I/O to an existing pip environment, keep the native nvCOMP version required by libcudf.
+For CUDA 13 in Bash, run
+
+```bash
+pip install -c <(pip freeze | grep '^nvidia-libnvcomp-') 'anndata[lazy]>=0.13' 'zarr-kvikio[cuda13]>=0.1.1'
+```
+
+Use `'zarr-kvikio[cuda12]>=0.1.1'` for CUDA 12.
+
 ### Install from GitHub
 
 To install the latest development version directly from GitHub:
