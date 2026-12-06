@@ -1,17 +1,40 @@
 from __future__ import annotations
 
 import cupy as cp
+import numpy as np
 import pandas as pd
 import pytest
 import scanpy as sc
+from anndata import AnnData
 from cupyx.scipy import sparse as cusparse
 from scanpy.datasets import pbmc3k
+from scipy import sparse
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
+    as_csc_cupy_dask_array,
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
+
+
+@pytest.mark.parametrize("flavor", ["seurat", "cell_ranger", "seurat_v3", "poisson_gene_selection"])
+@pytest.mark.parametrize("batched", [False, True])
+def test_csc_hvg(client, flavor, batched):
+    rng = np.random.default_rng(42)
+    counts = rng.poisson(np.linspace(0.1, 5, 127), size=(153, 127)).astype(np.float64)
+    counts[::2, :3] = 0
+    if flavor in {"seurat", "cell_ranger"}:
+        counts = np.log1p(counts)
+    matrix = sparse.csc_matrix(counts)
+    reference = AnnData(rsc.get.X_to_GPU(matrix))
+    adata = AnnData(as_csc_cupy_dask_array(matrix, chunks=(-1, 31)))
+    for data in (adata, reference):
+        data.obs["batch"] = np.where(np.arange(data.n_obs) % 2, "a", "b")
+    kwargs = {"flavor": flavor, "n_top_genes": 20, "batch": "obs.batch" if batched else None, "out": True}
+    result = rsc.pp.highly_variable_genes(adata, **kwargs)
+    expected = rsc.pp.highly_variable_genes(reference, **kwargs)
+    pd.testing.assert_frame_equal(result, expected)
 
 
 def _get_anndata():
