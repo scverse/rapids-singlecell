@@ -25,6 +25,7 @@ overhead while retaining oversubscription, but it requires deliberate
 must be large enough to grow beyond VRAM if oversubscription is required.
 For Dask-CUDA clusters, managed memory cannot be combined with the NVLink
 transport option; see the [Dask-CUDA API](https://docs.nvidia.com/dask-cuda/latest/api/).
+In out-of-core workflows, {func}`~rapids_singlecell.dask.start_cluster` configures Dask worker RMM automatically (see {doc}`out_of_core`).
 
 ## Managed Memory
 
