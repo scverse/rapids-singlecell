@@ -123,12 +123,13 @@ inline int n_replicas(i64 entries, i64 n, int max_replicas, i64 budget) {
 }
 
 inline WKind call_wkind(const IngestInfo& info, bool weighted, bool f32,
-                        const std::vector<double>& gammas) {
-    WKind k = WKind::UNIT;
+                        bool directed, const std::vector<double>& gammas) {
+    WKind k = directed ? WKind::I64 : WKind::UNIT;
     bool first = true;
     for (double g : gammas) {
         const int s = scale_for_gamma(scale_s0(info.n_counted, info.wmax), g);
-        const WKind kg = level0_kind(info.flags, weighted, f32, s);
+        const WKind kg = directed ? directed_level0_kind(info, s)
+                                  : level0_kind(info.flags, weighted, f32, s);
         k = first ? kg : (kg == k ? k : WKind::I64);
         first = false;
     }
@@ -231,10 +232,12 @@ struct LevelGraph {
     const float* wf = nullptr;  // fp32: level 0 scaled by 2^s on the fly,
                                 // coarse levels integer sums rounded once to
                                 // fp32 (scale 1)
+    const u32* wu = nullptr;    // uint32 materialised weights (level 0)
     const i64* wq = nullptr;    // int64 W0q (level 0)
     i64 unit = 1;               // UNIT kind: the quantised unit weight
     double scale = 1.0;
     const i64* khat = nullptr;
+    const Strength* kstr = nullptr;
     i64 n = 0, nnz = 0;
     i64 cls[kNumClasses] = {};  // vertices per degree class
     int* cmap = nullptr;        // to level l + 1 (arena bottom)
@@ -244,10 +247,10 @@ struct LevelGraph {
 
     template <typename Fn>
     void with_w(Fn&& fn) const {
-        dispatch_weights(wf, wq, scale, unit, std::forward<Fn>(fn));
+        dispatch_weights(wf, wu, wq, scale, unit, std::forward<Fn>(fn));
     }
     RuntimeEdgeW runtime_w() const {
-        return make_runtime_edge_w(wf, wq, scale, unit);
+        return make_runtime_edge_w(wf, wu, wq, scale, unit);
     }
 };
 
@@ -265,10 +268,12 @@ class LeidenDriver {
         g0_.indptr = q.indptr;
         g0_.indices = q.indices;
         g0_.wf = q.wkind == WKind::F32 ? q.wf32 : nullptr;
+        g0_.wu = q.wkind == WKind::U32 ? q.wu32 : nullptr;
         g0_.wq = q.wkind == WKind::I64 ? q.wq : nullptr;
         g0_.unit = q.wkind == WKind::UNIT ? q.unit_q : 1;
         g0_.scale = std::ldexp(1.0, q.s);
         g0_.khat = L_.l0.khat;
+        g0_.kstr = L_.l0.kstr;
         g0_.n = n;
         g0_.nnz = nnz;
         for (int c = 0; c < kNumClasses; ++c) g0_.cls[c] = q.class_count[c];
@@ -323,7 +328,7 @@ class LeidenDriver {
                 // Q_r of each replica with one copy's 2m_hat
                 run_quality(g0_.indptr, g0_.indices, g0_.runtime_w(), g0_.khat,
                             P0, n, R, Cu, two_m, gamma, L_.final_, L_.ctl, s_,
-                            g0_.nnz, g0_.heavy_rows > 0);
+                            g0_.nnz, g0_.heavy_rows > 0, g0_.kstr);
                 const Control c = readback();
                 int best = 0;
                 for (int r = 1; r < R; ++r)
@@ -367,8 +372,8 @@ class LeidenDriver {
     u32 seed_ = 0;
     u64 s64_ = 0;
     MoveLaunch ml_;                // sweep calls, reused by every LOCAL_MOVE
-    GraphChain graphs_[3];         // one sweep graph per weight kind (WKind)
-    GraphChain refine_graphs_[3];  // PLEIDEN_R R1 - R8, per weight kind
+    GraphChain graphs_[4];         // one sweep graph per weight kind (WKind)
+    GraphChain refine_graphs_[4];  // PLEIDEN_R R1 - R8, per weight kind
     GraphChain stage1_graph_;      // R9 + AGGREGATE stage 1
 
     // Control readback (one sync) with the device invariant checks.
@@ -388,10 +393,12 @@ class LeidenDriver {
         g.indptr = L_.uni.indptr;
         g.indices = L_.uni.indices;
         g.wf = q_.wkind == WKind::F32 ? L_.uni.wf32 : nullptr;
+        g.wu = q_.wkind == WKind::U32 ? L_.uni.wu32 : nullptr;
         g.wq = q_.wkind == WKind::I64 ? L_.uni.wq : nullptr;
         g.unit = g0_.unit;
         g.scale = g0_.scale;
         g.khat = L_.uni.khat;
+        g.kstr = L_.uni.kstr;
         g.n = static_cast<i64>(R) * n_;
         g.nnz = static_cast<i64>(R) * nnz_;
         g.hub_ints = R * g0_.hub_ints;
@@ -408,6 +415,7 @@ class LeidenDriver {
                         std::vector<KernelCall>& compact) {
         MoveParams prm;
         prm.lam = lam_;
+        prm.kstr = g.kstr;
         prm.seed = seed_;
         prm.it = it;
         prm.level = static_cast<u32>(l);
@@ -426,11 +434,28 @@ class LeidenDriver {
                 prm.first_chunk = 1;
                 prm.defer_rest = true;
             }
-            mr = run_local_move(g.indptr, g.indices, w, g.khat, P, g.n, g.cls,
-                                prm, L_.move, L_.ctl, ml_, L_.pinned, s_);
+            if (g.kstr) {
+                if constexpr (KW != WKind::UNIT) {
+                    mr = run_local_move<true>(g.indptr, g.indices, w, g.khat, P,
+                                              g.n, g.cls, prm, L_.move, L_.ctl,
+                                              ml_, L_.pinned, s_);
+                } else {
+                    throw std::logic_error(
+                        "leiden: directed move cannot use UNIT weights");
+                }
+            } else {
+                if constexpr (KW != WKind::U32) {
+                    mr = run_local_move<false>(g.indptr, g.indices, w, g.khat,
+                                               P, g.n, g.cls, prm, L_.move,
+                                               L_.ctl, ml_, L_.pinned, s_);
+                } else {
+                    throw std::logic_error(
+                        "leiden: undirected move cannot use U32 weights");
+                }
+            }
         });
         launch_compact(P, g.n, L_.move, L_.persist.KS, L_.cub, L_.cub_bytes,
-                       L_.ctl, s_, &compact, mr.gate());
+                       L_.ctl, s_, &compact, mr.gate(), L_.persist.KSstr);
         return mr;
     }
 
@@ -443,7 +468,7 @@ class LeidenDriver {
         continue_local_move(mr, ml_, L_.ctl, L_.pinned, s_);
         std::vector<KernelCall> compact;
         launch_compact(P, g.n, L_.move, L_.persist.KS, L_.cub, L_.cub_bytes,
-                       L_.ctl, s_, &compact);
+                       L_.ctl, s_, &compact, {}, L_.persist.KSstr);
         launch_chain(compact, nullptr, s_);
         const Control c = readback();  // SL1
         finish_local_move(mr, c);
@@ -457,6 +482,8 @@ class LeidenDriver {
                              std::vector<KernelCall> pre = {}) {
         RefineParams rp;
         rp.lam = lam_;
+        rp.kstr = g.kstr;
+        rp.KSstr = L_.persist.KSstr;
         rp.ctx_order = ctx(s64_, kTagOrder, it, static_cast<u32>(l), 0, 0);
         g.with_w([&](auto w) {
             constexpr WKind KW = MoveWKindOf<decltype(w)>::value;
@@ -464,14 +491,33 @@ class LeidenDriver {
                                  ? &refine_graphs_[static_cast<int>(KW)]
                                  : nullptr;
             std::vector<KernelCall> r9;  // runs with AGGREGATE stage 1
-            run_refine(g.indptr, g.indices, w, g.khat, P, L_.persist.KS, g.n,
-                       g.n, rp, L_.refine, cmap, L_.cub, L_.cub_bytes, L_.ctl,
-                       s_, &L_.ctl->move_C, rg, &r9, std::move(pre), g.nnz,
-                       g.heavy_rows > 0, L_.pinned);
-            plan =
-                aggregate_begin(g.indptr, g.indices, w, g.khat, g.n, g.nnz,
-                                cmap, opt, L_.aggregate, L_.arena, L_.cub,
-                                L_.cub_bytes, L_.ctl, s_, g.hub, std::move(r9));
+            if (g.kstr) {
+                if constexpr (KW != WKind::UNIT) {
+                    run_refine<true, KW>(
+                        g.indptr, g.indices, w, g.khat, P, L_.persist.KS, g.n,
+                        g.n, rp, L_.refine, cmap, L_.cub, L_.cub_bytes, L_.ctl,
+                        s_, &L_.ctl->move_C, rg, &r9, std::move(pre), g.nnz,
+                        g.heavy_rows > 0, L_.pinned);
+                } else {
+                    throw std::logic_error(
+                        "leiden: directed refine cannot use UNIT weights");
+                }
+            } else {
+                if constexpr (KW != WKind::U32) {
+                    run_refine<false, KW>(
+                        g.indptr, g.indices, w, g.khat, P, L_.persist.KS, g.n,
+                        g.n, rp, L_.refine, cmap, L_.cub, L_.cub_bytes, L_.ctl,
+                        s_, &L_.ctl->move_C, rg, &r9, std::move(pre), g.nnz,
+                        g.heavy_rows > 0, L_.pinned);
+                } else {
+                    throw std::logic_error(
+                        "leiden: undirected refine cannot use U32 weights");
+                }
+            }
+            plan = aggregate_begin(g.indptr, g.indices, w, g.khat, g.kstr, g.n,
+                                   g.nnz, cmap, opt, L_.aggregate, L_.arena,
+                                   L_.cub, L_.cub_bytes, L_.ctl, s_, g.hub,
+                                   std::move(r9));
         });
     }
 
@@ -484,7 +530,7 @@ class LeidenDriver {
     void launch_quality(const int* P, i64 C) {
         run_quality(g0_.indptr, g0_.indices, g0_.runtime_w(), g0_.khat, P, n_,
                     1, C, q_.two_m_hat, gamma_, L_.final_, L_.ctl, s_, g0_.nnz,
-                    g0_.heavy_rows > 0);
+                    g0_.heavy_rows > 0, g0_.kstr);
     }
     Control quality(const int* P, i64 C) {
         launch_quality(P, C);
@@ -623,10 +669,10 @@ class LeidenDriver {
                 agg_set_n_next_kernel<<<1, 1, 0, s_>>>(L_.ctl, pieces);
                 CUDA_CHECK_LAST_ERROR(agg_set_n_next_kernel);
                 g.with_w([&](auto w) {
-                    plan = aggregate_begin(g.indptr, g.indices, w, g.khat, g.n,
-                                           g.nnz, cmap, opt, L_.aggregate,
-                                           arena, L_.cub, L_.cub_bytes, L_.ctl,
-                                           s_, g.hub);
+                    plan = aggregate_begin(g.indptr, g.indices, w, g.khat,
+                                           g.kstr, g.n, g.nnz, cmap, opt,
+                                           L_.aggregate, arena, L_.cub,
+                                           L_.cub_bytes, L_.ctl, s_, g.hub);
                 });
                 c = readback();
             }
@@ -639,7 +685,7 @@ class LeidenDriver {
             }
             const CoarseLevel lv = aggregate_finish(
                 plan, c.n_next, c.nnz_next, c.coarse_hub_ints, L_.aggregate,
-                arena, P, level_partition(lvl + 1), s_,
+                arena, P, level_partition(lvl + 1), s_, g.kstr != nullptr,
                 c.coarse_heavy_rows > 0);
             g.cmap = cmap;
             LevelGraph ng;
@@ -647,6 +693,7 @@ class LeidenDriver {
             ng.indices = lv.indices;
             ng.wf = lv.weights;
             ng.khat = lv.khat;
+            ng.kstr = lv.kstr;
             ng.hub = lv.hub;
             ng.n = lv.n;
             ng.nnz = lv.nnz;
@@ -689,10 +736,12 @@ struct DriverInput {
     IdxPtr indptr;
     IdxPtr indices;
     const void* data = nullptr;
+    const void* incoming = nullptr;
     bool data_f32 = true;
     bool host_input = false;
     i64 n = 0, nnz = 0;
     bool use_weights = true;
+    bool directed = false;
     IngestInfo info;
     std::vector<double> gammas;
     std::vector<u32> seeds;
@@ -722,7 +771,9 @@ inline DriverResult run_leiden(const DriverInput& in, const DriverParams& dp,
     LayoutParams p;
     p.n = in.n;
     p.nnz = in.nnz;
-    p.wkind = call_wkind(in.info, in.use_weights, in.data_f32, in.gammas);
+    p.directed = in.directed;
+    p.wkind = call_wkind(in.info, in.use_weights, in.data_f32, in.directed,
+                         in.gammas);
     p.idx64_input = in.indices.is64;
     p.host_input = in.host_input;
     const int R = n_replicas(in.info.n_counted ? in.nnz : 0, in.n,
@@ -760,7 +811,7 @@ inline DriverResult run_leiden(const DriverInput& in, const DriverParams& dp,
             drv.set_level0(
                 run_quantize(in.indptr, in.indices, in.data, in.data_f32, in.n,
                              in.nnz, in.use_weights, gamma, in.info, L,
-                             ClassThresholds{}, s),
+                             ClassThresholds{}, s, in.incoming),
                 in.n, in.nnz);
             s_prev = sg;
         }
@@ -873,13 +924,17 @@ inline DriverResult call_leiden(
     const std::vector<std::uint32_t>& seeds,
     const optional_gpu_array<const int>& init, const DriverParams& dp,
     std::uintptr_t stream, const nb::object& arena_alloc,
-    const nb::object& arena_free, bool size_if_small = false) {
+    const nb::object& arena_free, bool size_if_small = false,
+    const std::optional<any_ro_array>& incoming = std::nullopt) {
     if (indptr.ndim() != 1 || indptr.size() < 1)
         throw std::invalid_argument("indptr must be 1-D with n + 1 entries");
     const i64 n = static_cast<i64>(indptr.size()) - 1;
     const i64 nnz = static_cast<i64>(indices.size());
     if (static_cast<i64>(data.size()) != nnz)
         throw std::invalid_argument("data and indices must have equal length");
+    if (incoming && !use_weights)
+        throw std::invalid_argument(
+            "directed inputs require explicit arc weights");
     if (n >= kMaxVertices - 1)
         throw std::invalid_argument("leiden: n must be < 2^30 - 1");
     const bool host = check_csr_devices(indptr, indices, data);
@@ -887,6 +942,21 @@ inline DriverResult call_leiden(
     const IdxPtr ip = check_idx_array(indptr, "indptr");
     const IdxPtr ix = check_idx_array(indices, "indices");
     const bool data_f32 = check_data_is_f32(data);
+    if (incoming) {
+        const bool in_host = incoming->device_type() == nb::device::cpu::value;
+        if (incoming->ndim() != 1 ||
+            static_cast<i64>(incoming->size()) != nnz ||
+            incoming->dtype() != data.dtype())
+            throw std::invalid_argument(
+                "incoming must match the shape and dtype of data");
+        if (host) {
+            if (!in_host)
+                throw std::invalid_argument(
+                    "incoming must match the device of data");
+        } else {
+            check_gpu_array_device(*incoming, device, "incoming");
+        }
+    }
     if (workspace) {
         check_gpu_array_device(*workspace, device, "workspace");
         if (workspace->size() > 0)
@@ -925,11 +995,13 @@ inline DriverResult call_leiden(
     in.indptr = ip;
     in.indices = ix;
     in.data = data.data();
+    in.incoming = incoming ? incoming->data() : nullptr;
     in.data_f32 = data_f32;
     in.host_input = host;
     in.n = n;
     in.nnz = nnz;
     in.use_weights = use_weights;
+    in.directed = incoming.has_value();
     in.info = info_from_dict(check);
     in.gammas = resolutions;
     in.seeds.assign(seeds.begin(), seeds.end());
@@ -1001,14 +1073,14 @@ inline void register_api(nb::module_& m) {
            std::vector<std::uint32_t> seeds, int n_iterations,
            optional_gpu_array<const int> initial_membership, int max_replicas,
            std::uintptr_t stream, nb::object arena_alloc, nb::object arena_free,
-           bool size_if_small) {
+           bool size_if_small, std::optional<any_ro_array> incoming) {
             DriverParams dp;
             dp.n_iterations = n_iterations;
             dp.max_replicas = check_max_replicas(max_replicas);
             return result_dict(call_leiden(
                 indptr, indices, data, use_weights, check, workspace, pinned,
                 labels_out, resolutions, seeds, initial_membership, dp, stream,
-                arena_alloc, arena_free, size_if_small));
+                arena_alloc, arena_free, size_if_small, incoming));
         },
         "indptr"_a.noconvert(), nb::kw_only(), "indices"_a.noconvert(),
         "data"_a.noconvert(), "use_weights"_a, "check"_a,
@@ -1018,7 +1090,8 @@ inline void register_api(nb::module_& m) {
         "initial_membership"_a.noconvert().none() = nb::none(),
         "max_replicas"_a = kMaxReplicas, "stream"_a = 0,
         "arena_alloc"_a = nb::none(), "arena_free"_a = nb::none(),
-        "size_if_small"_a = false);
+        "size_if_small"_a = false,
+        "incoming"_a.noconvert().none() = nb::none());
 }
 
 }  // namespace leiden

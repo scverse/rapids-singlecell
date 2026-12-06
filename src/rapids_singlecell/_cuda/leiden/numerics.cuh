@@ -11,8 +11,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "../nb_types.h"
@@ -33,10 +35,12 @@ constexpr int kMaxLevels = 64;
 constexpr i64 kMaxVertices = 1ll << 30;  // R * n < 2^30
 constexpr int kNumSubrounds = 4;
 
-// Level-0 weights. F32: fp32 input quantised on the fly. I64: materialised W0q
-// (fp64 input, an fp32 scale outside [-126, 127], or unit weights with explicit
-// zeros; uncounted entries hold 0). UNIT: the quantised 1.0 (no weights).
-enum class WKind : int { F32 = 0, I64 = 1, UNIT = 2 };
+// Level-0 weights. F32: fp32 input quantised on the fly (or exact fp32
+// materialised sums with scale 1). I64: materialised W0q (fp64 input, an fp32
+// scale outside [-126, 127], or unit weights with explicit zeros; uncounted
+// entries hold 0). UNIT: the quantised 1.0 (no weights). U32: 4-byte
+// materialised uint32 weights when max(q) <= UINT32_MAX.
+enum class WKind : int { F32 = 0, I64 = 1, UNIT = 2, U32 = 3 };
 
 // max(1, rint(w 2^s)) of the exact product, half to even; 0 if w <= 0. The
 // fp32 product is exact for -126 <= s <= 127 (smaller results map to 1).
@@ -93,17 +97,30 @@ struct EdgeW<WKind::UNIT> {
     }
 };
 
+template <>
+struct EdgeW<WKind::U32> {
+    const u32* w;
+    __device__ __forceinline__ i64 operator()(i64 j) const {
+        return static_cast<i64>(w[j]);
+    }
+    __device__ __forceinline__ i64 cs(i64 j) const {
+        return static_cast<i64>(__ldcs(&w[j]));
+    }
+};
+
 // Runtime-dispatched edge weight reader for cold/heavy/fallback kernels
 // (avoids multiplying kernel instantiations by WKind).
 struct RuntimeEdgeW {
     WKind kind = WKind::UNIT;
     const float* wf = nullptr;
+    const u32* wu = nullptr;
     const i64* wq = nullptr;
     float scale = 1.0f;
     i64 unit_q = 0;
 
     __device__ __forceinline__ i64 operator()(i64 j) const {
         if (kind == WKind::F32) return quantize_f32(wf[j], scale);
+        if (kind == WKind::U32) return static_cast<i64>(wu[j]);
         if (kind == WKind::I64) {
             const i64 x = wq[j];
             return x > 0 ? x : 0;
@@ -112,6 +129,7 @@ struct RuntimeEdgeW {
     }
     __device__ __forceinline__ i64 cs(i64 j) const {
         if (kind == WKind::F32) return quantize_f32(__ldcs(&wf[j]), scale);
+        if (kind == WKind::U32) return static_cast<i64>(__ldcs(&wu[j]));
         if (kind == WKind::I64) {
             const i64 x = __ldcs(&wq[j]);
             return x > 0 ? x : 0;
@@ -120,23 +138,28 @@ struct RuntimeEdgeW {
     }
 };
 
-inline RuntimeEdgeW make_runtime_edge_w(const float* wf, const i64* wq,
-                                        double scale, i64 unit_q) {
+inline RuntimeEdgeW make_runtime_edge_w(const float* wf, const u32* wu,
+                                        const i64* wq, double scale,
+                                        i64 unit_q) {
     if (wf)
-        return RuntimeEdgeW{WKind::F32, wf, nullptr, static_cast<float>(scale),
-                            0};
-    if (wq) return RuntimeEdgeW{WKind::I64, nullptr, wq, 1.0f, 0};
-    return RuntimeEdgeW{WKind::UNIT, nullptr, nullptr, 1.0f, unit_q};
+        return RuntimeEdgeW{
+            WKind::F32, wf, nullptr, nullptr, static_cast<float>(scale), 0};
+    if (wu) return RuntimeEdgeW{WKind::U32, nullptr, wu, nullptr, 1.0f, 0};
+    if (wq) return RuntimeEdgeW{WKind::I64, nullptr, nullptr, wq, 1.0f, 0};
+    return RuntimeEdgeW{WKind::UNIT, nullptr, nullptr, nullptr, 1.0f, unit_q};
 }
 
 inline RuntimeEdgeW to_runtime_edge_w(EdgeW<WKind::F32> e) {
-    return RuntimeEdgeW{WKind::F32, e.w, nullptr, e.scale, 0};
+    return RuntimeEdgeW{WKind::F32, e.w, nullptr, nullptr, e.scale, 0};
+}
+inline RuntimeEdgeW to_runtime_edge_w(EdgeW<WKind::U32> e) {
+    return RuntimeEdgeW{WKind::U32, nullptr, e.w, nullptr, 1.0f, 0};
 }
 inline RuntimeEdgeW to_runtime_edge_w(EdgeW<WKind::I64> e) {
-    return RuntimeEdgeW{WKind::I64, nullptr, e.w, 1.0f, 0};
+    return RuntimeEdgeW{WKind::I64, nullptr, nullptr, e.w, 1.0f, 0};
 }
 inline RuntimeEdgeW to_runtime_edge_w(EdgeW<WKind::UNIT> e) {
-    return RuntimeEdgeW{WKind::UNIT, nullptr, nullptr, 1.0f, e.q};
+    return RuntimeEdgeW{WKind::UNIT, nullptr, nullptr, nullptr, 1.0f, e.q};
 }
 
 // Runtime int32/int64 CSR offset or index reader (eliminates IP x IX kernel
@@ -198,18 +221,27 @@ __host__ __device__ __forceinline__ Mult make_mult(i64 a, double lam) {
     Mult m{0ull, 0};
 #ifdef __CUDA_ARCH__
     const double c = __dmul_rn(lam, __ll2double_rn(a));
+    const u64 bits = static_cast<u64>(__double_as_longlong(c));
 #else
     const double c = lam * static_cast<double>(a);
+    u64 bits = 0;
+    std::memcpy(&bits, &c, sizeof(bits));
 #endif
-    if (c == 0.0) return m;
-    int e = 0;
-    const double f = frexp(c, &e);
+    if (bits == 0ull) return m;
+    const int exp_bits = static_cast<int>(bits >> 52);
+    const u64 mant = bits & ((1ull << 52) - 1ull);
+    if (exp_bits > 0) {
+        m.M = (1ull << 63) | (mant << 11);
+        m.sh = 1022 - exp_bits;
+    } else {
 #ifdef __CUDA_ARCH__
-    m.M = __double2ull_rn(ldexp(f, 64));
+        const int lz = __clzll(static_cast<long long>(mant));
 #else
-    m.M = static_cast<u64>(ldexp(f, 64));
+        const int lz = __builtin_clzll(mant);
 #endif
-    m.sh = -e;
+        m.M = mant << lz;
+        m.sh = 1010 + lz;
+    }
     return m;
 }
 
@@ -226,6 +258,60 @@ __host__ __device__ __forceinline__ i64 pen(i64 b, Mult m) {
     const u64 lo = ub * m.M;
     const int l = -m.sh;  // 0 < l < 64 by the headroom bound
     return static_cast<i64>((hi << l) | (lo >> (64 - l)));
+}
+
+// A directed vertex contributes its outgoing strength against incoming
+// community strength, and vice versa. The traversed CSR holds A + A.T,
+// so lam = gamma / (2m) while each cross term uses gamma / m.
+struct DirectedMult {
+    Mult out, in;
+};
+
+__device__ __forceinline__ Mult warp_broadcast(Mult m, int lane) {
+    return {__shfl_sync(kFullMask, m.M, lane),
+            __shfl_sync(kFullMask, m.sh, lane)};
+}
+
+__device__ __forceinline__ DirectedMult warp_broadcast(DirectedMult m,
+                                                       int lane) {
+    return {warp_broadcast(m.out, lane), warp_broadcast(m.in, lane)};
+}
+
+struct alignas(16) Strength {
+    i64 total, out;
+
+    __device__ Strength operator-(Strength b) const {
+        return {total - b.total, out - b.out};
+    }
+};
+
+template <bool Directed>
+__device__ __forceinline__ Strength load_strength(const i64* k,
+                                                  const Strength* ks, i64 i) {
+    if constexpr (Directed)
+        return ks[i];
+    else
+        return {k[i], 0};
+}
+
+template <bool Directed>
+using PenaltyMult = std::conditional_t<Directed, DirectedMult, Mult>;
+
+template <bool Directed>
+__device__ __forceinline__ PenaltyMult<Directed> make_mult(Strength a,
+                                                           double lam) {
+    if constexpr (Directed)
+        return {make_mult(a.out, 2 * lam), make_mult(a.total - a.out, 2 * lam)};
+    else
+        return make_mult(a.total, lam);
+}
+
+__device__ __forceinline__ i64 pen(Strength b, DirectedMult mu) {
+    return pen(b.total - b.out, mu.out) + pen(b.out, mu.in);
+}
+
+__device__ __forceinline__ i64 pen(Strength b, Mult mu) {
+    return pen(b.total, mu);
 }
 
 __host__ __device__ __forceinline__ u64 mix64(u64 x) {
