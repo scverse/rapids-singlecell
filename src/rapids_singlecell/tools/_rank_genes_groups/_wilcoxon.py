@@ -12,6 +12,7 @@ import cupyx.scipy.special as cupyx_special
 import numpy as np
 import scipy.sparse as sp
 
+import rapids_singlecell as rsc
 from rapids_singlecell._compat import DaskArray
 from rapids_singlecell._cuda import _wilcoxon_cuda as _wc
 
@@ -181,7 +182,12 @@ def _rank_dask_batch(rows, template, fmt, options, *, rejected=False):
         large = len(rg.group_codes) * rg.group_sizes > _HALF_INTEGER_LIMIT
         if rg.ireference is not None:
             large[rg.ireference] = False
-        bulk = not rejected and len(large) <= _MAX_RECORD_GROUPS and first.dtype == np.float32
+        bulk = (
+            not rejected
+            and len(rg.group_codes) < 2**31
+            and len(large) <= _MAX_RECORD_GROUPS
+            and first.dtype == np.float32
+        )
         if bulk and first.shape[1] and large.any():
             exact, failed = rank_large_groups(rows, rg, options)
             if exact is not None:
@@ -194,7 +200,7 @@ def _rank_dask_batch(rows, template, fmt, options, *, rejected=False):
         # Dask registers CuPy's spmatrix but not its newer sparse array classes.
         join = concatenate_lookup.dispatch(cpsp.spmatrix if cpsp.issparse(first) else type(first))
         X = first if len(rows) == 1 else join(rows, axis=0)
-        if fmt:
+        if fmt is not None:
             X = X.asformat(fmt)  # stacked CuPy CSC chunks can become COO
             _validate_wilcoxon_sparse_dtype(X)
             if not X.has_canonical_format:
@@ -229,6 +235,8 @@ def _rank_dask_window(window, width, template, options, *, client, workers, comp
         wave = tasks[start : start + row_limit]
         projected = client.compute(wave.ravel().tolist())
         wait(projected)  # Release this wave's full-width input before reading more rows.
+        if any(f.status == "error" for f in projected):
+            client.gather(projected)
         wave.flat = projected
     ranks = [
         client.submit(_rank_dask_batch, panel, template, fmt, options, workers=[worker], pure=False)
@@ -243,28 +251,44 @@ def _worker_rank_memory(dask_worker):
     from distributed.system import MEMORY_LIMIT
 
     _, device = cp.cuda.runtime.memGetInfo()
+    gpu = cp.cuda.Device().pci_bus_id
     rmm = next((p for p in dask_worker.plugins.values() if type(p).__name__ == "RMMSetup"), None)
     pooled = getattr(rmm, "initial_pool_size", None) is not None or getattr(rmm, "async_alloc", False)
     pool = getattr(rmm, "maximum_pool_size", None) if pooled else None
     limit = dask_worker.memory_manager.memory_limit or MEMORY_LIMIT
     remaining = max(0, limit // 2 - dask_worker.monitor.get_process_memory())
     available = min(MEMORY_LIMIT, psutil.virtual_memory().available)
-    return device, pool, get_address_host(dask_worker.address), min(limit // 4, remaining), available
+    return device, pool, get_address_host(dask_worker.address), min(limit // 4, remaining), available, gpu
+
+
+def _worker_pool_bytes(memory) -> int:
+    entries = [(*m, None) if len(m) == 5 else m for m in memory]
+    gpus = Counter((host, gpu) for _, _, host, _, _, gpu in entries if gpu is not None)
+    return min(
+        pool if pool is not None else device // (gpus[(host, gpu)] if gpu is not None else 1)
+        for device, pool, host, _, _, gpu in entries
+    )
 
 
 def _rank_budgets(memory, input_bytes):
     import dask
     from dask.utils import parse_bytes
 
-    hosts = Counter(host for _, _, host, _, _ in memory)
-    limit = min(device // 4 for device, *_ in memory)
+    entries = [(*m, None) if len(m) == 5 else m for m in memory]
+    hosts = Counter(host for _, _, host, _, _, _ in entries)
+    gpus = Counter((host, gpu) for _, _, host, _, _, gpu in entries if gpu is not None)
+    limit = min(device // (4 * (gpus[(host, gpu)] if gpu is not None else 1)) for device, _, host, _, _, gpu in entries)
     # Leave room in a capped pool for reading, normalizing and sorting a CSR chunk.
-    pool = min(pool or device for device, pool, *_ in memory)
+    pool = _worker_pool_bytes(entries)
     default = min(limit, 3 * pool // 10)
-    target = min(limit, pool, parse_bytes(dask.config.get("rapids-singlecell.wilcoxon.batch-size", default=default)))
-    host = min(min(worker, available // (4 * hosts[name])) for _, _, name, worker, available in memory)
+    batch_config = dask.config.get("rapids-singlecell.wilcoxon.batch-size", default=None)
+    batch_size = default if batch_config is None else parse_bytes(batch_config)
+    if batch_size <= 0:
+        raise ValueError("Wilcoxon batch-size must be positive.")
+    target = min(limit, pool, batch_size)
+    host = min(min(worker, available // (4 * hosts[name])) for _, _, name, worker, available, _ in entries)
     # Host transfers pay off when they avoid multiple full CSR scans.
-    use_host = host >= (2 if default < limit else 4) * target and input_bytes > target * len(memory)
+    use_host = host >= (2 if default < limit else 4) * target and input_bytes > target * len(entries)
     return target, host if use_host else 0
 
 
@@ -275,6 +299,8 @@ def _run_dask_wilcoxon(rg, **options):
     from dask.utils import parse_bytes
 
     X = rg.X
+    if any(np.isnan(c) for axis in X.chunks for c in axis):
+        raise ValueError("Dask Wilcoxon requires known chunk sizes. Call compute_chunk_sizes() first.")
     groups = np.asarray([i for i in range(len(rg.groups_order)) if i != rg.ireference], dtype=np.intp)
     if not groups.size:
         return None
@@ -282,26 +308,30 @@ def _run_dask_wilcoxon(rg, **options):
     client = getattr(scheduler, "__self__", None)
     workers = client.nthreads() if hasattr(client, "nthreads") else {}
     fmt = getattr(X._meta, "format", None)
-    entry_bytes = X.itemsize + (X._meta.indices.itemsize if fmt else 0)
+    entry_bytes = X.itemsize + (X._meta.indices.itemsize if fmt is not None else 0)
     target_bytes = parse_bytes(dask.config.get("array.chunk-size"))
     host_bytes = 0
+    pool_bytes = None
     if workers and (isinstance(X._meta, cp.ndarray) or cpsp.issparse(X._meta)):
         memory = client.run(_worker_rank_memory, workers=list(workers))
         target_bytes, host_bytes = _rank_budgets(memory.values(), X.nbytes)
-    row_blocks = (
-        (isinstance(X._meta, cp.ndarray) or cpsp.isspmatrix_csr(X._meta)) and X.numblocks[0] > 1 and X.numblocks[1] == 1
-    )
+        pool_bytes = _worker_pool_bytes(memory.values())
+    is_csr = cpsp.issparse(X._meta) and X._meta.format == "csr"
+    row_blocks = (isinstance(X._meta, cp.ndarray) or is_csr) and X.numblocks[0] > 1 and X.numblocks[1] == 1
     fits_records = X.dtype == np.float32 and X.shape[0] < 2**31 and len(rg.group_sizes) <= _MAX_RECORD_GROUPS
     if options["multi_gpu"] is None:
         options["multi_gpu"] = False
-    use_records = workers and row_blocks and X.shape[1] > 0 and fits_records and options["multi_gpu"] is False
+    use_records = bool(workers) and row_blocks and X.shape[1] > 0 and fits_records and options["multi_gpu"] is False
     template = None
 
     def fallback(lo, hi):
         nonlocal template
         if template is None:
             if use_records:
-                warnings.warn(f"Retrying Wilcoxon genes [{lo}, {hi}) on the windowed rank path.", stacklevel=3)
+                warnings.warn(
+                    f"Retrying Wilcoxon genes [{lo}, {hi}) on the windowed rank path.",
+                    skip_file_prefixes=(*rsc.__path__,),
+                )
             template = copy(rg)
             del template.X, template.labels, template.var_names
             if workers:
@@ -336,10 +366,15 @@ def _run_dask_wilcoxon(rg, **options):
         host_bytes = host_bytes if host_config is None else parse_bytes(host_config)
         if host_bytes < 0:
             raise ValueError("Wilcoxon host-batch-size must be nonnegative.")
-        # Concurrent full-width reads also draw from a small device pool.
-        rank_workers = dict.fromkeys(workers, 1) if host_bytes and host_config is None else workers
         batches = rank_record_windows(
-            rg, options, client, rank_workers, target_bytes, host_budget=host_bytes, fallback=fallback
+            rg,
+            options,
+            client,
+            workers,
+            target_bytes,
+            host_budget=host_bytes,
+            pool_bytes=pool_bytes,
+            fallback=fallback,
         )
     else:
         batches = fallback(0, X.shape[1])

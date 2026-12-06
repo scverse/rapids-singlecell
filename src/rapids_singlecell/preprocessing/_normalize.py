@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import warnings
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, Union
 
@@ -446,18 +447,42 @@ def _row_sums(X: ArrayTypesDask) -> cp.ndarray | DaskArray:
     )
 
 
-def _calc_log1p(X: ArrayTypesDask, base: float | None = None) -> ArrayTypesDask:
+def _has_persisted_futures(X: DaskArray) -> bool:
+    if "distributed" not in sys.modules:
+        return False
+    from distributed import futures_of
+
+    return bool(futures_of(X))
+
+
+def _calc_log1p(
+    X: ArrayTypesDask, base: float | None = None, *, copy: bool = True, _in_dask: bool = False
+) -> ArrayTypesDask:
     if isinstance(X, DaskArray):
-        X = X.map_blocks(_calc_log1p, base=base, meta=_calc_log1p(X._meta, base=base))
-    else:
-        if sparse.issparse(X):
+        dask_copy = copy or _has_persisted_futures(X)
+        X = X.map_blocks(
+            _calc_log1p,
+            base=base,
+            copy=dask_copy,
+            _in_dask=True,
+            meta=_calc_log1p(X._meta, base=base, copy=True),
+        )
+    elif sparse.issparse(X):
+        if not copy and X.dtype.kind == "f":
+            cp.log1p(X.data, out=X.data)
+        elif not copy:
+            X = X._with_data(cp.log1p(X.data), copy=False)
+        else:
             X = X.log1p()
-            if base is not None:
-                X.data /= cp.log(base)
+        if base is not None:
+            X.data /= cp.log(base)
+    else:
+        if not copy and X.dtype.kind == "f" and not (_in_dask and X.base is not None):
+            cp.log1p(X, out=X)
         else:
             X = cp.log1p(X)
-            if base is not None:
-                X /= cp.log(base)
+        if base is not None:
+            X /= cp.log(base)
     return X
 
 
@@ -526,7 +551,8 @@ def log1p(
 
     _check_gpu_X(X, allow_dask=True)
 
-    X = _calc_log1p(X, base=base)
+    detached = out is True or (out is not False and _dest(out) != src)
+    X = _calc_log1p(X, base=base, copy=detached or adata.is_view)
     if out is True:
         return X
     _write_out(adata, X, out=out, dest=src)

@@ -175,18 +175,28 @@ def test_rank_genes_groups_ttest_dask(client, data_kind, dtype, method, mean_in_
 def test_rank_genes_groups_wilcoxon_persisted_dask(client, data_kind):
     if data_kind == "dense":
         adata = pbmc68k_reduced()
-        adata.X = as_dense_cupy_dask_array(adata.X).persist()
+        dask_data = adata.copy()
+        dask_data.X = as_dense_cupy_dask_array(dask_data.X).persist()
+        rsc.get.anndata_to_GPU(adata)
         groupby = "bulk_labels"
     elif data_kind == "sparse":
         adata = pbmc3k_processed()
         org_var_names = adata.var_names
         adata = adata.raw.to_adata()
         adata = adata[:, org_var_names].copy()
-        adata.X = as_sparse_cupy_dask_array(adata.X).persist()
+        dask_data = adata.copy()
+        dask_data.X = as_sparse_cupy_dask_array(dask_data.X).persist()
+        rsc.get.anndata_to_GPU(adata)
         groupby = "louvain"
 
-    result = rsc.tl.rank_genes_groups(adata, groupby=groupby, method="wilcoxon", use=A.X, out=True)
+    expected = rsc.tl.rank_genes_groups(adata, groupby=groupby, method="wilcoxon", use=A.X, out=True)
+    result = rsc.tl.rank_genes_groups(dask_data, groupby=groupby, method="wilcoxon", use=A.X, out=True)
     assert len(result["scores"]) == adata.n_vars
+    for group in expected["scores"].dtype.names:
+        exp_map = dict(zip(expected["names"][group], np.asarray(expected["scores"][group], dtype=float), strict=True))
+        act_map = dict(zip(result["names"][group], np.asarray(result["scores"][group], dtype=float), strict=True))
+        for gene, score in exp_map.items():
+            np.testing.assert_allclose(act_map[gene], score, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

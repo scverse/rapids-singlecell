@@ -1,13 +1,12 @@
 #pragma once
 
-#include <cuda/std/algorithm>
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 #include <thrust/iterator/transform_iterator.h>
 
 #include "wilcoxon_common.cuh"
 
-namespace {
+namespace wilcoxon_panel_detail {
 using Key = unsigned long long;
 using Rank = long long;
 
@@ -19,16 +18,24 @@ __device__ int population(const int* prefix, int lo, int hi) {
 }
 
 struct IsReference {
-    int mask, group;
-    __device__ int operator()(Key key) const {
+    unsigned mask, group;
+    __host__ __device__ int operator()(Key key) const {
         return (key & mask) == group;
+    }
+};
+
+struct StreamSyncGuard {
+    cudaStream_t stream;
+    bool active = false;
+    ~StreamSyncGuard() {
+        if (active) cudaStreamSynchronize(stream);
     }
 };
 
 __device__ int lower(const Key* keys, int lo, int hi, Key target) {
     if (lo == hi || keys[lo] >= target) return lo;
     if (keys[hi - 1] < target) return hi;
-    return cuda::std::lower_bound(keys + lo, keys + hi, target) - keys;
+    return sorted_lower_bound(keys, lo, hi, target);
 }
 
 struct ZeroRun {
@@ -38,15 +45,16 @@ struct ZeroRun {
 
 __global__ void find_zeros(const Key* keys, const int* ptr, const int* prefix,
                            int n, int cols, int shift, ZeroRun* zeros) {
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= cols) return;
-    int a = ptr[col], b = ptr[col + 1];
-    Key zero = ((Key)col << 32) | 0x80000000u;
-    int lo = lower(keys, a, b, zero << shift);
-    int hi = lower(keys, lo, b, (zero + 1) << shift);
-    int missing = n - population(prefix, a, b);
-    int count = missing + population(prefix, lo, hi);
-    zeros[col] = {missing, count, 2LL * population(prefix, a, lo) + count};
+    for (Rank col = (Rank)blockIdx.x * blockDim.x + threadIdx.x; col < cols;
+         col += (Rank)gridDim.x * blockDim.x) {
+        int a = ptr[col], b = ptr[col + 1];
+        Key zero = ((Key)col << 32) | 0x80000000u;
+        int lo = lower(keys, a, b, zero << shift);
+        int hi = lower(keys, lo, b, (zero + 1) << shift);
+        int missing = n - population(prefix, a, b);
+        int count = missing + population(prefix, lo, hi);
+        zeros[col] = {missing, count, 2LL * population(prefix, a, lo) + count};
+    }
 }
 
 // One leader handles each run of equal (gene, value, group) keys.
@@ -55,35 +63,40 @@ __global__ void accumulate_runs(const Key* keys, const int* ptr,
                                 int nnz, int width, int shift, int ref,
                                 bool correct, double scale, Key* rank2,
                                 double* sums, double* ties, int* nonzero) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= nnz || (i && keys[i - 1] == keys[i])) return;
-    Key key = keys[i], value = key >> shift;
-    unsigned order = (unsigned)value;
-    if (order == 0x80000000u) return;
-    int col = value >> 32, g = key & ((1u << shift) - 1), a = ptr[col],
-        b = ptr[col + 1];
-    int lo = lower(keys, a, i, value << shift);
-    int end = lower(keys, i + 1, b, key + 1);
-    int hi = lower(keys, end, b, (value + 1) << shift);
-    int copies = end - i, below = population(prefix, a, lo),
-        equal = population(prefix, lo, hi);
-    if (order > 0x80000000u) below += zeros[col].missing;
-    size_t out = (size_t)col * width + g;
-    // Start each cell at the zero midrank and accumulate only the exact
-    // differences.
-    Rank delta = 2LL * below + equal - zeros[col].rank2;
-    atomicAdd(rank2 + out, (Key)(copies * delta));
-    if (nonzero) atomicAdd(nonzero + out, copies);
-    float x = __uint_as_float(order ^ (order >> 31 ? 0x80000000u : ~0u));
-    atomicAdd(sums + out, copies * stat_value(x, scale));
-    if (!correct) return;
-    if (ref < 0) {
-        if (i == lo && equal > 1) atomicAdd(ties + col, tie3(equal));
-    } else if (g == ref || equal == 0) {
-        if (copies > 1) atomicAdd(ties + out, tie3(copies));
-    } else {
-        atomicAdd(ties + out,
-                  tie3(copies) + 3.0 * copies * equal * (copies + equal));
+    for (Rank idx = (Rank)blockIdx.x * blockDim.x + threadIdx.x; idx < nnz;
+         idx += (Rank)gridDim.x * blockDim.x) {
+        int i = (int)idx;
+        if (i && keys[i - 1] == keys[i]) continue;
+        Key key = keys[i], value = key >> shift;
+        unsigned order = (unsigned)value;
+        if (order == 0x80000000u) continue;
+        int col = value >> 32, g = key & ((1u << shift) - 1), a = ptr[col],
+            b = ptr[col + 1];
+        int lo = lower(keys, a, i, value << shift);
+        int end = key == ~Key(0) ? b : lower(keys, i + 1, b, key + 1);
+        int hi = order == 0xFFFFFFFFu
+                     ? b
+                     : lower(keys, end, b, (value + 1) << shift);
+        int copies = end - i, below = population(prefix, a, lo),
+            equal = population(prefix, lo, hi);
+        if (order > 0x80000000u) below += zeros[col].missing;
+        size_t out = (size_t)col * width + g;
+        // Start each cell at the zero midrank and accumulate only the exact
+        // differences.
+        Rank delta = 2LL * below + equal - zeros[col].rank2;
+        atomicAdd(rank2 + out, (Key)(copies * delta));
+        if (nonzero) atomicAdd(nonzero + out, copies);
+        float x = __uint_as_float(order ^ (order >> 31 ? 0x80000000u : ~0u));
+        atomicAdd(sums + out, copies * stat_value(x, scale));
+        if (!correct) continue;
+        if (ref < 0) {
+            if (i == lo && equal > 1) atomicAdd(ties + col, tie3(equal));
+        } else if (g == ref || equal == 0) {
+            if (copies > 1) atomicAdd(ties + out, tie3(copies));
+        } else {
+            atomicAdd(ties + out,
+                      tie3(copies) + 3.0 * copies * equal * (copies + equal));
+        }
     }
 }
 
@@ -152,33 +165,41 @@ void rank_panel(Array<Key, Device> keys, Array<const int, Device> ptr,
                "invalid packed Wilcoxon output, reference or key width");
     auto stream = (cudaStream_t)stream_ptr;
     RmmScratchPool pool;
+    StreamSyncGuard sync{stream};
     int* reference = ref < 0 ? nullptr : pool.alloc<int>((size_t)nnz + 1);
+    Key* sorted = keys.data();
+    Key* alternate = nnz ? pool.alloc<Key>(nnz) : nullptr;
+    ZeroRun* zeros = pool.alloc<ZeroRun>(cols);
+    size_t sort_bytes = 0, scan_bytes = 0;
+    cub::DoubleBuffer<Key> buffers(sorted, alternate);
+    auto sort_and_scan = [&](void* workspace) {
+        cuda_check(
+            cub::DeviceRadixSort::SortKeys(workspace, sort_bytes, buffers, nnz,
+                                           0, 32 + panel_bits, stream),
+            "Wilcoxon sort");
+        if (reference) {
+            auto flags = thrust::make_transform_iterator(
+                buffers.Current(),
+                IsReference{(1u << group_bits) - 1u, (unsigned)ref});
+            cuda_check(
+                cub::DeviceScan::InclusiveSum(workspace, scan_bytes, flags,
+                                              reference + 1, nnz, stream),
+                "reference scan");
+        }
+    };
+    void* workspace = nullptr;
+    if (nnz) {
+        sort_and_scan(nullptr);
+        workspace = pool.alloc<char>(std::max(sort_bytes, scan_bytes));
+    }
+    sync.active = true;
     if (reference)
         cuda_check(cudaMemsetAsync(reference, 0, sizeof(int), stream),
                    "reference prefix");
-    Key* sorted = keys.data();
     if (nnz) {
-        cub::DoubleBuffer<Key> buffers(sorted, pool.alloc<Key>(nnz));
-        size_t sort_bytes = 0, scan_bytes = 0;
-        auto sort_and_scan = [&](void* workspace) {
-            cuda_check(
-                cub::DeviceRadixSort::SortKeys(workspace, sort_bytes, buffers,
-                                               nnz, 0, 32 + panel_bits, stream),
-                "Wilcoxon sort");
-            if (reference) {
-                auto flags = thrust::make_transform_iterator(
-                    buffers.Current(), IsReference{(1 << group_bits) - 1, ref});
-                cuda_check(
-                    cub::DeviceScan::InclusiveSum(workspace, scan_bytes, flags,
-                                                  reference + 1, nnz, stream),
-                    "reference scan");
-            }
-        };
-        sort_and_scan(nullptr);
-        sort_and_scan(pool.alloc<char>(std::max(sort_bytes, scan_bytes)));
+        sort_and_scan(workspace);
         sorted = buffers.Current();
     }
-    ZeroRun* zeros = pool.alloc<ZeroRun>(cols);
     find_zeros<<<strided_grid(cols, 256), 256, 0, stream>>>(
         sorted, ptr.data(), reference, n, cols, group_bits, zeros);
     CUDA_CHECK_LAST_ERROR(find_zeros);
@@ -194,11 +215,13 @@ void rank_panel(Array<Key, Device> keys, Array<const int, Device> ptr,
                                           ties.data());
     CUDA_CHECK_LAST_ERROR(finish_runs);
     cuda_check(cudaStreamSynchronize(stream), "packed Wilcoxon finish");
+    sync.active = false;
 }
 
 __device__ unsigned dictionary_slot(unsigned key, unsigned* table,
                                     unsigned mask, int* failed) {
     if (!key) return 0;  // Slot zero represents +0.
+    if (*failed) return 0;
     unsigned hash = (key ^ (key >> 16)) * 0x7feb352du;
     hash ^= hash >> 15;
     for (int probe = 0; probe < 128; ++probe) {
@@ -223,12 +246,21 @@ __global__ void transpose_tile(const int* ptr, const int* indices,
     __shared__ unsigned tile[128][33];
     __shared__ uint8_t present[128][33];
     __shared__ int cursor[128];
+    __shared__ int stop_flag;
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    int col0 = first + 128 * blockIdx.y, col = col0 + threadIdx.x;
-    size_t k = (size_t)col * gridDim.x + blockIdx.x;
-    if (threadIdx.x < 128 && col < stop)
+    int col0 = first + 128 * blockIdx.y;
+    int n_cols = min(128, stop - col0);
+    size_t k = 0;
+    if (threadIdx.x < n_cols) {
+        k = (size_t)(col0 + threadIdx.x) * gridDim.x + blockIdx.x;
         cursor[threadIdx.x] = bits >= 0 && k ? prefix[k - 1] - offset : 0;
+    }
     for (int t = 0; t < tiles_per; ++t) {
+        if (bits > 0 && mask) {
+            if (!threadIdx.x) stop_flag = *failed;
+            __syncthreads();
+            if (stop_flag) return;
+        }
         Rank row0 = ((Rank)blockIdx.x * tiles_per + t) * 32;
         if (row0 >= rows) break;
         for (int i = threadIdx.x; i < 4096; i += blockDim.x)
@@ -236,19 +268,17 @@ __global__ void transpose_tile(const int* ptr, const int* indices,
         __syncthreads();
         for (int r = warp; r < 32 && row0 + r < rows; r += blockDim.x / 32) {
             int a = ptr[row0 + r], b = ptr[row0 + r + 1];
-            if (!lane)
-                a = cuda::std::lower_bound(indices + a, indices + b, col0) -
-                    indices;
+            if (!lane) a = sorted_lower_bound(indices, a, b, col0);
             a = __shfl_sync(0xffffffff, a, 0);
             for (Rank p = (Rank)a + lane; p < b; p += 32) {
                 int j = indices[p] - col0;
-                if (j >= min(128, stop - col0)) break;
+                if ((unsigned)j >= (unsigned)n_cols) break;
                 present[j][r] = 1;
                 if (bits >= 0) tile[j][r] = __float_as_uint(data[p]);
             }
         }
         __syncthreads();
-        for (int j = warp; j < 128 && col0 + j < stop; j += blockDim.x / 32) {
+        for (int j = warp; j < n_cols; j += blockDim.x / 32) {
             unsigned lanes = __ballot_sync(0xffffffff, present[j][lane]);
             int base = __shfl_sync(0xffffffff, lane ? 0 : cursor[j], 0);
             if (!lane) cursor[j] = base + __popc(lanes);
@@ -268,8 +298,7 @@ __global__ void transpose_tile(const int* ptr, const int* indices,
         }
         __syncthreads();
     }
-    if (bits < 0 && threadIdx.x < 128 && col < stop)
-        prefix[k] = cursor[threadIdx.x];
+    if (bits < 0 && threadIdx.x < n_cols) prefix[k] = cursor[threadIdx.x];
 }
 
 template <typename Device>
@@ -301,7 +330,7 @@ void transpose_csr(
     transpose_tile<<<grid, 256, 0, (cudaStream_t)stream>>>(
         ptr.data(), indices.data(), data.data(), labels.data(), rows, tiles_per,
         prefix.data(), failed.data(), first, stop, offset, words.data(),
-        groups.data(), table.data(), slots - 1, bits);
+        groups.data(), table.data(), slots ? (unsigned)(slots - 1) : 0u, bits);
     CUDA_CHECK_LAST_ERROR(transpose_tile);
 }
 
@@ -363,4 +392,4 @@ void gather_rank_keys(Array<const unsigned, Device> words,
     CUDA_CHECK_LAST_ERROR(gather_keys);
 }
 
-}  // namespace
+}  // namespace wilcoxon_panel_detail
