@@ -536,7 +536,9 @@ def test_project_window_drop_right_pre_drop_overflow_no_none_leak(monkeypatch):
     codes = da.zeros((X.shape[0], 1), dtype=np.uint16, chunks=(dask_x.chunks[0], 1))
     edges = np.linspace(0, n_vars, 5, dtype=int)
 
-    with Client(processes=False, n_workers=2, threads_per_worker=1, dashboard_address=None) as client:
+    with Client(
+        processes=False, n_workers=2, threads_per_worker=1, memory_limit=None, dashboard_address=None
+    ) as client:
         workers = list(client.nthreads())
         assert len(workers) == 2
         cols_full, _ = _wilcoxon_dask._project_window(

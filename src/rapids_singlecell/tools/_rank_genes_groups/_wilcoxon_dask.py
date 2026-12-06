@@ -413,7 +413,7 @@ def rank_large_groups(rows, rg, options, *, target=None):
     return _record_stats(arrays, rg) if arrays else None, failed
 
 
-def _release(client, *items):
+def _release(client, *items, sync: bool = True):
     from distributed import Future  # type: ignore[import-not-found]
 
     futures = []
@@ -427,7 +427,8 @@ def _release(client, *items):
     if futures:
         for future in futures:
             future.release()
-        client.who_has([])
+        if sync:
+            client.who_has([])
 
 
 def _project_window(
@@ -503,7 +504,8 @@ def _project_window(
             batch.append((i, row, source, task))
         if wave_mode:
             # Peer transfers must not overlap the full-width sparse read or log1p on any owner.
-            wait([task for *_, task in batch])
+            with client.as_current():
+                wait([task for *_, task in batch])
         for i, row, source, task in batch:
             sizes = client.submit(_record_sizes, task, workers=source)
             if on_host:
@@ -559,6 +561,7 @@ def _project_window(
         if peak_active is not None:
             peak_active[0] = max(peak_active[0], in_flight_limit)
 
+    interrupted = False
     try:
         for receipt, (sizes, ok) in completed:
             parts, lane, _, height = pending[receipt]
@@ -630,13 +633,18 @@ def _project_window(
             else:
                 need = max(0, in_flight_limit - len(pending)) if pending else max(1, in_flight_limit)
                 submit((lane + k) % len(lanes) for k in range(need))
+    except BaseException:
+        interrupted = True
+        raise
     finally:
         # A failed receipt can finish before sibling copies. Drain their concrete futures before retrying.
-        discard = [*pending, *pending.values(), previous, columns if pending else ()]
+        discard = [*pending, *pending.values(), previous, columns if (pending or interrupted) else ()]
         completed.clear()
-        wait(discard)
-        if pending:
-            _release(client, discard)
+        if not interrupted:
+            with client.as_current():
+                wait(discard)
+        if pending or interrupted:
+            _release(client, discard, sync=not interrupted)
     if drop_right:
         columns = columns[:half]
         retained = retained[:half]
