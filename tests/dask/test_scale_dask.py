@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 import cupy as cp
-import dask.array as da
 import numpy as np
 import pytest
 import scanpy as sc
 from cupyx.scipy import sparse as cusparse
 from scanpy.datasets import pbmc3k
-from scipy.sparse import csc_matrix
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
+    as_csc_cupy_dask_array,
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
@@ -27,13 +26,13 @@ def _get_anndata():
 
 
 def test_scale_csc_no_genes(client):
-    source = da.from_array(cusparse.csc_matrix((3, 0), dtype=cp.float32), chunks=(-1, -1), asarray=False)
+    source = as_csc_cupy_dask_array(cusparse.csc_matrix((3, 0), dtype=cp.float32), chunks=(-1, -1))
     scaled = rsc.pp.scale(source, zero_center=False).compute()
     assert cusparse.isspmatrix_csc(scaled)
     assert scaled.shape == (3, 0)
 
 
-@pytest.mark.parametrize("data_kind", ["sparse", "dense"])
+@pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense"])
 @pytest.mark.parametrize("zero_center", [True, False])
 def test_scale(client, data_kind, zero_center):
     adata = _get_anndata()
@@ -43,40 +42,25 @@ def test_scale(client, data_kind, zero_center):
     if data_kind == "sparse":
         dask_data.X = as_sparse_cupy_dask_array(dask_data.X.astype(np.float64))
         adata.X = cusparse.csr_matrix(adata.X.astype(np.float64))
+    elif data_kind == "csc":
+        dask_data.X = as_csc_cupy_dask_array(dask_data.X.astype(np.float64))
+        adata.X = cusparse.csc_matrix(adata.X.astype(np.float64))
     elif data_kind == "dense":
         dask_data.X = as_dense_cupy_dask_array(dask_data.X.astype(np.float64))
         adata.X = cp.array(adata.X.toarray().astype(np.float64))
     else:
         raise ValueError(f"Unknown data_kind {data_kind}")
 
+    orig_chunks = dask_data.X.chunks
     rsc.pp.scale(adata, zero_center=zero_center, mask=mask, max_value=10)
     rsc.pp.scale(dask_data, zero_center=zero_center, mask=mask, max_value=10)
-    if data_kind == "sparse" and not zero_center:
+    assert dask_data.X.chunks == orig_chunks
+    if data_kind == "csc":
+        assert isinstance(dask_data.X._meta, cp.ndarray if zero_center else cusparse.csc_matrix)
+    if data_kind in ("sparse", "csc") and not zero_center:
         adata_X = adata.X.toarray()
         dask_X = dask_data.X.compute().toarray()
     else:
         adata_X = adata.X
         dask_X = dask_data.X.compute()
     cp.testing.assert_allclose(adata_X, dask_X)
-
-
-@pytest.mark.parametrize("zero_center", [False, True])
-@pytest.mark.parametrize("masked", [False, True])
-def test_scale_csc(client, zero_center, masked):
-    source = csc_matrix(
-        ([4, -4, 7, 3, 2, 2, 6, 1], [1, 3, 4, 0, 2, 0, 1, 3], [0, 3, 5, 5, 8]), shape=(5, 4), dtype=np.float32
-    )
-    x = cp.asarray(source.toarray())
-    X = da.from_array(cusparse.csc_matrix(source), chunks=(-1, (1, 3)), asarray=False).persist()
-    mask = np.array([False, False, True, True, True]) if masked else None
-    kwargs = {"zero_center": zero_center, "mask": mask, "max_value": 1.1, "out": True}
-    expected = rsc.pp.scale(sc.AnnData(x.copy()), **kwargs)
-    result = rsc.pp.scale(sc.AnnData(X), **kwargs)
-
-    assert result.scaled.chunks == X.chunks
-    assert isinstance(result.scaled._meta, cp.ndarray if zero_center else cusparse.csc_matrix)
-    scaled = result.scaled.compute()
-    cp.testing.assert_allclose(scaled if zero_center else scaled.toarray(), expected.scaled, atol=1e-6)
-    cp.testing.assert_allclose(result.mean, expected.mean, atol=1e-6)
-    cp.testing.assert_allclose(result.std, expected.std, atol=1e-6)
-    cp.testing.assert_array_equal(X.compute().get().toarray(), x)

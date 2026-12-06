@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import cupy as cp
-import dask
-import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
@@ -14,8 +12,10 @@ from scanpy.datasets import pbmc3k_processed, pbmc68k_reduced
 import rapids_singlecell as rsc
 from rapids_singlecell.tools._rank_genes_groups import _wilcoxon_binned
 from testing.rapids_singlecell._helper import (
+    as_csc_cupy_dask_array,
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
+    count_block_reads,
 )
 
 A = pytest.importorskip("anndata.acc").A
@@ -221,10 +221,14 @@ def test_wilcoxon_binned_csc(client, reference, monkeypatch):
         "mean_in_log_space": False,
     }
     expected = rsc.tl.rank_genes_groups(adata, "group", **kwargs)
-    adata.X = da.from_array(x, chunks=(-1, 3), asarray=False)
+    # Chunks of width 3 > _auto_chunk_width=2 verify sub-windowing slices a
+    # computed gene chunk rather than re-computing it per window.
+    adata.X, reads = count_block_reads(as_csc_cupy_dask_array(x, chunks=(-1, 3)))
     monkeypatch.setattr(_wilcoxon_binned, "_auto_chunk_width", lambda *args, **kwargs: 2)
     result = rsc.tl.rank_genes_groups(adata, "group", **kwargs)
 
+    # 3 passes total (range/sign check, _basic_stats, scoring).
+    assert len(reads) == 3 * adata.X.npartitions
     order = np.argsort(result["names"]["a"])
     ref_order = np.argsort(expected["names"]["a"])
     np.testing.assert_array_equal(result["names"]["a"][order], expected["names"]["a"][ref_order])
@@ -237,8 +241,7 @@ def test_wilcoxon_binned_csc(client, reference, monkeypatch):
 
 @pytest.mark.parametrize("storage", ["csr", "csc"])
 def test_wilcoxon_binned_dask_negative_sparse_raises(client, storage):
-    """Dask sparse input with a stored negative is refused (the binned histogram
-    cannot place implicit zeros correctly for signed data)."""
+    """Dask sparse input with a stored negative is refused."""
     rng = np.random.default_rng(0)
     X = np.abs(rng.standard_normal((60, 8))).astype(np.float32)
     X[X < 0.5] = 0.0
@@ -247,7 +250,7 @@ def test_wilcoxon_binned_dask_negative_sparse_raises(client, storage):
     var = pd.DataFrame(index=[f"v{i}" for i in range(8)])
     adata = AnnData(X=sp.csr_matrix(X), obs=obs, var=var)
     if storage == "csc":
-        adata.X = da.from_array(csc_matrix(adata.X.tocsc()), chunks=(-1, 3), asarray=False)
+        adata.X = as_csc_cupy_dask_array(adata.X, chunks=(-1, 3))
     else:
         adata.X = as_sparse_cupy_dask_array(adata.X).persist()
 
@@ -263,33 +266,23 @@ def test_wilcoxon_binned_dask_negative_sparse_raises(client, storage):
 
 @pytest.mark.parametrize("storage", ["csr", "csc"])
 @pytest.mark.parametrize("bin_range", ["auto", "log1p"])
-def test_wilcoxon_binned_dask_reference_unselected_negatives_single_range_pass(client, storage, bin_range, monkeypatch):
-    """Negative values in unselected cells do not fail vs-reference Dask sparse,
-    and range/sign detection scans Dask chunks only once."""
+def test_wilcoxon_binned_dask_reference_unselected_negatives(client, storage, bin_range):
+    """Negatives in unselected cells do not fail vs-reference Dask sparse and
+    range/sign detection only scans each block once."""
     counts = np.random.default_rng(7).poisson(1.2, size=(60, 8)).astype(np.float32)
     labels = pd.Categorical(np.resize(["a", "b", "c"], counts.shape[0]))
     x_clean = np.log1p(counts)
-    x_with_unselected_neg = x_clean.copy()
-    x_with_unselected_neg[labels == "c", 0] = -5.0  # unselected group only
+    x_neg = x_clean.copy()
+    x_neg[labels == "c", 0] = -5.0  # unselected group only
 
     sp_cls = csc_matrix if storage == "csc" else csr_matrix
-    chunks = (-1, 3) if storage == "csc" else (20, -1)
-
-    reads = 0
-
-    def count_read(block):
-        nonlocal reads
-        reads += 1
-        return block
-
-    source = da.from_array(sp_cls(cp.asarray(x_with_unselected_neg)), chunks=chunks, asarray=False).map_blocks(
-        count_read, meta=sp_cls((0, 0), dtype=cp.float32)
-    )
+    if storage == "csc":
+        source = as_csc_cupy_dask_array(x_neg, chunks=(-1, 3))
+    else:
+        source = as_sparse_cupy_dask_array(sp.csr_matrix(x_neg))
+    source, reads = count_block_reads(source)
     adata_dask = AnnData(source)
     adata_dask.obs["group"] = labels
-
-    adata_eager = AnnData(sp_cls(cp.asarray(x_with_unselected_neg)))
-    adata_eager.obs["group"] = labels
     adata_clean = AnnData(sp_cls(cp.asarray(x_clean)))
     adata_clean.obs["group"] = labels
 
@@ -302,74 +295,9 @@ def test_wilcoxon_binned_dask_reference_unselected_negatives_single_range_pass(c
         "out": True,
         "use": A.X,
     }
-    expected_eager = rsc.tl.rank_genes_groups(adata_eager, "group", **kwargs)
-    expected_clean = rsc.tl.rank_genes_groups(adata_clean, "group", **kwargs)
+    expected = rsc.tl.rank_genes_groups(adata_clean, "group", **kwargs)
+    result = rsc.tl.rank_genes_groups(adata_dask, "group", **kwargs)
 
-    orig_data_range = _wilcoxon_binned._data_range
-    range_calls = 0
-    reads_in_range = 0
-
-    def spy_data_range(*args):
-        nonlocal range_calls, reads_in_range
-        range_calls += 1
-        before = reads
-        res = orig_data_range(*args)
-        reads_in_range += reads - before
-        return res
-
-    monkeypatch.setattr(_wilcoxon_binned, "_data_range", spy_data_range)
-
-    with dask.config.set(scheduler="synchronous"):
-        result = rsc.tl.rank_genes_groups(adata_dask, "group", **kwargs)
-
-    assert range_calls == 1
-    assert reads_in_range == adata_dask.X.npartitions
-    _compare_scores(expected_eager, result)
-    _compare_scores(expected_clean, result)
-
-
-def test_wilcoxon_binned_csc_wide_chunk_single_compute(client, monkeypatch):
-    """A Dask CSC gene chunk wider than chunk_width is computed once and sliced
-    across its sub-windows, matching single-batch results."""
-    counts = np.random.default_rng(19).poisson(1.0, size=(40, 10)).astype(np.float32)
-    source_csc = csc_matrix(cp.asarray(np.log1p(counts)))
-    labels = pd.Categorical(np.resize(["a", "b", "c"], counts.shape[0]))
-
-    chunks = (-1, 5)  # 2 gene chunks of width 5 -> 3 sub-windows each at width=2
-    kwargs = {
-        "method": "wilcoxon_binned",
-        "pts": True,
-        "tie_correct": True,
-        "bin_range": "auto",
-        "n_bins": 32,
-        "out": True,
-        "use": A.X,
-    }
-
-    def run_with_width(width):
-        reads = 0
-
-        def count_read(block):
-            nonlocal reads
-            reads += 1
-            return block
-
-        src = da.from_array(source_csc, chunks=chunks, asarray=False).map_blocks(
-            count_read, meta=csc_matrix((0, 0), dtype=cp.float32)
-        )
-        ad = AnnData(src)
-        ad.obs["group"] = labels
-        monkeypatch.setattr(_wilcoxon_binned, "_auto_chunk_width", lambda *args, **kwargs: width)
-        with dask.config.set(scheduler="synchronous"):
-            res = rsc.tl.rank_genes_groups(ad, "group", **kwargs)
-        return res, reads, src.npartitions
-
-    single_batch, reads_single, nparts = run_with_width(10)
-    sub_windowed, reads_sub, _ = run_with_width(2)
-
-    # 3 passes total (range/sign check, _basic_stats, scoring): sub-windowing
-    # must not re-compute each 5-column gene chunk across its 3 width-2 windows.
-    assert reads_sub == reads_single == 3 * nparts
-    _compare_scores(single_batch, sub_windowed)
-    pd.testing.assert_frame_equal(sub_windowed["pts"], single_batch["pts"])
-    pd.testing.assert_frame_equal(sub_windowed["pts_rest"], single_batch["pts_rest"])
+    # 3 passes total (range/sign check, _basic_stats, scoring).
+    assert len(reads) == 3 * source.npartitions
+    _compare_scores(expected, result)

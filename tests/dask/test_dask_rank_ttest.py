@@ -31,17 +31,15 @@ def test_rank_genes_rejects_tiled_csc(client, method):
 
 
 @pytest.mark.parametrize(("method", "cap"), [("t-test", 256 << 10), ("wilcoxon_binned", 4 << 20)])
-def test_rank_csc_chunk_memory(client, method, cap):
+def test_rank_csc_chunk_memory(client, cupy_pool, method, cap):
     # Sixteen gene chunks fit individually, while collecting all grouped
     # summaries or histograms on the GPU would exceed the cap.
     x = sparse.random(256, 1024, density=0.1, format="csc", dtype=np.float32, random_state=42)
     adata = AnnData(da.from_array(x, chunks=(-1, 64)))
     adata.obs["group"] = pd.Categorical(np.arange(adata.n_obs) % 8).rename_categories(str)
     adata.uns["log1p"] = {"base": None}
-    pool = cp.cuda.MemoryPool()
-    pool.set_limit(size=cap)
-    with cp.cuda.using_allocator(pool.malloc):
-        result = rsc.tl.rank_genes_groups(adata, "group", method=method, n_genes=10, out=True)
+    cupy_pool.set_limit(size=cupy_pool.used_bytes() + cap)
+    result = rsc.tl.rank_genes_groups(adata, "group", method=method, n_genes=10, out=True)
     assert result["names"].shape == (10,)
 
 

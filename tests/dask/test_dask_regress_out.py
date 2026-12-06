@@ -3,7 +3,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import cupy as cp
-import dask
 import dask.array as da
 import numpy as np
 import pandas as pd
@@ -13,8 +12,11 @@ from scipy.sparse import random as sp_random
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
+    as_csc_cupy_dask_array,
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
+    count_block_reads,
+    forbid_dask_compute,
 )
 
 
@@ -30,49 +32,29 @@ def _make_adata(n_obs=1000, n_genes=100, density=0.6, dtype="float32"):
     return adata
 
 
+@pytest.mark.parametrize(
+    ("storage", "chunks"),
+    [("csc", (-1, (2, 4, 1))), ("csr", (-1, -1)), ("dense", (-1, -1))],
+    ids=["csc_gene_chunks", "csr_single_chunk", "dense_single_chunk"],
+)
 @pytest.mark.parametrize("covariates", [["batch"], ["n_counts", "percent_mito"]])
-def test_regress_out_csc(client, covariates):
-    adata = _make_adata(n_obs=12, n_genes=7)
-    x = cp.array(adata.X.toarray())
-    adata.X = x
-    expected = rsc.pp.regress_out(adata, covariates, out=True)
-    source = cusparse.csc_matrix(x)
-    reads = []
-
-    def record_read(block, block_info):
-        reads.append(block_info[0]["chunk-location"][1])
-        return block
-
-    panels = da.from_array(source, chunks=(-1, (2, 4, 1)), asarray=False).persist()
-    adata.X = panels.map_blocks(record_read, meta=panels._meta)
-    result = rsc.pp.regress_out(adata, covariates, out=True)
-    assert result.chunks == adata.X.chunks
-    assert isinstance(result._meta, cp.ndarray)
-    assert reads == []
-    cp.testing.assert_allclose(result.blocks[0, 1].compute(), expected[:, 2:6], atol=1e-6)
-    assert reads == [1]
-    cp.testing.assert_allclose(result.compute(), expected, atol=1e-6)
-    np.testing.assert_array_equal(panels.compute().get().toarray(), x.get())
-
-
-@pytest.mark.parametrize("storage", ["csr", "csc", "dense"])
-@pytest.mark.parametrize("covariates", [["batch"], ["n_counts", "percent_mito"]])
-def test_regress_out_single_chunk_lazy(client, storage, covariates):
+def test_regress_out_lazy_gene_chunks(client, storage, chunks, covariates):
     adata = _make_adata(n_obs=12, n_genes=7)
     x = cp.array(adata.X.toarray())
     adata.X = x
     expected = rsc.pp.regress_out(adata, covariates, out=True)
     source = x if storage == "dense" else getattr(cusparse, f"{storage}_matrix")(x)
-    adata.X = da.from_array(source, chunks=(-1, -1), asarray=False)
-    assert adata.X.numblocks == (1, 1)
+    panels = da.from_array(source, chunks=chunks, asarray=False).persist()
+    adata.X, reads = count_block_reads(panels)
 
-    def fail_on_compute(*args, **kwargs):
-        pytest.fail("regress_out computed a single-chunk Dask array")
-
-    with dask.config.set(scheduler=fail_on_compute):
+    with forbid_dask_compute("regress_out computed a lazy Dask array"):
         result = rsc.pp.regress_out(adata, covariates, out=True)
     assert result.chunks == adata.X.chunks
     assert isinstance(result._meta, cp.ndarray)
+    if storage == "csc":
+        cp.testing.assert_allclose(result.blocks[0, 1].compute(), expected[:, 2:6], atol=1e-6)
+        assert reads == [(0, 1)]
+        cp.testing.assert_array_equal(panels.compute().toarray(), x)
     cp.testing.assert_allclose(result.compute(), expected, atol=1e-6)
 
 
@@ -81,18 +63,17 @@ def test_regress_scale_gene_chunks(client, use_csc):
     adata = _make_adata(n_obs=13, n_genes=7, dtype="float64")
     x = cp.asarray(adata.X.toarray())
     adata.X = x
-    expected = rsc.pp.regress_out(adata, "percent_mito", out=True).get()
-    expected = (expected - expected.mean(axis=0)) / expected.std(axis=0, ddof=1)
+    expected = rsc.pp.scale(rsc.pp.regress_out(adata, "percent_mito", out=True), zero_center=True)
 
     chunks = ((13,), (2, 4, 1))
-    adata.X = da.from_array(cusparse.csc_matrix(x) if use_csc else x, chunks=chunks, asarray=False)
+    adata.X = as_csc_cupy_dask_array(x, chunks=chunks) if use_csc else da.from_array(x, chunks=chunks, asarray=False)
     rsc.pp.regress_out(adata, "percent_mito")
     rsc.pp.scale(adata, zero_center=True)
     assert adata.X.chunks == chunks
     cp.testing.assert_allclose(adata.X.compute(), expected, atol=1e-10)
 
 
-@pytest.mark.parametrize("data_kind", ["sparse", "dense"])
+@pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense"])
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 @pytest.mark.flaky(reruns=2, reruns_delay=5)
 def test_regress_out_categorical_dask(client, data_kind, dtype):
@@ -105,10 +86,8 @@ def test_regress_out_categorical_dask(client, data_kind, dtype):
 
     # Dask version
     dask_data = adata.copy()
-    if data_kind == "sparse":
-        dask_data.X = as_sparse_cupy_dask_array(dask_data.X)
-    else:
-        dask_data.X = as_dense_cupy_dask_array(dask_data.X)
+    to_dask = {"sparse": as_sparse_cupy_dask_array, "csc": as_csc_cupy_dask_array, "dense": as_dense_cupy_dask_array}
+    dask_data.X = to_dask[data_kind](dask_data.X)
 
     rsc.pp.regress_out(dask_data, ["batch"])
 
@@ -118,7 +97,7 @@ def test_regress_out_categorical_dask(client, data_kind, dtype):
     cp.testing.assert_allclose(dask_X, ref.X, atol=atol)
 
 
-@pytest.mark.parametrize("data_kind", ["sparse", "dense"])
+@pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense"])
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 @pytest.mark.flaky(reruns=2, reruns_delay=5)
 def test_regress_out_continuous_dask(client, data_kind, dtype):
@@ -131,10 +110,8 @@ def test_regress_out_continuous_dask(client, data_kind, dtype):
 
     # Dask version
     dask_data = adata.copy()
-    if data_kind == "sparse":
-        dask_data.X = as_sparse_cupy_dask_array(dask_data.X)
-    else:
-        dask_data.X = as_dense_cupy_dask_array(dask_data.X)
+    to_dask = {"sparse": as_sparse_cupy_dask_array, "csc": as_csc_cupy_dask_array, "dense": as_dense_cupy_dask_array}
+    dask_data.X = to_dask[data_kind](dask_data.X)
 
     rsc.pp.regress_out(dask_data, ["n_counts", "percent_mito"])
 

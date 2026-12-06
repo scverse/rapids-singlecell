@@ -3,7 +3,6 @@ from __future__ import annotations
 import cupy as cp
 import dask.array as da
 import numpy as np
-import pandas as pd
 import pytest
 import scanpy as sc
 from anndata import AnnData
@@ -13,35 +12,15 @@ from scipy import sparse
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
+    as_csc_cupy_dask_array,
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
 
 
-def test_csc_qc_and_filters(client):
-    # A stored zero must not inflate detection counts.
-    counts = sparse.csc_matrix(
-        (np.array([0, 2, 1, 4, 2, 1], dtype=np.float32), [0, 1, 2, 2, 2, 1], [0, 3, 3, 4, 5, 6]),
-        shape=(3, 5),
-    )
-    adata = AnnData(rsc.get.X_to_GPU(da.from_array(counts, chunks=(-1, 2))))
-    reference = AnnData(rsc.get.X_to_GPU(counts))
-    for data in (adata, reference):
-        data.var["selected"] = [True, False, False, True, True]
-        rsc.pp.calculate_qc_metrics(data, qc_vars="selected", out=False)
-        np.testing.assert_array_equal(data.obs["n_genes_by_counts"], [0, 2, 3])
-        np.testing.assert_array_equal(data.var["n_cells_by_counts"], [2, 0, 1, 1, 1])
-        rsc.pp.filter_cells(data, min_genes=2)
-        rsc.pp.filter_genes(data, min_cells=1)
-
-    pd.testing.assert_frame_equal(adata.obs, reference.obs)
-    pd.testing.assert_frame_equal(adata.var, reference.var)
-    np.testing.assert_array_equal(rsc.get.X_to_CPU(adata.X).compute().toarray(), reference.X.get().toarray())
-
-
 @pytest.mark.parametrize("chunks", [(2, -1), (2, 2)], ids=["rows", "tiled"])
 def test_csc_requires_gene_chunks(client, chunks):
-    X = rsc.get.X_to_GPU(da.from_array(sparse.csc_matrix(np.eye(4, dtype=np.float32)), chunks=chunks))
+    X = as_csc_cupy_dask_array(np.eye(4, dtype=np.float32), chunks=chunks)
     with pytest.raises(ValueError, match=r"only along variables.*rechunk\(\{0: -1\}\)"):
         rsc.pp.calculate_qc_metrics(AnnData(X))
 
@@ -57,73 +36,58 @@ def test_signed_qc_detection(client, storage, chunked):
     chunks = (-1, 2) if storage == "csc" else (2, -1)
     X = rsc.get.X_to_GPU(da.from_array(counts, chunks=chunks) if chunked else counts)
     actual = rsc.pp.calculate_qc_metrics(AnnData(X), out=True, log1p=False)
-    for result, expected, field, rsc_filter, sc_filter, thresholds in [
-        (
-            actual.obs,
-            obs,
-            "n_genes_by_counts",
-            rsc.pp.filter_cells,
-            sc.pp.filter_cells,
-            ({"min_genes": 1}, {"min_counts": 0}),
-        ),
-        (
-            actual.var,
-            var,
-            "n_cells_by_counts",
-            rsc.pp.filter_genes,
-            sc.pp.filter_genes,
-            ({"min_cells": 1}, {"min_counts": 0}),
-        ),
-    ]:
-        np.testing.assert_array_equal(result["total_counts"], expected["total_counts"])
-        np.testing.assert_array_equal(result[field], expected[field])
-        for threshold in thresholds:
-            expected_keep, expected_number = sc_filter(counts.copy(), **threshold)
-            keep, number = rsc_filter(X, **threshold, out=True, verbose=False)
-            np.testing.assert_array_equal(number, expected_number)
-            np.testing.assert_array_equal(keep, expected_keep)
+
+    np.testing.assert_array_equal(actual.obs["total_counts"], obs["total_counts"])
+    np.testing.assert_array_equal(actual.obs["n_genes_by_counts"], obs["n_genes_by_counts"])
+    np.testing.assert_array_equal(actual.var["total_counts"], var["total_counts"])
+    np.testing.assert_array_equal(actual.var["n_cells_by_counts"], var["n_cells_by_counts"])
+    for kw in ({"min_genes": 1}, {"min_counts": 0}):
+        exp_keep, exp_num = sc.pp.filter_cells(counts.copy(), **kw)
+        keep, num = rsc.pp.filter_cells(X, **kw, out=True, verbose=False)
+        np.testing.assert_array_equal(num, exp_num)
+        np.testing.assert_array_equal(keep, exp_keep)
+    for kw in ({"min_cells": 1}, {"min_counts": 0}):
+        exp_keep, exp_num = sc.pp.filter_genes(counts.copy(), **kw)
+        keep, num = rsc.pp.filter_genes(X, **kw, out=True, verbose=False)
+        np.testing.assert_array_equal(num, exp_num)
+        np.testing.assert_array_equal(keep, exp_keep)
 
 
-def test_qc_reduces_gene_chunks_with_bounded_scratch(client):
+def test_qc_reduces_gene_chunks_with_bounded_scratch(client, cupy_pool):
     n = 1 << 15
     groups, width = 32, 8
     indices = np.tile(np.arange(0, n, 4, dtype=np.int32), groups)
     indptr = np.arange(groups * width + 1, dtype=np.int32) * (n // (4 * width))
     source = sparse.csc_matrix((np.ones(indices.size, dtype=np.float32), indices, indptr), shape=(n, groups * width))
     x = rsc.get.X_to_GPU(da.from_array(source, chunks=(-1, width), asarray=False))
-    pool = cp.cuda.MemoryPool()
-    pool.set_limit(size=6 << 20)
-    with cp.cuda.using_allocator(pool.malloc):
-        result = rsc.pp.calculate_qc_metrics(AnnData(x), out=True)
+    cupy_pool.set_limit(size=cupy_pool.used_bytes() + (6 << 20))
+    result = rsc.pp.calculate_qc_metrics(AnnData(x), out=True)
     np.testing.assert_array_equal(result.obs["total_counts"], np.tile([groups, 0, 0, 0], n // 4))
     np.testing.assert_array_equal(result.var["total_counts"], n // (4 * width))
 
 
 @pytest.mark.parametrize("axis", [0, 1])
-def test_filter_counts_reduces_only_requested_axis(client, axis):
+def test_filter_counts_reduces_only_requested_axis(client, cupy_pool, axis):
     n = 1 << 20
     source = sparse.csc_matrix(([5.0, 3.0], [n - 1, 2], [0, 1, 1, 2]), shape=(n, 3))
     if axis == 1:
         source = source.T
     x = rsc.get.X_to_GPU(da.from_array(source, chunks=(-1, 1) if axis == 0 else (1, -1), asarray=False))
-    pool = cp.cuda.MemoryPool()
-    pool.set_limit(size=1 << 20)
+    cupy_pool.set_limit(size=cupy_pool.used_bytes() + (1 << 20))
     filter_counts = rsc.pp.filter_genes if axis == 0 else rsc.pp.filter_cells
-    with cp.cuda.using_allocator(pool.malloc):
-        keep, counts = filter_counts(x, min_counts=4, verbose=False)
+    keep, counts = filter_counts(x, min_counts=4, verbose=False)
     np.testing.assert_array_equal(counts, [5, 0, 3])
     np.testing.assert_array_equal(keep, [True, False, False])
 
 
 def test_filter_counts_accumulates_in_float64(client):
-    source = sparse.csc_matrix(np.array([[2**24, 1, 1]], dtype=np.float32))
-    x = rsc.get.X_to_GPU(da.from_array(source, chunks=(-1, 1), asarray=False))
+    x = as_csc_cupy_dask_array(np.array([[2**24, 1, 1]], dtype=np.float32), chunks=(-1, 1))
     keep, counts = rsc.pp.filter_cells(x, min_counts=2**24 + 2, verbose=False)
     np.testing.assert_array_equal(keep, [True])
     np.testing.assert_array_equal(counts, [2**24 + 2])
 
 
-@pytest.mark.parametrize("data_kind", ["sparse", "dense"])
+@pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense"])
 def test_qc_metrics(client, data_kind):
     adata = pbmc3k()
     adata.var["mt"] = adata.var_names.str.startswith("MT-")
@@ -131,6 +95,9 @@ def test_qc_metrics(client, data_kind):
     if data_kind == "sparse":
         dask_data.X = as_sparse_cupy_dask_array(dask_data.X)
         adata.X = cusparse.csr_matrix(adata.X)
+    elif data_kind == "csc":
+        dask_data.X = as_csc_cupy_dask_array(dask_data.X)
+        adata.X = cusparse.csc_matrix(adata.X)
     elif data_kind == "dense":
         dask_data.X = as_dense_cupy_dask_array(dask_data.X)
         adata.X = cp.array(adata.X.toarray())

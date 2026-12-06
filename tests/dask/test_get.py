@@ -10,6 +10,7 @@ from scipy import sparse
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
+    as_csc_cupy_dask_array,
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
@@ -23,9 +24,7 @@ def test_csc_transfer(client, csc_type):
     gpu = rsc.get.X_to_GPU(x)
     assert gpu.chunks == x.chunks
     assert isinstance(gpu._meta, gpu_csc_matrix)
-    assert gpu._meta.dtype == x.dtype
-    for block in gpu.to_delayed().ravel():
-        assert isinstance(block.compute(), gpu_csc_matrix)
+    assert isinstance(gpu.compute(), gpu_csc_matrix)
 
     cpu = rsc.get.X_to_CPU(gpu)
     assert cpu.chunks == x.chunks
@@ -37,48 +36,50 @@ def test_csc_transfer(client, csc_type):
 
 def test_csc_mask_and_concatenate(client):
     values = np.arange(63, dtype=np.float64).reshape(9, 7)
-    x = rsc.get.X_to_GPU(da.from_array(sparse.csc_matrix(values), chunks=(-1, 2)))
+    x = as_csc_cupy_dask_array(values, chunks=(-1, 2))
     mask = np.arange(9) % 2 == 0
     result = x[mask].compute()
     assert isinstance(result, gpu_csc_matrix)
     np.testing.assert_array_equal(result.get().toarray(), values[mask])
 
 
-@pytest.mark.parametrize("data_kind", ["sparse", "dense"])
+@pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense"])
 def test_get_anndata(client, data_kind):
     adata = pbmc3k_processed()
     dask_adata = adata.copy()
     if data_kind == "sparse":
         adata.X = rsc.get.X_to_GPU(sparse.csr_matrix(adata.X.astype(np.float64)))
         dask_adata.X = as_sparse_cupy_dask_array(dask_adata.X.astype(np.float64))
+    elif data_kind == "csc":
+        adata.X = rsc.get.X_to_GPU(sparse.csc_matrix(adata.X.astype(np.float64)))
+        dask_adata.X = as_csc_cupy_dask_array(dask_adata.X.astype(np.float64))
     elif data_kind == "dense":
         adata.X = cp.array(adata.X.astype(np.float64))
         dask_adata.X = as_dense_cupy_dask_array(dask_adata.X.astype(np.float64))
     else:
         raise ValueError(f"Unknown data_kind {data_kind}")
 
+    is_sparse = data_kind in ("sparse", "csc")
     assert type(adata.X) is type(dask_adata.X._meta)
-
-    if data_kind == "sparse":
-        cp.testing.assert_array_equal(adata.X.toarray(), dask_adata.X.compute().toarray())
-    else:
-        cp.testing.assert_array_equal(adata.X, dask_adata.X.compute())
+    cp.testing.assert_array_equal(
+        adata.X.toarray() if is_sparse else adata.X,
+        dask_adata.X.compute().toarray() if is_sparse else dask_adata.X.compute(),
+    )
 
     rsc.get.anndata_to_CPU(dask_adata)
     rsc.get.anndata_to_CPU(adata)
 
     assert type(adata.X) is type(dask_adata.X._meta)
+    cp.testing.assert_array_equal(
+        adata.X.toarray() if is_sparse else adata.X,
+        dask_adata.X.compute().toarray() if is_sparse else dask_adata.X.compute(),
+    )
 
-    if data_kind == "sparse":
-        cp.testing.assert_array_equal(adata.X.toarray(), dask_adata.X.compute().toarray())
-    else:
-        cp.testing.assert_array_equal(adata.X, dask_adata.X.compute())
     rsc.get.anndata_to_GPU(dask_adata)
     rsc.get.anndata_to_GPU(adata)
 
     assert type(adata.X) is type(dask_adata.X._meta)
-
-    if data_kind == "sparse":
-        cp.testing.assert_array_equal(adata.X.toarray(), dask_adata.X.compute().toarray())
-    else:
-        cp.testing.assert_array_equal(adata.X, dask_adata.X.compute())
+    cp.testing.assert_array_equal(
+        adata.X.toarray() if is_sparse else adata.X,
+        dask_adata.X.compute().toarray() if is_sparse else dask_adata.X.compute(),
+    )

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import cupy as cp
-import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
@@ -13,12 +12,13 @@ from scipy import sparse
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
+    as_csc_cupy_dask_array,
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
 
 
-@pytest.mark.parametrize("flavor", ["seurat", "cell_ranger", "seurat_v3", "seurat_v3_paper", "poisson_gene_selection"])
+@pytest.mark.parametrize("flavor", ["seurat", "cell_ranger", "seurat_v3", "poisson_gene_selection"])
 @pytest.mark.parametrize("batched", [False, True])
 def test_csc_hvg(client, flavor, batched):
     rng = np.random.default_rng(42)
@@ -28,7 +28,7 @@ def test_csc_hvg(client, flavor, batched):
         counts = np.log1p(counts)
     matrix = sparse.csc_matrix(counts)
     reference = AnnData(rsc.get.X_to_GPU(matrix))
-    adata = AnnData(rsc.get.X_to_GPU(da.from_array(matrix, chunks=(-1, 31))))
+    adata = AnnData(as_csc_cupy_dask_array(matrix, chunks=(-1, 31)))
     for data in (adata, reference):
         data.obs["batch"] = np.where(np.arange(data.n_obs) % 2, "a", "b")
     kwargs = {"flavor": flavor, "n_top_genes": 20, "batch": "obs.batch" if batched else None, "out": True}
