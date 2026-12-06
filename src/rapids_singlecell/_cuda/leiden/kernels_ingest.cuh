@@ -169,8 +169,9 @@ __global__ void ingest_scan_heavy_kernel(IdxPtr indptr, IdxPtr indices,
 struct IngestInfo {
     u32 flags = 0;
     u64 wmax_bits = 0;
-    double wmax = 0.0;  // max counted value (1.0 for unit weights)
-    i64 n_counted = 0;  // nnz_c
+    double wmax = 0.0;      // max counted value (1.0 for unit weights)
+    double sym_wmax = 0.0;  // max(out + in) over symmetric directed edges
+    i64 n_counted = 0;      // nnz_c
     u64 h_fwd = 0, h_rev = 0;
     bool has_heavy = false;
 };
@@ -741,14 +742,65 @@ struct QSrcUnit {
     }
 };
 
+template <typename WI, typename WT>
+struct QSrcDirected {
+    const WI* out;
+    const WI* in;
+    int scale;
+    float scale_f;
+    bool fast_f32;
+    WT* weights;
+
+    __device__ __forceinline__ i64 operator()(i64 j, bool off,
+                                              i64& kout) const {
+        i64 qout = 0, qin = 0;
+        if (off) {
+            if constexpr (std::is_same_v<WI, float>) {
+                if (fast_f32) {
+                    qout = quantize_f32(out[j], scale_f);
+                    qin = quantize_f32(in[j], scale_f);
+                } else {
+                    qout = quantize_scaled(static_cast<double>(out[j]), scale);
+                    qin = quantize_scaled(static_cast<double>(in[j]), scale);
+                }
+            } else {
+                qout = quantize_scaled(static_cast<double>(out[j]), scale);
+                qin = quantize_scaled(static_cast<double>(in[j]), scale);
+            }
+        }
+        kout += qout;
+        const i64 q = qout + qin;
+        weights[j] = static_cast<WT>(q);
+        return q;
+    }
+};
+
+// Directed edges whose positive out/in weights are all 1.0 with s >= 0:
+// exact {0, 1, 2} * 2^s stored as fp32 {0.0f, 1.0f, 2.0f} with scale 2^s.
+template <typename WI>
+struct QSrcDirectedExactF32 {
+    const WI* out;
+    const WI* in;
+    i64 unit_q;
+    float* weights;
+
+    __device__ __forceinline__ i64 operator()(i64 j, bool off,
+                                              i64& kout) const {
+        const int co = (off && out[j] > WI(0)) ? 1 : 0;
+        const int ci = (off && in[j] > WI(0)) ? 1 : 0;
+        if (co) kout += unit_q;
+        const int c = co + ci;
+        weights[j] = static_cast<float>(c);
+        return static_cast<i64>(c) * unit_q;
+    }
+};
+
 // I2, warp per row; also writes the int64 offsets and int32 indices copies.
-template <typename Src>
-__global__ void quantize_degrees_kernel(IdxPtr indptr, IdxPtr indices, Src src,
-                                        i64 n, ClassThresholds th,
-                                        bool split_heavy,
-                                        i64* __restrict__ indptr64,
-                                        int* __restrict__ idx32,
-                                        i64* __restrict__ khat, Control* ctl) {
+template <typename Src, bool Directed = false>
+__global__ void quantize_degrees_kernel(
+    IdxPtr indptr, IdxPtr indices, Src src, i64 n, ClassThresholds th,
+    bool split_heavy, i64* __restrict__ indptr64, int* __restrict__ idx32,
+    i64* __restrict__ khat, Strength* __restrict__ kstr, Control* ctl) {
     __shared__ i64 s_two_m[kWarpsPerBlock];
     __shared__ i64 s_hub[kWarpsPerBlock];
     __shared__ i64 s_heavy[kWarpsPerBlock];
@@ -767,25 +819,35 @@ __global__ void quantize_degrees_kernel(IdxPtr indptr, IdxPtr indices, Src src,
                 const int c = degree_class(deg, th);
                 indptr64[v] = b;
                 if (v == n - 1) indptr64[n] = e;
-                khat[v] = 0;
+                if constexpr (Directed)
+                    kstr[v] = {0, 0};
+                else
+                    khat[v] = 0;
                 hub += hub_ints(deg);
                 ++heavy;
                 ++cls[c];
             }
             continue;
         }
-        i64 k = 0;
+        i64 k = 0, ko = 0;
         for (i64 j = b + lane; j < e; j += kWarp) {
             const i64 u = indices[j];
             if (idx32) idx32[j] = static_cast<int>(u);
-            k += src(j, u != v);
+            if constexpr (Directed)
+                k += src(j, u != v, ko);
+            else
+                k += src(j, u != v);
         }
         k = warp_sum(k);
+        if constexpr (Directed) ko = warp_sum(ko);
         if (lane == 0) {
             const int c = degree_class(deg, th);
             indptr64[v] = b;
             if (v == n - 1) indptr64[n] = e;
-            khat[v] = k;
+            if constexpr (Directed)
+                kstr[v] = {k, ko};
+            else
+                khat[v] = k;
             two_m += k;
             hub += hub_ints(deg);
             if (deg > kHeavyRowDeg) ++heavy;
@@ -823,14 +885,16 @@ __global__ void quantize_degrees_kernel(IdxPtr indptr, IdxPtr indices, Src src,
     }
 }
 
-template <typename Src>
+template <typename Src, bool Directed = false>
 __global__ void quantize_degrees_heavy_kernel(IdxPtr indptr, IdxPtr indices,
                                               Src src, i64 n, i64 nnz,
                                               int* __restrict__ idx32,
                                               i64* __restrict__ khat,
+                                              Strength* __restrict__ kstr,
                                               Control* ctl) {
     __shared__ i64 s_rows[3];
     __shared__ i64 s_w[kWarpsPerBlock];
+    __shared__ i64 s_wo[kWarpsPerBlock];
     const int tid = threadIdx.x;
     const int lane = tid & (kWarp - 1), wib = tid / kWarp;
     const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
@@ -840,23 +904,40 @@ __global__ void quantize_degrees_heavy_kernel(IdxPtr indptr, IdxPtr indices,
         const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
         for_each_heavy_row_in_tile(
             indptr, n, e0, e1, s_rows, [&](i64 v, i64, i64, i64 sb, i64 se) {
-                i64 k = 0;
+                i64 k = 0, ko = 0;
                 for (i64 j = sb + tid; j < se; j += blockDim.x) {
                     const i64 u = indices[j];
                     if (idx32) idx32[j] = static_cast<int>(u);
-                    k += src(j, u != v);
+                    if constexpr (Directed)
+                        k += src(j, u != v, ko);
+                    else
+                        k += src(j, u != v);
                 }
                 k = warp_sum(k);
-                if (lane == 0) s_w[wib] = k;
+                if constexpr (Directed) ko = warp_sum(ko);
+                if (lane == 0) {
+                    s_w[wib] = k;
+                    if constexpr (Directed) s_wo[wib] = ko;
+                }
                 __syncthreads();
                 if (tid == 0) {
-                    i64 sum = 0;
-                    for (int q = 0; q < kWarpsPerBlock; ++q) sum += s_w[q];
-                    if (sum) {
+                    i64 sum = 0, sum_o = 0;
+                    for (int q = 0; q < kWarpsPerBlock; ++q) {
+                        sum += s_w[q];
+                        if constexpr (Directed) sum_o += s_wo[q];
+                    }
+                    if constexpr (Directed) {
+                        if (sum)
+                            atomicAdd(reinterpret_cast<u64*>(&kstr[v].total),
+                                      static_cast<u64>(sum));
+                        if (sum_o)
+                            atomicAdd(reinterpret_cast<u64*>(&kstr[v].out),
+                                      static_cast<u64>(sum_o));
+                    } else if (sum) {
                         atomicAdd(reinterpret_cast<u64*>(&khat[v]),
                                   static_cast<u64>(sum));
-                        block_two_m += sum;
                     }
+                    block_two_m += sum;
                 }
                 __syncthreads();
             });
@@ -868,9 +949,11 @@ __global__ void quantize_degrees_heavy_kernel(IdxPtr indptr, IdxPtr indices,
 
 __global__ void replicate_union_verts_kernel(const i64* __restrict__ indptr0,
                                              const i64* __restrict__ khat0,
+                                             const Strength* __restrict__ kstr0,
                                              i64 n, i64 nnz0, int R,
                                              i64* __restrict__ indptr_u,
-                                             i64* __restrict__ khat_u) {
+                                             i64* __restrict__ khat_u,
+                                             Strength* __restrict__ kstr_u) {
     const i64 rows = static_cast<i64>(R) * n;
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 x = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -878,14 +961,18 @@ __global__ void replicate_union_verts_kernel(const i64* __restrict__ indptr0,
         const i64 r = x / n, v = x - r * n;
         indptr_u[x] = r * nnz0 + indptr0[v];
         if (x == rows - 1) indptr_u[rows] = static_cast<i64>(R) * nnz0;
-        khat_u[x] = khat0[v];
+        if (kstr_u)
+            kstr_u[x] = kstr0[v];
+        else
+            khat_u[x] = khat0[v];
     }
 }
 
 __global__ void replicate_union_edges_kernel(
     const int* __restrict__ idx0, const float* __restrict__ wf0,
-    const i64* __restrict__ wq0, i64 n, i64 nnz0, int R,
-    int* __restrict__ idx_u, float* __restrict__ wf_u, i64* __restrict__ wq_u) {
+    const u32* __restrict__ wu0, const i64* __restrict__ wq0, i64 n, i64 nnz0,
+    int R, int* __restrict__ idx_u, float* __restrict__ wf_u,
+    u32* __restrict__ wu_u, i64* __restrict__ wq_u) {
     const i64 total = static_cast<i64>(R) * nnz0;
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 e = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -893,6 +980,7 @@ __global__ void replicate_union_edges_kernel(
         const i64 r = e / nnz0, j = e - r * nnz0;
         idx_u[e] = static_cast<int>(r * n) + idx0[j];
         if (wf_u) wf_u[e] = wf0[j];
+        if (wu_u) wu_u[e] = wu0[j];
         if (wq_u) wq_u[e] = wq0[j];
     }
 }
@@ -901,6 +989,20 @@ inline WKind level0_kind(u32 flags, bool weighted, bool data_is_f32, int s) {
     if (!weighted) return (flags & kFlagUnitZero) ? WKind::I64 : WKind::UNIT;
     if (data_is_f32 && s >= kF32ScaleMin && s <= kF32ScaleMax)
         return WKind::F32;
+    return WKind::I64;
+}
+
+inline bool directed_fits_u32(const IngestInfo& info, int s) {
+    // qout + qin <= 2 + ceil(ldexp(sym_wmax, s)) <= 4294967293 <= UINT32_MAX.
+    return std::isfinite(info.sym_wmax) &&
+           std::ldexp(info.sym_wmax, s) <= 4294967290.0;
+}
+
+inline WKind directed_level0_kind(const IngestInfo& info, int s) {
+    if ((info.flags & kFlagDirectedExactF32) != 0 && s >= 0 &&
+        s <= kF32ScaleMax)
+        return WKind::F32;
+    if (directed_fits_u32(info, s)) return WKind::U32;
     return WKind::I64;
 }
 
@@ -915,6 +1017,7 @@ struct QuantizeResult {
     const i64* indptr = nullptr;
     const int* indices = nullptr;
     const float* wf32 = nullptr;
+    const u32* wu32 = nullptr;
     const i64* wq = nullptr;
 };
 
@@ -930,9 +1033,11 @@ inline QuantizeResult run_quantize(IdxPtr indptr, IdxPtr indices,
                                    i64 nnz, bool use_weights, double gamma,
                                    const IngestInfo& info, Layout& L,
                                    const ClassThresholds& th,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream,
+                                   const void* incoming = nullptr) {
     check_gamma(gamma);
-    if (info.flags & (kFlagNonCanonical | kFlagAsymmetric))
+    if ((info.flags & kFlagNonCanonical) ||
+        (!incoming && (info.flags & kFlagAsymmetric)))
         throw std::invalid_argument(
             "leiden: input must be canonical and symmetric (run canonicalize / "
             "A + A.T first)");
@@ -949,65 +1054,126 @@ inline QuantizeResult run_quantize(IdxPtr indptr, IdxPtr indices,
     const bool weighted = use_weights;
     res.s = scale_for_gamma(scale_s0(info.n_counted, info.wmax), gamma);
     res.unit_q = weighted ? 0 : unit_weight(res.s);
-    res.wkind = level0_kind(info.flags, weighted, data_f32, res.s);
-    // fp32 host input with resolutions of both kinds has an I64 layout without
-    // an fp32 copy: its F32 resolutions read the identical W0q
-    if (host && res.wkind == WKind::F32 && L.l0.wf32 == nullptr &&
-        L.l0.wq != nullptr)
-        res.wkind = WKind::I64;
+    if (incoming) {
+        res.wkind = directed_level0_kind(info, res.s);
+        if (res.wkind == WKind::F32 && L.l0.wf32 == nullptr) {
+            if (L.l0.wu32 != nullptr && directed_fits_u32(info, res.s))
+                res.wkind = WKind::U32;
+            else if (L.l0.wq != nullptr)
+                res.wkind = WKind::I64;
+        }
+        if (res.wkind == WKind::U32 && L.l0.wu32 == nullptr &&
+            L.l0.wq != nullptr)
+            res.wkind = WKind::I64;
+    } else {
+        res.wkind = level0_kind(info.flags, weighted, data_f32, res.s);
+        // fp32 host input with resolutions of both kinds has an I64 layout
+        // without an fp32 copy: its F32 resolutions read the identical W0q
+        if (host && res.wkind == WKind::F32 && L.l0.wf32 == nullptr &&
+            L.l0.wq != nullptr)
+            res.wkind = WKind::I64;
+    }
     const bool ok = (res.wkind != WKind::I64 || L.l0.wq != nullptr) &&
+                    (res.wkind != WKind::U32 || L.l0.wu32 != nullptr) &&
                     ((idx_is_32 && !host) || L.l0.indices != nullptr) &&
-                    (res.wkind != WKind::F32 || !host || L.l0.wf32 != nullptr);
+                    (res.wkind != WKind::F32 || (!host && !incoming) ||
+                     L.l0.wf32 != nullptr);
     if (!ok) throw std::logic_error("leiden: the layout lacks a level-0 array");
     Control* ctl = L.ctl;
     clear_control(ctl, stream);
     int* idx32 = idx_is_32 && !host ? nullptr : L.l0.indices;
-    float* wf32_copy = host ? L.l0.wf32 : nullptr;
+    float* wf32_copy = (host || incoming) ? L.l0.wf32 : nullptr;
     res.indptr = L.l0.indptr;
     res.indices = idx32 != nullptr ? idx32 : static_cast<const int*>(indices.p);
     res.wf32 = res.wkind != WKind::F32 ? nullptr
                : wf32_copy != nullptr  ? wf32_copy
                                        : static_cast<const float*>(data);
+    res.wu32 = res.wkind == WKind::U32 ? L.l0.wu32 : nullptr;
     res.wq = res.wkind == WKind::I64 ? L.l0.wq : nullptr;
 
     const bool split_heavy = info.has_heavy && nnz > kHeavyRowDeg;
     if (n > 0) {
-        auto launch = [&](auto src) {
+        auto launch_undir = [&](auto src) {
             using Src = decltype(src);
-            const unsigned g =
-                grid_occ(quantize_degrees_kernel<Src>, n, kWarpsPerBlock);
-            quantize_degrees_kernel<Src><<<g, kBlock, 0, stream>>>(
+            const unsigned g = grid_occ(quantize_degrees_kernel<Src, false>, n,
+                                        kWarpsPerBlock);
+            quantize_degrees_kernel<Src, false><<<g, kBlock, 0, stream>>>(
                 indptr, indices, src, n, th, split_heavy, L.l0.indptr, idx32,
-                L.l0.khat, ctl);
+                L.l0.khat, nullptr, ctl);
             CUDA_CHECK_LAST_ERROR(quantize_degrees_kernel);
             if (split_heavy) {
                 const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
-                quantize_degrees_heavy_kernel<Src>
-                    <<<grid_occ(quantize_degrees_heavy_kernel<Src>, ntiles, 1),
+                quantize_degrees_heavy_kernel<Src, false>
+                    <<<grid_occ(quantize_degrees_heavy_kernel<Src, false>,
+                                ntiles, 1),
                        kBlock, 0, stream>>>(indptr, indices, src, n, nnz, idx32,
-                                            L.l0.khat, ctl);
+                                            L.l0.khat, nullptr, ctl);
                 CUDA_CHECK_LAST_ERROR(quantize_degrees_heavy_kernel);
             }
         };
-        if (res.wkind == WKind::UNIT) {
-            launch(QSrcUnit{res.unit_q});
+        auto launch_dir = [&](auto src) {
+            using Src = decltype(src);
+            const unsigned g =
+                grid_occ(quantize_degrees_kernel<Src, true>, n, kWarpsPerBlock);
+            quantize_degrees_kernel<Src, true><<<g, kBlock, 0, stream>>>(
+                indptr, indices, src, n, th, split_heavy, L.l0.indptr, idx32,
+                nullptr, L.l0.kstr, ctl);
+            CUDA_CHECK_LAST_ERROR(quantize_degrees_kernel);
+            if (split_heavy) {
+                const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
+                quantize_degrees_heavy_kernel<Src, true>
+                    <<<grid_occ(quantize_degrees_heavy_kernel<Src, true>,
+                                ntiles, 1),
+                       kBlock, 0, stream>>>(indptr, indices, src, n, nnz, idx32,
+                                            nullptr, L.l0.kstr, ctl);
+                CUDA_CHECK_LAST_ERROR(quantize_degrees_heavy_kernel);
+            }
+        };
+        if (incoming) {
+            auto dispatch_dir = [&](auto* out_p, auto* in_p) {
+                using WI =
+                    std::remove_const_t<std::remove_pointer_t<decltype(out_p)>>;
+                const bool fast_f32 = std::is_same_v<WI, float> &&
+                                      res.s >= kF32ScaleMin &&
+                                      res.s <= kF32ScaleMax;
+                const float scale_f = fast_f32 ? std::ldexp(1.0f, res.s) : 0.0f;
+                if (res.wkind == WKind::F32) {
+                    launch_dir(QSrcDirectedExactF32<WI>{
+                        out_p, in_p, unit_weight(res.s), L.l0.wf32});
+                } else if (res.wkind == WKind::U32) {
+                    launch_dir(QSrcDirected<WI, u32>{
+                        out_p, in_p, res.s, scale_f, fast_f32, L.l0.wu32});
+                } else {
+                    launch_dir(QSrcDirected<WI, i64>{
+                        out_p, in_p, res.s, scale_f, fast_f32, L.l0.wq});
+                }
+            };
+            if (data_f32)
+                dispatch_dir(static_cast<const float*>(data),
+                             static_cast<const float*>(incoming));
+            else
+                dispatch_dir(static_cast<const double*>(data),
+                             static_cast<const double*>(incoming));
+        } else if (res.wkind == WKind::UNIT) {
+            launch_undir(QSrcUnit{res.unit_q});
         } else if (res.wkind == WKind::I64) {
             if (data_f32)
-                launch(QSrcMat<float>{
+                launch_undir(QSrcMat<float>{
                     EntryValue<float>{static_cast<const float*>(data),
                                       weighted},
                     res.s, L.l0.wq});
             else
-                launch(QSrcMat<double>{
+                launch_undir(QSrcMat<double>{
                     EntryValue<double>{static_cast<const double*>(data),
                                        weighted},
                     res.s, L.l0.wq});
         } else if (data_f32) {
             const float* wf = static_cast<const float*>(data);
             if (wf32_copy != nullptr)
-                launch(QSrcF32Copy{wf, std::ldexp(1.0f, res.s), wf32_copy});
+                launch_undir(
+                    QSrcF32Copy{wf, std::ldexp(1.0f, res.s), wf32_copy});
             else
-                launch(QSrcF32{wf, std::ldexp(1.0f, res.s)});
+                launch_undir(QSrcF32{wf, std::ldexp(1.0f, res.s)});
         }
     } else {
         cuda_check(cudaMemsetAsync(L.l0.indptr, 0, sizeof(i64), stream),
@@ -1017,15 +1183,16 @@ inline QuantizeResult run_quantize(IdxPtr indptr, IdxPtr indices,
     // I4: replica union (iteration 1; rebuilt when s changes)
     if (L.p.replicas > 1 && n > 0) {
         replicate_union_verts_kernel<<<grid_items(L.p.n_union()), kBlock, 0,
-                                       stream>>>(L.l0.indptr, L.l0.khat, n, nnz,
-                                                 L.p.replicas, L.uni.indptr,
-                                                 L.uni.khat);
+                                       stream>>>(
+            L.l0.indptr, L.l0.khat, L.l0.kstr, n, nnz, L.p.replicas,
+            L.uni.indptr, L.uni.khat, L.uni.kstr);
         CUDA_CHECK_LAST_ERROR(replicate_union_verts_kernel);
         if (nnz > 0) {
             replicate_union_edges_kernel<<<grid_items(L.p.nnz_union()), kBlock,
                                            0, stream>>>(
-                res.indices, res.wf32, res.wq, n, nnz, L.p.replicas,
+                res.indices, res.wf32, res.wu32, res.wq, n, nnz, L.p.replicas,
                 L.uni.indices, res.wkind == WKind::F32 ? L.uni.wf32 : nullptr,
+                res.wkind == WKind::U32 ? L.uni.wu32 : nullptr,
                 res.wkind == WKind::I64 ? L.uni.wq : nullptr);
             CUDA_CHECK_LAST_ERROR(replicate_union_edges_kernel);
         }
@@ -1064,6 +1231,8 @@ inline IngestInfo info_from_dict(const nb::dict& d) {
     r.wmax = nb::cast<double>(d["wmax"]);
     r.has_heavy =
         d.contains("has_heavy") ? nb::cast<bool>(d["has_heavy"]) : true;
+    r.sym_wmax =
+        d.contains("sym_wmax") ? nb::cast<double>(d["sym_wmax"]) : 2.0 * r.wmax;
     return r;
 }
 
@@ -1312,7 +1481,473 @@ nb::tuple canonicalize_impl(IdxPtr ip, const std::vector<i64>& raw, IdxPtr ix,
     return nb::make_tuple(indptr_out, indices_out, data_out);
 }
 
+struct SymDirMeta {
+    u64 sym_wmax_bits;
+    int not_exact;
+};
+
+__device__ __forceinline__ i64 sym_dir_lower_bound(IdxPtr arr, i64 lo, i64 hi,
+                                                   i64 target) {
+    while (lo < hi) {
+        const i64 mid = lo + ((hi - lo) >> 1);
+        if (arr[mid] < target)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+__device__ __forceinline__ void flush_sym_meta(u64 max_bits, int not_exact,
+                                               SymDirMeta* meta) {
+    __shared__ u64 s_max[kWarpsPerBlock];
+    __shared__ int s_ne[kWarpsPerBlock];
+    max_bits = warp_max(max_bits);
+    not_exact = warp_or(not_exact);
+    const int lane = threadIdx.x & (kWarp - 1), w = threadIdx.x / kWarp;
+    if (lane == 0) {
+        s_max[w] = max_bits;
+        s_ne[w] = not_exact;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        u64 bm = 0;
+        int bne = 0;
+        for (int i = 0; i < kWarpsPerBlock; ++i) {
+            if (s_max[i] > bm) bm = s_max[i];
+            bne |= s_ne[i];
+        }
+        if (bm) atomicMax(&meta->sym_wmax_bits, bm);
+        if (bne) atomicExch(&meta->not_exact, 1);
+    }
+}
+
+constexpr i64 kSymTileEdges = kBlock * 8;
+
+__device__ __forceinline__ i64 sym_dir_row_of(IdxPtr indptr, i64 lo, i64 hi,
+                                              i64 j) {
+    while (lo < hi) {
+        const i64 mid = lo + ((hi - lo + 1) >> 1);
+        if (indptr[mid] <= j)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    return lo;
+}
+
+template <typename OutW>
+__device__ __forceinline__ bool sym_is_zero_bits(OutW x) {
+    if constexpr (std::is_same_v<OutW, float>)
+        return (__float_as_uint(x) & 0x7fffffffu) == 0u;
+    else
+        return (static_cast<u64>(__double_as_longlong(x)) &
+                0x7fffffffffffffffllu) == 0llu;
+}
+
+template <typename WI, typename OutW>
+__global__ void sym_dir_count_lower_kernel(IdxPtr indptr, IdxPtr indices,
+                                           EntryValue<WI> val, i64 n, i64 nnz,
+                                           int* __restrict__ drop_cnt,
+                                           i64* __restrict__ in_cnt,
+                                           OutW* __restrict__ rev_w) {
+    __shared__ i64 s_vlo, s_vhi;
+    const int tid = threadIdx.x;
+    const i64 ntiles = (nnz + kSymTileEdges - 1) / kSymTileEdges;
+    for (i64 tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
+        const i64 j0 = tile * kSymTileEdges;
+        const i64 j1 = j0 + kSymTileEdges < nnz ? j0 + kSymTileEdges : nnz;
+        if (tid == 0) s_vlo = sym_dir_row_of(indptr, 0, n - 1, j0);
+        if (tid == 1) s_vhi = sym_dir_row_of(indptr, 0, n - 1, j1 - 1);
+        __syncthreads();
+        const i64 v_lo = s_vlo, v_hi = s_vhi;
+        i64 v = v_lo;
+        for (i64 j = j0 + tid; j < j1; j += kBlock) {
+            if (v_lo != v_hi) {
+                if (j == j0 + tid)
+                    v = sym_dir_row_of(indptr, v_lo, v_hi, j);
+                else if (j >= indptr[v + 1])
+                    v = sym_dir_row_of(indptr, v + 1, v_hi, j);
+            }
+            const i64 u = indices[j];
+            if (u == v || !val.positive(j)) {
+                rev_w[j] = OutW(-2);
+                atomicAdd(&drop_cnt[v], 1);
+                continue;
+            }
+            if (v > u) continue;
+            const i64 u_begin = indptr[u];
+            const i64 u_end = indptr[u + 1];
+            const i64 pos = sym_dir_lower_bound(indices, u_begin, u_end, v);
+            if (pos < u_end && indices[pos] == v && val.positive(pos)) {
+                rev_w[j] =
+                    val.weighted ? static_cast<OutW>(val.data[pos]) : OutW(1);
+                rev_w[pos] =
+                    val.weighted ? static_cast<OutW>(val.data[j]) : OutW(1);
+            } else {
+                rev_w[j] = OutW(-1);
+                atomicAdd(reinterpret_cast<u64*>(&in_cnt[u]), 1ull);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <typename OutW>
+__global__ void sym_dir_count_upper_kernel(IdxPtr indices,
+                                           const OutW* __restrict__ rev_w,
+                                           i64 nnz, i64* __restrict__ in_cnt) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 j = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         j < nnz; j += stride) {
+        if (sym_is_zero_bits(rev_w[j]))
+            atomicAdd(reinterpret_cast<u64*>(&in_cnt[indices[j]]), 1ull);
+    }
+}
+
+__global__ void sym_dir_deg_kernel(IdxPtr indptr,
+                                   const int* __restrict__ drop_cnt,
+                                   const i64* __restrict__ in_cnt, i64 n,
+                                   i64* __restrict__ out_indptr) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 v = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         v <= n; v += stride) {
+        if (v < n) {
+            const i64 fc =
+                indptr[v + 1] - indptr[v] - static_cast<i64>(drop_cnt[v]);
+            out_indptr[v] = fc + in_cnt[v];
+        } else {
+            out_indptr[v] = 0;
+        }
+    }
+}
+
+template <typename WI, typename OutW>
+__global__ void sym_dir_scatter_in_kernel(
+    IdxPtr indptr, IdxPtr indices, const WI* __restrict__ data, bool weighted,
+    const OutW* __restrict__ rev_w, const i64* __restrict__ in_off,
+    int* __restrict__ in_cursor, i64 n, i64 nnz, u64* __restrict__ in_pairs,
+    int* __restrict__ in_cols, OutW* __restrict__ in_vals) {
+    __shared__ i64 s_vlo, s_vhi;
+    const int tid = threadIdx.x;
+    const i64 ntiles = (nnz + kSymTileEdges - 1) / kSymTileEdges;
+    for (i64 tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
+        const i64 j0 = tile * kSymTileEdges;
+        const i64 j1 = j0 + kSymTileEdges < nnz ? j0 + kSymTileEdges : nnz;
+        if (tid == 0) s_vlo = sym_dir_row_of(indptr, 0, n - 1, j0);
+        if (tid == 1) s_vhi = sym_dir_row_of(indptr, 0, n - 1, j1 - 1);
+        __syncthreads();
+        const i64 v_lo = s_vlo, v_hi = s_vhi;
+        i64 v = v_lo;
+        for (i64 j = j0 + tid; j < j1; j += kBlock) {
+            const OutW rw = rev_w[j];
+            if (rw != OutW(-1) && !sym_is_zero_bits(rw)) continue;
+            if (v_lo != v_hi) {
+                if (j == j0 + tid)
+                    v = sym_dir_row_of(indptr, v_lo, v_hi, j);
+                else if (j >= indptr[v + 1])
+                    v = sym_dir_row_of(indptr, v + 1, v_hi, j);
+            }
+            const i64 u = indices[j];
+            const i64 pos =
+                in_off[u] + static_cast<i64>(atomicAdd(&in_cursor[u], 1));
+            const OutW wo = weighted ? static_cast<OutW>(data[j]) : OutW(1);
+            if constexpr (std::is_same_v<OutW, float>) {
+                in_pairs[pos] = static_cast<u64>(static_cast<u32>(v)) |
+                                (static_cast<u64>(__float_as_uint(wo)) << 32);
+            } else {
+                in_cols[pos] = static_cast<int>(v);
+                in_vals[pos] = wo;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Emit a symmetric traversal CSR with unique columns per row: surviving
+// outgoing entries remain in sorted order, and the appended incoming-only tail
+// (scattered concurrently by sym_dir_scatter_in_kernel) may be unsorted.
+template <typename WI, typename OutW>
+__global__ void sym_dir_emit_linear_kernel(
+    IdxPtr indptr, IdxPtr indices, const WI* __restrict__ data, bool weighted,
+    const int* __restrict__ drop_cnt, const OutW* __restrict__ rev_w,
+    const i64* __restrict__ in_off, const u64* __restrict__ in_pairs,
+    const int* __restrict__ in_cols, const OutW* __restrict__ in_vals,
+    const i64* __restrict__ out_indptr, i64 n, int* __restrict__ idx_out,
+    OutW* __restrict__ data_out, OutW* __restrict__ in_out, SymDirMeta* meta) {
+    const int lane = threadIdx.x & (kWarp - 1);
+    const i64 warp0 =
+        static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
+    const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
+    u64 max_bits = 0;
+    int not_exact = 0;
+    auto track = [&](OutW wo, OutW wi) {
+        const u64 sb =
+            weight_bits(static_cast<double>(wo) + static_cast<double>(wi));
+        if (sb > max_bits) max_bits = sb;
+        if ((wo != OutW(0) && wo != OutW(1)) ||
+            (wi != OutW(0) && wi != OutW(1)))
+            not_exact = 1;
+    };
+    for (i64 v = warp0; v < n; v += nwarps) {
+        const i64 b = indptr[v];
+        const i64 e = indptr[v + 1];
+        const int dc = drop_cnt[v];
+        i64 ob = out_indptr[v];
+        if (dc == 0) {
+            for (i64 j = b + lane; j < e; j += kWarp) {
+                const OutW rw = rev_w[j];
+                const OutW wo = weighted ? static_cast<OutW>(data[j]) : OutW(1);
+                const OutW wi =
+                    (rw != OutW(-1) && !sym_is_zero_bits(rw)) ? rw : OutW(0);
+                const i64 dst = ob + (j - b);
+                idx_out[dst] = static_cast<int>(indices[j]);
+                data_out[dst] = wo;
+                in_out[dst] = wi;
+                track(wo, wi);
+            }
+            ob += (e - b);
+        } else {
+            for (i64 tile = b; tile < e; tile += kWarp) {
+                const i64 j = tile + lane;
+                const OutW rw = j < e ? rev_w[j] : OutW(-2);
+                const bool keep = j < e && rw != OutW(-2);
+                const u32 mask = __ballot_sync(kFullMask, keep);
+                if (keep) {
+                    const OutW wo =
+                        weighted ? static_cast<OutW>(data[j]) : OutW(1);
+                    const OutW wi = (rw != OutW(-1) && !sym_is_zero_bits(rw))
+                                        ? rw
+                                        : OutW(0);
+                    const i64 dst = ob + __popc(mask & ((1u << lane) - 1));
+                    idx_out[dst] = static_cast<int>(indices[j]);
+                    data_out[dst] = wo;
+                    in_out[dst] = wi;
+                    track(wo, wi);
+                }
+                ob += __popc(mask);
+            }
+        }
+        if (in_off) {
+            const i64 ib = in_off[v];
+            const i64 ie = in_off[v + 1];
+            for (i64 k = ib + lane; k < ie; k += kWarp) {
+                int col;
+                OutW wi;
+                if constexpr (std::is_same_v<OutW, float>) {
+                    const u64 p = in_pairs[k];
+                    col = static_cast<int>(static_cast<u32>(p));
+                    wi = __uint_as_float(static_cast<u32>(p >> 32));
+                } else {
+                    col = in_cols[k];
+                    wi = in_vals[k];
+                }
+                const i64 dst = ob + (k - ib);
+                idx_out[dst] = col;
+                data_out[dst] = OutW(0);
+                in_out[dst] = wi;
+                track(OutW(0), wi);
+            }
+        }
+    }
+    flush_sym_meta(max_bits, not_exact, meta);
+}
+
+// Build a symmetric traversal CSR with unique columns per row (surviving
+// outgoing entries stay sorted; the appended incoming-only tail may be
+// unsorted) and separate outgoing/incoming weight arrays for directed Leiden.
+template <typename WI, typename OutW>
+nb::tuple run_symmetrize_directed(IdxPtr indptr, IdxPtr indices, const WI* data,
+                                  i64 n, i64 nnz, bool use_weights,
+                                  cudaStream_t s) {
+    auto cp = nb::module_::import_("cupy");
+    auto empty = cp.attr("empty");
+    const char* out_dtype =
+        std::is_same_v<OutW, double> ? "float64" : "float32";
+    nb::object indptr_out = empty(n + 1, "int64");
+    auto d_out_indptr =
+        nb::cast<nb::ndarray<i64, nb::c_contig>>(indptr_out).data();
+    if (n == 0 || nnz == 0) {
+        {
+            nb::gil_scoped_release release;
+            cuda_check(
+                cudaMemsetAsync(d_out_indptr, 0, (n + 1) * sizeof(i64), s),
+                "leiden: symmetrize empty indptr");
+            cuda_check(cudaStreamSynchronize(s), "leiden: symmetrize sync");
+        }
+        return nb::make_tuple(indptr_out, empty(0, "int32"),
+                              empty(0, out_dtype), empty(0, out_dtype), 0.0,
+                              true);
+    }
+
+    std::size_t scan_bytes = 0;
+    {
+        i64* p = nullptr;
+        cuda_check(
+            cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, p, p,
+                                          cub_items(n + 1, "symmetrize scan")),
+            "leiden: cub symmetrize scan query");
+    }
+    Carver s1_size;
+    s1_size.take<int>(n);         // drop_cnt
+    s1_size.take<i64>(n + 1);     // in_cnt -> in_off
+    s1_size.take<int>(n);         // in_cursor
+    s1_size.take<SymDirMeta>(1);  // meta
+    s1_size.take<OutW>(nnz);      // rev_w (zero-initialized!)
+    const std::size_t zero_bytes = s1_size.used();
+    s1_size.bytes(scan_bytes);  // cub_scan
+    nb::object s1_obj = empty(s1_size.used(), "uint8");
+    char* s1_base = reinterpret_cast<char*>(
+        nb::cast<nb::ndarray<std::uint8_t, nb::c_contig>>(s1_obj).data());
+    Carver s1{s1_base, 0};
+    int* drop_cnt = s1.take<int>(n);
+    i64* in_cnt = s1.take<i64>(n + 1);
+    int* in_cursor = s1.take<int>(n);
+    SymDirMeta* meta = s1.take<SymDirMeta>(1);
+    OutW* rev_w = s1.take<OutW>(nnz);
+    void* cub_scan = s1.bytes(scan_bytes);
+
+    const i64 ntiles = (nnz + kSymTileEdges - 1) / kSymTileEdges;
+    i64 out_nnz = 0, h_total_in = 0;
+    {
+        nb::gil_scoped_release release;
+        run_synced(s, [&] {
+            cuda_check(cudaMemsetAsync(s1_base, 0, zero_bytes, s),
+                       "leiden: symmetrize zero");
+            const EntryValue<WI> val{data, use_weights};
+            sym_dir_count_lower_kernel<WI, OutW>
+                <<<grid_occ(sym_dir_count_lower_kernel<WI, OutW>, ntiles, 1),
+                   kBlock, 0, s>>>(indptr, indices, val, n, nnz, drop_cnt,
+                                   in_cnt, rev_w);
+            CUDA_CHECK_LAST_ERROR(sym_dir_count_lower_kernel);
+            sym_dir_count_upper_kernel<OutW><<<grid_items(nnz), kBlock, 0, s>>>(
+                indices, rev_w, nnz, in_cnt);
+            CUDA_CHECK_LAST_ERROR(sym_dir_count_upper_kernel);
+            sym_dir_deg_kernel<<<grid_items(n + 1), kBlock, 0, s>>>(
+                indptr, drop_cnt, in_cnt, n, d_out_indptr);
+            CUDA_CHECK_LAST_ERROR(sym_dir_deg_kernel);
+            std::size_t tb = scan_bytes;
+            cuda_check(cub::DeviceScan::ExclusiveSum(
+                           cub_scan, tb, d_out_indptr, d_out_indptr,
+                           cub_items(n + 1, "symmetrize offsets"), s),
+                       "leiden: symmetrize offsets");
+            tb = scan_bytes;
+            cuda_check(cub::DeviceScan::ExclusiveSum(
+                           cub_scan, tb, in_cnt, in_cnt,
+                           cub_items(n + 1, "symmetrize in_off"), s),
+                       "leiden: symmetrize in_off");
+            cuda_check(cudaMemcpyAsync(&out_nnz, d_out_indptr + n, sizeof(i64),
+                                       cudaMemcpyDeviceToHost, s),
+                       "leiden: symmetrize out_nnz");
+            cuda_check(cudaMemcpyAsync(&h_total_in, in_cnt + n, sizeof(i64),
+                                       cudaMemcpyDeviceToHost, s),
+                       "leiden: symmetrize total_in");
+            cuda_check(cudaStreamSynchronize(s), "leiden: symmetrize sync");
+        });
+    }
+
+    nb::object indices_out = empty(out_nnz, "int32");
+    nb::object data_out = empty(out_nnz, out_dtype);
+    nb::object in_out = empty(out_nnz, out_dtype);
+    if (out_nnz == 0)
+        return nb::make_tuple(indptr_out, indices_out, data_out, in_out, 0.0,
+                              true);
+
+    auto d_idx_out =
+        nb::cast<nb::ndarray<int, nb::c_contig>>(indices_out).data();
+    auto d_data_out =
+        nb::cast<nb::ndarray<OutW, nb::c_contig>>(data_out).data();
+    auto d_in_out = nb::cast<nb::ndarray<OutW, nb::c_contig>>(in_out).data();
+
+    nb::object s2_obj;
+    u64* in_pairs = nullptr;
+    int* in_cols = nullptr;
+    OutW* in_vals = nullptr;
+    if (h_total_in > 0) {
+        Carver s2_size;
+        if constexpr (std::is_same_v<OutW, float>) {
+            s2_size.take<u64>(h_total_in);
+        } else {
+            s2_size.take<int>(h_total_in);
+            s2_size.take<OutW>(h_total_in);
+        }
+        s2_obj = empty(s2_size.used(), "uint8");
+        Carver s2{reinterpret_cast<char*>(
+                      nb::cast<nb::ndarray<std::uint8_t, nb::c_contig>>(s2_obj)
+                          .data()),
+                  0};
+        if constexpr (std::is_same_v<OutW, float>) {
+            in_pairs = s2.take<u64>(h_total_in);
+        } else {
+            in_cols = s2.take<int>(h_total_in);
+            in_vals = s2.take<OutW>(h_total_in);
+        }
+    }
+
+    SymDirMeta h_meta{0, 0};
+    {
+        nb::gil_scoped_release release;
+        run_synced(s, [&] {
+            if (h_total_in > 0) {
+                sym_dir_scatter_in_kernel<WI, OutW>
+                    <<<grid_occ(sym_dir_scatter_in_kernel<WI, OutW>, ntiles, 1),
+                       kBlock, 0, s>>>(indptr, indices, data, use_weights,
+                                       rev_w, in_cnt, in_cursor, n, nnz,
+                                       in_pairs, in_cols, in_vals);
+                CUDA_CHECK_LAST_ERROR(sym_dir_scatter_in_kernel);
+            }
+            sym_dir_emit_linear_kernel<WI, OutW>
+                <<<grid_occ(sym_dir_emit_linear_kernel<WI, OutW>, n,
+                            kWarpsPerBlock),
+                   kBlock, 0, s>>>(indptr, indices, data, use_weights, drop_cnt,
+                                   rev_w, h_total_in > 0 ? in_cnt : nullptr,
+                                   in_pairs, in_cols, in_vals, d_out_indptr, n,
+                                   d_idx_out, d_data_out, d_in_out, meta);
+            CUDA_CHECK_LAST_ERROR(sym_dir_emit_linear_kernel);
+            cuda_check(cudaMemcpyAsync(&h_meta, meta, sizeof(SymDirMeta),
+                                       cudaMemcpyDeviceToHost, s),
+                       "leiden: symmetrize meta");
+            cuda_check(cudaStreamSynchronize(s), "leiden: symmetrize sync");
+        });
+    }
+    const double sym_wmax = value_from_bits(h_meta.sym_wmax_bits, false);
+    const bool exact_f32 = h_meta.not_exact == 0;
+    return nb::make_tuple(indptr_out, indices_out, data_out, in_out, sym_wmax,
+                          exact_f32);
+}
+
 inline void register_ingest_api(nb::module_& m) {
+    m.def(
+        "symmetrize_directed",
+        [](any_ro_array indptr, any_ro_array indices, any_ro_array data,
+           bool use_weights, std::uintptr_t stream) {
+            if (indptr.ndim() != 1 || indptr.size() < 1)
+                throw std::invalid_argument(
+                    "indptr must be 1-D with n + 1 entries");
+            const i64 n = static_cast<i64>(indptr.size()) - 1;
+            const i64 nnz = static_cast<i64>(indices.size());
+            if (n >= kMaxVertices || static_cast<i64>(data.size()) != nnz)
+                throw std::invalid_argument(
+                    "leiden: invalid symmetrize_directed shape");
+            check_csr_devices(indptr, indices, data);
+            const IdxPtr ip = check_idx_array(indptr, "indptr");
+            const IdxPtr ix = check_idx_array(indices, "indices");
+            const bool f32 = check_data_is_f32(data);
+            const auto s = (cudaStream_t)stream;
+            if (f32)
+                return run_symmetrize_directed<float, float>(
+                    ip, ix, static_cast<const float*>(data.data()), n, nnz,
+                    use_weights, s);
+            if (!use_weights)
+                return run_symmetrize_directed<double, float>(
+                    ip, ix, static_cast<const double*>(data.data()), n, nnz,
+                    false, s);
+            return run_symmetrize_directed<double, double>(
+                ip, ix, static_cast<const double*>(data.data()), n, nnz, true,
+                s);
+        },
+        "indptr"_a.noconvert(), nb::kw_only(), "indices"_a.noconvert(),
+        "data"_a.noconvert(), "use_weights"_a = true, "stream"_a = 0);
     m.def(
         "ingest_check",
         [](any_ro_array indptr, any_ro_array indices, any_ro_array data,
@@ -1476,6 +2111,7 @@ void register_narrow_indices(nb::module_& m) {
 }
 
 inline void register_ingest(nb::module_& m) {
+    m.attr("FLAG_DIRECTED_EXACT_F32") = static_cast<u32>(kFlagDirectedExactF32);
     register_ingest_api(m);
     REGISTER_GPU_BINDINGS(register_narrow_indices, m);
 }

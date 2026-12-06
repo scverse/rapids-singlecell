@@ -201,26 +201,29 @@ inline void run_cc_split(const i64* indptr, const int* indices, RuntimeEdgeW w,
 }
 
 // Warp per union row x = r n + v of the single-copy graph: L_hat[r] +=
-// intra-community counted weight, K[P[x]] += k_hat_v, repmask[P[x]] |= 1 << r.
-// Community volumes are warp-aggregated into global memory (integer sums are
-// exact and order-free).
+// intra-community counted weight, K[P[x]] += k_hat_v (or Kstr += kstr_v),
+// repmask[P[x]] |= 1 << r. Community volumes are warp-aggregated into global
+// memory (integer sums are exact and order-free).
 __global__ void quality_rows_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices,
-    RuntimeEdgeW w, const i64* __restrict__ khat, const int* __restrict__ P,
-    i64 n, int R, i64 C, bool split_heavy, i64* __restrict__ Kc,
+    RuntimeEdgeW w, const i64* __restrict__ khat,
+    const Strength* __restrict__ kstr, const int* __restrict__ P, i64 n, int R,
+    i64 C, bool split_heavy, i64* __restrict__ Kc, Strength* __restrict__ Kstr,
     int* __restrict__ repmask, Control* ctl) {
     __shared__ i64 s_l[kWarpsPerBlock][kMaxReplicas];
     __shared__ i64 s_k[kWarpsPerBlock][kWarp];
+    __shared__ i64 s_ko[kWarpsPerBlock][kWarp];
     __shared__ int s_r[kWarpsPerBlock][kWarp];
     const int lane = threadIdx.x & (kWarp - 1), wib = threadIdx.x / kWarp;
     const i64 warp0 = static_cast<i64>(blockIdx.x) * kWarpsPerBlock + wib;
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
     const i64 rows = static_cast<i64>(R) * n;
+    const bool directed = kstr != nullptr;
     i64 lacc[kMaxReplicas] = {0, 0, 0, 0};
     u32 bad = 0;
     for (i64 base = warp0; base < rows; base += kWarp * nwarps) {
         int my_c = -1, my_r = 0;
-        i64 my_k = 0;
+        i64 my_k = 0, my_ko = 0;
         for (int i = 0; i < kWarp; ++i) {
             const i64 x = base + static_cast<i64>(i) * nwarps;
             if (x >= rows) break;  // warp-uniform
@@ -246,22 +249,39 @@ __global__ void quality_rows_kernel(
                 if (lane == i) {
                     my_c = pv;
                     my_r = r;
-                    my_k = khat[v];
+                    if (directed) {
+                        const Strength kv = kstr[v];
+                        my_k = kv.total;
+                        my_ko = kv.out;
+                    } else {
+                        my_k = khat[v];
+                    }
                 }
             }
         }
         const unsigned m = __match_any_sync(kFullMask, my_c);
         s_k[wib][lane] = my_k;
+        if (directed) s_ko[wib][lane] = my_ko;
         s_r[wib][lane] = 1 << my_r;
         __syncwarp();
         if (my_c >= 0 && lane == __ffs(m) - 1) {
-            i64 sum = 0;
+            i64 sum = 0, sum_o = 0;
             int rmask = 0;
             for (unsigned mm = m; mm; mm &= mm - 1) {
-                sum += s_k[wib][__ffs(mm) - 1];
-                rmask |= s_r[wib][__ffs(mm) - 1];
+                const int idx = __ffs(mm) - 1;
+                sum += s_k[wib][idx];
+                if (directed) sum_o += s_ko[wib][idx];
+                rmask |= s_r[wib][idx];
             }
-            atomicAdd(reinterpret_cast<u64*>(&Kc[my_c]), static_cast<u64>(sum));
+            if (directed) {
+                atomicAdd(reinterpret_cast<u64*>(&Kstr[my_c].total),
+                          static_cast<u64>(sum));
+                atomicAdd(reinterpret_cast<u64*>(&Kstr[my_c].out),
+                          static_cast<u64>(sum_o));
+            } else {
+                atomicAdd(reinterpret_cast<u64*>(&Kc[my_c]),
+                          static_cast<u64>(sum));
+            }
             if (R > 1) atomicOr(&repmask[my_c], rmask);
         }
         __syncwarp();
@@ -324,13 +344,25 @@ __global__ void quality_rows_heavy_kernel(const i64* __restrict__ indptr,
     }
 }
 
-// t_c = (K_c / 2m)^2, grid-wide (the divisions stay off the tree block).
-__global__ void volume_terms_kernel(const i64* __restrict__ Kc, i64 C,
+// Compute the null-model term of each community outside the reduction block.
+__global__ void volume_terms_kernel(const i64* __restrict__ Kc,
+                                    const Strength* __restrict__ Kstr, i64 C,
                                     i64 two_m, double* __restrict__ t) {
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 c = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; c < C;
-         c += stride)
-        t[c] = volume_term(Kc[c], two_m);
+         c += stride) {
+        if (Kstr) {
+            // B = A + A.T has total strength two_m, twice the original arc
+            // mass.
+            const double mass = __ll2double_rn(two_m / 2);
+            const Strength ks = Kstr[c];
+            t[c] =
+                __dmul_rn(__ddiv_rn(__ll2double_rn(ks.out), mass),
+                          __ddiv_rn(__ll2double_rn(ks.total - ks.out), mass));
+        } else {
+            t[c] = volume_term(Kc[c], two_m);
+        }
+    }
 }
 
 // A block per replica: TREE1024 over its communities' t_c, ascending ids.
@@ -387,12 +419,17 @@ inline void run_quality(const i64* indptr, const int* indices, RuntimeEdgeW w,
                         const i64* khat, const int* P, i64 n, int R, i64 C,
                         i64 two_m, double gamma, const FinalBufs& fb,
                         Control* ctl, cudaStream_t s, i64 nnz = 0,
-                        bool has_heavy = false) {
+                        bool has_heavy = false,
+                        const Strength* kstr = nullptr) {
     cuda_check(cudaMemsetAsync(ctl->l_hat, 0, sizeof(ctl->l_hat), s),
                "leiden: clear L_hat");
     if (C > 0) {
-        cuda_check(cudaMemsetAsync(fb.K, 0, C * sizeof(i64), s),
-                   "leiden: clear K_hat");
+        if (kstr)
+            cuda_check(cudaMemsetAsync(fb.Kstr, 0, C * sizeof(Strength), s),
+                       "leiden: clear directed K");
+        else
+            cuda_check(cudaMemsetAsync(fb.K, 0, C * sizeof(i64), s),
+                       "leiden: clear K_hat");
         cuda_check(cudaMemsetAsync(fb.rep, 0, C * sizeof(int), s),
                    "leiden: clear replica masks");
     }
@@ -401,9 +438,9 @@ inline void run_quality(const i64* indptr, const int* indices, RuntimeEdgeW w,
         const bool split_heavy = has_heavy && nnz > kHeavyRowDeg;
         quality_rows_kernel<<<grid_occ(quality_rows_kernel, rows,
                                        kWarpsPerBlock),
-                              kBlock, 0, s>>>(indptr, indices, w, khat, P, n, R,
-                                              C, split_heavy, fb.K, fb.rep,
-                                              ctl);
+                              kBlock, 0, s>>>(indptr, indices, w, khat, kstr, P,
+                                              n, R, C, split_heavy, fb.K,
+                                              fb.Kstr, fb.rep, ctl);
         CUDA_CHECK_LAST_ERROR(quality_rows_kernel);
         if (split_heavy) {
             const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
@@ -414,8 +451,8 @@ inline void run_quality(const i64* indptr, const int* indices, RuntimeEdgeW w,
         }
     }
     if (C > 0 && two_m > 0) {
-        volume_terms_kernel<<<grid_items(C), kBlock, 0, s>>>(fb.K, C, two_m,
-                                                             fb.t);
+        volume_terms_kernel<<<grid_items(C), kBlock, 0, s>>>(
+            kstr ? nullptr : fb.K, kstr ? fb.Kstr : nullptr, C, two_m, fb.t);
         CUDA_CHECK_LAST_ERROR(volume_terms_kernel);
     }
     quality_tree_kernel<<<R, kTreeThreads, 0, s>>>(fb.t, fb.rep, C, R, two_m,
@@ -545,12 +582,14 @@ inline void run_rank_labels(const int* P, i64 n, i64 C, int* labels_out,
     CUDA_CHECK_LAST_ERROR(label_gather_kernel);
 }
 
-// Calls fn with the EdgeW of fp32 (scaled on the fly), int64 or unit weights.
+// Calls fn with the EdgeW of fp32 (scaled on the fly), uint32, int64 or unit.
 template <typename Fn>
-void dispatch_weights(const float* wf, const i64* wq, double scale,
-                      i64 unit_weight, Fn&& fn) {
+void dispatch_weights(const float* wf, const u32* wu, const i64* wq,
+                      double scale, i64 unit_weight, Fn&& fn) {
     if (wf) {
         fn(EdgeW<WKind::F32>{wf, static_cast<float>(scale)});
+    } else if (wu) {
+        fn(EdgeW<WKind::U32>{wu});
     } else if (wq) {
         fn(EdgeW<WKind::I64>{wq});
     } else {
