@@ -36,6 +36,7 @@ enum : u32 {
     kFlagUnitZero = 1u << 6,      // unit weights with off-diagonal zeros
     kFlagRowTooLong = 1u << 7,    // a row with >= 2^31 stored entries
     kFlagBadLabel = 1u << 8,      // community id out of range
+    kFlagHasHeavy = 1u << 26,     // internal: >= 1 row with deg > kHeavyRowDeg
 };
 
 constexpr int kMaxSubrounds = 64;
@@ -52,17 +53,22 @@ struct alignas(16) Control {
     i64 two_m_hat;
     i64 class_count[kNumClasses];
     i64 hub_ints;      // level 0: scratch of its hub rows (hub_ints, I2)
+    i64 heavy_rows;    // level 0: rows with deg > kHeavyRowDeg
     i64 n_components;  // C after a CC split / compaction
     i64 l_hat[kMaxReplicas];
     double sum_t[kMaxReplicas];
     double q[kMaxReplicas];
     i64 n_next;
     // read back at SL2 with n_next; zeroed by the kernel that starts each
-    int tree_list_count[3];    // R5: thread / warp / large trees
+    int tree_list_count[4];    // R5: thread / warp / large / giant trees
     int gather_list_count[3];  // A2: warp / block / wide-warp gathers
+    int giant_min_fail;        // R8 giant-tree commit min failing position
+    int gather_giant_count;    // A3 giant coarse windows deferred to sort
+    i64 gather_giant_win;      // total window edges of deferred giant gathers
     i64 nnz_next;
     i64 coarse_class_count[kNumClasses];
-    i64 coarse_hub_ints;  // the next level's hub scratch
+    i64 coarse_hub_ints;    // the next level's hub scratch
+    i64 coarse_heavy_rows;  // the next level's rows with deg > kHeavyRowDeg
     // LOCAL_MOVE results of the caller's next readback (no per-sweep sync)
     i64 move_C;    // C after COMPACT
     int move_err;  // kMoveErr* bits
@@ -175,6 +181,9 @@ inline std::size_t cub_temp_bytes(i64 n_u) {
         take(cub::DeviceRadixSort::SortPairs(nullptr, b, u64p, u64p, i32, i32,
                                              items, 0, 64),
              "leiden: cub radix sort query");
+        take(cub::DeviceRadixSort::SortPairs(nullptr, b, i64p, i64p, i32, i32,
+                                             items, 0, 34),
+             "leiden: cub giant-tree radix sort query");
         take(cub::DeviceSegmentedSort::SortPairs(nullptr, b, i64p, i64p, i32,
                                                  i32, items, items, i64p, i64p),
              "leiden: cub segmented sort query");

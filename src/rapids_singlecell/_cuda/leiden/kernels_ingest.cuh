@@ -101,6 +101,10 @@ __global__ void ingest_scan_kernel(const IP* __restrict__ indptr,
             if (e - b >= (1ll << 31)) p.flags |= kFlagRowTooLong;
         }
         if (e < b || b < 0 || e > nnz) continue;  // warp-uniform guard
+        if (e - b > kHeavyRowDeg) {
+            if (lane == 0) p.flags |= kFlagHasHeavy;
+            continue;  // handled by edge-partitioned heavy kernel
+        }
         for (i64 j = b + lane; j < e; j += kWarp) {
             const i64 u = static_cast<i64>(indices[j]);
             if (u < 0 || u >= n) {
@@ -130,12 +134,57 @@ __global__ void ingest_scan_kernel(const IP* __restrict__ indptr,
     flush_scan_partial(p, ctl);
 }
 
+template <typename IP, typename IX, typename WI>
+__global__ void ingest_scan_heavy_kernel(const IP* __restrict__ indptr,
+                                         const IX* __restrict__ indices,
+                                         EntryValue<WI> val, i64 n, i64 nnz,
+                                         Control* ctl) {
+    __shared__ i64 s_rows[3];
+    const int tid = threadIdx.x;
+    const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
+    ScanPartial p;
+    for (i64 t = blockIdx.x; t < ntiles; t += gridDim.x) {
+        const i64 e0 = t * kHeavyTile;
+        const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
+        for_each_heavy_row_in_tile(
+            indptr, n, e0, e1, s_rows, [&](i64 v, i64 rb, i64, i64 sb, i64 se) {
+                for (i64 j = sb + tid; j < se; j += blockDim.x) {
+                    const i64 u = static_cast<i64>(indices[j]);
+                    if (u < 0 || u >= n) {
+                        p.flags |= kFlagBadIndex;
+                        continue;
+                    }
+                    if (j > rb && static_cast<i64>(indices[j - 1]) >= u)
+                        p.flags |= kFlagNonCanonical;
+                    if (val.weighted) {
+                        const WI w = val.data[j];
+                        if (!isfinite(w))
+                            p.flags |= kFlagNonFinite;
+                        else if (w < WI(0))
+                            p.flags |= kFlagNegative;
+                    }
+                    if (u == v) continue;
+                    if (!val.positive(j)) {
+                        if (!val.weighted) p.flags |= kFlagUnitZero;
+                        continue;
+                    }
+                    const u64 bits = val.bits(j);
+                    if (bits > p.wmax) p.wmax = bits;
+                    fingerprint_terms(v, u, bits, p.h_fwd, p.h_rev);
+                    ++p.counted;
+                }
+            });
+    }
+    flush_scan_partial(p, ctl);
+}
+
 struct IngestInfo {
     u32 flags = 0;
     u64 wmax_bits = 0;
     double wmax = 0.0;  // max counted value (1.0 for unit weights)
     i64 n_counted = 0;  // nnz_c
     u64 h_fwd = 0, h_rev = 0;
+    bool has_heavy = false;
 };
 
 inline double value_from_bits(u64 bits, bool fp32) {
@@ -179,13 +228,23 @@ IngestInfo run_ingest_check(const IP* indptr, const IX* indices, const WI* data,
                kBlock, 0, s>>>(indptr, indices, val, n, nnz, ctl);
         CUDA_CHECK_LAST_ERROR(ingest_scan_kernel);
     }
-    const Control h = read_control(ctl, s, pinned);
+    Control h = read_control(ctl, s, pinned);
+    const bool has_heavy = (h.flags & kFlagHasHeavy) != 0;
+    if (has_heavy && !(h.flags & kFlagBadIndptr) && nnz > 0) {
+        const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
+        ingest_scan_heavy_kernel<IP, IX, WI>
+            <<<grid_occ(ingest_scan_heavy_kernel<IP, IX, WI>, ntiles, 1),
+               kBlock, 0, s>>>(indptr, indices, val, n, nnz, ctl);
+        CUDA_CHECK_LAST_ERROR(ingest_scan_heavy_kernel);
+        h = read_control(ctl, s, pinned);
+    }
     IngestInfo info;
-    info.flags = h.flags;
+    info.flags = h.flags & ~kFlagHasHeavy;
     info.wmax_bits = h.wmax_bits;
     info.n_counted = h.n_counted;
     info.h_fwd = h.h_fwd;
     info.h_rev = h.h_rev;
+    info.has_heavy = has_heavy;
     throw_structure_errors(info.flags);
     if (info.n_counted >= kMaxCountedEntries)
         throw std::invalid_argument(
@@ -462,7 +521,7 @@ struct QSrcUnit {
 };
 
 // I2, warp per row; also writes the int64 offsets and int32 indices copies.
-template <typename IP, typename IX, typename Src>
+template <typename IP, typename IX, typename Src, bool kSplitHeavy>
 __global__ void quantize_degrees_kernel(const IP* __restrict__ indptr,
                                         const IX* __restrict__ indices, Src src,
                                         i64 n, ClassThresholds th,
@@ -471,15 +530,31 @@ __global__ void quantize_degrees_kernel(const IP* __restrict__ indptr,
                                         i64* __restrict__ khat, Control* ctl) {
     __shared__ i64 s_two_m[kWarpsPerBlock];
     __shared__ i64 s_hub[kWarpsPerBlock];
+    __shared__ i64 s_heavy[kWarpsPerBlock];
     __shared__ i64 s_cls[kWarpsPerBlock][kNumClasses];
     const int lane = threadIdx.x & (kWarp - 1), wib = threadIdx.x / kWarp;
     const i64 warp0 = static_cast<i64>(blockIdx.x) * kWarpsPerBlock + wib;
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
-    i64 two_m = 0, hub = 0;
+    i64 two_m = 0, hub = 0, heavy = 0;
     i64 cls[kNumClasses] = {};
     for (i64 v = warp0; v < n; v += nwarps) {
         const i64 b = static_cast<i64>(indptr[v]);
         const i64 e = static_cast<i64>(indptr[v + 1]);
+        const i64 deg = e - b;
+        if constexpr (kSplitHeavy) {
+            if (deg > kHeavyRowDeg) {
+                if (lane == 0) {
+                    const int c = degree_class(deg, th);
+                    indptr64[v] = b;
+                    if (v == n - 1) indptr64[n] = e;
+                    khat[v] = 0;
+                    hub += hub_ints(deg);
+                    ++heavy;
+                    ++cls[c];
+                }
+                continue;
+            }
+        }
         i64 k = 0;
         for (i64 j = b + lane; j < e; j += kWarp) {
             const i64 u = static_cast<i64>(indices[j]);
@@ -488,36 +563,119 @@ __global__ void quantize_degrees_kernel(const IP* __restrict__ indptr,
         }
         k = warp_sum(k);
         if (lane == 0) {
-            const int c = degree_class(e - b, th);
+            const int c = degree_class(deg, th);
             indptr64[v] = b;
             if (v == n - 1) indptr64[n] = e;
             khat[v] = k;
             two_m += k;
-            hub += hub_ints(e - b);
+            hub += hub_ints(deg);
+            if (deg > kHeavyRowDeg) ++heavy;
             ++cls[c];
         }
     }
     if (lane == 0) {
         s_two_m[wib] = two_m;
         s_hub[wib] = hub;
+        s_heavy[wib] = heavy;
         for (int c = 0; c < kNumClasses; ++c) s_cls[wib][c] = cls[c];
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        i64 t = 0, h = 0, cc[kNumClasses] = {};
+        i64 t = 0, h = 0, hv = 0, cc[kNumClasses] = {};
         for (int i = 0; i < kWarpsPerBlock; ++i) {
             t += s_two_m[i];
             h += s_hub[i];
+            hv += s_heavy[i];
             for (int c = 0; c < kNumClasses; ++c) cc[c] += s_cls[i][c];
         }
-        atomicAdd(reinterpret_cast<u64*>(&ctl->two_m_hat), static_cast<u64>(t));
+        if (t)
+            atomicAdd(reinterpret_cast<u64*>(&ctl->two_m_hat),
+                      static_cast<u64>(t));
         if (h)
             atomicAdd(reinterpret_cast<u64*>(&ctl->hub_ints),
                       static_cast<u64>(h));
+        if (hv)
+            atomicAdd(reinterpret_cast<u64*>(&ctl->heavy_rows),
+                      static_cast<u64>(hv));
         for (int c = 0; c < kNumClasses; ++c)
             if (cc[c])
                 atomicAdd(reinterpret_cast<u64*>(&ctl->class_count[c]),
                           static_cast<u64>(cc[c]));
+    }
+}
+
+template <typename IP, typename IX, typename Src>
+__global__ void quantize_degrees_heavy_kernel(const IP* __restrict__ indptr,
+                                              const IX* __restrict__ indices,
+                                              Src src, i64 n, i64 nnz,
+                                              int* __restrict__ idx32,
+                                              i64* __restrict__ khat,
+                                              Control* ctl) {
+    __shared__ i64 s_rows[3];
+    __shared__ i64 s_w[kWarpsPerBlock];
+    const int tid = threadIdx.x;
+    const int lane = tid & (kWarp - 1), wib = tid / kWarp;
+    const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
+    i64 block_two_m = 0;
+    for (i64 t = blockIdx.x; t < ntiles; t += gridDim.x) {
+        const i64 e0 = t * kHeavyTile;
+        const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
+        for_each_heavy_row_in_tile(
+            indptr, n, e0, e1, s_rows, [&](i64 v, i64, i64, i64 sb, i64 se) {
+                i64 k = 0;
+                for (i64 j = sb + tid; j < se; j += blockDim.x) {
+                    const i64 u = static_cast<i64>(indices[j]);
+                    if (idx32) idx32[j] = static_cast<int>(u);
+                    k += src(j, u != v);
+                }
+                k = warp_sum(k);
+                if (lane == 0) s_w[wib] = k;
+                __syncthreads();
+                if (tid == 0) {
+                    i64 sum = 0;
+                    for (int q = 0; q < kWarpsPerBlock; ++q) sum += s_w[q];
+                    if (sum) {
+                        atomicAdd(reinterpret_cast<u64*>(&khat[v]),
+                                  static_cast<u64>(sum));
+                        block_two_m += sum;
+                    }
+                }
+                __syncthreads();
+            });
+    }
+    if (tid == 0 && block_two_m)
+        atomicAdd(reinterpret_cast<u64*>(&ctl->two_m_hat),
+                  static_cast<u64>(block_two_m));
+}
+
+__global__ void replicate_union_verts_kernel(const i64* __restrict__ indptr0,
+                                             const i64* __restrict__ khat0,
+                                             i64 n, i64 nnz0, int R,
+                                             i64* __restrict__ indptr_u,
+                                             i64* __restrict__ khat_u) {
+    const i64 rows = static_cast<i64>(R) * n;
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 x = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         x < rows; x += stride) {
+        const i64 r = x / n, v = x - r * n;
+        indptr_u[x] = r * nnz0 + indptr0[v];
+        if (x == rows - 1) indptr_u[rows] = static_cast<i64>(R) * nnz0;
+        khat_u[x] = khat0[v];
+    }
+}
+
+__global__ void replicate_union_edges_kernel(
+    const int* __restrict__ idx0, const float* __restrict__ wf0,
+    const i64* __restrict__ wq0, i64 n, i64 nnz0, int R,
+    int* __restrict__ idx_u, float* __restrict__ wf_u, i64* __restrict__ wq_u) {
+    const i64 total = static_cast<i64>(R) * nnz0;
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 e = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         e < total; e += stride) {
+        const i64 r = e / nnz0, j = e - r * nnz0;
+        idx_u[e] = static_cast<int>(r * n) + idx0[j];
+        if (wf_u) wf_u[e] = wf0[j];
+        if (wq_u) wq_u[e] = wq0[j];
     }
 }
 
@@ -561,7 +719,8 @@ struct QuantizeResult {
     i64 unit_q = 0;
     i64 two_m_hat = 0;
     i64 class_count[kNumClasses] = {};
-    i64 hub_ints = 0;  // scratch of the hub rows (numerics.cuh)
+    i64 hub_ints = 0;    // scratch of the hub rows (numerics.cuh)
+    i64 heavy_rows = 0;  // rows with deg > kHeavyRowDeg
     WKind wkind = WKind::F32;
     const i64* indptr = nullptr;
     const int* indices = nullptr;
@@ -623,15 +782,36 @@ QuantizeResult run_quantize(const IP* indptr, const IX* indices, const WI* data,
                                        : reinterpret_cast<const float*>(data);
     res.wq = res.wkind == WKind::I64 ? L.l0.wq : nullptr;
 
+    const bool split_heavy = info.has_heavy && nnz > kHeavyRowDeg;
     if (n > 0) {
         auto launch = [&](auto src) {
             using Src = decltype(src);
-            const unsigned g = grid_occ(quantize_degrees_kernel<IP, IX, Src>, n,
-                                        kWarpsPerBlock);
-            quantize_degrees_kernel<IP, IX, Src>
-                <<<g, kBlock, 0, stream>>>(indptr, indices, src, n, th,
-                                           L.l0.indptr, idx32, L.l0.khat, ctl);
-            CUDA_CHECK_LAST_ERROR(quantize_degrees_kernel);
+            if (split_heavy) {
+                const unsigned g =
+                    grid_occ(quantize_degrees_kernel<IP, IX, Src, true>, n,
+                             kWarpsPerBlock);
+                quantize_degrees_kernel<IP, IX, Src, true>
+                    <<<g, kBlock, 0, stream>>>(indptr, indices, src, n, th,
+                                               L.l0.indptr, idx32, L.l0.khat,
+                                               ctl);
+                CUDA_CHECK_LAST_ERROR(quantize_degrees_kernel);
+                const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
+                quantize_degrees_heavy_kernel<IP, IX, Src>
+                    <<<grid_occ(quantize_degrees_heavy_kernel<IP, IX, Src>,
+                                ntiles, 1),
+                       kBlock, 0, stream>>>(indptr, indices, src, n, nnz, idx32,
+                                            L.l0.khat, ctl);
+                CUDA_CHECK_LAST_ERROR(quantize_degrees_heavy_kernel);
+            } else {
+                const unsigned g =
+                    grid_occ(quantize_degrees_kernel<IP, IX, Src, false>, n,
+                             kWarpsPerBlock);
+                quantize_degrees_kernel<IP, IX, Src, false>
+                    <<<g, kBlock, 0, stream>>>(indptr, indices, src, n, th,
+                                               L.l0.indptr, idx32, L.l0.khat,
+                                               ctl);
+                CUDA_CHECK_LAST_ERROR(quantize_degrees_kernel);
+            }
         };
         if (res.wkind == WKind::UNIT) {
             launch(QSrcUnit{res.unit_q});
@@ -650,18 +830,37 @@ QuantizeResult run_quantize(const IP* indptr, const IX* indices, const WI* data,
 
     // I4: replica union (iteration 1; rebuilt when s changes)
     if (L.p.replicas > 1 && n > 0) {
-        replicate_union_kernel<<<grid_rows(L.p.n_union()), kBlock, 0, stream>>>(
-            L.l0.indptr, res.indices, res.wf32, res.wq, L.l0.khat, n,
-            L.p.replicas, L.uni.indptr, L.uni.indices,
-            res.wkind == WKind::F32 ? L.uni.wf32 : nullptr,
-            res.wkind == WKind::I64 ? L.uni.wq : nullptr, L.uni.khat);
-        CUDA_CHECK_LAST_ERROR(replicate_union_kernel);
+        if (split_heavy) {
+            replicate_union_verts_kernel<<<grid_items(L.p.n_union()), kBlock, 0,
+                                           stream>>>(L.l0.indptr, L.l0.khat, n,
+                                                     nnz, L.p.replicas,
+                                                     L.uni.indptr, L.uni.khat);
+            CUDA_CHECK_LAST_ERROR(replicate_union_verts_kernel);
+            if (nnz > 0) {
+                replicate_union_edges_kernel<<<grid_items(L.p.nnz_union()),
+                                               kBlock, 0, stream>>>(
+                    res.indices, res.wf32, res.wq, n, nnz, L.p.replicas,
+                    L.uni.indices,
+                    res.wkind == WKind::F32 ? L.uni.wf32 : nullptr,
+                    res.wkind == WKind::I64 ? L.uni.wq : nullptr);
+                CUDA_CHECK_LAST_ERROR(replicate_union_edges_kernel);
+            }
+        } else {
+            replicate_union_kernel<<<grid_rows(L.p.n_union()), kBlock, 0,
+                                     stream>>>(
+                L.l0.indptr, res.indices, res.wf32, res.wq, L.l0.khat, n,
+                L.p.replicas, L.uni.indptr, L.uni.indices,
+                res.wkind == WKind::F32 ? L.uni.wf32 : nullptr,
+                res.wkind == WKind::I64 ? L.uni.wq : nullptr, L.uni.khat);
+            CUDA_CHECK_LAST_ERROR(replicate_union_kernel);
+        }
     }
 
     const Control h = read_control(ctl, stream, L.pinned);  // sync S2
     res.two_m_hat = h.two_m_hat;
     for (int c = 0; c < kNumClasses; ++c) res.class_count[c] = h.class_count[c];
     res.hub_ints = h.hub_ints;
+    res.heavy_rows = h.heavy_rows;
     return res;
 }
 
@@ -679,6 +878,7 @@ inline nb::dict info_dict(const IngestInfo& r, bool idx64) {
     d["wmax"] = r.wmax;
     d["h_fwd"] = r.h_fwd;
     d["h_rev"] = r.h_rev;
+    d["has_heavy"] = r.has_heavy;
     return d;
 }
 
@@ -687,6 +887,8 @@ inline IngestInfo info_from_dict(const nb::dict& d) {
     r.flags = nb::cast<u32>(d["flags"]);
     r.n_counted = nb::cast<i64>(d["nnz_counted"]);
     r.wmax = nb::cast<double>(d["wmax"]);
+    r.has_heavy =
+        d.contains("has_heavy") ? nb::cast<bool>(d["has_heavy"]) : true;
     return r;
 }
 

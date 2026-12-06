@@ -107,13 +107,38 @@ __global__ void __launch_bounds__(kScanBlock)
     Store(tmp.store).Store(out + b0, y, static_cast<int>(valid));
 }
 
+template <typename In, typename Out>
+__global__ void __launch_bounds__(kScanBlock)
+    scan_single_tile_kernel(In in, i64 items, Out* __restrict__ out) {
+    using Load = cub::BlockLoad<Out, kScanBlock, kScanItems,
+                                cub::BLOCK_LOAD_WARP_TRANSPOSE>;
+    using Store = cub::BlockStore<Out, kScanBlock, kScanItems,
+                                  cub::BLOCK_STORE_WARP_TRANSPOSE>;
+    using Scan = cub::BlockScan<Out, kScanBlock>;
+    __shared__ union {
+        typename Load::TempStorage load;
+        typename Store::TempStorage store;
+        typename Scan::TempStorage scan;
+    } tmp;
+    auto it =
+        thrust::make_transform_iterator(thrust::counting_iterator<i64>(0), in);
+    Out x[kScanItems];
+    Load(tmp.load).Load(it, x, static_cast<int>(items), Out(0));
+    __syncthreads();
+    Out y[kScanItems];
+    Scan(tmp.scan).ExclusiveSum(x, y);
+    __syncthreads();
+    Store(tmp.store).Store(out, y, static_cast<int>(items));
+}
+
 template <typename Out>
 inline std::size_t scan_scratch_bytes(i64 items) {
     const i64 tiles = items > 0 ? (items + kScanTile - 1) / kScanTile : 1;
     return static_cast<std::size_t>(tiles) * sizeof(Out);
 }
 
-// The three calls of a scan of in(0 .. items) into out (scratch: tile sums).
+// The three calls of a scan of in(0 .. items) into out (scratch: tile sums);
+// for items <= kScanTile, runs a single-block kernel and disables c[1], c[2].
 template <typename In, typename Out>
 void scan_calls(KernelCall* c, In in, Out* out, i64 items, void* scratch,
                 std::size_t scratch_bytes) {
@@ -124,6 +149,16 @@ void scan_calls(KernelCall* c, In in, Out* out, i64 items, void* scratch,
         throw std::invalid_argument("leiden: scan too large");
     Out* sums = static_cast<Out*>(scratch);
     const bool on = items > 0;
+    if (on && items <= kScanTile) {
+        c[0].set(true, scan_single_tile_kernel<In, Out>, dim3(1),
+                 dim3(kScanBlock), 0, in, items, out);
+        c[1].set(false, scan_block_sums_kernel<Out>, dim3(1),
+                 dim3(kScanSumsBlock), 0, sums, i64{1});
+        c[2].set(false, scan_tile_apply_kernel<In, Out>, dim3(1),
+                 dim3(kScanBlock), 0, in, items, static_cast<const Out*>(sums),
+                 out);
+        return;
+    }
     c[0].set(on, scan_tile_reduce_kernel<In, Out>,
              dim3(static_cast<unsigned>(tiles)), dim3(kScanBlock), 0, in, items,
              sums);

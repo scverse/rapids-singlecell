@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import math
 import traceback
 import warnings
@@ -449,52 +450,107 @@ def _cuda_memory_errors():
 class _ArenaBlocks:
     """Device blocks of the native engine's level arena, allocated as levels need them and freed as they end.
 
+    Reuses freed blocks within a call (and optionally across calls under non-pooling allocators).
     Leaving the context frees what a failed call left and raises the engine's own CUDA
     out-of-memory errors (RuntimeError) as MemoryError, as the allocators do.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, cached: list[cp.ndarray] | None = None) -> None:
         self.live: dict[int, cp.ndarray] = {}
+        self.free_list: list[cp.ndarray] = list(cached) if cached is not None else []
 
     def __enter__(self) -> _ArenaBlocks:
         return self
 
     def __exit__(self, kind, err, tb) -> None:
         self.live.clear()  # the call is done with them: it synchronises before it raises
+        if err is not None:
+            self.free_list.clear()
         if isinstance(err, RuntimeError) and "out of memory" in str(err):
             raise MemoryError(str(err)) from err
 
     def alloc(self, nbytes: int, device: int) -> int:
+        max_fit = max(nbytes * 2, nbytes + (1 << 18))
+        best_i = -1
+        best_sz = max_fit + 1
+        for i, blk in enumerate(self.free_list):
+            sz = blk.nbytes
+            if blk.device.id == device and nbytes <= sz < best_sz:
+                best_i = i
+                best_sz = sz
+        if best_i >= 0:
+            block = self.free_list.pop(best_i)
+            self.live[block.data.ptr] = block
+            return block.data.ptr
         with cp.cuda.Device(device):
-            block = cp.empty(nbytes, dtype=cp.uint8)
+            try:
+                block = cp.empty(nbytes, dtype=cp.uint8)
+            except (MemoryError, cp.cuda.runtime.CUDARuntimeError) as err:
+                is_oom = isinstance(err, MemoryError) or err.status == 2
+                if not is_oom or (not self.free_list and device not in _ARENA_CACHE):
+                    raise
+                self.free_list.clear()
+                _ARENA_CACHE.pop(device, None)
+                block = cp.empty(nbytes, dtype=cp.uint8)
         self.live[block.data.ptr] = block
         return block.data.ptr
 
     def free(self, ptr: int) -> None:
-        del self.live[ptr]
+        block = self.live.pop(ptr)
+        self.free_list.append(block)
+
+    def take_free(self) -> list[cp.ndarray]:
+        blocks = self.free_list
+        self.free_list = []
+        return blocks
 
 
 @_cuda_memory_errors()
 def _leiden_single(graph: SimpleNamespace, args: dict, n: int) -> list[SimpleNamespace]:
     """One GPU: size the workspace and run; the level arena grows by blocks of exactly what a level needs."""
-    pinned = cp.cuda.alloc_pinned_memory(_ld.PINNED_BYTES)  # readback buffer
+    device = cp.cuda.Device().id
+    pinned = _get_pinned(device)  # cached readback buffer
     # the memory kind of the call's other device arrays, which the workspace must share
     arrays = (graph.indptr, args["initial_membership"])
     kind = next((_memory_kind(a) for a in arrays if isinstance(a, cp.ndarray)), None)
-    nbytes = _ld.leiden(graph.indptr, **args)["required_bytes"]  # a call without a workspace sizes it
-    workspace = _allocate_workspace(nbytes, kind)
+    eff_kind = _current_memory_kind() if kind is None else kind
     codes = _host_labels((len(args["resolutions"]), n))
-    with _ArenaBlocks() as blocks:
-        out = _ld.leiden(
-            graph.indptr,
-            **args,
-            workspace=workspace,
-            pinned=pinned.ptr,
-            labels_out=codes,
-            arena_alloc=blocks.alloc,
-            arena_free=blocks.free,
-        )
-    _cache_workspace(workspace)
+    cached_arena = _pop_cached_arena(device, eff_kind)
+    workspace = _pop_cached_workspace(device, eff_kind)
+    with _ArenaBlocks(cached_arena) as blocks:
+        out = None
+        if workspace is not None:
+            out = _ld.leiden(
+                graph.indptr,
+                **args,
+                workspace=workspace,
+                pinned=pinned.ptr,
+                labels_out=codes,
+                arena_alloc=blocks.alloc,
+                arena_free=blocks.free,
+                size_if_small=True,
+            )
+            if out["status"] == "size":
+                nbytes = out["required_bytes"]
+                workspace = None  # free the undersized cached buffer first
+                workspace = cp.empty(nbytes, dtype=cp.uint8)
+                out = None
+        if out is None:
+            if workspace is None:
+                nbytes = _ld.leiden(graph.indptr, **args)["required_bytes"]
+                workspace = cp.empty(nbytes, dtype=cp.uint8)
+            out = _ld.leiden(
+                graph.indptr,
+                **args,
+                workspace=workspace,
+                pinned=pinned.ptr,
+                labels_out=codes,
+                arena_alloc=blocks.alloc,
+                arena_free=blocks.free,
+            )
+        free_arena = blocks.take_free()
+    ws_bytes = _cache_workspace(workspace)
+    _cache_arena(device, free_arena, ws_bytes)
     return [
         SimpleNamespace(membership=c, modularity=float(q), n_clusters=int(k))
         for c, q, k in zip(codes, out["modularity"], out["n_clusters"], strict=True)
@@ -568,7 +624,9 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
     if cpx_sparse.issparse(csr):
         arrays = (csr.indptr, csr.indices, csr.data)
         # Each binding takes contiguous arrays of a single memory kind.
-        kind = _memory_kind(cp.empty(1, dtype=cp.uint8))
+        kind = _current_memory_kind()
+        if kind is None:
+            kind = _memory_kind(cp.empty(1, dtype=cp.uint8))
         arrays = tuple(a if a.flags.c_contiguous and _memory_kind(a) == kind else a.copy(order="C") for a in arrays)
         graph = SimpleNamespace(indptr=arrays[0], indices=arrays[1], data=arrays[2], host=False)
     elif host_input:
@@ -730,10 +788,44 @@ def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float | None) -> Sim
 # reads workspace bytes the call has not written, so reuse cannot change a
 # result.
 _WORKSPACE_CACHE: dict[int, cp.ndarray] = {}
+_ARENA_CACHE: dict[int, list[cp.ndarray]] = {}
+_PINNED_CACHE: dict[int, cp.cuda.PinnedMemoryPointer] = {}
+_TOTAL_MEM: dict[int, int] = {}
+_MAX_ARENA_CACHE_BLOCKS = 16
+
+
+def _clear_device_caches() -> None:
+    _WORKSPACE_CACHE.clear()
+    _ARENA_CACHE.clear()
+
+
+def _clear_all_caches() -> None:
+    _clear_device_caches()
+    _PINNED_CACHE.clear()
+
+
+atexit.register(_clear_all_caches)
 with suppress(ImportError):
     from rmm import register_reinitialize_hook
 
-    register_reinitialize_hook(_WORKSPACE_CACHE.clear)
+    register_reinitialize_hook(_clear_device_caches)
+
+
+def _device_total_mem(device: int) -> int:
+    total = _TOTAL_MEM.get(device)
+    if total is None:
+        total = cp.cuda.Device(device).mem_info[1]
+        _TOTAL_MEM[device] = total
+    return total
+
+
+def _get_pinned(device: int) -> cp.cuda.PinnedMemoryPointer:
+    buf = _PINNED_CACHE.get(device)
+    if buf is None:
+        with cp.cuda.Device(device):
+            buf = cp.cuda.alloc_pinned_memory(_ld.PINNED_BYTES)
+        _PINNED_CACHE[device] = buf
+    return buf
 
 
 def _workspace_cache_applies() -> bool:
@@ -762,6 +854,20 @@ def _current_memory_kind() -> int | None:
     return None
 
 
+def _pop_cached_workspace(device: int, kind: int | None) -> cp.ndarray | None:
+    buffer = _WORKSPACE_CACHE.pop(device, None)
+    if buffer is not None and _workspace_cache_applies() and kind in (None, _memory_kind(buffer)):
+        return buffer
+    return None
+
+
+def _pop_cached_arena(device: int, kind: int | None) -> list[cp.ndarray]:
+    blocks = _ARENA_CACHE.pop(device, None)
+    if not blocks or not _workspace_cache_applies():
+        return []
+    return [b for b in blocks if kind in (None, _memory_kind(b))]
+
+
 def _allocate_workspace(nbytes: int, kind: int | None = None) -> cp.ndarray:
     """A workspace of at least ``nbytes``: the cached one if large enough and in memory of ``kind`` (`_memory_kind`; None: active allocator)."""
     if kind is None:
@@ -774,11 +880,30 @@ def _allocate_workspace(nbytes: int, kind: int | None = None) -> cp.ndarray:
     return buffer
 
 
-def _cache_workspace(buffer: cp.ndarray) -> None:
-    device = cp.cuda.Device()
-    limit = min(_WORKSPACE_CACHE_BYTES, device.mem_info[1] // 16)
+def _cache_workspace(buffer: cp.ndarray) -> int:
+    device = cp.cuda.Device().id
+    limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(device) // 16)
     if buffer.nbytes <= limit and _workspace_cache_applies():
-        _WORKSPACE_CACHE[device.id] = buffer
+        _WORKSPACE_CACHE[device] = buffer
+        return buffer.nbytes
+    return 0
+
+
+def _cache_arena(device: int, blocks: list[cp.ndarray], ws_bytes: int) -> None:
+    if not blocks or not _workspace_cache_applies():
+        return
+    limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(device) // 16)
+    budget = limit - ws_bytes
+    if budget <= 0:
+        return
+    kept: list[cp.ndarray] = []
+    used = 0
+    for blk in sorted(blocks, key=lambda b: b.nbytes, reverse=True):
+        if blk.device.id == device and used + blk.nbytes <= budget and len(kept) < _MAX_ARENA_CACHE_BLOCKS:
+            kept.append(blk)
+            used += blk.nbytes
+    if kept:
+        _ARENA_CACHE[device] = kept
 
 
 def _memory_kind(array: cp.ndarray) -> int:

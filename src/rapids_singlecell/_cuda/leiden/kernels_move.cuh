@@ -898,7 +898,8 @@ __global__ void __launch_bounds__(kBlock, 3)
             deg < pass_cap ? deg : static_cast<i64>(pass_cap), kMoveBlockSlots);
         const u32 mask = static_cast<u32>(tsize - 1);
         u64 npass = 1;  // a hub's neighbours often sit in few communities
-        const u64 deg_pass = static_cast<u64>((deg + pass_cap - 1) / pass_cap);
+        const int safe_cap = (pass_cap * 3) / 4 > 0 ? (pass_cap * 3) / 4 : 1;
+        const u64 deg_pass = static_cast<u64>((deg + safe_cap - 1) / safe_cap);
         if constexpr (kPrune) {  // first pass: own / oth only
             i64 own = 0, oth = 0;
             for (i64 j = b + tid; j < e; j += blockDim.x) {
@@ -956,10 +957,9 @@ __global__ void __launch_bounds__(kBlock, 3)
             }
             for (i64 j0 = lo + static_cast<i64>(wib) * kWarp; j0 < hi;
                  j0 += blockDim.x) {
-                // an overflowed first pass is redone split: stop early (a
-                // full table probes long)
-                if (npass < deg_pass &&
-                    __any_sync(kFullMask, *static_cast<volatile int*>(&s_ovf)))
+                // Any overflowing pass is split and redone: stop early instead
+                // of saturating the 2048-slot table.
+                if (__any_sync(kFullMask, *static_cast<volatile int*>(&s_ovf)))
                     break;
                 const i64 jj = j0 + lane;
                 int c = -1;
@@ -1001,7 +1001,7 @@ __global__ void __launch_bounds__(kBlock, 3)
                 }
                 if (npass == 1 && hs.base && deg > kHubMinRow) {  // a hub row
                     __syncthreads();
-                    nb = static_cast<u64>(hub_buckets(deg, pass_cap));
+                    nb = static_cast<u64>(hub_buckets(deg, safe_cap));
                     off = move_hub_buckets(a, v, b, e, nb, hs, s_key, &s_hub,
                                            s_scan);
                     if (!off) nb = 0;
@@ -1074,6 +1074,606 @@ __global__ void __launch_bounds__(kBlock, 3)
             }
         }
         __syncthreads();  // s_own, s_res
+    }
+}
+
+// Multi-CTA hub tier (kClassHub, deg > 8192): evaluates giant hub rows across
+// all SMs in 7 tiny graph-friendly stages (only added to sweep graph when
+// class_count[kClassHub] > 0, so zero overhead on kNN graphs).
+constexpr i64 kHubChunk = 4096;
+
+struct alignas(8) MoveHubMeta {
+    i64 own;
+    i64 oth;
+    i64 off_at;
+    i64 cnt_at;
+    i64 pos_c_at;
+    i64 pos_w_at;
+    i64 bk_g_at;
+    i64 bk_c_at;
+    int v;
+    int d;
+    int nb;
+    int skip;
+    int chunk_off;
+    int bk_off;
+    u32 res;
+    int pad;
+};
+static_assert(sizeof(MoveHubMeta) == 96 && alignof(MoveHubMeta) == 8,
+              "MoveHubMeta layout");
+
+struct alignas(8) MoveHubHdr {
+    MoveHubMeta* meta;
+    int n_hubs;
+    int total_chunks;
+    int total_buckets;
+    int pad;
+};
+static_assert(64 + sizeof(MoveHubHdr) <= kMoveStateBytes,
+              "MoveHubHdr must fit in MoveBufs::desc");
+
+__device__ __forceinline__ int move_hub_find_chunk(const MoveHubMeta* meta,
+                                                   int H, int tc) {
+    int lo = 0, hi = H;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (meta[mid].chunk_off <= tc)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+__device__ __forceinline__ int move_hub_find_bucket(const MoveHubMeta* meta,
+                                                    int H, int tb) {
+    int lo = 0, hi = H;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (meta[mid].bk_off <= tb)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+template <WKind K>
+__global__ void __launch_bounds__(kBlock)
+    move_hub_plan_kernel(MoveEval<K> a, const int* __restrict__ list,
+                         const int* __restrict__ count, int cap, int pass_cap,
+                         HubScratch hs, MoveHubHdr* hdr, int* err) {
+    __shared__ MoveHubScan::TempStorage s_scan;
+    __shared__ i64 s_meta_at;
+    const int tid = threadIdx.x;
+    const int H = min(*count, cap);
+    if (H <= 0) {
+        if (tid == 0) {
+            hdr->meta = nullptr;
+            hdr->n_hubs = 0;
+            hdr->total_chunks = 0;
+            hdr->total_buckets = 0;
+        }
+        return;
+    }
+    constexpr i64 kMetaInts = sizeof(MoveHubMeta) / sizeof(int);
+    if (tid == 0)
+        s_meta_at = hub_reserve(hs, static_cast<i64>(H) * kMetaInts + 2);
+    __syncthreads();
+    if (s_meta_at < 0) {
+        if (tid == 0) {
+            atomicOr(err, kMoveErrBucket);
+            hdr->n_hubs = 0;
+            hdr->total_chunks = 0;
+            hdr->total_buckets = 0;
+        }
+        return;
+    }
+    const i64 aligned_at = (s_meta_at + 1) & ~i64{1};
+    MoveHubMeta* meta = reinterpret_cast<MoveHubMeta*>(hs.base + aligned_at);
+    const int safe_cap = (pass_cap * 3) / 4 > 0 ? (pass_cap * 3) / 4 : 1;
+    int carry_chunks = 0;
+    int carry_bks = 0;
+    for (int i0 = 0; i0 < H; i0 += kBlock) {
+        const int i = i0 + tid;
+        int nchunks = 0;
+        int nb = 0;
+        MoveHubMeta m{};
+        if (i < H) {
+            const int v = list[i];
+            const i64 b = a.indptr[v], e = a.indptr[v + 1];
+            const i64 deg = e - b;
+            nb = static_cast<int>(hub_buckets(deg, safe_cap));
+            if (nb < 1) nb = 1;
+            nchunks = static_cast<int>((deg + kHubChunk - 1) / kHubChunk);
+            if (nchunks < 1) nchunks = 1;
+            const i64 need = 2 * deg + 5 * nb + 10;
+            const i64 at = hub_reserve(hs, need);
+            if (at < 0) {
+                atomicOr(err, kMoveErrBucket);
+                m.skip = 1;
+            } else {
+                m.off_at = at;
+                m.cnt_at = m.off_at + nb + 1;
+                m.pos_c_at = m.cnt_at + nb;
+                m.pos_w_at = m.pos_c_at + deg;  // int edge offsets (j - b)
+                m.bk_g_at = (m.pos_w_at + deg + 1) & ~i64{1};
+                m.bk_c_at = m.bk_g_at + 2 * nb;
+                m.skip = 0;
+            }
+            m.own = 0;
+            m.oth = 0;
+            m.v = v;
+            m.d = a.P[v];
+            m.nb = nb;
+            m.res = static_cast<u32>(m.d);
+        }
+        int ex_c = 0, tot_c = 0, ex_b = 0, tot_b = 0;
+        MoveHubScan(s_scan).ExclusiveSum(nchunks, ex_c, tot_c);
+        __syncthreads();
+        MoveHubScan(s_scan).ExclusiveSum(nb, ex_b, tot_b);
+        __syncthreads();
+        if (i < H) {
+            m.chunk_off = carry_chunks + ex_c;
+            m.bk_off = carry_bks + ex_b;
+            meta[i] = m;
+        }
+        carry_chunks += tot_c;
+        carry_bks += tot_b;
+    }
+    __syncthreads();
+    for (int i = 0; i < H; ++i) {
+        if (meta[i].skip) continue;
+        int* cnt = hs.base + meta[i].cnt_at;
+        const int nb = meta[i].nb;
+        for (int k = tid; k < nb; k += kBlock) cnt[k] = 0;
+    }
+    if (tid == 0) {
+        hdr->meta = meta;
+        hdr->n_hubs = H;
+        hdr->total_chunks = carry_chunks;
+        hdr->total_buckets = carry_bks;
+    }
+}
+
+template <WKind K, bool kPrune>
+__global__ void __launch_bounds__(kBlock)
+    move_hub_bucket_count_kernel(MoveEval<K> a, HubScratch hs,
+                                 const MoveHubHdr* hdr) {
+    const int total_chunks = hdr->total_chunks;
+    if (total_chunks <= 0) return;
+    const int H = hdr->n_hubs;
+    MoveHubMeta* meta = hdr->meta;
+    __shared__ int s_cnt[kHubBuckets];
+    __shared__ i64 s_own[kWarpsPerBlock];
+    __shared__ i64 s_oth[kWarpsPerBlock];
+    __shared__ int s_hi;
+    const int tid = threadIdx.x;
+    const int lane = tid & (kWarp - 1), wib = tid / kWarp;
+    for (int tc = static_cast<int>(blockIdx.x); tc < total_chunks;
+         tc += static_cast<int>(gridDim.x)) {
+        if (tid == 0) s_hi = move_hub_find_chunk(meta, H, tc);
+        __syncthreads();
+        const int hi_idx = s_hi;
+        const MoveHubMeta m = meta[hi_idx];
+        if (m.skip) {
+            __syncthreads();
+            continue;
+        }
+        const int nb = m.nb;
+        for (int k = tid; k < nb; k += kBlock) s_cnt[k] = 0;
+        __syncthreads();
+        const int v = m.v, d = m.d;
+        const i64 b = a.indptr[v], e = a.indptr[v + 1];
+        const i64 lo = b + static_cast<i64>(tc - m.chunk_off) * kHubChunk;
+        const i64 hi = lo + kHubChunk < e ? lo + kHubChunk : e;
+        i64 own = 0, oth = 0;
+        for (i64 j = lo + tid; j < hi; j += kBlock) {
+            const int u = __ldcs(&a.indices[j]);
+            if (u == v) continue;
+            const i64 q = a.w.cs(j);
+            if (q <= 0) continue;
+            const int cu = a.P[u];
+            if constexpr (kPrune) {
+                if (cu == d)
+                    own += q;
+                else
+                    oth += q;
+            }
+            atomicAdd(&s_cnt[table_pass(cu, static_cast<u64>(nb))], 1);
+        }
+        if constexpr (kPrune) {
+            own = warp_sum(own);
+            oth = warp_sum(oth);
+            if (lane == 0) {
+                s_own[wib] = own;
+                s_oth[wib] = oth;
+            }
+        }
+        __syncthreads();
+        int* cnt = hs.base + m.cnt_at;
+        for (int k = tid; k < nb; k += kBlock) {
+            const int c = s_cnt[k];
+            if (c) atomicAdd(&cnt[k], c);
+        }
+        if constexpr (kPrune) {
+            if (tid == 0) {
+                i64 o = 0, ot = 0;
+                for (int q = 0; q < kWarpsPerBlock; ++q) {
+                    o += s_own[q];
+                    ot += s_oth[q];
+                }
+                if (o)
+                    atomicAdd(reinterpret_cast<u64*>(&meta[hi_idx].own),
+                              static_cast<u64>(o));
+                if (ot)
+                    atomicAdd(reinterpret_cast<u64*>(&meta[hi_idx].oth),
+                              static_cast<u64>(ot));
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <WKind K, bool kPrune>
+__global__ void __launch_bounds__(kBlock)
+    move_hub_scan_offsets_kernel(MoveEval<K> a, MoveAct t, HubScratch hs,
+                                 const MoveHubHdr* hdr) {
+    const int H = hdr->n_hubs;
+    if (H <= 0) return;
+    MoveHubMeta* meta = hdr->meta;
+    __shared__ MoveHubScan::TempStorage s_scan;
+    __shared__ int s_skip;
+    const int tid = threadIdx.x;
+    const int k = t.sweep();
+    for (int i = static_cast<int>(blockIdx.x); i < H;
+         i += static_cast<int>(gridDim.x)) {
+        const MoveHubMeta m = meta[i];
+        if (tid == 0) {
+            int skip = m.skip;
+            if constexpr (kPrune) {
+                if (!skip) {
+                    const i64 kv = a.khat[m.v];
+                    const Mult mu = make_mult(kv, a.lam);
+                    if (move_stays(m.own, m.oth, a.Kc[m.d], kv, mu)) {
+                        skip = 1;
+                        meta[i].skip = 1;
+                        meta[i].res = static_cast<u32>(m.d);
+                        a.dest[m.v] = t.stamp_hi(k) | static_cast<u64>(m.d);
+                    }
+                }
+            }
+            s_skip = skip;
+        }
+        __syncthreads();
+        if (s_skip) continue;
+        int* off = hs.base + m.off_at;
+        int* cnt = hs.base + m.cnt_at;
+        const int nb = m.nb;
+        int carry = 0;
+        for (int k0 = 0; k0 < nb; k0 += kBlock) {
+            const int idx = k0 + tid;
+            int x = idx < nb ? cnt[idx] : 0, total = 0;
+            MoveHubScan(s_scan).ExclusiveSum(x, x, total);
+            if (idx < nb) off[idx] = cnt[idx] = carry + x;
+            carry += total;
+            __syncthreads();
+        }
+        if (tid == 0) off[nb] = carry;
+        __syncthreads();
+    }
+}
+
+template <WKind K>
+__global__ void __launch_bounds__(kBlock)
+    move_hub_bucket_scatter_kernel(MoveEval<K> a, HubScratch hs,
+                                   const MoveHubHdr* hdr) {
+    const int total_chunks = hdr->total_chunks;
+    if (total_chunks <= 0) return;
+    const int H = hdr->n_hubs;
+    const MoveHubMeta* meta = hdr->meta;
+    __shared__ int s_hi;
+    const int tid = threadIdx.x;
+    const int lane = tid & (kWarp - 1), wib = tid / kWarp;
+    for (int tc = static_cast<int>(blockIdx.x); tc < total_chunks;
+         tc += static_cast<int>(gridDim.x)) {
+        if (tid == 0) s_hi = move_hub_find_chunk(meta, H, tc);
+        __syncthreads();
+        const MoveHubMeta m = meta[s_hi];
+        if (m.skip) {
+            __syncthreads();
+            continue;
+        }
+        const int v = m.v, nb = m.nb;
+        const i64 b = a.indptr[v], e = a.indptr[v + 1];
+        const i64 lo = b + static_cast<i64>(tc - m.chunk_off) * kHubChunk;
+        const i64 hi = lo + kHubChunk < e ? lo + kHubChunk : e;
+        int* cnt = hs.base + m.cnt_at;
+        int* pos_c = hs.base + m.pos_c_at;
+        int* pos_off = hs.base + m.pos_w_at;
+        for (i64 j0 = lo + static_cast<i64>(wib) * kWarp; j0 < hi;
+             j0 += kBlock) {
+            const i64 j = j0 + lane;
+            int bk = -1, cu = -1;
+            if (j < hi) {
+                const int u = __ldcs(&a.indices[j]);
+                if (u != v) {
+                    const i64 q = a.w.cs(j);
+                    if (q > 0) {
+                        cu = a.P[u];
+                        bk = static_cast<int>(
+                            table_pass(cu, static_cast<u64>(nb)));
+                    }
+                }
+            }
+            const unsigned gm = __match_any_sync(kFullMask, bk);
+            const int leader = __ffs(gm) - 1;
+            int base_pos = 0;
+            if (bk >= 0 && lane == leader)
+                base_pos = atomicAdd(&cnt[bk], __popc(gm));
+            base_pos = __shfl_sync(kFullMask, base_pos, leader);
+            if (bk >= 0) {
+                const int pos = base_pos + __popc(gm & ((1u << lane) - 1u));
+                pos_c[pos] = cu;
+                pos_off[pos] = static_cast<int>(j - b);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <WKind K, bool kPrune>
+__global__ void __launch_bounds__(kBlock, 3)
+    move_hub_eval_buckets_kernel(MoveEval<K> a, int pass_cap, HubScratch hs,
+                                 const MoveHubHdr* hdr) {
+    const int total_buckets = hdr->total_buckets;
+    if (total_buckets <= 0) return;
+    const int H = hdr->n_hubs;
+    MoveHubMeta* meta = hdr->meta;
+    __shared__ int s_key[kMoveBlockSlots];
+    __shared__ i64 s_val[kMoveBlockSlots];
+    __shared__ i64 s_w[kWarpsPerBlock][kWarp];
+    __shared__ i64 s_g[kWarpsPerBlock];
+    __shared__ int s_c[kWarpsPerBlock];
+    __shared__ i64 s_own;
+    __shared__ int s_claimed;
+    __shared__ int s_ovf;
+    __shared__ int s_hi;
+    const int tid = threadIdx.x;
+    const int lane = tid & (kWarp - 1), wib = tid / kWarp;
+    for (int s = tid; s < kMoveBlockSlots; s += kBlock) {
+        s_key[s] = kEmptySlot;
+        s_val[s] = 0;
+    }
+    __syncthreads();
+    for (int tb = static_cast<int>(blockIdx.x); tb < total_buckets;
+         tb += static_cast<int>(gridDim.x)) {
+        if (tid == 0) s_hi = move_hub_find_bucket(meta, H, tb);
+        __syncthreads();
+        const int hi_idx = s_hi;
+        const MoveHubMeta m = meta[hi_idx];
+        if (m.skip) {
+            __syncthreads();
+            continue;
+        }
+        const int bk = tb - m.bk_off;
+        const int* off = hs.base + m.off_at;
+        const i64 lo = off[bk], hi = off[bk + 1];
+        i64* bk_g = reinterpret_cast<i64*>(hs.base + m.bk_g_at);
+        int* bk_c = hs.base + m.bk_c_at;
+        if (lo >= hi) {
+            if (tid == 0) {
+                bk_g[bk] = kNoScore;
+                bk_c[bk] = INT_MAX;
+            }
+            __syncthreads();
+            continue;
+        }
+        const int* pos_c = hs.base + m.pos_c_at;
+        const int* pos_off = hs.base + m.pos_w_at;
+        const int v = m.v, d = m.d;
+        const i64 row_b = a.indptr[v];
+        const u64 nb = static_cast<u64>(m.nb);
+        const i64 kv = a.khat[v];
+        const Mult mu = make_mult(kv, a.lam);
+        const i64 len = hi - lo;
+        const int tsize = move_table_size(
+            len < pass_cap ? len : static_cast<i64>(pass_cap), kMoveBlockSlots);
+        const u32 mask = static_cast<u32>(tsize - 1);
+        u64 sub = 1, sp = 0;
+        i64 rg = kNoScore;
+        int rc = INT_MAX;
+        if (tid == 0) s_own = 0;
+        while (sp < sub) {
+            if (tid == 0) {
+                s_claimed = 0;
+                s_ovf = 0;
+            }
+            __syncthreads();
+            const u64 npass = nb * sub;
+            const u64 target = static_cast<u64>(bk) * sub + sp;
+            for (i64 j0 = lo + static_cast<i64>(wib) * kWarp; j0 < hi;
+                 j0 += kBlock) {
+                if (__any_sync(kFullMask, *static_cast<volatile int*>(&s_ovf)))
+                    break;
+                const i64 j = j0 + lane;
+                int c = -1;
+                i64 x = 0;
+                if (j < hi) {
+                    const int cu = pos_c[j];
+                    if (sub == 1 || table_pass(cu, npass) == target) {
+                        c = cu;
+                        x = a.w.cs(row_b + pos_off[j]);
+                    }
+                }
+                const unsigned gm = __match_any_sync(kFullMask, c);
+                s_w[wib][lane] = x;
+                __syncwarp();
+                if (c >= 0 && lane == __ffs(gm) - 1) {
+                    i64 sum = 0;
+                    for (unsigned mm = gm; mm; mm &= mm - 1)
+                        sum += s_w[wib][__ffs(mm) - 1];
+                    if (!move_block_table_add(s_key, s_val, mask, c, sum,
+                                              &s_claimed, pass_cap))
+                        atomicOr(&s_ovf, 1);
+                }
+                __syncwarp();
+            }
+            __syncthreads();
+            const bool ovf = s_ovf != 0;
+            __syncthreads();
+            if (ovf) {
+                for (int s = tid; s < tsize; s += kBlock) {
+                    s_key[s] = kEmptySlot;
+                    s_val[s] = 0;
+                }
+                sub *= 2;
+                sp *= 2;
+                continue;
+            }
+            i64 g = kNoScore;
+            int cc = INT_MAX;
+            for (int s = tid; s < tsize; s += kBlock) {
+                const int c = s_key[s];
+                if (c == kEmptySlot) continue;
+                const i64 sum = s_val[s];
+                s_key[s] = kEmptySlot;
+                s_val[s] = 0;
+                if (c == d) {
+                    s_own = sum;
+                } else {
+                    const i64 sc = move_score(sum, a.Kc[c], mu);
+                    if (move_better(sc, c, g, cc)) {
+                        g = sc;
+                        cc = c;
+                    }
+                }
+            }
+            move_warp_argmax(g, cc);
+            if (lane == 0) {
+                s_g[wib] = g;
+                s_c[wib] = cc;
+            }
+            __syncthreads();
+            if (wib == 0) {
+                g = lane < kWarpsPerBlock ? s_g[lane] : kNoScore;
+                cc = lane < kWarpsPerBlock ? s_c[lane] : INT_MAX;
+                move_warp_argmax(g, cc);
+                if (lane == 0 && move_better(g, cc, rg, rc)) {
+                    rg = g;
+                    rc = cc;
+                }
+            }
+            __syncthreads();
+            ++sp;
+        }
+        if (tid == 0) {
+            bk_g[bk] = rg;
+            bk_c[bk] = rc;
+            if constexpr (!kPrune) {
+                if (s_own)
+                    atomicAdd(reinterpret_cast<u64*>(&meta[hi_idx].own),
+                              static_cast<u64>(s_own));
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <WKind K>
+__global__ void __launch_bounds__(kBlock)
+    move_hub_finish_kernel(MoveEval<K> a, MoveAct t, HubScratch hs,
+                           const MoveHubHdr* hdr) {
+    const int H = hdr->n_hubs;
+    if (H <= 0) return;
+    MoveHubMeta* meta = hdr->meta;
+    __shared__ i64 s_g[kWarpsPerBlock];
+    __shared__ int s_c[kWarpsPerBlock];
+    const int tid = threadIdx.x;
+    const int lane = tid & (kWarp - 1), wib = tid / kWarp;
+    const int k = t.sweep();
+    for (int i = static_cast<int>(blockIdx.x); i < H;
+         i += static_cast<int>(gridDim.x)) {
+        const MoveHubMeta m = meta[i];
+        if (m.skip) continue;
+        const i64* bk_g = reinterpret_cast<const i64*>(hs.base + m.bk_g_at);
+        const int* bk_c = hs.base + m.bk_c_at;
+        i64 g = kNoScore;
+        int cc = INT_MAX;
+        for (int bk = tid; bk < m.nb; bk += kBlock) {
+            const i64 bg = bk_g[bk];
+            const int bc = bk_c[bk];
+            if (move_better(bg, bc, g, cc)) {
+                g = bg;
+                cc = bc;
+            }
+        }
+        move_warp_argmax(g, cc);
+        if (lane == 0) {
+            s_g[wib] = g;
+            s_c[wib] = cc;
+        }
+        __syncthreads();
+        if (wib == 0) {
+            g = lane < kWarpsPerBlock ? s_g[lane] : kNoScore;
+            cc = lane < kWarpsPerBlock ? s_c[lane] : INT_MAX;
+            move_warp_argmax(g, cc);
+            if (lane == 0) {
+                const i64 kv = a.khat[m.v];
+                const Mult mu = make_mult(kv, a.lam);
+                const u32 res = move_decide_final(
+                    m.v, m.d, a.n, m.own, a.Kc[m.d], kv, mu, g, cc, a.csize);
+                meta[i].res = res;
+                a.dest[m.v] = t.stamp_hi(k) | static_cast<u64>(res);
+                if (res != static_cast<u32>(m.d))
+                    a.movers[atomicAdd(t.mover_count(k), 1)] = m.v;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <WKind K>
+__global__ void __launch_bounds__(kBlock)
+    move_hub_activate_kernel(MoveEval<K> a, MoveAct t, const MoveHubHdr* hdr) {
+    const int k = t.sweep();
+    if (!t.on(k)) return;
+    const int total_chunks = hdr->total_chunks;
+    if (total_chunks <= 0) return;
+    const int H = hdr->n_hubs;
+    const MoveHubMeta* meta = hdr->meta;
+    __shared__ int s_hi;
+    const int tid = threadIdx.x;
+    const int lane = tid & (kWarp - 1), wib = tid / kWarp;
+    for (int tc = static_cast<int>(blockIdx.x); tc < total_chunks;
+         tc += static_cast<int>(gridDim.x)) {
+        if (tid == 0) s_hi = move_hub_find_chunk(meta, H, tc);
+        __syncthreads();
+        const MoveHubMeta m = meta[s_hi];
+        if (m.skip || m.res == static_cast<u32>(m.d)) {
+            __syncthreads();
+            continue;
+        }
+        const int v = m.v;
+        const int cv = static_cast<int>(m.res & kMoveIdMask);
+        const i64 b = a.indptr[v], e = a.indptr[v + 1];
+        const i64 lo = b + static_cast<i64>(tc - m.chunk_off) * kHubChunk;
+        const i64 hi = lo + kHubChunk < e ? lo + kHubChunk : e;
+        for (i64 j0 = lo + static_cast<i64>(wib) * kWarp; j0 < hi;
+             j0 += kBlock) {
+            const i64 j = j0 + lane;
+            int u = -1, c = -1;
+            if (j < hi) {
+                const int y = a.indices[j];
+                if (y != v && a.w(j) > 0) {
+                    u = y;
+                    c = a.P[y];
+                }
+            }
+            move_activate_entry(t, k, a.indptr, u, c, cv);
+        }
+        __syncthreads();
     }
 }
 
@@ -1312,11 +1912,13 @@ inline MoveBuckets move_buckets(const MoveBufs& mb, const MoveCounters& ctr,
 }
 
 // M2 calls for sub-round r, one per class (absent classes disabled).
+// When has_hub is true, slots c[3..9] hold the 7-stage multi-CTA hub chain.
 template <WKind K, bool kPrune>
 void move_eval_calls_t(KernelCall* c, const MoveEval<K>& a,
                        const MoveBuckets& B, int r,
                        const i64 (&cc)[kNumClasses], int xl_cap,
-                       const MoveAct& t, const HubScratch& hs) {
+                       const MoveAct& t, const HubScratch& hs,
+                       MoveHubHdr* hub_hdr, bool has_hub) {
     c[0].set(cc[kClassLight] > 0, move_eval_light_kernel<K, kPrune>,
              dim3(grid_occ(move_eval_light_kernel<K, kPrune>, cc[kClassLight],
                            kWarpsPerBlock)),
@@ -1332,16 +1934,52 @@ void move_eval_calls_t(KernelCall* c, const MoveEval<K>& a,
         dim3(grid_occ(move_eval_block_kernel<K, kPrune>, cc[kClassBlock], 1)),
         dim3(kBlock), 0, a, B.list(r, kClassBlock), B.count(r, kClassBlock),
         B.cap[kClassBlock], xl_cap, t, hs);
+    if (has_hub) {
+        const i64 hub_work = std::max<i64>(cc[kClassHub] * 64, 1024);
+        c[3].set(true, move_hub_plan_kernel<K>, dim3(1), dim3(kBlock), 0, a,
+                 B.list(r, kClassHub), B.count(r, kClassHub), B.cap[kClassHub],
+                 xl_cap, hs, hub_hdr, B.err);
+        c[4].set(true, move_hub_bucket_count_kernel<K, kPrune>,
+                 dim3(grid_occ(move_hub_bucket_count_kernel<K, kPrune>,
+                               hub_work, 1)),
+                 dim3(kBlock), 0, a, hs,
+                 static_cast<const MoveHubHdr*>(hub_hdr));
+        c[5].set(true, move_hub_scan_offsets_kernel<K, kPrune>,
+                 dim3(grid_occ(move_hub_scan_offsets_kernel<K, kPrune>,
+                               cc[kClassHub], 1)),
+                 dim3(kBlock), 0, a, t, hs,
+                 static_cast<const MoveHubHdr*>(hub_hdr));
+        c[6].set(true, move_hub_bucket_scatter_kernel<K>,
+                 dim3(grid_occ(move_hub_bucket_scatter_kernel<K>, hub_work, 1)),
+                 dim3(kBlock), 0, a, hs,
+                 static_cast<const MoveHubHdr*>(hub_hdr));
+        c[7].set(true, move_hub_eval_buckets_kernel<K, kPrune>,
+                 dim3(grid_occ(move_hub_eval_buckets_kernel<K, kPrune>,
+                               hub_work, 1)),
+                 dim3(kBlock), 0, a, xl_cap, hs,
+                 static_cast<const MoveHubHdr*>(hub_hdr));
+        c[8].set(true, move_hub_finish_kernel<K>,
+                 dim3(grid_occ(move_hub_finish_kernel<K>, cc[kClassHub], 1)),
+                 dim3(kBlock), 0, a, t, hs,
+                 static_cast<const MoveHubHdr*>(hub_hdr));
+        c[9].set(true, move_hub_activate_kernel<K>,
+                 dim3(grid_occ(move_hub_activate_kernel<K>, hub_work, 1)),
+                 dim3(kBlock), 0, a, t,
+                 static_cast<const MoveHubHdr*>(hub_hdr));
+    }
 }
 
 template <WKind K>
 void move_eval_calls(KernelCall* c, const MoveEval<K>& a, const MoveBuckets& B,
                      int r, const i64 (&cc)[kNumClasses], int xl_cap,
-                     bool prune, const MoveAct& t, const HubScratch& hs) {
+                     bool prune, const MoveAct& t, const HubScratch& hs,
+                     MoveHubHdr* hub_hdr, bool has_hub) {
     if (prune) {
-        move_eval_calls_t<K, true>(c, a, B, r, cc, xl_cap, t, hs);
+        move_eval_calls_t<K, true>(c, a, B, r, cc, xl_cap, t, hs, hub_hdr,
+                                   has_hub);
     } else {
-        move_eval_calls_t<K, false>(c, a, B, r, cc, xl_cap, t, hs);
+        move_eval_calls_t<K, false>(c, a, B, r, cc, xl_cap, t, hs, hub_hdr,
+                                    has_hub);
     }
 }
 
@@ -1351,25 +1989,38 @@ inline bool move_prune(const MoveParams& p) {
     return p.phase != kPhaseDown || p.it > 0;
 }
 
-// Calls per sweep: clear, M1, per sub-round the three M2 classes (independent
-// branches: disjoint vertices) and M3, the sweep end.
+// Calls per sweep: clear, M1, per sub-round the M2 classes (independent
+// branches: disjoint vertices; +7 hub stages when has_hub) and M3, sweep end.
 constexpr int kSweepHead = 2;
-constexpr int kSweepPerRound = 4;
-inline int move_sweep_calls(int S) {
-    return kSweepHead + kSweepPerRound * S + 1;
+constexpr int kSweepHubCalls = 7;
+inline int move_sweep_per_round(bool has_hub) {
+    return 4 + (has_hub ? kSweepHubCalls : 0);
+}
+inline int move_sweep_calls(int S, bool has_hub) {
+    return kSweepHead + move_sweep_per_round(has_hub) * S + 1;
 }
 
-inline GraphDeps move_sweep_deps(int S) {
-    GraphDeps d(static_cast<std::size_t>(move_sweep_calls(S)));
+inline GraphDeps move_sweep_deps(int S, bool has_hub) {
+    const int per = move_sweep_per_round(has_hub);
+    GraphDeps d(static_cast<std::size_t>(move_sweep_calls(S, has_hub)));
     d[1].assign(1, 0);
     int prev = 1;
     for (int r = 0; r < S; ++r) {
-        const int b = kSweepHead + kSweepPerRound * r;
+        const int b = kSweepHead + per * r;
         for (int i = 0; i < 3; ++i) d[b + i].assign(1, prev);
-        d[b + 3] = {b, b + 1, b + 2};
-        prev = b + 3;
+        if (has_hub) {
+            d[b + 3].assign(1, prev);
+            for (int h = 1; h < kSweepHubCalls; ++h)
+                d[b + 3 + h].assign(1, b + 3 + h - 1);
+            d[b + 3 + kSweepHubCalls] = {b, b + 1, b + 2,
+                                         b + 3 + kSweepHubCalls - 1};
+            prev = b + 3 + kSweepHubCalls;
+        } else {
+            d[b + 3] = {b, b + 1, b + 2};
+            prev = b + 3;
+        }
     }
-    d[kSweepHead + kSweepPerRound * S].assign(1, prev);  // the sweep end
+    d[kSweepHead + per * S].assign(1, prev);  // the sweep end
     return d;
 }
 
@@ -1457,7 +2108,10 @@ MoveRun run_local_move(const i64* indptr, const int* indices, EdgeW<K> w,
     t.S = S;
     t.top = prm.phase == kPhaseTop ? 1 : 0;
     const bool prune = move_prune(prm);
-    const int ncalls = move_sweep_calls(S);
+    const bool has_hub = class_count[kClassHub] > 0;
+    const int per = move_sweep_per_round(has_hub);
+    const int ncalls = move_sweep_calls(S, has_hub);
+    MoveHubHdr* hub_hdr = reinterpret_cast<MoveHubHdr*>(mb.desc + 64);
     ml.calls.resize(static_cast<std::size_t>(ncalls));
     KernelCall* c = ml.calls.data();
     c[0].set(true, move_clear_kernel, dim3(1), dim3(kBlock), 0, ctr.buckets(),
@@ -1466,12 +2120,13 @@ MoveRun run_local_move(const i64* indptr, const int* indices, EdgeW<K> w,
     c[1].set(true, move_bucket_kernel, dim3(g_items), dim3(kBlock), 0, indptr,
              n, t, P);
     for (int r = 0; r < S; ++r) {
-        KernelCall* cr = c + kSweepHead + kSweepPerRound * r;
+        KernelCall* cr = c + kSweepHead + per * r;
         t.r = r;
-        move_eval_calls<K>(cr, a, B, r, class_count, prm.xl_cap, prune, t, hs);
-        cr[3].set(true, move_apply_kernel, dim3(g_items), dim3(kBlock), 0, khat,
-                  P, mb.K, mb.csize, mb.dest, mb.movers, t,
-                  static_cast<int>(n));
+        move_eval_calls<K>(cr, a, B, r, class_count, prm.xl_cap, prune, t, hs,
+                           hub_hdr, has_hub);
+        cr[per - 1].set(true, move_apply_kernel, dim3(g_items), dim3(kBlock), 0,
+                        khat, P, mb.K, mb.csize, mb.dest, mb.movers, t,
+                        static_cast<int>(n));
     }
 #if LEIDEN_GRAPH_LOOP
     if (ml.graph && ml.loop)
@@ -1483,7 +2138,7 @@ MoveRun run_local_move(const i64* indptr, const int* indices, EdgeW<K> w,
         c[ncalls - 1].set(true, move_sweep_end_kernel, dim3(1), dim3(kWarp), 0,
                           st);
     if (ml.graph && ml.deps.size() != static_cast<std::size_t>(ncalls))
-        ml.deps = move_sweep_deps(S);
+        ml.deps = move_sweep_deps(S, has_hub);
     mr.state = st;
     mr.next = 0;
     const int first =

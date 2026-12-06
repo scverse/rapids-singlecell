@@ -62,7 +62,7 @@ __global__ void cc_init_kernel(i64 n, int* __restrict__ parent) {
 // Warp per row: every counted intra-community edge is hooked once, from its
 // larger endpoint. Per 32-entry chunk the minimum mn of the representatives
 // takes every other one r by CAS (mn < r keeps parent[x] <= x), else union.
-template <WKind K>
+template <WKind K, bool kSplitHeavy>
 __global__ void cc_hook_kernel(const i64* __restrict__ indptr,
                                const int* __restrict__ indices, EdgeW<K> w,
                                const int* __restrict__ P, i64 n, int* parent) {
@@ -73,6 +73,9 @@ __global__ void cc_hook_kernel(const i64* __restrict__ indptr,
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
     for (i64 v = warp0; v < n; v += nwarps) {
         const i64 b = indptr[v], e = indptr[v + 1];
+        if constexpr (kSplitHeavy) {
+            if (e - b > kHeavyRowDeg) continue;
+        }
         const int pv = P[v];
         for (i64 j0 = b; j0 < e; j0 += kWarp) {
             const i64 j = j0 + lane;
@@ -99,6 +102,52 @@ __global__ void cc_hook_kernel(const i64* __restrict__ indptr,
                 atomicCAS(&parent[vrep], vrep, mn) != vrep)
                 cc_union(static_cast<int>(v), mn, parent);
         }
+    }
+}
+
+template <WKind K>
+__global__ void cc_hook_heavy_kernel(const i64* __restrict__ indptr,
+                                     const int* __restrict__ indices,
+                                     EdgeW<K> w, const int* __restrict__ P,
+                                     i64 n, i64 nnz, int* parent) {
+    __shared__ i64 s_rows[3];
+    volatile int* vp = parent;
+    const int tid = threadIdx.x;
+    const int lane = tid & (kWarp - 1), wib = tid / kWarp;
+    const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
+    for (i64 t = blockIdx.x; t < ntiles; t += gridDim.x) {
+        const i64 e0 = t * kHeavyTile;
+        const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
+        for_each_heavy_row_in_tile(
+            indptr, n, e0, e1, s_rows, [&](i64 v, i64, i64, i64 sb, i64 se) {
+                const int pv = P[v];
+                for (i64 j0 = sb + static_cast<i64>(wib) * kWarp; j0 < se;
+                     j0 += blockDim.x) {
+                    const i64 j = j0 + lane;
+                    int u = -1;
+                    if (j < se) {
+                        const int x = __ldcs(&indices[j]);
+                        if (x < v && P[x] == pv && w.cs(j) > 0) u = x;
+                    }
+                    const unsigned any = __ballot_sync(kFullMask, u >= 0);
+                    if (!any) continue;
+                    const int vrep = cc_find(static_cast<int>(v), vp);
+                    const int rep = u >= 0 ? cc_find(u, vp) : INT_MAX;
+                    int mn = rep < vrep ? rep : vrep;
+#pragma unroll
+                    for (int o = kWarp / 2; o > 0; o >>= 1) {
+                        const int y = __shfl_xor_sync(kFullMask, mn, o);
+                        mn = y < mn ? y : mn;
+                    }
+                    const unsigned grp = __match_any_sync(kFullMask, rep);
+                    if (u >= 0 && rep != mn && lane == __ffs(grp) - 1 &&
+                        atomicCAS(&parent[rep], rep, mn) != rep)
+                        cc_union(u, mn, parent);
+                    if (lane == 0 && vrep != mn &&
+                        atomicCAS(&parent[vrep], vrep, mn) != vrep)
+                        cc_union(static_cast<int>(v), mn, parent);
+                }
+            });
     }
 }
 
@@ -132,7 +181,8 @@ __global__ void cc_relabel_kernel(i64 n, const int* __restrict__ parent,
 template <WKind K>
 void run_cc_split(const i64* indptr, const int* indices, EdgeW<K> w, int* P,
                   i64 n, const FinalBufs& fb, void* cub, std::size_t cub_bytes,
-                  Control* ctl, cudaStream_t s) {
+                  Control* ctl, cudaStream_t s, i64 nnz = 0,
+                  bool has_heavy = false) {
     if (n == 0) {
         cuda_check(cudaMemsetAsync(&ctl->n_components, 0, sizeof(i64), s),
                    "leiden: cc empty");
@@ -141,9 +191,20 @@ void run_cc_split(const i64* indptr, const int* indices, EdgeW<K> w, int* P,
     const unsigned gi = grid_items(n);
     cc_init_kernel<<<gi, kBlock, 0, s>>>(n, fb.parent);
     CUDA_CHECK_LAST_ERROR(cc_init_kernel);
-    cc_hook_kernel<K>
-        <<<grid_rows(n), kBlock, 0, s>>>(indptr, indices, w, P, n, fb.parent);
-    CUDA_CHECK_LAST_ERROR(cc_hook_kernel);
+    if (has_heavy && nnz > kHeavyRowDeg) {
+        cc_hook_kernel<K, true><<<grid_rows(n), kBlock, 0, s>>>(
+            indptr, indices, w, P, n, fb.parent);
+        CUDA_CHECK_LAST_ERROR(cc_hook_kernel);
+        const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
+        cc_hook_heavy_kernel<K>
+            <<<grid_occ(cc_hook_heavy_kernel<K>, ntiles, 1), kBlock, 0, s>>>(
+                indptr, indices, w, P, n, nnz, fb.parent);
+        CUDA_CHECK_LAST_ERROR(cc_hook_heavy_kernel);
+    } else {
+        cc_hook_kernel<K, false><<<grid_rows(n), kBlock, 0, s>>>(
+            indptr, indices, w, P, n, fb.parent);
+        CUDA_CHECK_LAST_ERROR(cc_hook_kernel);
+    }
     cc_flatten_kernel<<<gi, kBlock, 0, s>>>(n, fb.parent, fb.flags);
     CUDA_CHECK_LAST_ERROR(cc_flatten_kernel);
     std::size_t tb = cub_bytes;
@@ -160,7 +221,7 @@ constexpr int kSmemCommunities = 1024;
 
 // Warp per union row x = r n + v of the single-copy graph: L_hat[r] +=
 // intra-community counted weight, K[P[x]] += k_hat_v, repmask[P[x]] |= 1 << r.
-template <WKind K, bool kSmem>
+template <WKind K, bool kSmem, bool kSplitHeavy>
 __global__ void quality_rows_kernel(const i64* __restrict__ indptr,
                                     const int* __restrict__ indices, EdgeW<K> w,
                                     const i64* __restrict__ khat,
@@ -194,12 +255,14 @@ __global__ void quality_rows_kernel(const i64* __restrict__ indptr,
             const bool valid = pv >= 0 && pv < C;
             const i64 b = indptr[v], e = indptr[v + 1];
             i64 l = 0;
-            for (i64 j = b + lane; j < e; j += kWarp) {
-                const int u = __ldcs(&indices[j]);
-                if (u == v || P[off + u] != pv) continue;
-                l += w.cs(j);
+            if (!kSplitHeavy || e - b <= kHeavyRowDeg) {
+                for (i64 j = b + lane; j < e; j += kWarp) {
+                    const int u = __ldcs(&indices[j]);
+                    if (u == v || P[off + u] != pv) continue;
+                    l += w.cs(j);
+                }
+                l = warp_sum(l);
             }
-            l = warp_sum(l);
             if (!valid) {
                 bad = kFlagBadLabel;
             } else {
@@ -250,6 +313,51 @@ __global__ void quality_rows_kernel(const i64* __restrict__ indptr,
             if (sK[c])
                 atomicAdd(reinterpret_cast<u64*>(&Kc[c]),
                           static_cast<u64>(sK[c]));
+    }
+}
+
+template <WKind K>
+__global__ void quality_rows_heavy_kernel(const i64* __restrict__ indptr,
+                                          const int* __restrict__ indices,
+                                          EdgeW<K> w, const int* __restrict__ P,
+                                          i64 n, i64 nnz, int R, i64 C,
+                                          Control* ctl) {
+    __shared__ i64 s_rows[3];
+    __shared__ i64 s_l[kWarpsPerBlock][kMaxReplicas];
+    const int tid = threadIdx.x;
+    const int lane = tid & (kWarp - 1), wib = tid / kWarp;
+    const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
+    i64 lacc[kMaxReplicas] = {0, 0, 0, 0};
+    for (i64 t = blockIdx.x; t < ntiles; t += gridDim.x) {
+        const i64 e0 = t * kHeavyTile;
+        const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
+        for_each_heavy_row_in_tile(
+            indptr, n, e0, e1, s_rows, [&](i64 v, i64, i64, i64 sb, i64 se) {
+                for (int r = 0; r < R; ++r) {
+                    const i64 off = static_cast<i64>(r) * n;
+                    const int pv = P[off + v];
+                    if (pv < 0 || pv >= C) continue;
+                    i64 l = 0;
+                    for (i64 j = sb + tid; j < se; j += blockDim.x) {
+                        const int u = __ldcs(&indices[j]);
+                        if (u == v || P[off + u] != pv) continue;
+                        l += w.cs(j);
+                    }
+                    lacc[r] += l;
+                }
+            });
+    }
+    for (int r = 0; r < R; ++r) {
+        const i64 ws = warp_sum(lacc[r]);
+        if (lane == 0) s_l[wib][r] = ws;
+    }
+    __syncthreads();
+    if (tid < R) {
+        i64 tot = 0;
+        for (int q = 0; q < kWarpsPerBlock; ++q) tot += s_l[q][tid];
+        if (tot)
+            atomicAdd(reinterpret_cast<u64*>(&ctl->l_hat[tid]),
+                      static_cast<u64>(tot));
     }
 }
 
@@ -316,7 +424,7 @@ template <WKind K>
 void run_quality(const i64* indptr, const int* indices, EdgeW<K> w,
                  const i64* khat, const int* P, i64 n, int R, i64 C, i64 two_m,
                  double gamma, const FinalBufs& fb, Control* ctl,
-                 cudaStream_t s) {
+                 cudaStream_t s, i64 nnz = 0, bool has_heavy = false) {
     cuda_check(cudaMemsetAsync(ctl->l_hat, 0, sizeof(ctl->l_hat), s),
                "leiden: clear L_hat");
     if (C > 0) {
@@ -327,21 +435,45 @@ void run_quality(const i64* indptr, const int* indices, EdgeW<K> w,
     }
     if (n > 0 && C > 0) {
         const i64 rows = static_cast<i64>(R) * n;
+        const bool split_heavy = has_heavy && nnz > kHeavyRowDeg;
         if (C <= kSmemCommunities) {
             const std::size_t smem = C * sizeof(i64);
-            quality_rows_kernel<K, true>
-                <<<grid_occ(quality_rows_kernel<K, true>, rows, kWarpsPerBlock,
-                            kBlock, smem),
-                   kBlock, smem, s>>>(indptr, indices, w, khat, P, n, R, C,
-                                      fb.K, fb.rep, ctl);
+            if (split_heavy) {
+                quality_rows_kernel<K, true, true>
+                    <<<grid_occ(quality_rows_kernel<K, true, true>, rows,
+                                kWarpsPerBlock, kBlock, smem),
+                       kBlock, smem, s>>>(indptr, indices, w, khat, P, n, R, C,
+                                          fb.K, fb.rep, ctl);
+            } else {
+                quality_rows_kernel<K, true, false>
+                    <<<grid_occ(quality_rows_kernel<K, true, false>, rows,
+                                kWarpsPerBlock, kBlock, smem),
+                       kBlock, smem, s>>>(indptr, indices, w, khat, P, n, R, C,
+                                          fb.K, fb.rep, ctl);
+            }
         } else {
-            quality_rows_kernel<K, false>
-                <<<grid_occ(quality_rows_kernel<K, false>, rows,
-                            kWarpsPerBlock),
-                   kBlock, 0, s>>>(indptr, indices, w, khat, P, n, R, C, fb.K,
-                                   fb.rep, ctl);
+            if (split_heavy) {
+                quality_rows_kernel<K, false, true>
+                    <<<grid_occ(quality_rows_kernel<K, false, true>, rows,
+                                kWarpsPerBlock),
+                       kBlock, 0, s>>>(indptr, indices, w, khat, P, n, R, C,
+                                       fb.K, fb.rep, ctl);
+            } else {
+                quality_rows_kernel<K, false, false>
+                    <<<grid_occ(quality_rows_kernel<K, false, false>, rows,
+                                kWarpsPerBlock),
+                       kBlock, 0, s>>>(indptr, indices, w, khat, P, n, R, C,
+                                       fb.K, fb.rep, ctl);
+            }
         }
         CUDA_CHECK_LAST_ERROR(quality_rows_kernel);
+        if (split_heavy) {
+            const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
+            quality_rows_heavy_kernel<K>
+                <<<grid_occ(quality_rows_heavy_kernel<K>, ntiles, 1), kBlock, 0,
+                   s>>>(indptr, indices, w, P, n, nnz, R, C, ctl);
+            CUDA_CHECK_LAST_ERROR(quality_rows_heavy_kernel);
+        }
     }
     if (C > 0 && two_m > 0) {
         volume_terms_kernel<<<grid_items(C), kBlock, 0, s>>>(fb.K, C, two_m,

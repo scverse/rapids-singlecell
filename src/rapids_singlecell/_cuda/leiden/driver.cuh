@@ -256,6 +256,7 @@ struct LevelGraph {
     int* cmap = nullptr;        // to level l + 1 (arena bottom)
     HubScratch hub;             // of its hub rows (numerics.cuh)
     i64 hub_ints = 0;           // level 0: hub's size, pushed per iteration
+    i64 heavy_rows = 0;         // rows with deg > kHeavyRowDeg
 
     template <typename Fn>
     void with_w(Fn&& fn) const {
@@ -285,6 +286,7 @@ class LeidenDriver {
         g0_.nnz = nnz;
         for (int c = 0; c < kNumClasses; ++c) g0_.cls[c] = q.class_count[c];
         g0_.hub_ints = q.hub_ints;
+        g0_.heavy_rows = q.heavy_rows;
     }
 
     // lam_hat = gamma / 2m_hat (one IEEE division) and the seed.
@@ -337,7 +339,8 @@ class LeidenDriver {
                 // Q_r of each replica with one copy's 2m_hat
                 g0_.with_w([&](auto w) {
                     run_quality(g0_.indptr, g0_.indices, w, g0_.khat, P0, n, R,
-                                Cu, two_m, gamma, L_.final_, L_.ctl, s_);
+                                Cu, two_m, gamma, L_.final_, L_.ctl, s_,
+                                g0_.nnz, g0_.heavy_rows > 0);
                 });
                 const Control c = readback();
                 int best = 0;
@@ -414,6 +417,7 @@ class LeidenDriver {
         g.n = static_cast<i64>(R) * n_;
         g.nnz = static_cast<i64>(R) * nnz_;
         g.hub_ints = R * g0_.hub_ints;
+        g.heavy_rows = R * g0_.heavy_rows;
         for (int c = 0; c < kNumClasses; ++c) g.cls[c] = R * g0_.cls[c];
         return g;
     }
@@ -454,14 +458,17 @@ class LeidenDriver {
         return mr;
     }
 
+    bool use_aux_graphs() const {
+        return dp_.graph_mode > 0 && !(n_ < 4096 && nnz_ < 65536);
+    }
+
     // The rest of a deferred TOP phase: its chunks, COMPACT, the SL1 readback.
     Control continue_move(const LevelGraph& g, int* P, MoveRun& mr) {
         continue_local_move(mr, ml_, L_.ctl, L_.pinned, s_);
         std::vector<KernelCall> compact;
         launch_compact(P, g.n, L_.move, L_.persist.KS, L_.cub, L_.cub_bytes,
                        L_.ctl, s_, &compact);
-        launch_chain(compact, dp_.graph_mode > 0 ? &compact_graph_ : nullptr,
-                     s_);
+        launch_chain(compact, use_aux_graphs() ? &compact_graph_ : nullptr, s_);
         const Control c = readback();  // SL1
         finish_local_move(mr, c);
         return c;
@@ -478,13 +485,14 @@ class LeidenDriver {
         rp.trees = dp_.trees;
         g.with_w([&](auto w) {
             constexpr WKind KW = MoveWKindOf<decltype(w)>::value;
-            GraphChain* rg = dp_.graph_mode > 0
+            GraphChain* rg = use_aux_graphs()
                                  ? &refine_graphs_[static_cast<int>(KW)]
                                  : nullptr;
             std::vector<KernelCall> r9;  // runs with AGGREGATE stage 1
             run_refine(g.indptr, g.indices, w, g.khat, P, L_.persist.KS, g.n,
                        g.n, rp, L_.refine, cmap, L_.cub, L_.cub_bytes, L_.ctl,
-                       s_, &L_.ctl->move_C, rg, &r9, std::move(pre));
+                       s_, &L_.ctl->move_C, rg, &r9, std::move(pre), g.nnz,
+                       g.heavy_rows > 0, L_.pinned);
             plan =
                 aggregate_begin(g.indptr, g.indices, w, g.khat, g.n, g.nnz,
                                 cmap, opt, L_.aggregate, L_.arena, L_.cub,
@@ -495,7 +503,7 @@ class LeidenDriver {
     i64 cc_split(const LevelGraph& g, int* P) {
         g.with_w([&](auto w) {
             run_cc_split(g.indptr, g.indices, w, P, g.n, L_.final_, L_.cub,
-                         L_.cub_bytes, L_.ctl, s_);
+                         L_.cub_bytes, L_.ctl, s_, g.nnz, g.heavy_rows > 0);
         });
         return readback().n_components;
     }
@@ -503,7 +511,8 @@ class LeidenDriver {
     void launch_quality(const int* P, i64 C) {
         g0_.with_w([&](auto w) {
             run_quality(g0_.indptr, g0_.indices, w, g0_.khat, P, n_, 1, C,
-                        q_.two_m_hat, gamma_, L_.final_, L_.ctl, s_);
+                        q_.two_m_hat, gamma_, L_.final_, L_.ctl, s_, g0_.nnz,
+                        g0_.heavy_rows > 0);
         });
     }
     Control quality(const int* P, i64 C) {
@@ -563,7 +572,7 @@ class LeidenDriver {
         AggregateOptions opt;
         opt.gather = dp_.gather;
         opt.move = dp_.th;
-        opt.stage1 = dp_.graph_mode > 0 ? &stage1_graph_ : nullptr;
+        opt.stage1 = use_aux_graphs() ? &stage1_graph_ : nullptr;
         while (true) {
             LevelGraph& g = G[lvl];
             int* P = level_partition(lvl);
@@ -587,8 +596,7 @@ class LeidenDriver {
                                     std::move(compact));
             } else {
                 launch_chain(compact,
-                             dp_.graph_mode > 0 ? &compact_graph_ : nullptr,
-                             s_);
+                             use_aux_graphs() ? &compact_graph_ : nullptr, s_);
             }
             Control c = readback();  // SL1 (+ SL2)
             finish_local_move(mr, c);
@@ -667,9 +675,19 @@ class LeidenDriver {
                 });
                 c = readback();
             }
+            if (c.gather_giant_count > 0) {
+                g.with_w([&](auto w) {
+                    aggregate_finish_giants(g.indptr, g.indices, w, g.n, cmap,
+                                            plan, opt, L_.aggregate, arena,
+                                            L_.cub, L_.cub_bytes, L_.ctl, c, s_,
+                                            L_.pinned);
+                });
+                check_device_flags(c.flags);
+            }
             const CoarseLevel lv = aggregate_finish(
                 g.n, cmap, plan, c.n_next, c.nnz_next, c.coarse_hub_ints,
-                L_.aggregate, arena, P, level_partition(lvl + 1), s_);
+                L_.aggregate, arena, P, level_partition(lvl + 1), s_,
+                c.coarse_heavy_rows > 0);
             g.cmap = cmap;
             ++stat.levels;
             LevelGraph ng;
@@ -680,6 +698,7 @@ class LeidenDriver {
             ng.hub = lv.hub;
             ng.n = lv.n;
             ng.nnz = lv.nnz;
+            ng.heavy_rows = c.coarse_heavy_rows;
             for (int k = 0; k < kNumClasses; ++k)
                 ng.cls[k] = c.coarse_class_count[k];
             G.push_back(ng);  // (invalidates g)
@@ -707,8 +726,7 @@ class LeidenDriver {
                 MoveRun mr = launch_move(g, P, lp, kPhaseUp, dp_.vcycle_sweeps,
                                          0, Ccur, uit, compact);
                 launch_chain(compact,
-                             dp_.graph_mode > 0 ? &compact_graph_ : nullptr,
-                             s_);
+                             use_aux_graphs() ? &compact_graph_ : nullptr, s_);
                 const Control c = readback();  // SL1
                 finish_local_move(mr, c);
                 Ccur = c.move_C;
@@ -728,6 +746,7 @@ struct DriverInput {
     int* labels_out = nullptr;  // host [n_res][n]
     void* workspace = nullptr;  // null: size the workspace only
     std::size_t workspace_bytes = 0;
+    bool size_if_small = false;  // return status "size" instead of throwing
     void* pinned = nullptr;
     const ArenaGrower* grow = nullptr;  // arena blocks (a run needs them)
 };
@@ -752,7 +771,7 @@ DriverResult run_leiden(const DriverInput& in, const DriverParams& dp,
     Layout L = make_layout(p, in.workspace);
     out.required_bytes = L.total;
     if (L.total > in.workspace_bytes) {
-        if (in.workspace)
+        if (in.workspace && !in.size_if_small)
             throw std::invalid_argument(
                 "leiden: workspace too small for its layout");
         out.status = "size";
@@ -830,7 +849,8 @@ DriverResult call_leiden(const input_array<const IP, InDevice>& indptr,
                          const optional_array<const int, Device>& init,
                          const DriverParams& dp, std::uintptr_t stream,
                          const nb::object& arena_alloc,
-                         const nb::object& arena_free) {
+                         const nb::object& arena_free,
+                         bool size_if_small = false) {
     if (indptr.ndim() != 1 || indptr.size() < 1)
         throw std::invalid_argument("indptr must be 1-D with n + 1 entries");
     const i64 n = static_cast<i64>(indptr.size()) - 1;
@@ -869,6 +889,7 @@ DriverResult call_leiden(const input_array<const IP, InDevice>& indptr,
     in.labels_out = labels_out ? labels_out->data() : nullptr;
     in.workspace = workspace ? workspace->data() : nullptr;
     in.workspace_bytes = workspace ? workspace->size() : 0;
+    in.size_if_small = size_if_small;
     in.pinned = reinterpret_cast<void*>(pinned);
     if (workspace && (arena_alloc.is_none() || arena_free.is_none()))
         throw std::invalid_argument("a run needs arena_alloc and arena_free");
@@ -889,7 +910,8 @@ DriverResult call_leiden(const input_array<const IP, InDevice>& indptr,
         DriverResult r = run_leiden(in, dp, !std::is_same_v<IX, int>,
                                     std::is_same_v<WI, float>,
                                     host_input_v<InDevice>, quantize, s);
-        cuda_check(cudaStreamSynchronize(s), "leiden: final sync");
+        if (r.status == "ok")
+            cuda_check(cudaStreamSynchronize(s), "leiden: final sync");
         return r;
     });
 }
@@ -930,14 +952,14 @@ void register_driver_typed(nb::module_& m) {
            int n_iterations,
            optional_array<const int, Device> initial_membership,
            int max_replicas, std::uintptr_t stream, nb::object arena_alloc,
-           nb::object arena_free) {
+           nb::object arena_free, bool size_if_small) {
             DriverParams dp;
             dp.n_iterations = n_iterations;
             dp.max_replicas = check_max_replicas(max_replicas);
             return result_dict(call_leiden<IP, IX, WI, InDevice, Device>(
                 indptr, indices, data, use_weights, check, workspace, pinned,
                 labels_out, resolutions, seeds, initial_membership, dp, stream,
-                arena_alloc, arena_free));
+                arena_alloc, arena_free, size_if_small));
         },
         "indptr"_a.noconvert(), nb::kw_only(), "indices"_a.noconvert(),
         "data"_a.noconvert(), "use_weights"_a, "check"_a,
@@ -946,7 +968,8 @@ void register_driver_typed(nb::module_& m) {
         "seeds"_a, "n_iterations"_a,
         "initial_membership"_a.noconvert().none() = nb::none(),
         "max_replicas"_a = kMaxReplicas, "stream"_a = 0,
-        "arena_alloc"_a = nb::none(), "arena_free"_a = nb::none());
+        "arena_alloc"_a = nb::none(), "arena_free"_a = nb::none(),
+        "size_if_small"_a = false);
 }
 
 template <typename InDevice, typename Device>

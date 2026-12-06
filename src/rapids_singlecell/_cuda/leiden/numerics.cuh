@@ -254,19 +254,80 @@ __device__ __forceinline__ double volume_term(i64 k, i64 two_m) {
 
 // Degree classes select the kernel mapping only, never a result.
 
-enum : int { kClassLight = 0, kClassMid = 1, kClassBlock = 2 };
-constexpr int kNumClasses = 3;
+enum : int { kClassLight = 0, kClassMid = 1, kClassBlock = 2, kClassHub = 3 };
+constexpr int kNumClasses = 4;
 
-struct ClassThresholds {  // degrees above `mid`: block per vertex
+struct ClassThresholds {  // degrees above `mid`: block; above `hub`: multi-CTA
     int light = 32;       // <= 32 (one entry per lane): warp, registers only
     int mid = 128;        // <= 128 (table load <= 0.5): warp, shared table
+    int hub = 8192;       // > 8192: multi-CTA hub tier
 };
 
 __host__ __device__ __forceinline__ int degree_class(i64 deg,
                                                      const ClassThresholds& t) {
     return deg <= t.light ? kClassLight
            : deg <= t.mid ? kClassMid
-                          : kClassBlock;
+           : deg <= t.hub ? kClassBlock
+                          : kClassHub;
+}
+
+// Heavy-row threshold and tile size for edge-partitioned 2-tier row kernels.
+// Since 2 * (kHeavyRowDeg + 1) > kHeavyTile, any kHeavyTile-edge tile contains
+// at most 3 heavy rows: left boundary, right boundary, and <= 1 interior row.
+constexpr i64 kHeavyRowDeg = 1024;
+constexpr i64 kHeavyTile = 2048;
+
+template <typename IP>
+__device__ __forceinline__ i64 csr_find_row(const IP* __restrict__ indptr,
+                                            i64 n, i64 e) {
+    i64 lo = 0, hi = n;
+    while (lo + 1 < hi) {
+        const i64 mid = lo + ((hi - lo) >> 1);
+        if (static_cast<i64>(indptr[mid]) <= e)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+// Finds the (at most 3) rows with degree > kHeavyRowDeg overlapping edge tile
+// [e0, e1) (e1 - e0 <= kHeavyTile) and invokes fn(v, rb, re, sb, se)
+// block-uniformly for each. `s_rows` must be __shared__ i64[3].
+template <typename IP, typename Fn>
+__device__ __forceinline__ void for_each_heavy_row_in_tile(
+    const IP* __restrict__ indptr, i64 n, i64 e0, i64 e1, i64* s_rows,
+    Fn&& fn) {
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        s_rows[0] = csr_find_row(indptr, n, e0);
+        s_rows[1] = csr_find_row(indptr, n, e1 - 1);
+        s_rows[2] = -1;
+    }
+    __syncthreads();
+    const i64 r0 = s_rows[0];
+    const i64 r1 = s_rows[1];
+    if (r1 - r0 > 1) {
+        for (i64 v = r0 + 1 + tid; v < r1; v += blockDim.x) {
+            if (static_cast<i64>(indptr[v + 1]) - static_cast<i64>(indptr[v]) >
+                kHeavyRowDeg)
+                s_rows[2] = v;
+        }
+        __syncthreads();
+    }
+    const i64 mid = s_rows[2];
+    auto process = [&](i64 v) {
+        const i64 rb = static_cast<i64>(indptr[v]);
+        const i64 re = static_cast<i64>(indptr[v + 1]);
+        if (re - rb <= kHeavyRowDeg) return;
+        const i64 sb = rb > e0 ? rb : e0;
+        const i64 se = re < e1 ? re : e1;
+        if (sb < se) fn(v, rb, re, sb, se);
+    };
+    process(r0);
+    if (mid >= 0) process(mid);
+    if (r1 != r0) process(r1);
+    __syncthreads();
 }
 
 template <typename T>
@@ -325,15 +386,16 @@ __device__ __forceinline__ u64 table_pass(int key, u64 npass) {
 }
 
 // Hub rows hold more distinct keys than one shared-memory hash pass (the
-// block class of LOCAL_MOVE, multi-pass gathers of AGGREGATE). A row (gather
-// window) of more than kHubMinRow entries whose first pass overflows is
+// block/hub classes of LOCAL_MOVE, multi-pass gathers of AGGREGATE). A row
+// (gather window) of more than kHubMinRow entries whose first pass overflows is
 // bucketed once by its keys' passes into scratch of its level, so every later
 // pass reads its own bucket instead of the whole row. Shorter rows, and rows
 // without room, re-read the row per pass (the same result): scratch for the
 // many such rows of coarse levels would raise the peak.
 constexpr int kHubRowCap = 1536;   // distinct keys per pass of a block row
+constexpr int kHubSafeCap = 1152;  // 3/4 of kHubRowCap (headroom vs hash skew)
 constexpr int kHubBuckets = 2048;  // most buckets of a row (shared counters)
-constexpr i64 kHubMinRow = 32 * kHubRowCap;  // ~32 passes
+constexpr i64 kHubMinRow = 4096;   // bucket hubs from 4k edges up (0 on kNN)
 
 struct HubScratch {
     int* base = nullptr;                 // null: none
@@ -347,11 +409,12 @@ __host__ __device__ __forceinline__ i64 hub_buckets(i64 entries, i64 per) {
     return b < kHubBuckets ? b : kHubBuckets;
 }
 
-// Scratch ints of a level for a row of `deg` entries: a bucketed move takes
-// deg + buckets + 1, a bucketed gather (int64 positions) twice its window,
-// which the other members' rows widen.
+// Scratch ints of a level for a row of `deg` entries: covers multi-CTA hub
+// move (3 * deg for (c, w) + 5 * nb + 24 for offsets/counts/bucket-best/meta)
+// and bucketed gather (2 * win + nb + 2).
 __host__ __device__ __forceinline__ i64 hub_ints(i64 deg) {
-    return deg > kHubMinRow ? 3 * deg + hub_buckets(deg, kHubRowCap) + 1 : 0;
+    return deg > kHubMinRow ? 3 * deg + (deg + kHubRowCap - 1) / kHubRowCap + 1
+                            : 0;
 }
 
 // `need` ints of scratch for one row (thread-wise); -1: none left.
