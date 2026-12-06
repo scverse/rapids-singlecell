@@ -55,7 +55,6 @@ For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocess
 - `persist()` after filtering only if the result fits across workers, and call `adata.X.compute_chunk_sizes()` after row filtering.
 - `compute()` only reduced results, because it gathers everything onto the client GPU.
 - On OOM, shrink chunks and task concurrency before adding workers.
-- CuPy sparse blocks hold at most 2**31 - 1 nonzeros, which row chunks avoid.
 
 ## Multi-GPU without Dask
 

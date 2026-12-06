@@ -91,7 +91,7 @@ To achieve optimal memory management in rapids-singlecell, consider the followin
 
 For a more in-depth understanding of rmm and its functionalities, refer to the [NVIDIA RMM documentation](https://docs.rapids.ai/api/rmm/stable/python/).
 
-## System requirements and limits
+## System requirements
 
 rapids-singlecell performs most computations on the GPU.
 Ensure your system has a CUDA-capable GPU with sufficient VRAM for your datasets.
@@ -101,9 +101,3 @@ Ensure your system has a CUDA-capable GPU with sufficient VRAM for your datasets
 
 For larger datasets, use {mod}`~rmm` managed memory to oversubscribe GPU memory to host RAM (similar to SWAP).
 This may introduce a performance penalty but can still outperform CPU-only runs. See the Managed Memory section above for how to enable it.
-
-Limit note: CuPy sparse matrices normally use 32-bit `indices` and `indptr`,
-which limits a single matrix or Dask block to at most 2**31-1
-(2,147,483,647) explicitly stored values. rapids-singlecell kernels support
-64-bit sparse indices, but high-level use still depends on CuPy preserving
-those index buffers. Row-chunked Dask arrays avoid the per-block limit.

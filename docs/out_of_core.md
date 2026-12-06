@@ -1,7 +1,7 @@
 # Out-of-core with Dask (GPU)
 
 Process datasets larger than GPU memory by chunking work across one or more GPUs with Dask while keeping array blocks on the GPU via CuPy.
-Row-chunked Dask arrays also avoid CuPy’s per-matrix sparse `.nnz ≤ 2**31-1` limit (see {doc}`memory_management`); for end-to-end notebooks, see the out-of-core and multi-GPU workflows in {doc}`tutorials`.
+For end-to-end notebooks, see the out-of-core and multi-GPU workflows in {doc}`tutorials`.
 
 ```{note}
 {mod}`rapids_singlecell.io` is experimental. Its function parameters and defaults for chunking and GPU reads may change in future releases.

@@ -300,6 +300,6 @@ Without sourcing conda first, `CONDA_PREFIX` will be unset and CuPy will fail to
 # System requirements
 
 Most computations run on the GPU.
-See the Memory Management page for hardware guidance, managed memory, and known limits:
+See the Memory Management page for hardware guidance and managed memory:
 
 - {doc}`memory_management`
