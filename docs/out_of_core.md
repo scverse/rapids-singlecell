@@ -85,7 +85,7 @@ how many observations Dask computes at once when reading that store.
 
 Automatic chunking avoids a one-row tail for CSR matrices with at least two rows and limits the size of dense blocks.
 For a single observation or an explicit chunk size, AnnData 0.13.4 can raise a `TypeError` when computing a one-row CSR chunk on the GPU.
-For example, choose `chunks=2` for four rows, or use `gpu_reads=False` to decode on the CPU. See [anndata#2676](https://github.com/scverse/anndata/pull/2676).
+For example, choose `chunks=2` for four rows, or use `gpu_reads=False` to decode on the CPU.
 
 {func}`~rapids_singlecell.dask.start_cluster` enables the codec on its workers when available.
 Pass `gpu_reads=True` to require it or `False` to skip activation. With your own cluster, use zarr-kvikio directly:
@@ -111,8 +111,7 @@ fastest from the page cache; `zarr.config.set({"kvikio.fetch": "kvikio"})` reads
 For example, on an 11.4 million cell atlas (19.5 billion non-zeros) on two GPUs, the steps from
 {func}`~rapids_singlecell.pp.calculate_qc_metrics` to {func}`~rapids_singlecell.pp.pca` above took 26 s with GPU reads
 (100,000 cells per chunk), and about 95 s decompressing on the CPU (20,000 cells per chunk, the fastest setting there),
-using a store with compact `uint16` indices and the subsetting improvements of [anndata#2675](https://github.com/scverse/anndata/pull/2675) and
-[anndata#2676](https://github.com/scverse/anndata/pull/2676).
+using a store with compact `uint16` indices.
 
 ## Start a Dask CUDA cluster yourself
 
