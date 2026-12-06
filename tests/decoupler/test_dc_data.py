@@ -34,6 +34,9 @@ def test_extract(
     assert isinstance(X, sps.csr_matrix)
     X, obs, var = dc._helper._data.extract(sadata, pre_load=True)
     assert isinstance(X, csps.csr_matrix)
+    sadata.X = da.from_array(sps.csc_matrix(adata.X), chunks=(-1, 7))
+    with pytest.raises(ValueError, match="CSC chunks are not supported"):
+        dc._helper._data.extract(sadata)
     X, obs, var = dc._helper._data.extract(adata, pre_load=True)
     assert isinstance(X, cp.ndarray)
     eadata = adata.copy()
@@ -79,3 +82,18 @@ def test_extract_rejects_nonadjacent_duplicate_names(kind, tmp_path):
     finally:
         if kind.startswith("backed"):
             data.file.close()
+
+
+@pytest.mark.parametrize("chunks", [(-1, 7), (9, 7)], ids=["gene_only", "tiled"])
+def test_extract_rejects_gene_chunked_cupy_csr(adata, chunks):
+    sadata = adata.copy()
+    sadata.X = da.from_array(csps.csr_matrix(cp.asarray(adata.X)), chunks=chunks, asarray=False)
+    with pytest.raises(ValueError, match="gene-chunked CuPy sparse"):
+        dc._helper._data.extract(sadata)
+
+
+def test_extract_rejects_gene_chunked_dense(adata):
+    dadata = adata.copy()
+    dadata.X = da.from_array(np.asarray(adata.X), chunks=(-1, 7))
+    with pytest.raises(ValueError, match="split along genes"):
+        dc._helper._data.extract(dadata, allow_dask=True)

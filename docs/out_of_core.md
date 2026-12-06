@@ -159,6 +159,7 @@ The functions below support Dask-backed `AnnData` objects with GPU array chunks:
 - {func}`~rapids_singlecell.pp.filter_cells`
 - {func}`~rapids_singlecell.pp.filter_genes`
 - {func}`~rapids_singlecell.pp.normalize_total` (`exclude_highly_expressed=True` is not supported on Dask inputs)
+- {func}`~rapids_singlecell.pp.normalize_shifted_clr`
 - {func}`~rapids_singlecell.pp.log1p`
 - {func}`~rapids_singlecell.pp.sqrt`
 - {func}`~rapids_singlecell.pp.highly_variable_genes` (flavors: `seurat`, `cell_ranger`, `seurat_v3`, `seurat_v3_paper`, `poisson_gene_selection`)
@@ -180,8 +181,12 @@ The functions below support Dask-backed `AnnData` objects with GPU array chunks:
 
 ### Decoupler (`dcg`)
 
-- {func}`~rapids_singlecell.dcg.aucell`, {func}`~rapids_singlecell.dcg.gsea`, {func}`~rapids_singlecell.dcg.mlm`, {func}`~rapids_singlecell.dcg.ora`, {func}`~rapids_singlecell.dcg.ulm`, {func}`~rapids_singlecell.dcg.waggr`, and {func}`~rapids_singlecell.dcg.zscore`
-- {func}`~rapids_singlecell.dcg.gsva` (computes Dask input into memory first)
+- {func}`~rapids_singlecell.dcg.aucell`, {func}`~rapids_singlecell.dcg.gsea`, {func}`~rapids_singlecell.dcg.mlm`, {func}`~rapids_singlecell.dcg.ora`, {func}`~rapids_singlecell.dcg.ulm`, {func}`~rapids_singlecell.dcg.viper`, {func}`~rapids_singlecell.dcg.waggr`, and {func}`~rapids_singlecell.dcg.zscore`
+
+### Chunk layouts and memory requirements
+
+- Most functions above support row-chunked dense or CSR `X` as well as gene-chunked CuPy CSC `X`. {func}`~rapids_singlecell.pp.pca`, `logreg` in {func}`~rapids_singlecell.tl.rank_genes_groups`, and the listed decoupler methods require CSR or dense chunks along cells.
+- For row-chunked inputs, cuML logistic regression and dense PCA with `svd_solver="full"` require each worker’s input partitions to fit together in memory. Leiden and Louvain distribute an already constructed graph and require memory for its edge list.
 
 ## Troubleshooting
 
@@ -229,7 +234,7 @@ client = Client(cluster)
 ````
 
 ````{dropdown} Manual lazy Zarr loading (X, obs, var only)
-For workflows that only need `X`, `obs`, and `var` without the rest of the AnnData store:
+For workflows that only need `X`, `obs`, and `var` without the rest of the AnnData store, read `X` as a Dask array and load `obs` and `var` eagerly. For dense or CSR-encoded `X`, chunk by cells and keep all genes in each chunk:
 
 ```python
 import anndata as ad
@@ -247,6 +252,10 @@ adata = ad.AnnData(
     var=ad.io.read_elem(f["var"]),
 )
 ```
+
+For CSC-encoded `X`, set the chunk size along genes, e.g. `chunks=(-1, 128)`.
+{func}`~rapids_singlecell.get.anndata_to_GPU` preserves the CSC format and chunk layout. Most preprocessing and differential-expression functions support these gene chunks up to PCA, which requires chunks along cells (see [Supported functions](#supported-functions)).
+For integer sparse counts, cast lazily before GPU transfer with `adata.X = adata.X.astype("float32")`. Use `float64` when the counts require more precision.
 ````
 
 ## References

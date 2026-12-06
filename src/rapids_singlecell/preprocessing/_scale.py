@@ -14,7 +14,6 @@ from scverse_misc import Deprecation, deprecated_arg
 from rapids_singlecell._compat import (
     DaskArray,
     _meta_dense,
-    _meta_sparse,
 )
 from rapids_singlecell._settings import Default, resolve_default
 from rapids_singlecell.get import _check_mask, _get_arr
@@ -30,6 +29,7 @@ from rapids_singlecell.get._out import (
 )
 from rapids_singlecell.get._utils import AdRef
 from rapids_singlecell.preprocessing._utils import (
+    _as_float_counts,
     _check_gpu_X,
     _get_mean_var,
     _sparse_to_dense,
@@ -112,8 +112,8 @@ def scale(
         mask
             Restrict both the derivation of scaling parameters and the scaling itself
             to a certain set of observations: a boolean array or a reference like `A.obs['m']`
-            (strings are resolved, e.g. `'obs.m'`). If the matrix is in csc format and a mask is provided,
-            the matrix will be transformed to csr format.
+            (strings are resolved, e.g. `'obs.m'`). Masked scaling without zero centering
+            converts an in-memory CSC matrix to CSR and preserves CSC on Dask chunks.
         copy
             If `True`, return a scaled copy of the input AnnData or matrix.
         layer
@@ -142,7 +142,7 @@ def scale(
         if layer is not None or obsm is not None or use is not None or out is not False:
             raise ValueError("`use` and `out` can only be used with an AnnData object.")
         X = data
-        _check_gpu_X(X, allow_dask=True)
+        _check_gpu_X(X, allow_dask=True, allow_dense_gene_chunks=True)
         X, _, _ = _scale_dispatch(
             X,
             mask_obs=_check_mask(X, mask, "obs"),
@@ -172,7 +172,7 @@ def scale(
     view_to_actual(adata)
 
     X = _get_arr(adata, dim="obs", **src)
-    _check_gpu_X(X, allow_dask=True)
+    _check_gpu_X(X, allow_dask=True, allow_dense_gene_chunks=True)
 
     X, means, std = _scale_dispatch(
         X,
@@ -190,14 +190,12 @@ def scale(
 
 
 def _scale_dispatch(X, *, mask_obs, zero_center, inplace, max_value):
-    if X.dtype.kind in "iu":
-        X = X.astype(cp.float64)
+    X = _as_float_counts(X)
     if isinstance(X, DaskArray):
         return _scale_dask(
             X,
             mask_obs=mask_obs,
             zero_center=zero_center,
-            inplace=inplace,
             max_value=max_value,
         )
     elif isinstance(X, cp.ndarray):
@@ -359,135 +357,68 @@ def _scale_sparse_csr(X, *, mask_obs=None, zero_center=True, inplace=True, max_v
         return X, mean, std
 
 
-def _scale_dask(X, *, mask_obs=None, zero_center=True, inplace=True, max_value=None):
-    if not inplace:
-        X = X.copy()
-    mean, var = dask.compute(*_get_mean_var(X[mask_obs if mask_obs is not None else slice(None), :]))
-    if mask_obs is None:
-        mask_array = cp.ones(X.shape[0], dtype=cp.int32)
-    else:
-        mask_array = cp.array(mask_obs).astype(cp.int32)
+def _scale_dask(X, *, mask_obs=None, zero_center=True, max_value=None):
+    mean, var = dask.compute(*_get_mean_var(X if mask_obs is None else X[mask_obs, :]))
     std = cp.sqrt(var)
     std[std == 0] = 1
-    max_value = _get_max_value(max_value, X.dtype)
+    mask_array = cp.ones(X.shape[0], dtype=cp.int32) if mask_obs is None else cp.asarray(mask_obs, dtype=cp.int32)
 
-    mask_array = da.from_array(mask_array, chunks=(X.chunks[0],), meta=_meta_dense(mask_array.dtype))
-
-    if isinstance(X._meta, sparse.csr_matrix) and zero_center:
-
-        def __dense(X_part):
-            dense = _sparse_to_dense(X_part, order="C")
-            return dense
-
-        X = X.map_blocks(
-            lambda x: __dense(x),
-            dtype=X.dtype,
-            meta=_meta_dense(X.dtype),
-        )
-        scale = _scale_dask_array_zc
-    elif isinstance(X._meta, sparse.csr_matrix) and not zero_center:
-        scale = _scale_sparse_csr_dask
-    elif isinstance(X._meta, cp.ndarray) and zero_center:
-        scale = _scale_dask_array_zc
-    elif isinstance(X._meta, cp.ndarray) and not zero_center:
-        scale = _scale_dask_array_nzc
-    else:
-        raise ValueError("Invalid `._meta` type only supports `cupyx.scipy.sparse.csr_matrix` and `cp.ndarray`")
-    return scale(X, mask_array=mask_array, mean=mean, std=std, max_value=max_value)
-
-
-def _scale_dask_array_zc(X, *, mask_array, mean, std, max_value):
-    from rapids_singlecell._cuda import _scale_cuda as _sc
-
-    mean_ = mean.astype(X.dtype)
-    std_ = std.astype(X.dtype)
-
-    def __scale_kernel_center(X_part, mask_part):
-        _sc.dense_scale_center_diff(
-            X_part,
-            mean_,
-            std_,
-            mask_part,
-            clipper=float(max_value),
-            nrows=X_part.shape[0],
-            ncols=X_part.shape[1],
-            stream=cp.cuda.get_current_stream().ptr,
-        )
-        return X_part
-
-    X = da.blockwise(
-        __scale_kernel_center,
+    result = da.blockwise(
+        _scale_block,
         "ij",
         X,
         "ij",
-        mask_array,
+        da.from_array(mask_array, chunks=(X.chunks[0],)),
         "i",
-        meta=_meta_dense(X.dtype),
+        da.from_array(mean.astype(X.dtype), chunks=(X.chunks[1],)),
+        "j",
+        da.from_array(std.astype(X.dtype), chunks=(X.chunks[1],)),
+        "j",
+        zero_center=zero_center,
+        masked=mask_obs is not None,
+        max_value=float(_get_max_value(max_value, X.dtype)),
+        meta=_meta_dense(X.dtype) if zero_center else X._meta,
         dtype=X.dtype,
     )
-    return X, mean, std
+    return result, mean, std
 
 
-def _scale_dask_array_nzc(X, *, mask_array, mean, std, max_value):
+def _scale_block(block, mask, mean, std, *, zero_center, masked, max_value):
     from rapids_singlecell._cuda import _scale_cuda as _sc
 
-    std_ = std.astype(X.dtype)
-
-    def __scale_kernel(X_part, mask_part):
-        _sc.dense_scale_diff(
-            X_part,
-            std_,
-            mask_part,
-            clipper=float(max_value),
-            nrows=X_part.shape[0],
-            ncols=X_part.shape[1],
-            stream=cp.cuda.get_current_stream().ptr,
-        )
-
-        return X_part
-
-    X = da.blockwise(
-        __scale_kernel,
-        "ij",
-        X,
-        "ij",
-        mask_array,
-        "i",
-        meta=_meta_dense(X.dtype),
-        dtype=X.dtype,
-    )
-    return X, mean, std
-
-
-def _scale_sparse_csr_dask(X, *, mask_array, mean, std, max_value):
-    from rapids_singlecell._cuda import _scale_cuda as _sc
-
-    std_ = std.astype(X.dtype)
-
-    def __scale_kernel_csr(X_part, mask_part):
+    stream = cp.cuda.get_current_stream().ptr
+    if zero_center and sparse.issparse(block):
+        block = _sparse_to_dense(block, order="C")
+    elif sparse.isspmatrix_csc(block):
+        result = block.copy()
+        if result.nnz == 0:
+            return result
+        _sc.csc_scale_diff(result.indptr, result.data, std, ncols=result.shape[1], stream=stream)
+        if max_value != np.inf:
+            cp.minimum(result.data, max_value, out=result.data)
+        if masked:
+            cp.copyto(result.data, block.data, where=mask[result.indices] == 0)
+        return result
+    elif sparse.isspmatrix_csr(block):
+        result = block.copy()
         _sc.csr_scale_diff(
-            X_part.indptr,
-            X_part.indices,
-            X_part.data,
-            std_,
-            mask_part,
-            clipper=float(max_value),
-            nrows=X_part.shape[0],
-            stream=cp.cuda.get_current_stream().ptr,
+            result.indptr,
+            result.indices,
+            result.data,
+            std,
+            mask,
+            clipper=max_value,
+            nrows=result.shape[0],
+            stream=stream,
         )
-        return X_part
+        return result
+    else:
+        block = block.copy(order="C")
 
-    X = da.blockwise(
-        __scale_kernel_csr,
-        "ij",
-        X,
-        "ij",
-        mask_array,
-        "i",
-        meta=_meta_sparse(X.dtype),
-        dtype=X.dtype,
-    )
-    return X, mean, std
+    kernel = _sc.dense_scale_center_diff if zero_center else _sc.dense_scale_diff
+    params = (mean, std) if zero_center else (std,)
+    kernel(block, *params, mask, clipper=max_value, nrows=block.shape[0], ncols=block.shape[1], stream=stream)
+    return block
 
 
 def _get_max_value(val, dtype):

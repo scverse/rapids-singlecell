@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import math
 import warnings
-from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, Union
 
 import cupy as cp
 from anndata import AnnData
 from cupyx.scipy import sparse
-from cupyx.scipy.sparse import csr_matrix
 from scanpy._utils import view_to_actual
 from scverse_misc import deprecated_arg
 
@@ -32,7 +30,14 @@ from rapids_singlecell.get._out import (
     deprecated_copy,
 )
 
-from ._utils import _check_gpu_X, _check_nonnegative_integers, _get_mean_var
+from ._utils import (
+    _as_float_counts,
+    _check_gpu_X,
+    _check_nonnegative_integers,
+    _get_mean_var,
+    _sparse_to_dense,
+    _sum_dask_partials,
+)
 
 if TYPE_CHECKING:
     from cupyx.scipy.sparse import spmatrix
@@ -137,12 +142,12 @@ def normalize_total(
     _check_gpu_X(X, allow_dask=True)
 
     detached = dests is True or dests[1].normalized != src  # the result isn't written back to its source
-    if X.dtype.kind in "iu":
-        X = X.astype(cp.float32)
+    if X.dtype.kind in "biu":
+        X = _as_float_counts(X, cp.float32)
     elif detached:
         X = X.copy()
     need_factor = dests is True or dests[1].norm_factor is not None
-    if need_factor:
+    if need_factor and not isinstance(X, DaskArray):
         before = _row_sums(X)
 
     if sparse.isspmatrix_csc(X):
@@ -154,8 +159,9 @@ def normalize_total(
         if not 0 < max_fraction < 1:
             raise ValueError(f"`max_fraction` must be between 0 and 1, got {max_fraction}.")
 
+    norm_factor = None
     if isinstance(X, DaskArray):
-        X = _normalize_total_dask(X, target_sum, copy=detached or need_factor)
+        X, norm_factor = _normalize_total_dask(X, target_sum, copy=detached or need_factor, return_factor=need_factor)
     elif isinstance(X, sparse.csr_matrix):
         X = _normalize_total_csr(
             X,
@@ -173,8 +179,7 @@ def normalize_total(
     else:
         raise ValueError(f"Cannot normalize {type(X)}")
 
-    norm_factor = None
-    if need_factor:  # each row was scaled uniformly, so the ratio of row sums is the factor
+    if need_factor and norm_factor is None:  # each row was scaled uniformly, so the ratio of row sums is the factor
         after = _row_sums(X)
         norm_factor = before / (after + (after == 0)) * (after != 0)
     vals = NormalizeTotalResult(X, norm_factor)
@@ -192,6 +197,15 @@ def _counts_to_scales(counts_per_cell: cp.ndarray, target_sum: float | None = No
     scales = cp.zeros_like(counts_per_cell)
     scales[nonzero] = cp.array(target_sum, dtype=counts_per_cell.dtype) / counts_per_cell[nonzero]
     return scales
+
+
+def _counts_to_norm_factor(counts_per_cell: cp.ndarray, target_sum: float) -> cp.ndarray:
+    """Compute per-cell normalization factors matching `before / after` (0 for zero-count rows)."""
+    dtype = counts_per_cell.dtype
+    if target_sum > 0:
+        target = cp.array(target_sum, dtype=dtype)
+        return cp.where(counts_per_cell < 0, dtype.type(1), counts_per_cell / target)
+    return cp.where(cp.isnan(counts_per_cell), counts_per_cell, (counts_per_cell != 0).astype(dtype))
 
 
 def _normalize_total_csr(
@@ -324,11 +338,37 @@ def _normalize_total_dense(
     return X
 
 
-def _normalize_total_dask(X: DaskArray, target_sum: float | None, *, copy: bool) -> DaskArray:
-    if target_sum is None:
-        target_sum = _get_target_sum_dask(X)
+def _normalize_total_dask(
+    X: DaskArray, target_sum: float | None, *, copy: bool, return_factor: bool = False
+) -> tuple[DaskArray, DaskArray | None]:
+    need_counts = target_sum is None or X.numblocks[1] > 1 or return_factor or isinstance(X._meta, sparse.csc_matrix)
+    counts = _row_sums(X) if need_counts else None
+    if target_sum is None or X.numblocks[1] > 1:
+        # First pass: lazy row sums would keep every gene chunk in memory until the last one is summed.
+        totals = counts.compute()
+        if target_sum is None:
+            target_sum = float(cp.median(totals[totals > 0]))
+        import dask.array as da
 
-    if isinstance(X._meta, sparse.csr_matrix):
+        counts = da.from_array(totals, chunks=counts.chunks)
+
+    norm_factor = counts.map_blocks(_counts_to_norm_factor, target_sum, meta=counts._meta) if return_factor else None
+
+    if isinstance(X._meta, sparse.csc_matrix):
+
+        def row_scales(counts):
+            scales = _counts_to_scales(counts, target_sum)
+            # Match the fused CSR and dense kernels, which skip nonpositive scales.
+            return cp.where(scales > 0, scales, 1)
+
+        def scale_csc(X_part, scales):
+            X_part = X_part.copy()
+            X_part.data *= scales.ravel()[X_part.indices]
+            return X_part
+
+        scales = counts.map_blocks(row_scales, meta=counts._meta)
+        X = X.map_blocks(scale_csc, scales[:, None], meta=X._meta)
+    elif isinstance(X._meta, sparse.csr_matrix):
         from rapids_singlecell._cuda import _norm_cuda as _nc
 
         def __mul(X_part):
@@ -362,13 +402,21 @@ def _normalize_total_dask(X: DaskArray, target_sum: float | None, *, copy: bool)
         X = X.map_blocks(__mul, meta=_meta_dense(X.dtype))
     else:
         raise ValueError(f"Cannot normalize {type(X)}")
-    return X
+    return X, norm_factor
 
 
 def _row_sums(X: ArrayTypesDask) -> cp.ndarray | DaskArray:
     """Row sums, lazy for Dask arrays (whose sparse blocks `X.sum` can't reduce)."""
     if not isinstance(X, DaskArray):
         return X.sum(axis=1).ravel()
+    if isinstance(X._meta, sparse.csc_matrix):
+
+        def sum_csc(X_part):
+            counts = cp.zeros(X_part.shape[0], dtype=X_part.dtype)
+            cp.add.at(counts, X_part.indices, X_part.data)
+            return counts[None, :]
+
+        return _sum_dask_partials(X, 1, sum_csc, n_sums=1, dtype=X.dtype)[0]
     if isinstance(X._meta, sparse.csr_matrix):
         from rapids_singlecell._cuda import _norm_cuda as _nc
 
@@ -398,19 +446,10 @@ def _row_sums(X: ArrayTypesDask) -> cp.ndarray | DaskArray:
     )
 
 
-def _get_target_sum_dask(X: DaskArray) -> int:
-    counts_per_cell = _row_sums(X).compute()
-    counts_per_cell = counts_per_cell[counts_per_cell > 0]
-    target_sum = cp.median(counts_per_cell)
-    return target_sum
-
-
 def _calc_log1p(X: ArrayTypesDask, base: float | None = None) -> ArrayTypesDask:
     if isinstance(X, DaskArray):
-        meta = _meta_sparse if isinstance(X._meta, csr_matrix) else _meta_dense
-        X = X.map_blocks(partial(_calc_log1p, base=base), meta=meta(X.dtype))
+        X = X.map_blocks(_calc_log1p, base=base, meta=_calc_log1p(X._meta, base=base))
     else:
-        X = X.copy()
         if sparse.issparse(X):
             X = X.log1p()
             if base is not None:
@@ -498,14 +537,11 @@ def log1p(
 
 def _calc_sqrt(X: ArrayTypesDask) -> ArrayTypesDask:
     if isinstance(X, DaskArray):
-        meta = _meta_sparse if isinstance(X._meta, csr_matrix) else _meta_dense
-        X = X.map_blocks(_calc_sqrt, meta=meta(X.dtype))
+        X = X.map_blocks(_calc_sqrt, meta=_calc_sqrt(X._meta))
+    elif sparse.issparse(X):
+        X = X.sqrt()
     else:
-        X = X.copy()
-        if sparse.issparse(X):
-            X = X.sqrt()
-        else:
-            X = cp.sqrt(X)
+        X = cp.sqrt(X)
     return X
 
 
@@ -847,10 +883,9 @@ def normalize_shifted_clr(
 
     X = _get_arr(adata, dim="obs", **src)
     _check_gpu_X(X, allow_dask=True)
+    X = _as_float_counts(X)
     if sparse.isspmatrix_csc(X):
         X = X.tocsr()
-    if X.dtype.kind in "iub":
-        X = X.astype(cp.float64)
 
     if alpha is None:
         alpha = _estimate_nb_overdispersion(X)
@@ -860,9 +895,29 @@ def normalize_shifted_clr(
     scale = 4.0 * float(alpha)
 
     if isinstance(X, DaskArray):
-        if len(X.chunks[1]) > 1:
-            raise ValueError("Dask arrays must be chunked along the first axis only.")
-        X = X.map_blocks(_shifted_clr, scale, meta=_meta_dense(X.dtype), dtype=X.dtype)
+        if sparse.isspmatrix_csc(X._meta) and 0 not in X.shape:
+
+            def log_counts(block):
+                block = block.copy()
+                block.data *= scale
+                cp.log1p(block.data, out=block.data)
+                return block
+
+            logged = X.map_blocks(log_counts, meta=X._meta)
+            offsets = (_row_sums(logged.astype(cp.float64)) / X.shape[1]).astype(X.dtype)
+            if X.numblocks[1] > 1:  # first pass, as in normalize_total
+                import dask.array as da
+
+                offsets = da.from_array(offsets.compute(), chunks=offsets.chunks)
+
+            def center_block(block, offset):
+                dense = _sparse_to_dense(block, order="C")
+                dense -= offset
+                return dense
+
+            X = logged.map_blocks(center_block, offsets[:, None], meta=_meta_dense(X.dtype))
+        else:
+            X = X.map_blocks(_shifted_clr, scale, meta=_meta_dense(X.dtype), dtype=X.dtype)
     else:
         cell_depths = X.sum(axis=1)
         if not bool((cell_depths > 0).all()):
