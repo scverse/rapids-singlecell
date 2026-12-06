@@ -41,7 +41,7 @@ adata = ad.AnnData(
 rsc.get.anndata_to_GPU(adata)
 ```
 
-For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocessing, gene and cell-cycle scoring, grouped aggregation, t-tests and binned Wilcoxon accept this layout. Binned Wilcoxon requires nonnegative sparse data. PCA, logistic regression and Dask-enabled decoupler methods accept CSR or dense chunks along cells.
+For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocessing, gene and cell-cycle scoring, grouped aggregation, t-tests, exact Wilcoxon and binned Wilcoxon accept this layout. Binned Wilcoxon requires nonnegative sparse data. PCA, logistic regression and Dask-enabled decoupler methods accept CSR or dense chunks along cells.
 
 ## Supported steps
 
@@ -54,7 +54,7 @@ For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocess
 
 ## Execute
 
-- For exact ranks on dense or CSR Zarr, call `rsc.pp.normalize_total(adata, target_sum=10_000)` (an explicit `target_sum` keeps normalization lazy on Dask), `rsc.pp.log1p(adata)`, then `rsc.tl.rank_genes_groups(adata, groupby, method="wilcoxon", use="X")` on the lazy GPU array above. The ranking call evaluates the chunks and sizes its gene windows automatically. See the [out-of-core Wilcoxon guide](https://rapids-singlecell.readthedocs.io/en/latest/out_of_core.html#out-of-core-wilcoxon).
+- For exact ranks on dense, CSR, or CSC Zarr, call `rsc.pp.normalize_total(adata, target_sum=10_000)` (an explicit `target_sum` keeps normalization lazy on Dask), `rsc.pp.log1p(adata)`, then `rsc.tl.rank_genes_groups(adata, groupby, method="wilcoxon", use="X")` on the lazy GPU array above. The ranking call evaluates the chunks and sizes its gene windows automatically. See the [out-of-core Wilcoxon guide](https://rapids-singlecell.readthedocs.io/en/latest/out_of_core.html#out-of-core-wilcoxon).
 - `persist()` after filtering only if the result fits across workers, and call `adata.X.compute_chunk_sizes()` after row filtering.
 - `compute()` only reduced results, because it gathers everything onto the client GPU.
 - On OOM, shrink chunks and task concurrency before adding workers.

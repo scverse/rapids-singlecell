@@ -116,7 +116,8 @@ def rank_genes_groups(
         **Dask support:** `'t-test'`, `'t-test_overestim_var'`,
         `'wilcoxon_binned'`, `'logreg'`, and `'wilcoxon'` accept dense or CSR
         chunks along cells (see :ref:`out-of-core-wilcoxon`).
-        The t-tests and binned Wilcoxon also accept CSC chunks along genes.
+        The t-tests, exact `'wilcoxon'`, and binned Wilcoxon also accept CSC
+        chunks along genes.
 
     .. note::
         **Wilcoxon ranking precision:** `'wilcoxon'` and `'wilcoxon_binned'`

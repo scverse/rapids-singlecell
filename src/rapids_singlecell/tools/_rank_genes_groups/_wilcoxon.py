@@ -220,6 +220,54 @@ def _rank_dask_batch(rows, template, fmt, options, *, rejected=False):
         return stats | {k: v for k in ("pts", "pts_rest") if (v := getattr(rg, k)) is not None}
 
 
+def _rank_dask_gene_chunks(X, template, fmt, options, *, client, workers, compute_kw):
+    """Stream full-height gene chunks (e.g. Dask CSC `chunks=(-1, k)`) in one pass."""
+    col_starts = np.cumsum((0, *X.chunks[1][:-1]))
+    nonempty = [
+        (int(col_starts[j]), task)
+        for j, (width, task) in enumerate(zip(X.chunks[1], X.to_delayed()[0], strict=True))
+        if width > 0
+    ]
+    if not workers:
+        for col_start, task in nonempty:
+            block = task.compute(**compute_kw)
+            yield col_start, _rank_dask_batch([block], template, fmt, options)
+        return
+
+    from distributed import as_completed, futures_of
+
+    persisted = bool(futures_of(X))
+    completed = as_completed(loop=client.loop, with_results=True)
+    pending: dict = {}
+    queue = iter(nonempty)
+
+    def submit_next(worker):
+        item = next(queue, None)
+        if item is None:
+            return
+        col_start, task = item
+        target = None if persisted else [worker]
+        part = client.compute(task, workers=target)
+        job = client.submit(_rank_dask_batch, [part], template, fmt, options, workers=target, pure=False)
+        pending[job] = (col_start, worker, part)
+        completed.add(job)
+
+    for worker in workers:
+        submit_next(worker)
+    try:
+        for job, batch in completed:
+            col_start, worker, part = pending.pop(job)
+            part.release()
+            job.release()
+            yield col_start, batch
+            submit_next(worker)
+    finally:
+        for job, (_, _, part) in pending.items():
+            job.release()
+            part.release()
+        completed.clear()
+
+
 def _rank_dask_window(window, width, template, options, *, client, workers, compute_kw):
     # Detach projections: a narrow dense slice can keep its full-width parent alive.
     parts = window.rechunk({1: width}, method="tasks").map_blocks(methodcaller("copy"), meta=window._meta)
@@ -316,37 +364,41 @@ def _run_dask_wilcoxon(rg, **options):
         memory = client.run(_worker_rank_memory, workers=list(workers))
         target_bytes, host_bytes = _rank_budgets(memory.values(), X.nbytes)
         pool_bytes = _worker_pool_bytes(memory.values())
-    is_csr = cpsp.issparse(X._meta) and X._meta.format == "csr"
-    row_blocks = (isinstance(X._meta, cp.ndarray) or is_csr) and X.numblocks[0] > 1 and X.numblocks[1] == 1
+    is_sparse = cpsp.issparse(X._meta) and X._meta.format in ("csr", "csc")
+    row_blocks = (isinstance(X._meta, cp.ndarray) or is_sparse) and X.numblocks[0] > 1 and X.numblocks[1] == 1
     fits_records = X.dtype == np.float32 and X.shape[0] < 2**31 and len(rg.group_sizes) <= _MAX_RECORD_GROUPS
     if options["multi_gpu"] is None:
         options["multi_gpu"] = False
     use_records = bool(workers) and row_blocks and X.shape[1] > 0 and fits_records and options["multi_gpu"] is False
+    compute_kw = {"num_workers": 1} if scheduler is threaded.get else {}
     template = None
 
-    def fallback(lo, hi):
+    def make_template():
         nonlocal template
         if template is None:
-            if use_records:
-                warnings.warn(
-                    f"Retrying Wilcoxon genes [{lo}, {hi}) on the windowed rank path.",
-                    skip_file_prefixes=(*rsc.__path__,),
-                )
             template = copy(rg)
             del template.X, template.labels, template.var_names
             if workers:
                 template = client.scatter(template, broadcast=True, hash=False)
+        return template
+
+    def fallback(lo, hi):
+        if template is None and use_records:
+            warnings.warn(
+                f"Retrying Wilcoxon genes [{lo}, {hi}) on the windowed rank path.",
+                skip_file_prefixes=(*rsc.__path__,),
+            )
+        tmpl = make_template()
         n_workers = max(1, len(workers))
         width = max(1, target_bytes // (max(1, X.shape[0]) * entry_bytes))
         window_width = max(1, min(width * n_workers, (X.shape[1] + 1) // 2, hi - lo))
-        compute_kw = {"num_workers": 1} if scheduler is threaded.get else {}
         start = lo
         while True:
             stop = min(hi, start + window_width)
             width = (window_width + n_workers - 1) // n_workers
             try:
                 batches = _rank_dask_window(
-                    X[:, start:stop], width, template, options, client=client, workers=workers, compute_kw=compute_kw
+                    X[:, start:stop], width, tmpl, options, client=client, workers=workers, compute_kw=compute_kw
                 )
             except MemoryError:
                 if stop - start <= 1:
@@ -375,6 +427,10 @@ def _run_dask_wilcoxon(rg, **options):
             host_budget=host_bytes,
             pool_bytes=pool_bytes,
             fallback=fallback,
+        )
+    elif X.numblocks[0] == 1 and X.shape[1] > 0:
+        batches = _rank_dask_gene_chunks(
+            X, make_template(), fmt, options, client=client, workers=workers, compute_kw=compute_kw
         )
     else:
         batches = fallback(0, X.shape[1])

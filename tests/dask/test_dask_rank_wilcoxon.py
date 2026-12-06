@@ -17,11 +17,12 @@ from anndata.experimental import read_elem_lazy
 from anndata.utils import asarray
 from distributed import Client
 from distributed.comm.inproc import global_manager, new_address
-from scipy.sparse import csr_matrix, vstack
+from scipy.sparse import csc_matrix, csr_matrix, hstack, vstack
 from scipy.stats import mannwhitneyu
 
 import rapids_singlecell as rsc
 from rapids_singlecell.tools._rank_genes_groups import _wilcoxon, _wilcoxon_dask, _wilcoxon_records
+from testing.rapids_singlecell._helper import count_block_reads
 
 GIB = 2**30
 U_OPTIONS = {"tie_correct": True, "return_u_values": True, "use_continuity": False}
@@ -70,10 +71,11 @@ def test_worker_memory_without_dask_limits(monkeypatch):
     assert _wilcoxon._worker_rank_memory(worker)[1] == 6 * GIB
 
 
-def test_range_packing_preserves_float_bits_and_group_codes():
+@pytest.mark.parametrize("sparse_cls", [cpsp.csr_matrix, cpsp.csc_matrix], ids=["csr", "csc"])
+def test_range_packing_preserves_float_bits_and_group_codes(sparse_cls):
     low = 0x3E000000
     patterns = np.array([[low, low + 1], [low + 33, low + 2**26 - 1]], dtype=np.uint32)
-    x = cpsp.csr_matrix(cp.asarray(patterns).view(cp.float32))
+    x = sparse_cls(cp.asarray(patterns).view(cp.float32))
     groups = np.array([63, 17], dtype=np.uint16)
     parts = _wilcoxon_dask._pack_row(x, groups[:, None], edges=[0, 1, 2], short_from=None).item()
     table = parts[0][2]
@@ -98,11 +100,15 @@ def test_large_group_keeps_half_integer_u(ireference):
 
 
 @pytest.mark.parametrize("reference", ["rest", "b"])
-@pytest.mark.parametrize("kind", ["dense", "csr"])
+@pytest.mark.parametrize("kind", ["dense", "csr", "csc", "csc-rows"])
 @pytest.mark.parametrize("mode", ["host", "host-mixed", "gpu-lognorm", "gpu", "gpu-mixed", "gpu-float64"])
 def test_dask_wilcoxon_zarr(request, monkeypatch, tmp_path, *, kind, mode, reference):
+    if kind == "csc-rows" and mode == "gpu-lognorm":
+        pytest.skip("Dask normalize_total/log1p require CSC chunks along variables")
     lognorm = mode == "gpu-lognorm"
     host = mode.startswith("host")
+    is_csc = kind.startswith("csc")
+    gene_chunked = kind == "csc"
     request.getfixturevalue("client" if host else "dist_client")
     dtype = {"gpu-float64": np.float64, "host": np.float16 if kind == "dense" else np.float32}.get(mode, np.float32)
     X = np.random.default_rng(42).choice([0, 0, 1, 2, 32, 67], size=(117, 13)).astype(dtype)
@@ -115,15 +121,44 @@ def test_dask_wilcoxon_zarr(request, monkeypatch, tmp_path, *, kind, mode, refer
         X[1, 0], X[2, 2] = -0.0, -0.125
     if mode.endswith("mixed"):
         X[3 if kind == "dense" else -1, -1] = np.nan if mode == "host-mixed" and reference == "rest" else np.inf
-    data = csr_matrix(X) if kind == "csr" else X
+    data = csc_matrix(X) if is_csc else csr_matrix(X) if kind == "csr" else X
     eager = AnnData(data.copy())
-    if kind == "csr" and not lognorm:
-        # Preserve unsorted duplicate entries and an explicit signed zero in the physical CSR store.
-        row = csr_matrix((np.array([1, -0.0, -1], X.dtype), [2, 0, 2], [0, 3]), shape=(1, X.shape[1]))
-        data = vstack([row, data[1:]], format="csr")
-    store = zarr.open_group(tmp_path / "data.zarr", mode="w")
-    io.write_elem(store, "X", data)
-    lazy = AnnData(read_elem_lazy(store["X"], chunks=(25 if mode == "gpu" else 23, -1)))
+
+    def _noncanonical_csc(mat: csc_matrix) -> csc_matrix:
+        # Preserve unsorted duplicate entries and an explicit signed zero in the physical CSC store.
+        col0 = csc_matrix((np.array([-0.0, -0.0], mat.dtype), [1, 0], [0, 2]), shape=(mat.shape[0], 1))
+        c2 = mat[:, [2]]
+        col2 = csc_matrix(
+            (
+                np.concatenate([c2.data, np.array([1, -1], mat.dtype)]),
+                np.concatenate([c2.indices, np.array([0, 0], c2.indices.dtype)]),
+                np.array([0, c2.nnz + 2], c2.indptr.dtype),
+            ),
+            shape=(mat.shape[0], 1),
+        )
+        return hstack([col0, mat[:, [1]], col2, mat[:, 3:]], format="csc")
+
+    if kind == "csc-rows":
+        step = 25 if mode == "gpu" else 23
+        meta = csc_matrix((0, 0), dtype=X.dtype)
+        blocks = []
+        for start in range(0, X.shape[0], step):
+            block = csc_matrix(X[start : start + step])
+            if start == 0 and not lognorm:
+                block = _noncanonical_csc(block)
+            blocks.append(da.from_delayed(dask.delayed(block), shape=block.shape, dtype=X.dtype, meta=meta))
+        lazy = AnnData(da.concatenate(blocks, axis=0))
+    else:
+        if kind == "csr" and not lognorm:
+            # Preserve unsorted duplicate entries and an explicit signed zero in the physical CSR store.
+            row = csr_matrix((np.array([1, -0.0, -1], X.dtype), [2, 0, 2], [0, 3]), shape=(1, X.shape[1]))
+            data = vstack([row, data[1:]], format="csr")
+        elif kind == "csc" and not lognorm:
+            data = _noncanonical_csc(data)
+        store = zarr.open_group(tmp_path / "data.zarr", mode="w")
+        io.write_elem(store, "X", data)
+        chunks = (-1, 4) if gene_chunked else (25 if mode == "gpu" else 23, -1)
+        lazy = AnnData(read_elem_lazy(store["X"], chunks=chunks))
     for adata in (eager, lazy):
         adata.obs["group"] = labels
         if not host:
@@ -153,7 +188,7 @@ def test_dask_wilcoxon_zarr(request, monkeypatch, tmp_path, *, kind, mode, refer
             return result
 
         monkeypatch.setattr(_wilcoxon, rank_fn, traced)
-    budget = width * len(X) * X.itemsize * (2 if kind == "csr" else 1)
+    budget = width * len(X) * X.itemsize * (2 if kind != "dense" else 1)
     host_reuse = lognorm and reference == "rest"
     config = {"array.chunk-size": budget}
     if mode != "gpu" and not host_reuse:
@@ -161,7 +196,7 @@ def test_dask_wilcoxon_zarr(request, monkeypatch, tmp_path, *, kind, mode, refer
     if mode == "gpu-mixed":
         config |= {"rapids-singlecell.wilcoxon.host-batch-size": 0, "rapids-singlecell.wilcoxon.batch-size": 2**20}
     projections = []
-    if mode == "gpu" or lognorm:
+    if (mode == "gpu" or lognorm) and not gene_chunked:
         if not host_reuse:
             config["rapids-singlecell.wilcoxon.host-batch-size"] = 4096 if lognorm else 0
         monkeypatch.setattr(_wilcoxon_dask, "_DENSE_CSC_MAX_ENTRIES", 5 * max(lazy.X.chunks[0]))
@@ -170,7 +205,7 @@ def test_dask_wilcoxon_zarr(request, monkeypatch, tmp_path, *, kind, mode, refer
 
         def check_project(matrix, codes, edges, *, selected=None, **opts):
             projections.append(None if selected is None else list(selected))
-            assert kind == "csr" or max(np.diff(edges)) <= 5
+            assert kind != "dense" or max(np.diff(edges)) <= 5
             assert opts["concurrency"] <= (matrix.numblocks[0] + 1) // 2
             if mode == "gpu" and len(projections) == 3 and reference == "b":
                 opts["budget"] = 1  # Reject the remaining rows of the second window.
@@ -180,21 +215,24 @@ def test_dask_wilcoxon_zarr(request, monkeypatch, tmp_path, *, kind, mode, refer
 
         monkeypatch.setattr(_wilcoxon_dask, "_project_window", check_project)
     with dask.config.set(config):
-        if mode == "gpu-mixed":
+        if mode == "gpu-mixed" and not gene_chunked:
             with pytest.warns(UserWarning, match="windowed rank path"):
                 actual = rsc.tl.rank_genes_groups(lazy, "group", **kwargs)
         else:
             actual = rsc.tl.rank_genes_groups(lazy, "group", **kwargs)
-    if mode.endswith("mixed"):
+    if mode.endswith("mixed") and not gene_chunked:
         (panel,) = calls
         assert (panel.pts if host else panel).shape[1] == 1
     elif host:
         assert calls
         for rows in calls:
+            if gene_chunked and mode == "host-mixed":
+                continue
             assert sum(row.shape[0] for row in rows) == len(X)
-            assert all(row.shape[1] <= min(width, (X.shape[1] + 1) // 2) for row in rows)
-            assert kind == "csr" or all(row.base is None for row in rows)
-    if mode == "gpu" or lognorm:
+            if not gene_chunked:
+                assert all(row.shape[1] <= min(width, (X.shape[1] + 1) // 2) for row in rows)
+            assert kind != "dense" or all(row.base is None for row in rows)
+    if (mode == "gpu" or lognorm) and not gene_chunked:
         rows = ([None] if host_reuse else [None, None]) if lognorm else [[1, 2, 4], [0, 3], [0, 3]]
         if mode == "gpu" and reference == "b":
             rows.append(None)  # Full retry.
@@ -214,19 +252,20 @@ def test_dask_wilcoxon_zarr(request, monkeypatch, tmp_path, *, kind, mode, refer
 
 
 @pytest.mark.parametrize("on_host", [False, True])
-@pytest.mark.parametrize("sparse", [False, True])
-def test_project_window_retries_with_all_rows(dist_client, monkeypatch, *, on_host, sparse):
+@pytest.mark.parametrize("kind", ["dense", "csr", "csc"])
+def test_project_window_retries_with_all_rows(dist_client, monkeypatch, *, on_host, kind):
     row_sizes = (64, 65, 66, 67)
     width, budget = 64, 32 * 1024
     matrix = np.ones((sum(row_sizes), width), np.float32)
-    # The first CSR block needs raw words. The third fits its two signed values in a dictionary.
+    # The first sparse block needs raw words. The third fits its two signed values in a CSR dictionary.
     matrix[: row_sizes[0]] = np.arange(1, row_sizes[0] * width + 1).reshape(row_sizes[0], width)
     matrix[[row_sizes[0] - 1, sum(row_sizes[:2])]] *= -1
     matrix[::2, -2], matrix[:, -1] = 0, 0
-    X = rsc.get.X_to_GPU(da.from_array(csr_matrix(matrix) if sparse else matrix, chunks=(row_sizes, -1)))
+    src = csr_matrix(matrix) if kind == "csr" else csc_matrix(matrix) if kind == "csc" else matrix
+    X = rsc.get.X_to_GPU(da.from_array(src, chunks=(row_sizes, -1)))
     codes = da.zeros((X.shape[0], 1), dtype=np.uint16, chunks=(row_sizes, 1))
     prefix = _wilcoxon_dask._sample_gene_sizes(dist_client, X, codes, concurrency=2)
-    entry_bytes = 4 if sparse else 6
+    entry_bytes = 4 if kind != "dense" else 6
     expected = 4 * X.numblocks[0] + entry_bytes * np.array([len(matrix), len(matrix) // 2, 0])
     np.testing.assert_array_equal(np.diff(prefix)[-3:], expected)
 
@@ -238,8 +277,10 @@ def test_project_window_retries_with_all_rows(dist_client, monkeypatch, *, on_ho
     (parts,) = dist_client.gather(columns)
     assert sum(ptr.nbytes + words.nbytes + aux.nbytes for ptr, words, aux, _ in parts) <= budget
     assert sorted(int(ptr[-1]) for ptr, *_ in parts) == [n * retry_width for n in row_sizes]
-    if sparse:
+    if kind == "csr":
         assert any(bits and aux.size > 1 for _, _, aux, bits in parts) and any(not bits for *_, bits in parts)
+    elif kind == "csc":
+        assert any(bits and aux.size == 1 for _, _, aux, bits in parts) and any(not bits for *_, bits in parts)
     if on_host:
         assert all(isinstance(a, np.ndarray) for part in parts for a in part[:3])
 
@@ -253,7 +294,7 @@ def test_project_window_retries_with_all_rows(dist_client, monkeypatch, *, on_ho
 
 
 @pytest.mark.parametrize("reference", ["rest", "b"])
-@pytest.mark.parametrize("kind", ["dense", "csr", "csr_array"])
+@pytest.mark.parametrize("kind", ["dense", "csr", "csr_array", "csc", "csc_array", "csc_2d"])
 def test_dask_wilcoxon_defaults_empty_chunks_and_multitile(dist_client, *, kind, reference):
     rng = np.random.default_rng(7)
     n_obs, n_vars = 96, 140  # > 128 columns exercises multi-tile CSR transpose.
@@ -264,23 +305,36 @@ def test_dask_wilcoxon_defaults_empty_chunks_and_multitile(dist_client, *, kind,
 
     if kind == "dense":
         mat = X
-    elif kind == "csr":
-        mat = csr_matrix(X)
+    elif kind.startswith("csc"):
+        mat = csc_matrix(X)
     else:
         mat = csr_matrix(X)
 
     eager = AnnData(mat.copy(), obs={"group": labels})
     rsc.get.anndata_to_GPU(eager)
-    chunks = ((30, 0, 30, 36), (n_vars,))  # Includes an empty 0-row chunk.
+    if kind in {"csc", "csc_array"}:
+        chunks = ((n_obs,), (40, 0, 50, 50))  # Gene-chunked CSC with an empty 0-column chunk.
+    elif kind == "csc_2d":
+        chunks = ((30, 0, 30, 36), (70, 70))  # 2D-chunked CSC with an empty 0-row chunk.
+    else:
+        chunks = ((30, 0, 30, 36), (n_vars,))  # Includes an empty 0-row chunk.
     if kind == "dense":
         dask_x = da.from_array(X, chunks=chunks).map_blocks(cp.asarray, meta=cp.empty((0, 0), np.float32))
     elif kind == "csr":
         dask_x = da.from_array(mat, chunks=chunks).map_blocks(
             cpsp.csr_matrix, meta=cpsp.csr_matrix((0, 0), dtype=np.float32)
         )
-    else:
+    elif kind == "csr_array":
         dask_x = da.from_array(mat, chunks=chunks).map_blocks(
             cpsp.csr_array, meta=cpsp.csr_array((0, 0), dtype=np.float32)
+        )
+    elif kind in {"csc", "csc_2d"}:
+        dask_x = da.from_array(mat, chunks=chunks).map_blocks(
+            cpsp.csc_matrix, meta=cpsp.csc_matrix((0, 0), dtype=np.float32)
+        )
+    else:
+        dask_x = da.from_array(mat, chunks=chunks).map_blocks(
+            cpsp.csc_array, meta=cpsp.csc_array((0, 0), dtype=np.float32)
         )
     lazy = AnnData(dask_x, obs={"group": labels})
 
@@ -292,9 +346,9 @@ def test_dask_wilcoxon_defaults_empty_chunks_and_multitile(dist_client, *, kind,
         rtol = 1e-6 if field == "logfoldchanges" else 1e-12
         pd.testing.assert_frame_equal(pd.DataFrame(actual[field]), pd.DataFrame(expected[field]), rtol=rtol, atol=1e-12)
 
-    if kind == "csr" and reference == "rest":
+    if kind in {"csr", "csc"} and reference == "rest":
         mask = np.zeros(n_vars, dtype=bool)
-        mask[[0, 5, 130, 139]] = True
+        mask[[0, 5, 130, 139]] = True  # Leaves the middle gene chunk empty for CSC.
         exp_m = rsc.tl.rank_genes_groups(eager, "group", mask=mask, multi_gpu=False, **kwargs)
         act_m = rsc.tl.rank_genes_groups(lazy, "group", mask=mask, **kwargs)
         for field in exp_m.keys() - {"params"}:
@@ -305,6 +359,29 @@ def test_dask_wilcoxon_defaults_empty_chunks_and_multitile(dist_client, *, kind,
         exp_e = rsc.tl.rank_genes_groups(eager, "group", mask=empty_mask, multi_gpu=False, **kwargs)
         act_e = rsc.tl.rank_genes_groups(lazy, "group", mask=empty_mask, **kwargs)
         assert len(act_e["scores"]) == len(exp_e["scores"]) == 0
+
+    if kind == "csc" and reference == "rest":
+        # Verify persisted gene-chunked CSC keeps caller futures intact after ranking.
+        persisted = dask_x.persist()
+        pers_act = rsc.tl.rank_genes_groups(AnnData(persisted, obs={"group": labels}), "group", **kwargs)
+        for field in expected.keys() - {"params"}:
+            rtol = 1e-6 if field == "logfoldchanges" else 1e-12
+            pd.testing.assert_frame_equal(
+                pd.DataFrame(pers_act[field]), pd.DataFrame(expected[field]), rtol=rtol, atol=1e-12
+            )
+        np.testing.assert_array_equal(persisted.compute().toarray().get(), X)
+
+        # Verify single-pass streaming over non-empty gene chunks on local synchronous scheduler.
+        with dask.config.set(scheduler="synchronous"):
+            counted, reads = count_block_reads(dask_x)
+            sync_lazy = AnnData(counted, obs={"group": labels})
+            sync_act = rsc.tl.rank_genes_groups(sync_lazy, "group", **kwargs)
+        assert len(reads) == 3  # 3 non-empty gene chunks, 0-width chunk skipped.
+        for field in expected.keys() - {"params"}:
+            rtol = 1e-6 if field == "logfoldchanges" else 1e-12
+            pd.testing.assert_frame_equal(
+                pd.DataFrame(sync_act[field]), pd.DataFrame(expected[field]), rtol=rtol, atol=1e-12
+            )
 
 
 def test_dask_wilcoxon_adaptive_recovery_and_validation(dist_client, monkeypatch):
@@ -596,12 +673,16 @@ def test_project_window_drop_right_pre_drop_overflow_no_none_leak(monkeypatch):
         assert 1 <= retry_width < n_vars // 2
 
 
-@pytest.mark.parametrize("kind", ["dense", "csr"])
+@pytest.mark.parametrize("kind", ["dense", "csr", "csc"])
 def test_log1p_dask_persisted_does_not_mutate_input(dist_client, *, kind):
     X = np.array([[0.0, 1.0, 2.0], [3.0, 0.0, 4.0], [5.0, 6.0, 0.0], [0.0, 7.0, 8.0]], dtype=np.float32)
     if kind == "csr":
         raw = da.from_array(csr_matrix(X), chunks=((2, 2), (3,))).map_blocks(
             cpsp.csr_matrix, meta=cpsp.csr_matrix((0, 0), dtype=np.float32)
+        )
+    elif kind == "csc":
+        raw = da.from_array(csc_matrix(X), chunks=((4,), (2, 1))).map_blocks(
+            cpsp.csc_matrix, meta=cpsp.csc_matrix((0, 0), dtype=np.float32)
         )
     else:
         raw = da.from_array(X, chunks=((2, 2), (3,))).map_blocks(cp.asarray, meta=cp.empty((0, 0), np.float32))
@@ -611,7 +692,7 @@ def test_log1p_dask_persisted_does_not_mutate_input(dist_client, *, kind):
 
     got = adata.X.compute()
     orig = persisted.compute()
-    got_np = got.toarray().get() if kind == "csr" else got.get()
-    orig_np = orig.toarray().get() if kind == "csr" else orig.get()
+    got_np = got.toarray().get() if kind != "dense" else got.get()
+    orig_np = orig.toarray().get() if kind != "dense" else orig.get()
     np.testing.assert_allclose(got_np, np.log1p(X), rtol=1e-6)
     np.testing.assert_array_equal(orig_np, X)

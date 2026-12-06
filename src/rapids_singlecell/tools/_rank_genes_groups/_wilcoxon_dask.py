@@ -193,6 +193,8 @@ def _gene_bytes(x, labels):
             return cp.count_nonzero(x, axis=0).get()[None, :] * 6
         bits = max(1, int(labels.max(initial=0)).bit_length())
         record_bytes = 4 if range_base(x.data, bits) is not None else 6
+        if x.format == "csc":
+            return np.diff(x.indptr.get().astype(np.int64, copy=False))[None, :] * record_bytes
         return cp.bincount(x.indices, minlength=x.shape[1]).get()[None, :] * record_bytes
 
 
@@ -476,15 +478,15 @@ def _project_window(
     completed = as_completed(loop=client.loop, with_results=True)
     pending = {}
     previous = [[] for _ in lanes]
-    is_host_csr = on_host and getattr(X._meta, "format", None) == "csr"
-    wave_mode = wave and is_host_csr
+    is_host_sparse = on_host and getattr(X._meta, "format", None) in ("csr", "csc")
+    wave_mode = wave and is_host_sparse
     drain_host = wave_mode
     pool_bytes = (
         (pool_bytes if pool_bytes is not None else gpu_budget * 10 // 3)
-        if (is_host_csr and (pool_bytes is not None or gpu_budget is not None))
+        if (is_host_sparse and (pool_bytes is not None or gpu_budget is not None))
         else 0
     )
-    min_full_rows = 4 if is_host_csr else 2
+    min_full_rows = 4 if is_host_sparse else 2
     target_cells = sum(X.chunks[0][:short_from]) if short_from is not None else 0
     in_flight_limit = min(active, len(lanes)) if (wave_mode or pool_bytes or target_cells) else active
     if peak_active is not None:
@@ -603,9 +605,9 @@ def _project_window(
                         pack_left = partial(_pack_row, edges=edges[: half + 1], short_from=None)
                         packed_left = X.map_blocks(pack_left, codes, chunks=(1, 1), meta=np.empty((0, 0), object))
                         (packed_left,) = dask.optimize(packed_left)
-                        if is_host_csr and pool_bytes:
+                        if is_host_sparse and pool_bytes:
                             _update_limits(max(1, int(edges[half] - edges[0])))
-                        elif not is_host_csr:
+                        elif not is_host_sparse:
                             in_flight_limit = active
                             if peak_active is not None:
                                 peak_active[0] = max(peak_active[0], in_flight_limit)
@@ -618,7 +620,7 @@ def _project_window(
                                 pack_all = partial(_pack_row, edges=edges, short_from=None)
                                 packed = X.map_blocks(pack_all, codes, chunks=(1, 1), meta=np.empty((0, 0), object))
                                 (packed,) = dask.optimize(packed)
-                        if not is_host_csr:
+                        if not is_host_sparse:
                             in_flight_limit = active
                             if peak_active is not None:
                                 peak_active[0] = max(peak_active[0], in_flight_limit)
@@ -703,7 +705,7 @@ def _rank_record_windows(rg, options, client, workers, budget, *, host_budget, p
     concurrency = min(sum(min(n, per_worker) for n in workers.values()), (X.numblocks[0] + 1) // 2)
     workers = list(workers)
     wave = False
-    can_wave = bool(host_budget) and getattr(X._meta, "format", None) == "csr"
+    can_wave = bool(host_budget) and getattr(X._meta, "format", None) in ("csr", "csc")
     codes = da.from_array(rg.group_codes.astype(np.uint16)[:, None], chunks=(X.chunks[0], 1))
     project = partial(
         _project_window,

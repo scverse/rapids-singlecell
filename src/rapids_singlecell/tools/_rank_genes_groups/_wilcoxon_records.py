@@ -102,6 +102,35 @@ def pack_records(x, labels, bounds):
                 return [(np.zeros(hi - lo + 1, np.int32), empty, no_codes, 0) for lo, hi in shards]
             labels = cp.asarray(labels)
             return [csc_records(x[:, lo:hi], labels) for lo, hi in shards]
+        if cpsp.issparse(x) and x.format == "csc":
+            if x.nnz >= 2**31:
+                return None
+            if not x.has_canonical_format:
+                x = x.copy()
+                x.sum_duplicates()
+            begin, end = int(bounds[0]), int(bounds[-1])
+            if not x.nnz or begin >= end:
+                return [(np.zeros(hi - lo + 1, np.int32), empty, no_codes, 0) for lo, hi in shards]
+            bits = max(1, int(labels.max(initial=0)).bit_length())
+            offsets = x.indptr[begin : end + 1].get().astype(np.int32, copy=False)
+            values = cp.ascontiguousarray(x.data)
+            indices = cp.ascontiguousarray(x.indices)
+            labels = cp.asarray(labels, order="C")
+            table = range_base(values, bits)
+            mode = bits if table is not None else 0
+            pieces = []
+            for lo, hi in shards:
+                p0, p1 = int(offsets[lo - begin]), int(offsets[hi - begin])
+                ptr = offsets[lo - begin : hi - begin + 1] - offsets[lo - begin]
+                raw_words = values[p0:p1].view(cp.uint32)
+                groups = labels[indices[p0:p1]]
+                if mode:
+                    words = ((raw_words - table[0]) << np.uint32(mode)) | groups.astype(cp.uint32)
+                    pieces.append((ptr, words, table, mode))
+                else:
+                    pieces.append((ptr, raw_words.copy(), groups, 0))
+            cp.cuda.get_current_stream().synchronize()  # Dask can transfer these arrays on another stream.
+            return pieces
         csr = x
         if not (cpsp.issparse(csr) and csr.format == "csr") or csr.nnz >= 2**31 or cols > 128 * 65535:
             return None
