@@ -18,7 +18,6 @@ import scverse_misc
 from cupyx.scipy import sparse as cpx_sparse
 from natsort import natsorted
 from scanpy import logging as logg
-from scanpy.tools._utils_clustering import restrict_adjacency
 from scipy import sparse
 from scverse_misc import deprecated_arg
 
@@ -41,6 +40,7 @@ from ._clustering import (
     _create_graph_dask,
     _import_cugraph,
     _rename_groups,
+    _restrict_adjacency,
 )
 from ._utils import _use_graph
 
@@ -250,7 +250,7 @@ def leiden(
     adjacency = _use_graph(adata, use, adjacency=adjacency, obsp=obsp, neighbors_key=neighbors_key)
     if restrict_to is not None:
         restrict_key, restrict_categories = restrict_to
-        adjacency, restrict_indices = restrict_adjacency(
+        adjacency, restrict_indices = _restrict_adjacency(
             adata,
             restrict_key,
             restrict_categories=restrict_categories,
@@ -509,7 +509,6 @@ class _ArenaBlocks:
 def _leiden_single(graph: SimpleNamespace, args: dict, n: int) -> list[SimpleNamespace]:
     """One GPU: size the workspace and run; the level arena grows by blocks of exactly what a level needs."""
     device = cp.cuda.Device().id
-    pinned = _get_pinned(device)  # cached readback buffer
     # the memory kind of the call's other device arrays, which the workspace must share
     arrays = (graph.indptr, args["initial_membership"])
     kind = next((_memory_kind(a) for a in arrays if isinstance(a, cp.ndarray)), None)
@@ -517,7 +516,7 @@ def _leiden_single(graph: SimpleNamespace, args: dict, n: int) -> list[SimpleNam
     codes = _host_labels((len(args["resolutions"]), n))
     cached_arena = _pop_cached_arena(device, eff_kind)
     workspace = _pop_cached_workspace(device, eff_kind)
-    with _ArenaBlocks(cached_arena) as blocks:
+    with _lease_pinned(device) as pinned, _ArenaBlocks(cached_arena) as blocks:
         out = None
         if workspace is not None:
             out = _ld.leiden(
@@ -642,45 +641,48 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
         )
     else:
         graph = _to_device(csr)
-    pinned = _get_pinned(cp.cuda.Device().id).ptr
-    fixed = set()
-    while True:
-        graph.nnz = int(graph.indices.shape[0])
-        info = _ld.ingest_check(
-            graph.indptr,
-            indices=graph.indices,
-            data=graph.data,
-            use_weights=use_weights,
-            pinned=pinned,
-            stream=cp.cuda.get_current_stream().ptr,
-        )
-        if info["neg"] or info["nonfinite"]:
-            msg = "adjacency weights must be finite and non-negative."
-            raise ValueError(msg)
-        problem = next((p for p in ("canonical", "symmetric") if not info[p]), None)
-        if problem is None:
-            counted = info["nnz_counted"]
-            if 0 < counted < graph.nnz and _ld.n_replicas(graph.nnz, n) < _ld.n_replicas(counted, n):
-                graph = _drop_ignored_entries(graph)
-                continue
-            return graph, info, use_weights
-        if problem in fixed:  # each fix-up runs at most once
-            msg = f"The adjacency is still not {problem} after fixing it."
-            raise RuntimeError(msg)
-        fixed.add(problem)
-        if not use_weights:
-            # Duplicates and A + A.T must add up unit weights (multiplicities),
-            # so the fix-ups and the driver read the unit values as weights.
-            graph.data = (graph.data != 0).astype(np.float32)
-            use_weights = True
-        if problem == "canonical":
-            graph = _canonicalize(graph)
-        else:
-            msg = "adjacency is not symmetric; clustering A + A.T instead."
-            warnings.warn(msg, UserWarning, skip_file_prefixes=_SKIP)
-            # The ingest maximum excludes diagonal entries; a large loop can overflow too.
-            max_weight = info["wmax"] if info["nnz_counted"] == graph.nnz else None
-            graph = _symmetrize(graph, n, max_weight)
+    with _lease_pinned(cp.cuda.Device().id) as pinned:
+        fixed = set()
+        while True:
+            graph.nnz = int(graph.indices.shape[0])
+            info = _ld.ingest_check(
+                graph.indptr,
+                indices=graph.indices,
+                data=graph.data,
+                use_weights=use_weights,
+                pinned=pinned.ptr,
+                stream=cp.cuda.get_current_stream().ptr,
+            )
+            if info["neg"] or info["nonfinite"]:
+                msg = "adjacency weights must be finite and non-negative."
+                raise ValueError(msg)
+            problem = next((p for p in ("canonical", "symmetric") if not info[p]), None)
+            if problem is None:
+                counted = info["nnz_counted"]
+                if 0 < counted < graph.nnz and _ld.n_replicas(graph.nnz, n) < _ld.n_replicas(counted, n):
+                    graph = _drop_ignored_entries(graph)
+                    continue
+                return graph, info, use_weights
+            if problem in fixed:  # each fix-up runs at most once
+                msg = f"The adjacency is still not {problem} after fixing it."
+                raise RuntimeError(msg)
+            fixed.add(problem)
+            if not use_weights:
+                # Duplicates and A + A.T must add up unit weights (multiplicities),
+                # so the fix-ups and the driver read the unit values as weights.
+                graph.data = (graph.data != 0).astype(np.float32)
+                use_weights = True
+            if problem == "canonical":
+                graph = _canonicalize(graph)
+            else:
+                msg = "adjacency is not symmetric; clustering A + A.T instead."
+                warnings.warn(msg, UserWarning, skip_file_prefixes=_SKIP)
+                # Strip ignored diagonal/zero entries after validation so large
+                # self-loops cannot overflow A + A.T.
+                if info["nnz_counted"] < graph.nnz:
+                    graph = _drop_ignored_entries(graph)
+                    graph.nnz = int(graph.indices.shape[0])
+                graph = _symmetrize(graph, n, info["wmax"])
 
 
 def _drop_ignored_entries(graph: SimpleNamespace) -> SimpleNamespace:
@@ -759,7 +761,7 @@ def _canonicalize(graph: SimpleNamespace) -> SimpleNamespace:
     return SimpleNamespace(indptr=indptr, indices=indices, data=data, host=False)
 
 
-def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float | None) -> SimpleNamespace:
+def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> SimpleNamespace:
     """A + A.T (two-operand sums: deterministic) on the device, or on the host for host input and graphs too large for cupyx."""
     host = graph.host or 2 * graph.nnz >= 2**31  # cupyx indexes up to 2 * nnz entries with int32
     if host:
@@ -770,10 +772,13 @@ def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float | None) -> Sim
         data = graph.data
         indices, indptr = (x.astype(cp.int32, copy=False) for x in (graph.indices, graph.indptr))
     if data.dtype == np.float32:
-        if max_weight is None:
-            max_weight = float(data.max())
         if max_weight > np.finfo(np.float32).max / 2:
             data = data.astype(np.float64)
+    elif data.dtype == np.float64 and max_weight > np.finfo(np.float64).max / 2:
+        # Halving keeps reciprocal sums finite and preserves modularity and
+        # power-of-two fixed-point quantization (shifting s0 by +1).
+        min_pos = float(np.nextafter(0.0, 1.0))
+        data = xp.maximum(data * 0.5, min_pos)
     a = sp.csr_matrix((data, indices, indptr), shape=(n, n))
     a = (a + a.T).tocsr()
     if host and not graph.host:
@@ -795,7 +800,8 @@ def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float | None) -> Sim
 # result.
 _WORKSPACE_CACHE: dict[int, cp.ndarray] = {}
 _ARENA_CACHE: dict[int, list[cp.ndarray]] = {}
-_PINNED_CACHE: dict[int, cp.cuda.PinnedMemoryPointer] = {}
+_PINNED_CACHE: dict[int, list[cp.cuda.PinnedMemoryPointer]] = {}
+_PINNED_LOCK = Lock()
 _TOTAL_MEM: dict[int, int] = {}
 _READS_HOST_MEM: dict[int, bool] = {}
 _MAX_ARENA_CACHE_BLOCKS = 16
@@ -808,7 +814,8 @@ def _clear_device_caches() -> None:
 
 def _clear_all_caches() -> None:
     _clear_device_caches()
-    _PINNED_CACHE.clear()
+    with _PINNED_LOCK:
+        _PINNED_CACHE.clear()
 
 
 atexit.register(_clear_all_caches)
@@ -826,13 +833,20 @@ def _device_total_mem(device: int) -> int:
     return total
 
 
-def _get_pinned(device: int) -> cp.cuda.PinnedMemoryPointer:
-    buf = _PINNED_CACHE.get(device)
+@contextmanager
+def _lease_pinned(device: int):
+    """Exclusively lease one pinned readback buffer for ``device``."""
+    with _PINNED_LOCK:
+        pool = _PINNED_CACHE.get(device)
+        buf = pool.pop() if pool else None
     if buf is None:
         with cp.cuda.Device(device):
             buf = cp.cuda.alloc_pinned_memory(_ld.PINNED_BYTES)
-        _PINNED_CACHE[device] = buf
-    return buf
+    try:
+        yield buf
+    finally:
+        with _PINNED_LOCK:
+            _PINNED_CACHE.setdefault(device, []).append(buf)
 
 
 def _workspace_cache_applies() -> bool:

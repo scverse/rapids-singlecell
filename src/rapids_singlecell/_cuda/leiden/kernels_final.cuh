@@ -1,10 +1,12 @@
 #pragma once
 
-// Finalize: F1 cc_hook (ECL-CC hooking of intra-community counted edges), F2
-// cc_flatten (root = component minimum, then COMPACT), F3 quality_rows (exact
-// L_hat, K_hat), F4 quality_tree (TREE1024 sum and Q), F5 size-ordered labels.
+// Finalize: F1 cc_hook (lock-free atomic union-find over intra-community
+// counted edges), F2 cc_flatten (root = component minimum, then COMPACT), F3
+// quality_rows (exact L_hat, K_hat), F4 quality_tree (TREE1024 sum and Q), F5
+// size-ordered labels.
 
 #include <cub/block/block_scan.cuh>
+#include <cuda/atomic>
 
 #include "arena.cuh"
 
@@ -12,44 +14,57 @@ namespace leiden {
 
 using namespace nb::literals;
 
-// CC split (ECL-CC, Jaiganesh & Burtscher 2018). parent[x] <= x always, so
-// chains decrease to a root; concurrent shortcuts only store another ancestor
-// (benign races; volatile reads).
-__device__ __forceinline__ int cc_find(int x, volatile int* parent) {
-    int curr = parent[x];
-    if (curr != x) {
-        int next, prev = x;
-        while (curr > (next = parent[curr])) {
-            parent[prev] = next;
-            prev = curr;
-            curr = next;
-        }
-    }
-    return curr;
+// Device-scope relaxed atomic accessors for the union-find parent array.
+// Every concurrent read, write, and CAS on `parent` uses device-scope atomics
+// so there are no CUDA C++ memory-model data races.
+__device__ __forceinline__ int cc_load(int* parent, int x) {
+    return cuda::atomic_ref<int, cuda::thread_scope_device>(parent[x]).load(
+        cuda::memory_order_relaxed);
 }
 
+__device__ __forceinline__ void cc_store(int* parent, int x, int val) {
+    cuda::atomic_ref<int, cuda::thread_scope_device>(parent[x]).store(
+        val, cuda::memory_order_relaxed);
+}
+
+__device__ __forceinline__ bool cc_cas(int* parent, int x, int& expected,
+                                       int desired) {
+    return cuda::atomic_ref<int, cuda::thread_scope_device>(parent[x])
+        .compare_exchange_strong(expected, desired, cuda::memory_order_relaxed);
+}
+
+// Root lookup with atomic path halving. parent[x] <= x is non-increasing, and
+// CAS only shortens x -> p -> gp to x -> gp while parent[x] is still p.
+__device__ __forceinline__ int cc_find(int x, int* parent) {
+    int p = cc_load(parent, x);
+    while (p != x) {
+        const int gp = cc_load(parent, p);
+        if (gp == p) return p;
+        int expected = p;
+        cc_cas(parent, x, expected, gp);
+        x = gp;
+        p = cc_load(parent, x);
+    }
+    return x;
+}
+
+// Lock-free union by minimum vertex id. Only roots are linked (CAS on
+// parent[hi] from hi to lo < hi), so non-root links are never detached and
+// every failed CAS strictly lowers ra + rb until the trees merge.
 __device__ __forceinline__ void cc_union(int a, int b, int* parent) {
-    volatile int* vp = parent;
-    int ra = cc_find(a, vp), rb = cc_find(b, vp);
-    bool repeat;
-    do {
-        repeat = false;
-        if (ra != rb) {
-            if (ra < rb) {
-                const int ret = atomicCAS(&parent[rb], rb, ra);
-                if (ret != rb) {
-                    rb = ret;
-                    repeat = true;
-                }
-            } else {
-                const int ret = atomicCAS(&parent[ra], ra, rb);
-                if (ret != ra) {
-                    ra = ret;
-                    repeat = true;
-                }
-            }
+    int ra = cc_find(a, parent);
+    int rb = cc_find(b, parent);
+    while (ra != rb) {
+        if (ra < rb) {
+            int expected = rb;
+            if (cc_cas(parent, rb, expected, ra)) return;
+            rb = cc_find(expected, parent);
+        } else {
+            int expected = ra;
+            if (cc_cas(parent, ra, expected, rb)) return;
+            ra = cc_find(expected, parent);
         }
-    } while (repeat);
+    }
 }
 
 __global__ void cc_init_kernel(i64 n, int* __restrict__ parent) {
@@ -66,7 +81,6 @@ __global__ void cc_init_kernel(i64 n, int* __restrict__ parent) {
 __device__ __forceinline__ void cc_hook_warp_chunk(
     const int* __restrict__ indices, RuntimeEdgeW w, const int* __restrict__ P,
     i64 v, int pv, i64 j0, i64 bound, int lane, int* parent) {
-    volatile int* vp = parent;
     const i64 j = j0 + lane;
     int u = -1;
     if (j < bound) {
@@ -75,15 +89,18 @@ __device__ __forceinline__ void cc_hook_warp_chunk(
     }
     const unsigned any = __ballot_sync(kFullMask, u >= 0);
     if (!any) return;  // warp-uniform
-    const int vrep = cc_find(static_cast<int>(v), vp);
-    const int rep = u >= 0 ? cc_find(u, vp) : INT_MAX;
+    const int vrep = cc_find(static_cast<int>(v), parent);
+    const int rep = u >= 0 ? cc_find(u, parent) : INT_MAX;
     const int mn = warp_min(rep < vrep ? rep : vrep);
     const unsigned grp = __match_any_sync(kFullMask, rep);
-    if (u >= 0 && rep != mn && lane == __ffs(grp) - 1 &&
-        atomicCAS(&parent[rep], rep, mn) != rep)
-        cc_union(u, mn, parent);
-    if (lane == 0 && vrep != mn && atomicCAS(&parent[vrep], vrep, mn) != vrep)
-        cc_union(static_cast<int>(v), mn, parent);
+    if (u >= 0 && rep != mn && lane == __ffs(grp) - 1) {
+        int expected = rep;
+        if (!cc_cas(parent, rep, expected, mn)) cc_union(expected, mn, parent);
+    }
+    if (lane == 0 && vrep != mn) {
+        int expected = vrep;
+        if (!cc_cas(parent, vrep, expected, mn)) cc_union(expected, mn, parent);
+    }
 }
 
 // Warp per row: hooks light rows (or all rows when !split_heavy).
@@ -128,16 +145,19 @@ __global__ void cc_hook_heavy_kernel(const i64* __restrict__ indptr,
 
 // flags[v] = 1 iff v is a root (its component's minimum id), flags[n] = 0.
 __global__ void cc_flatten_kernel(i64 n, int* parent, int* __restrict__ flags) {
-    volatile int* vp = parent;
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 v = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; v < n;
          v += stride) {
-        int curr = vp[v];
+        const int vi = static_cast<int>(v);
+        int curr = cc_load(parent, vi);
         const int old = curr;
-        int next;
-        while (curr > (next = vp[curr])) curr = next;
-        if (curr != old) vp[v] = curr;
-        flags[v] = curr == v ? 1 : 0;
+        int next = cc_load(parent, curr);
+        while (curr > next) {
+            curr = next;
+            next = cc_load(parent, curr);
+        }
+        if (curr != old) cc_store(parent, vi, curr);
+        flags[v] = curr == vi ? 1 : 0;
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) flags[n] = 0;
 }

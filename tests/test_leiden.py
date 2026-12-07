@@ -4,7 +4,7 @@ import _warnings
 import sys
 import warnings
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Barrier, Event
 from types import SimpleNamespace
 
 import cupy as cp
@@ -268,6 +268,43 @@ def test_symmetrize_large_weights(device, loop):
     with pytest.warns(UserWarning, match="not symmetric"):
         parts = native(cpx_sparse.csr_matrix(a) if device else a)
     assert_same(parts, native(wide + wide.T))
+
+
+@needs_native
+@pytest.mark.parametrize("device", [False, True])
+@pytest.mark.parametrize("loop", [False, True])
+def test_symmetrize_large_fp64_weights(device, loop):
+    big = 0.75 * np.finfo(np.float64).max
+    if loop:
+        a = sparse.csr_matrix(
+            [[big, 2.0, 0.0], [2.0, 0.0, 2.0], [0.0, 1.0, big]],
+            dtype=np.float64,
+        )
+        expected_graph = a.copy()
+        expected_graph.setdiag(0)
+        expected_graph.eliminate_zeros()
+        expected = native((expected_graph + expected_graph.T).tocsr())
+    else:
+        a = sparse.csr_matrix(
+            [[0.0, big, 0.0], [big, 0.0, big], [0.0, 0.5 * big, 0.0]],
+            dtype=np.float64,
+        )
+        scaled = a.copy()
+        scaled.data = scaled.data * 0.5
+        expected = native((scaled + scaled.T).tocsr())
+    with pytest.warns(UserWarning, match="not symmetric"):
+        parts = native(cpx_sparse.csr_matrix(a) if device else a)
+    for part in parts:
+        assert np.isfinite(part.modularity)
+    assert_same(parts, expected)
+    # Invalid diagonal weights must still be rejected before diagonal stripping.
+    for bad in (np.nan, np.inf, -1.0):
+        invalid = a.copy()
+        invalid = invalid.tolil()
+        invalid[0, 0] = bad
+        invalid = invalid.tocsr()
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            native(cpx_sparse.csr_matrix(invalid) if device else invalid)
 
 
 @needs_native
@@ -1139,6 +1176,32 @@ def test_streams_and_allocators():
         assert_same(native(a, [0.5, 1.0]), expected)
     finally:
         cp.cuda.set_allocator(allocator)
+
+
+@needs_native
+def test_concurrent_same_device_streams():
+    """Concurrent native Leiden calls on separate non-default streams on one GPU
+    lease exclusive pinned readback buffers and match single-threaded results."""
+    device_id = cp.cuda.Device().id
+    graphs = [_graph("pbmc3k"), _graph("sbm"), _graph("pbmc68k"), _graph("rings")]
+    resolutions = [0.5, 1.0, 2.0]
+    expected = [native(g, resolutions, seed=i) for i, g in enumerate(graphs)]
+    n_threads = len(graphs)
+    barrier = Barrier(n_threads)
+
+    def worker(idx: int):
+        with cp.cuda.Device(device_id), cp.cuda.Stream(non_blocking=True):
+            barrier.wait(timeout=10)
+            results = []
+            for _ in range(3):
+                results.append(native(graphs[idx], resolutions, seed=idx))
+            return results
+
+    with ThreadPoolExecutor(max_workers=n_threads) as pool:
+        futures = [pool.submit(worker, i) for i in range(n_threads)]
+        for i, fut in enumerate(futures):
+            for run in fut.result(timeout=60):
+                assert_same(run, expected[i])
 
 
 # ---------- quality ----------
