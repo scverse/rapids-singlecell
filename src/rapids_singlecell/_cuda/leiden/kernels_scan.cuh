@@ -77,7 +77,7 @@ __global__ void __launch_bounds__(kScanSumsBlock)
     }
 }
 
-template <typename In, typename Out>
+template <typename In, typename Out, bool kSingleTile = false>
 __global__ void __launch_bounds__(kScanBlock)
     scan_tile_apply_kernel(In in, i64 items, const Out* __restrict__ tile_offs,
                            Out* __restrict__ out) {
@@ -91,8 +91,9 @@ __global__ void __launch_bounds__(kScanBlock)
         typename Store::TempStorage store;
         typename Scan::TempStorage scan;
     } tmp;
-    const i64 b0 = static_cast<i64>(blockIdx.x) * kScanTile;
-    const i64 valid = items - b0 < kScanTile ? items - b0 : kScanTile;
+    const i64 b0 = kSingleTile ? 0 : static_cast<i64>(blockIdx.x) * kScanTile;
+    const i64 valid =
+        kSingleTile ? items : (items - b0 < kScanTile ? items - b0 : kScanTile);
     auto it =
         thrust::make_transform_iterator(thrust::counting_iterator<i64>(b0), in);
     Out x[kScanItems];
@@ -101,34 +102,12 @@ __global__ void __launch_bounds__(kScanBlock)
     Out y[kScanItems];
     Scan(tmp.scan).ExclusiveSum(x, y);
     __syncthreads();
-    const Out off = tile_offs[blockIdx.x];
+    if constexpr (!kSingleTile) {
+        const Out off = tile_offs[blockIdx.x];
 #pragma unroll
-    for (int k = 0; k < kScanItems; ++k) y[k] += off;
+        for (int k = 0; k < kScanItems; ++k) y[k] += off;
+    }
     Store(tmp.store).Store(out + b0, y, static_cast<int>(valid));
-}
-
-template <typename In, typename Out>
-__global__ void __launch_bounds__(kScanBlock)
-    scan_single_tile_kernel(In in, i64 items, Out* __restrict__ out) {
-    using Load = cub::BlockLoad<Out, kScanBlock, kScanItems,
-                                cub::BLOCK_LOAD_WARP_TRANSPOSE>;
-    using Store = cub::BlockStore<Out, kScanBlock, kScanItems,
-                                  cub::BLOCK_STORE_WARP_TRANSPOSE>;
-    using Scan = cub::BlockScan<Out, kScanBlock>;
-    __shared__ union {
-        typename Load::TempStorage load;
-        typename Store::TempStorage store;
-        typename Scan::TempStorage scan;
-    } tmp;
-    auto it =
-        thrust::make_transform_iterator(thrust::counting_iterator<i64>(0), in);
-    Out x[kScanItems];
-    Load(tmp.load).Load(it, x, static_cast<int>(items), Out(0));
-    __syncthreads();
-    Out y[kScanItems];
-    Scan(tmp.scan).ExclusiveSum(x, y);
-    __syncthreads();
-    Store(tmp.store).Store(out, y, static_cast<int>(items));
 }
 
 template <typename Out>
@@ -150,11 +129,12 @@ void scan_calls(KernelCall* c, In in, Out* out, i64 items, void* scratch,
     Out* sums = static_cast<Out*>(scratch);
     const bool on = items > 0;
     if (on && items <= kScanTile) {
-        c[0].set(true, scan_single_tile_kernel<In, Out>, dim3(1),
-                 dim3(kScanBlock), 0, in, items, out);
+        c[0].set(true, scan_tile_apply_kernel<In, Out, true>, dim3(1),
+                 dim3(kScanBlock), 0, in, items,
+                 static_cast<const Out*>(nullptr), out);
         c[1].set(false, scan_block_sums_kernel<Out>, dim3(1),
                  dim3(kScanSumsBlock), 0, sums, i64{1});
-        c[2].set(false, scan_tile_apply_kernel<In, Out>, dim3(1),
+        c[2].set(false, scan_tile_apply_kernel<In, Out, false>, dim3(1),
                  dim3(kScanBlock), 0, in, items, static_cast<const Out*>(sums),
                  out);
         return;
@@ -164,7 +144,7 @@ void scan_calls(KernelCall* c, In in, Out* out, i64 items, void* scratch,
              sums);
     c[1].set(on, scan_block_sums_kernel<Out>, dim3(1), dim3(kScanSumsBlock), 0,
              sums, tiles);
-    c[2].set(on, scan_tile_apply_kernel<In, Out>,
+    c[2].set(on, scan_tile_apply_kernel<In, Out, false>,
              dim3(static_cast<unsigned>(tiles)), dim3(kScanBlock), 0, in, items,
              static_cast<const Out*>(sums), out);
 }

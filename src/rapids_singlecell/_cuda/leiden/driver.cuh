@@ -22,6 +22,7 @@
 #include "kernels_final.cuh"
 #include "kernels_ingest.cuh"
 #include "kernels_move.cuh"
+#include "kernels_refine.cuh"
 
 namespace leiden {
 
@@ -68,23 +69,18 @@ inline bool until_stable_done(bool moved, double q, double q_prev, int it,
     return !moved || q - q_prev < kDeltaQStop || it + 1 >= max_it;
 }
 
-// Knobs of one call (the shipped binding sets n_iterations).
+// Driver schedule defaults (fixed for the shipped algorithm).
+constexpr int kMoveSweeps = 4;    // DOWN cap
+constexpr int kVcycleSweeps = 4;  // UP cap
+constexpr int kTopSweeps = 32;    // TOP cap
+constexpr int kMaxReentry = 4;  // TOP re-entries when refinement merged nothing
+constexpr int kMaxIterUntilStable = 20;
+constexpr i64 kReplicaNnzBudget = 1ll << 19;
+
+// Knobs of one call (the shipped binding sets n_iterations and max_replicas).
 struct DriverParams {
     int n_iterations = 2;  // >= 1, or -1 (Python maps > 20 to -1)
-    int move_sweeps = 4;   // DOWN cap
-    int subrounds = kNumSubrounds;
-    int vcycle_sweeps = 4;  // UP cap; 0 = no V-cycle
-    bool vcycle_last = false;
-    int top_sweeps = 32;  // TOP cap
-    int max_levels = kMaxLevels;
-    int max_reentry = 4;  // TOP re-entries when refinement merged nothing
-    int max_iter_until_stable = 20;
     int max_replicas = kMaxReplicas;
-    i64 replica_nnz_budget = 1ll << 19;
-    int graph_mode = 2;  // 0: launches, 1: sweep graph replays, 2: WHILE node
-    ClassThresholds th{};
-    GatherClasses gather{};
-    TreeClasses trees{};
 };
 
 // The level loop's next step after local moving at level lvl (n vertices) gave
@@ -102,19 +98,19 @@ enum class LevelStep {
 };
 
 inline LevelStep level_step(u32 phase, i64 C, i64 n, i64 n_next, i64 pieces,
-                            int reentry, int lvl, const DriverParams& dp) {
+                            int reentry, int lvl) {
     if (level_done(C, n))
         return phase == kPhaseTop ? LevelStep::kCertified
                                   : LevelStep::kVerifyTop;
     if (n_next < 0) return LevelStep::kRefine;
     if (n_next == n) {  // refinement merged nothing (C < n)
-        if (reentry < dp.max_reentry) return LevelStep::kReenterTop;
+        if (reentry < kMaxReentry) return LevelStep::kReenterTop;
         // last resort (never expected): the connected pieces of P
         if (pieces < 0) return LevelStep::kPieces;
         if (pieces == n) return LevelStep::kOutputPieces;
     }
-    return lvl + 1 == dp.max_levels ? LevelStep::kAggregateStop
-                                    : LevelStep::kAggregate;
+    return lvl + 1 == kMaxLevels ? LevelStep::kAggregateStop
+                                 : LevelStep::kAggregate;
 }
 
 // Bound both the union's edge storage and its per-vertex phase buffers.
@@ -218,21 +214,9 @@ inline void check_device_flags(u32 flags) {
             "leiden: internal error: community id out of range");
 }
 
-// One iteration: a vertex moved (stop rule), and the dev module's counters.
-struct IterationStat {
-    bool moved = false;
-    int levels = 0;
-    i64 cc_pieces = 0;
-    int reentries = 0;
-    int fallbacks = 0;
-    bool uncertified = false;
-    bool top_cap_hit = false;
-};
-
 struct ResolutionResult {
     double modularity = 0.0;
     i64 n_clusters = 0;
-    std::vector<IterationStat> iters;
 };
 
 struct DriverResult {
@@ -261,6 +245,9 @@ struct LevelGraph {
     template <typename Fn>
     void with_w(Fn&& fn) const {
         dispatch_weights(wf, wq, scale, unit, std::forward<Fn>(fn));
+    }
+    RuntimeEdgeW runtime_w() const {
+        return make_runtime_edge_w(wf, wq, scale, unit);
     }
 };
 
@@ -319,48 +306,40 @@ class LeidenDriver {
         }
         i64 C = n;  // id bound of P0
         const int T = dp_.n_iterations;
-        const int V = dp_.vcycle_sweeps;
         int it = 0;
         double q_prev = -std::numeric_limits<double>::infinity();
         bool stop = false;
         while (true) {
             const bool final = iteration_final(T, it, stop);
-            const bool vcycle = V > 0 && (!final || T == 1 || dp_.vcycle_last);
-            IterationStat stat;
+            const bool vcycle = !final || T == 1;
+            bool moved = false;
             if (it == 0 && R > 1) {
                 drv_replicate_partition_kernel<<<grid_items(n), kBlock, 0,
                                                  s_>>>(P0, n, R);
                 CUDA_CHECK_LAST_ERROR(drv_replicate_partition_kernel);
                 const LevelGraph gu = union_level(R);
-                i64 Cb = 0;
-                leiden_iteration(gu, P0, gu.n, it, vcycle, stat, Cb);
+                leiden_iteration(gu, P0, gu.n, it, vcycle, moved);
                 const i64 Cu = cc_split(gu, P0);  // union ranks [0, Cu)
-                stat.cc_pieces = Cu - Cb;
                 // Q_r of each replica with one copy's 2m_hat
-                g0_.with_w([&](auto w) {
-                    run_quality(g0_.indptr, g0_.indices, w, g0_.khat, P0, n, R,
-                                Cu, two_m, gamma, L_.final_, L_.ctl, s_,
-                                g0_.nnz, g0_.heavy_rows > 0);
-                });
+                run_quality(g0_.indptr, g0_.indices, g0_.runtime_w(), g0_.khat,
+                            P0, n, R, Cu, two_m, gamma, L_.final_, L_.ctl, s_,
+                            g0_.nnz, g0_.heavy_rows > 0);
                 const Control c = readback();
                 int best = 0;
                 for (int r = 1; r < R; ++r)
                     if (c.q[r] > c.q[best]) best = r;  // ties -> lowest r
                 C = compact_slice(P0 + static_cast<i64>(best) * n, n, Cu, P0);
             } else {
-                i64 Cb = 0;
-                leiden_iteration(g0_, P0, C, it, vcycle, stat, Cb);
+                leiden_iteration(g0_, P0, C, it, vcycle, moved);
                 C = cc_split(g0_, P0);
-                stat.cc_pieces = C - Cb;
             }
             ++it;
             if (!final && T == -1) {  // is the next iteration final?
                 const double q = quality(P0, C).q[0];
-                stop = until_stable_done(stat.moved, q, q_prev, it,
-                                         dp_.max_iter_until_stable);
+                stop = until_stable_done(moved, q, q_prev, it,
+                                         kMaxIterUntilStable);
                 q_prev = q;
             }
-            out.iters.push_back(std::move(stat));
             if (final) break;
         }
         L_.arena.reset();
@@ -391,7 +370,6 @@ class LeidenDriver {
     GraphChain graphs_[3];         // one sweep graph per weight kind (WKind)
     GraphChain refine_graphs_[3];  // PLEIDEN_R R1 - R8, per weight kind
     GraphChain stage1_graph_;      // R9 + AGGREGATE stage 1
-    GraphChain compact_graph_;     // COMPACT when refinement is not launched
 
     // Control readback (one sync) with the device invariant checks.
     Control readback() {
@@ -435,16 +413,14 @@ class LeidenDriver {
         prm.phase = phase;
         prm.sweep0 = sweep0;
         prm.cap = cap;
-        prm.S = dp_.subrounds;
-        prm.th = dp_.th;
+        prm.S = kNumSubrounds;
         prm.id_bound = id_bound;
         prm.hub = g.hub;
         MoveRun mr;
         g.with_w([&](auto w) {
             constexpr WKind KW = MoveWKindOf<decltype(w)>::value;
-            ml_.graph =
-                dp_.graph_mode > 0 ? &graphs_[static_cast<int>(KW)] : nullptr;
-            ml_.loop = dp_.graph_mode == 2 && graph_loop_supported();
+            ml_.graph = &graphs_[static_cast<int>(KW)];
+            ml_.loop = graph_loop_supported();
             if (phase == kPhaseTop) {
                 // replays would run no-op sweeps after the certifying one
                 prm.first_chunk = ml_.graph && ml_.loop ? kSweepChunk : 1;
@@ -459,7 +435,7 @@ class LeidenDriver {
     }
 
     bool use_aux_graphs() const {
-        return dp_.graph_mode > 0 && !(n_ < 4096 && nnz_ < 65536);
+        return !(n_ < 4096 && nnz_ < 65536);
     }
 
     // The rest of a deferred TOP phase: its chunks, COMPACT, the SL1 readback.
@@ -468,7 +444,7 @@ class LeidenDriver {
         std::vector<KernelCall> compact;
         launch_compact(P, g.n, L_.move, L_.persist.KS, L_.cub, L_.cub_bytes,
                        L_.ctl, s_, &compact);
-        launch_chain(compact, use_aux_graphs() ? &compact_graph_ : nullptr, s_);
+        launch_chain(compact, nullptr, s_);
         const Control c = readback();  // SL1
         finish_local_move(mr, c);
         return c;
@@ -482,7 +458,6 @@ class LeidenDriver {
         RefineParams rp;
         rp.lam = lam_;
         rp.ctx_order = ctx(s64_, kTagOrder, it, static_cast<u32>(l), 0, 0);
-        rp.trees = dp_.trees;
         g.with_w([&](auto w) {
             constexpr WKind KW = MoveWKindOf<decltype(w)>::value;
             GraphChain* rg = use_aux_graphs()
@@ -501,19 +476,15 @@ class LeidenDriver {
     }
 
     i64 cc_split(const LevelGraph& g, int* P) {
-        g.with_w([&](auto w) {
-            run_cc_split(g.indptr, g.indices, w, P, g.n, L_.final_, L_.cub,
-                         L_.cub_bytes, L_.ctl, s_, g.nnz, g.heavy_rows > 0);
-        });
+        run_cc_split(g.indptr, g.indices, g.runtime_w(), P, g.n, L_.final_,
+                     L_.cub, L_.cub_bytes, L_.ctl, s_, g.nnz, g.heavy_rows > 0);
         return readback().n_components;
     }
 
     void launch_quality(const int* P, i64 C) {
-        g0_.with_w([&](auto w) {
-            run_quality(g0_.indptr, g0_.indices, w, g0_.khat, P, n_, 1, C,
-                        q_.two_m_hat, gamma_, L_.final_, L_.ctl, s_, g0_.nnz,
-                        g0_.heavy_rows > 0);
-        });
+        run_quality(g0_.indptr, g0_.indices, g0_.runtime_w(), g0_.khat, P, n_,
+                    1, C, q_.two_m_hat, gamma_, L_.final_, L_.ctl, s_, g0_.nnz,
+                    g0_.heavy_rows > 0);
     }
     Control quality(const int* P, i64 C) {
         launch_quality(P, C);
@@ -539,48 +510,42 @@ class LeidenDriver {
         return readback().n_components;
     }
 
-    // One iteration on the level-0 graph g0 with partition P0 (ids < id_bound);
-    // C_out: communities before the CC split.
+    // One iteration on the level-0 graph g0 with partition P0 (ids < id_bound).
     void leiden_iteration(const LevelGraph& g0, int* P0, i64 id_bound, int it,
-                          bool vcycle, IterationStat& stat, i64& C_out) {
+                          bool vcycle, bool& moved) {
         L_.arena.reset();
         std::vector<LevelGraph> G;
-        G.reserve(static_cast<std::size_t>(dp_.max_levels) + 1);
+        G.reserve(static_cast<std::size_t>(kMaxLevels) + 1);
         G.push_back(g0);
         if (g0.hub_ints > 0)  // level 0's hub scratch, for the iteration
             G[0].hub = HubScratch{L_.arena.push_bottom<int>(
                                       static_cast<std::size_t>(g0.hub_ints)),
                                   g0.hub_ints};
         const u32 uit = static_cast<u32>(it);
-        bool moved = false;
         int lvl = 0;
         i64 idb = id_bound;
-        level_loop(G, lvl, idb, uit, moved, stat);
+        level_loop(G, lvl, idb, uit, moved);
         i64 Ccur = idb;
         project(G, lvl, vcycle, uit, Ccur, moved);
-        stat.moved = moved;
-        C_out = Ccur;
     }
 
     // The levels from G[lvl] up (lvl, idb: the last level and its id bound).
     void level_loop(std::vector<LevelGraph>& G, int& lvl, i64& idb, u32 uit,
-                    bool& moved, IterationStat& stat) {
+                    bool& moved) {
         LevelArena& arena = L_.arena;
         u32 phase = kPhaseDown;
         int reentry = 0;
         u32 top_done = 0;  // TOP sweeps run at this level (cumulative)
         AggregateOptions opt;
-        opt.gather = dp_.gather;
-        opt.move = dp_.th;
         opt.stage1 = use_aux_graphs() ? &stage1_graph_ : nullptr;
         while (true) {
             LevelGraph& g = G[lvl];
             int* P = level_partition(lvl);
             const bool top = phase == kPhaseTop;
             std::vector<KernelCall> compact;
-            MoveRun mr = launch_move(g, P, lvl, phase,
-                                     top ? dp_.top_sweeps : dp_.move_sweeps,
-                                     top ? top_done : 0, idb, uit, compact);
+            MoveRun mr =
+                launch_move(g, P, lvl, phase, top ? kTopSweeps : kMoveSweeps,
+                            top ? top_done : 0, idb, uit, compact);
             // Refinement and AGGREGATE stage 1 launch before the host knows C
             // (one readback delivers C and SL2), except where C == n is likely
             // (TOP, singleton levels); C == n or no merge restores the arena.
@@ -595,8 +560,7 @@ class LeidenDriver {
                 launch_refine_begin(g, P, lvl, uit, cmap, opt, plan,
                                     std::move(compact));
             } else {
-                launch_chain(compact,
-                             use_aux_graphs() ? &compact_graph_ : nullptr, s_);
+                launch_chain(compact, nullptr, s_);
             }
             Control c = readback();  // SL1 (+ SL2)
             finish_local_move(mr, c);
@@ -610,14 +574,11 @@ class LeidenDriver {
                 throw std::logic_error("leiden: COMPACT gated off at SL1");
             const MoveStats& st = mr.st;
             const i64 C = c.move_C;
-            if (top) {
-                top_done += static_cast<u32>(st.sweeps);
-                if (st.last > 0) stat.top_cap_hit = true;
-            }
+            if (top) top_done += static_cast<u32>(st.sweeps);
             moved = moved || st.moves > 0;
             idb = C;
             LevelStep step = level_step(phase, C, g.n, cmap ? c.n_next : -1, -1,
-                                        reentry, lvl, dp_);
+                                        reentry, lvl);
             if (step == LevelStep::kVerifyTop ||
                 step == LevelStep::kCertified) {
                 if (cmap) {  // drop the speculative refinement / level
@@ -628,41 +589,35 @@ class LeidenDriver {
                     phase = kPhaseTop;
                     continue;
                 }
-                ++stat.levels;  // certified gamma-separated top
-                break;
+                break;  // certified gamma-separated top
             }
             if (step == LevelStep::kRefine) {  // not launched: launch it now
                 cmap = arena.push_bottom<int>(static_cast<std::size_t>(g.n));
                 launch_refine_begin(g, P, lvl, uit, cmap, opt, plan);
                 c = readback();  // SL2
-                step =
-                    level_step(phase, C, g.n, c.n_next, -1, reentry, lvl, dp_);
+                step = level_step(phase, C, g.n, c.n_next, -1, reentry, lvl);
             }
             if (step == LevelStep::kReenterTop || step == LevelStep::kPieces) {
                 arena.release_top();
                 arena.restore(mark);  // drop the speculative level
                 if (step == LevelStep::kReenterTop) {
                     ++reentry;
-                    stat.reentries += 1;
                     phase = kPhaseTop;
                     continue;
                 }
-                stat.fallbacks += 1;
-                stat.uncertified = true;
                 cmap = arena.push_bottom<int>(static_cast<std::size_t>(g.n));
                 cuda_check(cudaMemcpyAsync(cmap, P, g.n * sizeof(int),
                                            cudaMemcpyDeviceToDevice, s_),
                            "leiden: fallback pieces");
                 const i64 pieces = cc_split(g, cmap);
-                step = level_step(phase, C, g.n, c.n_next, pieces, reentry, lvl,
-                                  dp_);
+                step =
+                    level_step(phase, C, g.n, c.n_next, pieces, reentry, lvl);
                 if (step == LevelStep::kOutputPieces) {  // uncertified
                     cuda_check(cudaMemcpyAsync(P, cmap, g.n * sizeof(int),
                                                cudaMemcpyDeviceToDevice, s_),
                                "leiden: fallback partition");
                     arena.restore(mark);
                     idb = g.n;
-                    ++stat.levels;
                     break;
                 }
                 agg_set_n_next_kernel<<<1, 1, 0, s_>>>(L_.ctl, pieces);
@@ -676,12 +631,10 @@ class LeidenDriver {
                 c = readback();
             }
             if (c.gather_giant_count > 0) {
-                g.with_w([&](auto w) {
-                    aggregate_finish_giants(g.indptr, g.indices, w, g.n, cmap,
-                                            plan, opt, L_.aggregate, arena,
-                                            L_.cub, L_.cub_bytes, L_.ctl, c, s_,
-                                            L_.pinned);
-                });
+                aggregate_finish_giants(g.indptr, g.indices, g.runtime_w(), g.n,
+                                        cmap, plan, opt, L_.aggregate, arena,
+                                        L_.cub, L_.cub_bytes, L_.ctl, c, s_,
+                                        L_.pinned);
                 check_device_flags(c.flags);
             }
             const CoarseLevel lv = aggregate_finish(
@@ -689,7 +642,6 @@ class LeidenDriver {
                 L_.aggregate, arena, P, level_partition(lvl + 1), s_,
                 c.coarse_heavy_rows > 0);
             g.cmap = cmap;
-            ++stat.levels;
             LevelGraph ng;
             ng.indptr = lv.indptr;
             ng.indices = lv.indices;
@@ -706,10 +658,8 @@ class LeidenDriver {
             phase = kPhaseDown;
             reentry = 0;
             top_done = 0;
-            if (step == LevelStep::kAggregateStop) {  // kNN graphs need 5-12
-                ++stat.levels;
+            if (step == LevelStep::kAggregateStop)  // kNN graphs need 5-12
                 break;
-            }
         }
     }
 
@@ -723,10 +673,9 @@ class LeidenDriver {
             run_project(level_partition(lp + 1), g.cmap, g.n, P, s_);
             if (vcycle) {
                 std::vector<KernelCall> compact;
-                MoveRun mr = launch_move(g, P, lp, kPhaseUp, dp_.vcycle_sweeps,
-                                         0, Ccur, uit, compact);
-                launch_chain(compact,
-                             use_aux_graphs() ? &compact_graph_ : nullptr, s_);
+                MoveRun mr = launch_move(g, P, lp, kPhaseUp, kVcycleSweeps, 0,
+                                         Ccur, uit, compact);
+                launch_chain(compact, nullptr, s_);
                 const Control c = readback();  // SL1
                 finish_local_move(mr, c);
                 Ccur = c.move_C;
@@ -737,6 +686,11 @@ class LeidenDriver {
 };
 
 struct DriverInput {
+    IdxPtr indptr;
+    IdxPtr indices;
+    const void* data = nullptr;
+    bool data_f32 = true;
+    bool host_input = false;
     i64 n = 0, nnz = 0;
     bool use_weights = true;
     IngestInfo info;
@@ -752,22 +706,19 @@ struct DriverInput {
 };
 
 // The layout follows from the input; a call without a workspace sizes it.
-// `quantize` runs I2 (+ I4).
-template <typename Quantize>
-DriverResult run_leiden(const DriverInput& in, const DriverParams& dp,
-                        bool idx64_input, bool data_f32, bool host_input,
-                        Quantize&& quantize, cudaStream_t s) {
+inline DriverResult run_leiden(const DriverInput& in, const DriverParams& dp,
+                               cudaStream_t s) {
     DriverResult out;
     LayoutParams p;
     p.n = in.n;
     p.nnz = in.nnz;
-    p.wkind = call_wkind(in.info, in.use_weights, data_f32, in.gammas);
-    p.idx64_input = idx64_input;
-    p.host_input = host_input;
+    p.wkind = call_wkind(in.info, in.use_weights, in.data_f32, in.gammas);
+    p.idx64_input = in.indices.is64;
+    p.host_input = in.host_input;
     const int R = n_replicas(in.info.n_counted ? in.nnz : 0, in.n,
-                             dp.max_replicas, dp.replica_nnz_budget);
+                             dp.max_replicas, kReplicaNnzBudget);
     p.replicas = R;
-    p.subrounds = dp.subrounds;
+    p.subrounds = kNumSubrounds;
     Layout L = make_layout(p, in.workspace);
     out.required_bytes = L.total;
     if (L.total > in.workspace_bytes) {
@@ -796,7 +747,11 @@ DriverResult run_leiden(const DriverInput& in, const DriverParams& dp,
         const int sg =
             scale_for_gamma(scale_s0(in.info.n_counted, in.info.wmax), gamma);
         if (sg != s_prev) {  // I2 (+ I4) for the new scale
-            drv.set_level0(quantize(gamma, L), in.n, in.nnz);
+            drv.set_level0(
+                run_quantize(in.indptr, in.indices, in.data, in.data_f32, in.n,
+                             in.nnz, in.use_weights, gamma, in.info, L,
+                             ClassThresholds{}, s),
+                in.n, in.nnz);
             s_prev = sg;
         }
         drv.run_resolution(gamma, in.seeds[i], in.init, R, labels, r);
@@ -805,8 +760,8 @@ DriverResult run_leiden(const DriverInput& in, const DriverParams& dp,
     return out;
 }
 
-template <typename T, typename Device>
-using optional_array = std::optional<gpu_array_c<T, Device>>;
+template <typename T>
+using optional_gpu_array = std::optional<nb::ndarray<T, nb::c_contig>>;
 // The labels: host int32 [n_res][n], each row copied as its resolution ends.
 using host_labels = std::optional<
     nb::ndarray<int, nb::numpy, nb::ndim<2>, nb::c_contig, nb::device::cpu>>;
@@ -847,22 +802,16 @@ inline int check_max_replicas(int r) {
     return r;
 }
 
-// One `leiden` call with driver parameters `dp` (also the dev knob binding).
-template <typename IP, typename IX, typename WI, typename InDevice,
-          typename Device>
-DriverResult call_leiden(const input_array<const IP, InDevice>& indptr,
-                         const input_array<const IX, InDevice>& indices,
-                         const input_array<const WI, InDevice>& data,
-                         bool use_weights, const nb::dict& check,
-                         optional_array<std::uint8_t, Device>& workspace,
-                         std::uintptr_t pinned, host_labels& labels_out,
-                         const std::vector<double>& resolutions,
-                         const std::vector<std::uint32_t>& seeds,
-                         const optional_array<const int, Device>& init,
-                         const DriverParams& dp, std::uintptr_t stream,
-                         const nb::object& arena_alloc,
-                         const nb::object& arena_free,
-                         bool size_if_small = false) {
+// One `leiden` call with driver parameters `dp` (runtime-dispatched input).
+inline DriverResult call_leiden(
+    const any_ro_array& indptr, const any_ro_array& indices,
+    const any_ro_array& data, bool use_weights, const nb::dict& check,
+    optional_gpu_array<std::uint8_t>& workspace, std::uintptr_t pinned,
+    host_labels& labels_out, const std::vector<double>& resolutions,
+    const std::vector<std::uint32_t>& seeds,
+    const optional_gpu_array<const int>& init, const DriverParams& dp,
+    std::uintptr_t stream, const nb::object& arena_alloc,
+    const nb::object& arena_free, bool size_if_small = false) {
     if (indptr.ndim() != 1 || indptr.size() < 1)
         throw std::invalid_argument("indptr must be 1-D with n + 1 entries");
     const i64 n = static_cast<i64>(indptr.size()) - 1;
@@ -871,7 +820,14 @@ DriverResult call_leiden(const input_array<const IP, InDevice>& indptr,
         throw std::invalid_argument("data and indices must have equal length");
     if (n >= kMaxVertices - 1)
         throw std::invalid_argument("leiden: n must be < 2^30 - 1");
-    if constexpr (host_input_v<InDevice>) require_pageable_access();
+    const bool host = check_csr_devices(indptr, indices, data);
+    const IdxPtr ip = check_idx_array(indptr, "indptr");
+    const IdxPtr ix = check_idx_array(indices, "indices");
+    const bool data_f32 = check_data_is_f32(data);
+    if (workspace && !is_gpu_device_type(workspace->device_type()))
+        throw std::invalid_argument("workspace must be a GPU array");
+    if (init && !is_gpu_device_type(init->device_type()))
+        throw std::invalid_argument("initial_membership must be a GPU array");
     const std::size_t n_res = resolutions.size();
     if (n_res == 0 || seeds.size() != n_res)
         throw std::invalid_argument(
@@ -891,6 +847,11 @@ DriverResult call_leiden(const input_array<const IP, InDevice>& indptr,
         throw std::invalid_argument(
             "n_iterations must be a positive integer or -1");
     DriverInput in;
+    in.indptr = ip;
+    in.indices = ix;
+    in.data = data.data();
+    in.data_f32 = data_f32;
+    in.host_input = host;
     in.n = n;
     in.nnz = nnz;
     in.use_weights = use_weights;
@@ -909,19 +870,10 @@ DriverResult call_leiden(const input_array<const IP, InDevice>& indptr,
     cuda_check(cudaGetDevice(&device), "leiden: cudaGetDevice");
     const ArenaGrower grower = python_grower(arena_alloc, arena_free, device);
     in.grow = &grower;
-    const IP* ip = indptr.data();
-    const IX* ix = indices.data();
-    const WI* wd = data.data();
     nb::gil_scoped_release release;
     const auto s = (cudaStream_t)stream;
     return run_synced(s, [&] {
-        auto quantize = [&](double gamma, Layout& L) {
-            return run_quantize<IP, IX, WI>(ip, ix, wd, n, nnz, use_weights,
-                                            gamma, in.info, L, dp.th, s);
-        };
-        DriverResult r = run_leiden(in, dp, !std::is_same_v<IX, int>,
-                                    std::is_same_v<WI, float>,
-                                    host_input_v<InDevice>, quantize, s);
+        DriverResult r = run_leiden(in, dp, s);
         if (r.status == "ok")
             cuda_check(cudaStreamSynchronize(s), "leiden: final sync");
         return r;
@@ -945,30 +897,40 @@ inline nb::dict result_dict(const DriverResult& r) {
     return d;
 }
 
-// Every resolution of the call. `check`: ingest_check's result for exactly
-// these arrays; `labels_out`: host (len(resolutions), n) int32. Without
-// `workspace` the call only sizes it (status "size", required_bytes); a run
-// takes arena_alloc(nbytes, device) -> pointer and arena_free(pointer), whose
-// allocator must order the blocks on `stream` (CuPy's: its current stream).
-template <typename IP, typename IX, typename WI, typename InDevice,
-          typename Device>
-void register_driver_typed(nb::module_& m) {
+inline void register_api(nb::module_& m) {
+    register_ingest(m);
+
+    m.attr("PINNED_BYTES") = kPinnedBytes;
+    // Replica copies of the first iteration for nnz_counted counted entries
+    // among n vertices.
+    m.def(
+        "n_replicas",
+        [](long long nnz_counted, long long n, int max_replicas) {
+            return n_replicas(nnz_counted, n, check_max_replicas(max_replicas),
+                              kReplicaNnzBudget);
+        },
+        "nnz_counted"_a, "n"_a, "max_replicas"_a = kMaxReplicas);
+
+    // Every resolution of the call. `check`: ingest_check's result for exactly
+    // these arrays; `labels_out`: host (len(resolutions), n) int32. Without
+    // `workspace` the call only sizes it (status "size", required_bytes); a run
+    // takes arena_alloc(nbytes, device) -> pointer and arena_free(pointer),
+    // whose allocator must order the blocks on `stream` (CuPy's: its current
+    // stream).
     m.def(
         "leiden",
-        [](input_array<const IP, InDevice> indptr,
-           input_array<const IX, InDevice> indices,
-           input_array<const WI, InDevice> data, bool use_weights,
-           nb::dict check, optional_array<std::uint8_t, Device> workspace,
-           std::uintptr_t pinned, host_labels labels_out,
-           std::vector<double> resolutions, std::vector<std::uint32_t> seeds,
-           int n_iterations,
-           optional_array<const int, Device> initial_membership,
-           int max_replicas, std::uintptr_t stream, nb::object arena_alloc,
-           nb::object arena_free, bool size_if_small) {
+        [](any_ro_array indptr, any_ro_array indices, any_ro_array data,
+           bool use_weights, nb::dict check,
+           optional_gpu_array<std::uint8_t> workspace, std::uintptr_t pinned,
+           host_labels labels_out, std::vector<double> resolutions,
+           std::vector<std::uint32_t> seeds, int n_iterations,
+           optional_gpu_array<const int> initial_membership, int max_replicas,
+           std::uintptr_t stream, nb::object arena_alloc, nb::object arena_free,
+           bool size_if_small) {
             DriverParams dp;
             dp.n_iterations = n_iterations;
             dp.max_replicas = check_max_replicas(max_replicas);
-            return result_dict(call_leiden<IP, IX, WI, InDevice, Device>(
+            return result_dict(call_leiden(
                 indptr, indices, data, use_weights, check, workspace, pinned,
                 labels_out, resolutions, seeds, initial_membership, dp, stream,
                 arena_alloc, arena_free, size_if_small));
@@ -982,42 +944,6 @@ void register_driver_typed(nb::module_& m) {
         "max_replicas"_a = kMaxReplicas, "stream"_a = 0,
         "arena_alloc"_a = nb::none(), "arena_free"_a = nb::none(),
         "size_if_small"_a = false);
-}
-
-template <typename InDevice, typename Device>
-void register_driver_inputs(nb::module_& m) {
-    register_driver_typed<int, int, float, InDevice, Device>(m);
-    register_driver_typed<int, int, double, InDevice, Device>(m);
-    register_driver_typed<long long, int, float, InDevice, Device>(m);
-    register_driver_typed<long long, int, double, InDevice, Device>(m);
-    register_driver_typed<int, long long, float, InDevice, Device>(m);
-    register_driver_typed<int, long long, double, InDevice, Device>(m);
-    register_driver_typed<long long, long long, float, InDevice, Device>(m);
-    register_driver_typed<long long, long long, double, InDevice, Device>(m);
-}
-
-// Device input first (overloads are tried in order), then host input.
-template <typename Device>
-void register_driver_bindings(nb::module_& m) {
-    register_driver_inputs<Device, Device>(m);
-    register_driver_inputs<nb::device::cpu, Device>(m);
-}
-
-inline void register_api(nb::module_& m) {
-    register_ingest(m);
-
-    m.attr("PINNED_BYTES") = kPinnedBytes;
-    // Replica copies of the first iteration for nnz_counted counted entries
-    // among n vertices.
-    m.def(
-        "n_replicas",
-        [](long long nnz_counted, long long n, int max_replicas) {
-            return n_replicas(nnz_counted, n, check_max_replicas(max_replicas),
-                              DriverParams{}.replica_nnz_budget);
-        },
-        "nnz_counted"_a, "n"_a, "max_replicas"_a = kMaxReplicas);
-
-    REGISTER_GPU_BINDINGS(register_driver_bindings, m);
 }
 
 }  // namespace leiden

@@ -9,6 +9,8 @@
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 #include <cub/device/device_segmented_sort.cuh>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 
 #include <algorithm>
 #include <cstring>
@@ -39,7 +41,7 @@ enum : u32 {
     kFlagHasHeavy = 1u << 26,     // internal: >= 1 row with deg > kHeavyRowDeg
 };
 
-constexpr int kMaxSubrounds = 64;
+constexpr int kMaxSubrounds = kNumSubrounds;
 constexpr int kSweepChunk = 4;  // sweeps per launch chunk
 constexpr std::size_t kMoveStateBytes = 256;
 
@@ -145,8 +147,27 @@ struct LayoutParams {
         if (n_union() >= kMaxVertices)
             throw std::invalid_argument(
                 "graph too large: replicas * n must be < 2^30");
-        if (subrounds < 1 || subrounds > 64)
-            throw std::invalid_argument("subrounds must be in [1, 64]");
+        if (subrounds < 1 || subrounds > kMaxSubrounds)
+            throw std::invalid_argument("subrounds must be in [1, 4]");
+    }
+};
+
+// Segments of the large trees for DeviceSegmentedSort (shared by cub_temp_bytes
+// and kernels_refine.cuh so CUB instantiates only one offset-iterator variant).
+struct LargeSegmentBegin {
+    const int* list;
+    const int* count;
+    const int* offset;
+    __host__ __device__ int operator()(int i) const {
+        return i < *count ? offset[list[i]] : 0;
+    }
+};
+struct LargeSegmentEnd {
+    const int* list;
+    const int* count;
+    const int* offset;
+    __host__ __device__ int operator()(int i) const {
+        return i < *count ? offset[list[i] + 1] : 0;
     }
 };
 
@@ -181,11 +202,18 @@ inline std::size_t cub_temp_bytes(i64 n_u) {
         take(cub::DeviceRadixSort::SortPairs(nullptr, b, u64p, u64p, i32, i32,
                                              items, 0, 64),
              "leiden: cub radix sort query");
-        take(cub::DeviceRadixSort::SortPairs(nullptr, b, i64p, i64p, i32, i32,
+        take(cub::DeviceRadixSort::SortPairs(nullptr, b, u64p, u64p, i32, i32,
                                              items, 0, 34),
              "leiden: cub giant-tree radix sort query");
-        take(cub::DeviceSegmentedSort::SortPairs(nullptr, b, i64p, i64p, i32,
-                                                 i32, items, items, i64p, i64p),
+        auto seg_begin = thrust::make_transform_iterator(
+            thrust::counting_iterator<int>(0),
+            LargeSegmentBegin{nullptr, nullptr, nullptr});
+        auto seg_end = thrust::make_transform_iterator(
+            thrust::counting_iterator<int>(0),
+            LargeSegmentEnd{nullptr, nullptr, nullptr});
+        take(cub::DeviceSegmentedSort::SortPairs(nullptr, b, u64p, u64p, i32,
+                                                 i32, items, items, seg_begin,
+                                                 seg_end),
              "leiden: cub segmented sort query");
     }
     best = std::max(best, static_cast<std::size_t>(8 * (n2 / 4096 + 2)));
@@ -200,7 +228,7 @@ struct MoveBufs {
     int* defer_slot = nullptr;  // [n_U] deferred activation target
     i64* dest = nullptr;        // [n_U] (stamp << 32) | community
     int* buckets = nullptr;     // [S * n_U] per sub-round vertex lists
-    int* bucket_count = nullptr;    // [S * kNumClasses * 4]
+    int* bucket_count = nullptr;    // [S * kNumClasses]
     int* movers = nullptr;          // [n_U]
     unsigned char* desc = nullptr;  // MoveState
 
@@ -211,8 +239,7 @@ struct MoveBufs {
         defer_slot = c.take<int>(n_u);
         dest = c.take<i64>(n_u);
         buckets = c.take<int>(static_cast<std::size_t>(S) * n_u);
-        bucket_count =
-            c.take<int>(static_cast<std::size_t>(S) * kNumClasses * 4);
+        bucket_count = c.take<int>(static_cast<std::size_t>(S) * kNumClasses);
         movers = c.take<int>(n_u);
         desc = c.take<unsigned char>(kMoveStateBytes);
     }
@@ -231,8 +258,8 @@ struct RefineBufs {
     int* members = nullptr;
     int* r = nullptr;
     int* cid = nullptr;          // [n_U + 2]
-    i64* sort_keys_a = nullptr;  // segmented sort of trees > 32
-    i64* sort_keys_b = nullptr;
+    u64* sort_keys_a = nullptr;  // segmented sort of trees > 32
+    u64* sort_keys_b = nullptr;
     int* sort_vals_a = nullptr;
     int* sort_vals_b = nullptr;
     int* tree_list = nullptr;   // thread class front, warp class back
@@ -252,8 +279,8 @@ struct RefineBufs {
         members = c.take<int>(n_u);
         r = c.take<int>(n_u);
         cid = c.take<int>(n_u + 2);
-        sort_keys_a = c.take<i64>(n_u);
-        sort_keys_b = c.take<i64>(n_u);
+        sort_keys_a = c.take<u64>(n_u);
+        sort_keys_b = c.take<u64>(n_u);
         sort_vals_a = c.take<int>(n_u);
         sort_vals_b = c.take<int>(n_u);
     }
@@ -261,7 +288,7 @@ struct RefineBufs {
 
 struct AggregateBufs {
     int* member_count = nullptr;   // [n_U + 2]
-    i64* member_start = nullptr;   // [n_U + 2]
+    int* member_start = nullptr;   // [n_U + 2]
     int* members = nullptr;        // [n_U]
     i64* window = nullptr;         // [n_U + 2] sum of member degrees
     i64* window_offset = nullptr;  // [n_U + 2]
@@ -273,7 +300,7 @@ struct AggregateBufs {
 
     void carve(Carver& c, i64 n_u) {
         member_count = c.take<int>(n_u + 2);
-        member_start = c.take<i64>(n_u + 2);
+        member_start = c.take<int>(n_u + 2);
         members = c.take<int>(n_u);
         window = c.take<i64>(n_u + 2);
         window_offset = c.take<i64>(n_u + 2);

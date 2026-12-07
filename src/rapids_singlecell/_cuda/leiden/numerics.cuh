@@ -93,6 +93,64 @@ struct EdgeW<WKind::UNIT> {
     }
 };
 
+// Runtime-dispatched edge weight reader for cold/heavy/fallback kernels
+// (avoids multiplying kernel instantiations by WKind).
+struct RuntimeEdgeW {
+    WKind kind = WKind::UNIT;
+    const float* wf = nullptr;
+    const i64* wq = nullptr;
+    float scale = 1.0f;
+    i64 unit_q = 0;
+
+    __device__ __forceinline__ i64 operator()(i64 j) const {
+        if (kind == WKind::F32) return quantize_f32(wf[j], scale);
+        if (kind == WKind::I64) {
+            const i64 x = wq[j];
+            return x > 0 ? x : 0;
+        }
+        return unit_q;
+    }
+    __device__ __forceinline__ i64 cs(i64 j) const {
+        if (kind == WKind::F32) return quantize_f32(__ldcs(&wf[j]), scale);
+        if (kind == WKind::I64) {
+            const i64 x = __ldcs(&wq[j]);
+            return x > 0 ? x : 0;
+        }
+        return unit_q;
+    }
+};
+
+inline RuntimeEdgeW make_runtime_edge_w(const float* wf, const i64* wq,
+                                        double scale, i64 unit_q) {
+    if (wf)
+        return RuntimeEdgeW{WKind::F32, wf, nullptr, static_cast<float>(scale),
+                            0};
+    if (wq) return RuntimeEdgeW{WKind::I64, nullptr, wq, 1.0f, 0};
+    return RuntimeEdgeW{WKind::UNIT, nullptr, nullptr, 1.0f, unit_q};
+}
+
+inline RuntimeEdgeW to_runtime_edge_w(EdgeW<WKind::F32> e) {
+    return RuntimeEdgeW{WKind::F32, e.w, nullptr, e.scale, 0};
+}
+inline RuntimeEdgeW to_runtime_edge_w(EdgeW<WKind::I64> e) {
+    return RuntimeEdgeW{WKind::I64, nullptr, e.w, 1.0f, 0};
+}
+inline RuntimeEdgeW to_runtime_edge_w(EdgeW<WKind::UNIT> e) {
+    return RuntimeEdgeW{WKind::UNIT, nullptr, nullptr, 1.0f, e.q};
+}
+
+// Runtime int32/int64 CSR offset or index reader (eliminates IP x IX kernel
+// template blowup on ingest and canonicalization).
+struct IdxPtr {
+    const void* p = nullptr;
+    bool is64 = false;
+
+    __host__ __device__ __forceinline__ i64 operator[](i64 i) const {
+        return is64 ? static_cast<const i64*>(p)[i]
+                    : static_cast<i64>(static_cast<const int*>(p)[i]);
+    }
+};
+
 constexpr int kScaleBudgetLog2 = 58;  // 2m_hat <= 2^58 + nnz_c (max(1, rint))
 constexpr int kF32ScaleMin = -126;
 constexpr int kF32ScaleMax = 127;
@@ -277,9 +335,8 @@ __host__ __device__ __forceinline__ int degree_class(i64 deg,
 constexpr i64 kHeavyRowDeg = 1024;
 constexpr i64 kHeavyTile = 2048;
 
-template <typename IP>
-__device__ __forceinline__ i64 csr_find_row(const IP* __restrict__ indptr,
-                                            i64 n, i64 e) {
+template <typename Indptr>
+__device__ __forceinline__ i64 csr_find_row(Indptr indptr, i64 n, i64 e) {
     i64 lo = 0, hi = n;
     while (lo + 1 < hi) {
         const i64 mid = lo + ((hi - lo) >> 1);
@@ -294,10 +351,11 @@ __device__ __forceinline__ i64 csr_find_row(const IP* __restrict__ indptr,
 // Finds the (at most 3) rows with degree > kHeavyRowDeg overlapping edge tile
 // [e0, e1) (e1 - e0 <= kHeavyTile) and invokes fn(v, rb, re, sb, se)
 // block-uniformly for each. `s_rows` must be __shared__ i64[3].
-template <typename IP, typename Fn>
-__device__ __forceinline__ void for_each_heavy_row_in_tile(
-    const IP* __restrict__ indptr, i64 n, i64 e0, i64 e1, i64* s_rows,
-    Fn&& fn) {
+template <typename Indptr, typename Fn>
+__device__ __forceinline__ void for_each_heavy_row_in_tile(Indptr indptr, i64 n,
+                                                           i64 e0, i64 e1,
+                                                           i64* s_rows,
+                                                           Fn&& fn) {
     const int tid = threadIdx.x;
     if (tid == 0) {
         s_rows[0] = csr_find_row(indptr, n, e0);
@@ -348,11 +406,56 @@ __device__ __forceinline__ T warp_max(T x) {
     return x;
 }
 
+template <typename T>
+__device__ __forceinline__ T warp_min(T x) {
+#pragma unroll
+    for (int o = kWarp / 2; o > 0; o >>= 1) {
+        const T y = __shfl_xor_sync(kFullMask, x, o);
+        x = y < x ? y : x;
+    }
+    return x;
+}
+
 __device__ __forceinline__ u32 warp_or(u32 x) {
 #pragma unroll
     for (int o = kWarp / 2; o > 0; o >>= 1)
         x |= __shfl_xor_sync(kFullMask, x, o);
     return x;
+}
+
+// Sum `x` across lanes in match mask `m` (all lanes in `m` receive the sum).
+template <typename T>
+__device__ __forceinline__ T warp_group_sum(T x, unsigned m) {
+    T s = 0;
+    for (unsigned mm = m; mm; mm &= mm - 1)
+        s += __shfl_sync(m, x, __ffs(mm) - 1);
+    return s;
+}
+
+// Warp-aggregated append to `*counter` for lanes with `pred`; returns the
+// lane's slot index or -1 if `!pred`.
+__device__ __forceinline__ int warp_append(bool pred, int* counter) {
+    const unsigned m = __ballot_sync(kFullMask, pred);
+    if (!m) return -1;
+    const int lane = threadIdx.x & (kWarp - 1);
+    const int leader = __ffs(m) - 1;
+    int base = 0;
+    if (lane == leader) base = atomicAdd(counter, __popc(m));
+    base = __shfl_sync(kFullMask, base, leader);
+    return pred ? base + __popc(m & ((1u << lane) - 1u)) : -1;
+}
+
+// Warp-aggregated reverse-countdown scatter into per-key buckets (`key < 0`
+// skipped): decrements `counters[key]` once per matching key group and returns
+// this lane's slot within `key`'s bucket (or -1 if `key < 0`).
+__device__ __forceinline__ int warp_group_scatter(int key, int* counters) {
+    const int lane = threadIdx.x & (kWarp - 1);
+    const unsigned gm = __match_any_sync(kFullMask, key);
+    const int leader = __ffs(gm) - 1;
+    int end = 0;
+    if (key >= 0 && lane == leader) end = atomicSub(&counters[key], __popc(gm));
+    end = __shfl_sync(kFullMask, end, leader);
+    return key >= 0 ? end - 1 - __popc(gm & ((1u << lane) - 1u)) : -1;
 }
 
 // Shared-memory hash tables: int keys (-1 = free) probed linearly from
@@ -385,17 +488,11 @@ __device__ __forceinline__ u64 table_pass(int key, u64 npass) {
     return (static_cast<u64>(fmix32(static_cast<u32>(key))) * npass) >> 32;
 }
 
-// Hub rows hold more distinct keys than one shared-memory hash pass (the
-// block/hub classes of LOCAL_MOVE, multi-pass gathers of AGGREGATE). A row
-// (gather window) of more than kHubMinRow entries whose first pass overflows is
-// bucketed once by its keys' passes into scratch of its level, so every later
-// pass reads its own bucket instead of the whole row. Shorter rows, and rows
-// without room, re-read the row per pass (the same result): scratch for the
-// many such rows of coarse levels would raise the peak.
+// Multi-CTA hub & bucketed gather scratch (rows > kHubMinRow): per-level
+// bump-allocated int scratch for multi-CTA hub move and bucketed gather.
+constexpr i64 kHubMinRow = 4096;   // rows above this may bucket in AGGREGATE
 constexpr int kHubRowCap = 1536;   // distinct keys per pass of a block row
-constexpr int kHubSafeCap = 1152;  // 3/4 of kHubRowCap (headroom vs hash skew)
 constexpr int kHubBuckets = 2048;  // most buckets of a row (shared counters)
-constexpr i64 kHubMinRow = 4096;   // bucket hubs from 4k edges up (0 on kNN)
 
 struct HubScratch {
     int* base = nullptr;                 // null: none
@@ -410,8 +507,7 @@ __host__ __device__ __forceinline__ i64 hub_buckets(i64 entries, i64 per) {
 }
 
 // Scratch ints of a level for a row of `deg` entries: covers multi-CTA hub
-// move (3 * deg for (c, w) + 5 * nb + 24 for offsets/counts/bucket-best/meta)
-// and bucketed gather (2 * win + nb + 2).
+// move (2 * deg + 5 * nb + meta/pad) and bucketed gather (2 * win + nb + 2).
 __host__ __device__ __forceinline__ i64 hub_ints(i64 deg) {
     return deg > kHubMinRow ? 3 * deg + (deg + kHubRowCap - 1) / kHubRowCap + 1
                             : 0;

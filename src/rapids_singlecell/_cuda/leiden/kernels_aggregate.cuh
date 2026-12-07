@@ -17,7 +17,8 @@
 
 #include <initializer_list>
 
-#include "kernels_refine.cuh"
+#include "arena.cuh"
+#include "kernels_scan.cuh"
 
 namespace leiden {
 
@@ -82,7 +83,7 @@ __global__ void agg_init_kernel(i64 n, int* __restrict__ mcnt,
         ctl->nnz_next = 0;
         for (int k = 0; k < kNumClasses; ++k) ctl->coarse_class_count[k] = 0;
         ctl->coarse_hub_ints = 0;
-        ctl->hub_next = 0;  // the gathers' hub windows reserve anew
+        ctl->hub_next = 0;
         ctl->gather_giant_count = 0;
         ctl->gather_giant_win = 0;
         ctl->coarse_heavy_rows = 0;
@@ -130,7 +131,7 @@ __global__ void agg_count_kernel(const i64* __restrict__ indptr,
 }
 
 __global__ void agg_scatter_kernel(const int* __restrict__ cmap, i64 n,
-                                   const i64* __restrict__ mstart, int* mcnt,
+                                   const int* __restrict__ mstart, int* mcnt,
                                    int* __restrict__ members,
                                    const i64* __restrict__ woff,
                                    GatherClasses gc, int* __restrict__ clist,
@@ -154,23 +155,12 @@ __global__ void agg_scatter_kernel(const int* __restrict__ cmap, i64 n,
                                        : kGatherBlock;
             }
         }
-        const unsigned cm = __match_any_sync(kFullMask, c);
-        int cbase = 0;
-        if (c >= 0 && lane == __ffs(cm) - 1)
-            cbase = atomicSub(&mcnt[c], __popc(cm));
-        cbase = __shfl_sync(kFullMask, cbase, __ffs(cm) - 1);
-        if (c >= 0) {
-            const int rank = __popc(cm & ((1u << lane) - 1u));
-            const i64 pos = mstart[c] + (cbase - 1 - rank);
-            members[pos] = static_cast<int>(i);
-        }
+        const int slot = warp_group_scatter(c, mcnt);
+        if (slot >= 0) members[mstart[c] + slot] = static_cast<int>(i);
         int* cnt = ctl->gather_list_count;
-        const int iw =
-            refine_list_append(cls == kGatherWarp, &cnt[kGatherWarp]);
-        const int id =
-            refine_list_append(cls == kGatherWide, &cnt[kGatherWide]);
-        const int ib =
-            refine_list_append(cls == kGatherBlock, &cnt[kGatherBlock]);
+        const int iw = warp_append(cls == kGatherWarp, &cnt[kGatherWarp]);
+        const int id = warp_append(cls == kGatherWide, &cnt[kGatherWide]);
+        const int ib = warp_append(cls == kGatherBlock, &cnt[kGatherBlock]);
         if (iw >= 0) clist[iw] = static_cast<int>(i);
         if (id >= 0) clist_wide[id] = static_cast<int>(i);
         if (ib >= 0) clist[n - 1 - ib] = static_cast<int>(i);
@@ -183,7 +173,7 @@ template <WKind K, int kSlots, int kWarps>
 __global__ void __launch_bounds__(kWarps* kWarp) agg_gather_warp_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices, EdgeW<K> w,
     const i64* __restrict__ khat, const int* __restrict__ cmap,
-    const i64* __restrict__ mstart, const int* __restrict__ members,
+    const int* __restrict__ mstart, const int* __restrict__ members,
     const i64* __restrict__ woff, const int* __restrict__ list, int list_class,
     const i64* __restrict__ out_off, int* __restrict__ out_idx,
     float* __restrict__ out_w, i64* __restrict__ cdeg,
@@ -432,7 +422,7 @@ template <WKind K>
 __global__ void __launch_bounds__(kBlock, 4) agg_gather_block_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices, EdgeW<K> w,
     const i64* __restrict__ khat, const int* __restrict__ cmap,
-    const i64* __restrict__ mstart, const int* __restrict__ members,
+    const int* __restrict__ mstart, const int* __restrict__ members,
     const i64* __restrict__ woff, const int* __restrict__ clist, i64 n_list,
     int* __restrict__ giant_list, GatherClasses gc,
     const i64* __restrict__ out_off, int* __restrict__ out_idx,
@@ -663,23 +653,18 @@ __global__ void agg_reset_stats_kernel(Control* ctl) {
 }
 
 // Holey rows (window offsets, arena top) -> compacted rows (arena bottom).
-template <bool kSplitHeavy>
-__global__ void agg_compact_kernel(const i64* __restrict__ woff,
-                                   const i64* __restrict__ cdeg,
-                                   const i64* __restrict__ indptr_next, i64 nn,
-                                   const int* __restrict__ h_idx,
-                                   const float* __restrict__ h_w,
-                                   int* __restrict__ idx,
-                                   float* __restrict__ wt) {
+__global__ void agg_compact_kernel(
+    const i64* __restrict__ woff, const i64* __restrict__ cdeg,
+    const i64* __restrict__ indptr_next, i64 nn, bool split_heavy,
+    const int* __restrict__ h_idx, const float* __restrict__ h_w,
+    int* __restrict__ idx, float* __restrict__ wt) {
     const int lane = threadIdx.x & (kWarp - 1);
     const i64 warp0 =
         static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
     for (i64 c = warp0; c < nn; c += nwarps) {
         const i64 nq = cdeg[c];
-        if constexpr (kSplitHeavy) {
-            if (nq > kHeavyRowDeg) continue;
-        }
+        if (split_heavy && nq > kHeavyRowDeg) continue;
         const i64 sq = woff[c];
         const i64 dq = indptr_next[c];
         for (i64 t = lane; t < nq; t += kWarp) {
@@ -757,13 +742,18 @@ struct CoarseLevel {
     i64 nnz = 0;
 };
 
-// at every use: a device reset drops the opt-in (CUDA 12)
+// Opt in to 48 KB dynamic shared memory once per device.
 template <WKind K>
 inline void agg_block_smem_optin() {
+    constexpr int kCachedDevices = 64;
+    static thread_local bool done[kCachedDevices] = {};
+    const int dev = device_info().device;
+    if (dev >= 0 && dev < kCachedDevices && done[dev]) return;
     cuda_check(cudaFuncSetAttribute(agg_gather_block_kernel<K>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(kAggBlockSmem)),
                "leiden: gather block shared memory");
+    if (dev >= 0 && dev < kCachedDevices) done[dev] = true;
 }
 
 // The gather classes over device-resident counts; the block class runs on 1024
@@ -831,7 +821,7 @@ struct AggI64Sum {
 
 __global__ void agg_giant_meta_kernel(const int* __restrict__ giant_list,
                                       int n_giant,
-                                      const i64* __restrict__ mstart,
+                                      const int* __restrict__ mstart,
                                       const i64* __restrict__ woff,
                                       i64* __restrict__ meta_out) {
     const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -862,21 +852,20 @@ __global__ void agg_giant_members_kernel(
     if (blockIdx.x == 0 && threadIdx.x == 0) m_deg[M] = 0;
 }
 
-template <WKind K>
 __global__ void agg_giant_extract_kernel(
-    const i64* __restrict__ indptr, const int* __restrict__ indices, EdgeW<K> w,
-    const int* __restrict__ cmap, const int* __restrict__ g_c,
+    const i64* __restrict__ indptr, const int* __restrict__ indices,
+    RuntimeEdgeW w, const int* __restrict__ cmap, const int* __restrict__ g_c,
     const int* __restrict__ m_v, const int* __restrict__ m_g,
-    const i64* __restrict__ m_eoff, i64 M, i64 W, int cu_bits,
-    u64* __restrict__ keys_out, i64* __restrict__ vals_out,
-    int* __restrict__ kept_count) {
+    const i64* __restrict__ m_eoff, i64 M, i64 e_lo, i64 e_hi, int cu_lo,
+    int cu_hi, int cu_bits, u64* __restrict__ keys_out,
+    i64* __restrict__ vals_out, int* __restrict__ kept_count) {
     __shared__ i64 s_k0, s_k1;
     const int tid = threadIdx.x;
-    const int lane = tid & (kWarp - 1);
-    const i64 ntiles = (W + kBlock - 1) / kBlock;
+    const i64 slice_len = e_hi - e_lo;
+    const i64 ntiles = (slice_len + kBlock - 1) / kBlock;
     for (i64 tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
-        const i64 t0 = tile * kBlock;
-        const i64 t1 = t0 + kBlock < W ? t0 + kBlock : W;
+        const i64 t0 = e_lo + tile * kBlock;
+        const i64 t1 = t0 + kBlock < e_hi ? t0 + kBlock : e_hi;
         if (tid == 0) {
             s_k0 = csr_find_row(m_eoff, M, t0);
             s_k1 = csr_find_row(m_eoff, M, t1 - 1);
@@ -909,7 +898,7 @@ __global__ void agg_giant_extract_kernel(
                 const i64 x = w.cs(j);
                 if (x > 0) {
                     const int cu = cmap[u];
-                    if (!agg_drop_entry(cu, c)) {
+                    if (!agg_drop_entry(cu, c) && cu >= cu_lo && cu < cu_hi) {
                         keep = true;
                         key = (static_cast<u64>(g) << cu_bits) |
                               static_cast<u64>(cu);
@@ -918,12 +907,8 @@ __global__ void agg_giant_extract_kernel(
                 }
             }
         }
-        const unsigned bm = __ballot_sync(kFullMask, keep);
-        int base = 0;
-        if (lane == 0 && bm) base = atomicAdd(kept_count, __popc(bm));
-        base = __shfl_sync(kFullMask, base, 0);
-        if (keep) {
-            const int pos = base + __popc(bm & ((1u << lane) - 1u));
+        const int pos = warp_append(keep, kept_count);
+        if (pos >= 0) {
             keys_out[pos] = key;
             vals_out[pos] = val;
         }
@@ -951,8 +936,8 @@ __global__ void agg_giant_write_kernel(
     const u64* __restrict__ uniq_keys, const i64* __restrict__ uniq_vals,
     int n_unique, int cu_bits, u64 cu_mask, const int* __restrict__ g_c,
     const int* __restrict__ g_start, const int* __restrict__ g_end, int G,
-    const i64* __restrict__ woff, int* __restrict__ h_idx,
-    float* __restrict__ h_w, i64* __restrict__ cdeg) {
+    i64 out_off, bool write_cdeg, const i64* __restrict__ woff,
+    int* __restrict__ h_idx, float* __restrict__ h_w, i64* __restrict__ cdeg) {
     const int stride = static_cast<int>(gridDim.x * blockDim.x);
     for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
          i < n_unique; i += stride) {
@@ -960,105 +945,15 @@ __global__ void agg_giant_write_kernel(
         const int g = static_cast<int>(key >> cu_bits);
         const int cu = static_cast<int>(key & cu_mask);
         const int c = g_c[g];
-        const i64 o = woff[c] + (i - g_start[g]);
+        const i64 o = woff[c] + out_off + (i - g_start[g]);
         h_idx[o] = cu;
         h_w[o] = __ll2float_rn(uniq_vals[i]);
     }
-    for (int g = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); g < G;
-         g += stride) {
-        cdeg[g_c[g]] = g_end[g] - g_start[g];
-    }
-}
-
-__global__ void agg_giant_members_single_kernel(const i64* __restrict__ indptr,
-                                                const int* __restrict__ members,
-                                                i64 m_start, i64 mb,
-                                                i64* __restrict__ m_deg) {
-    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
-    for (i64 k = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
-         k < mb; k += stride) {
-        const int v = members[m_start + k];
-        m_deg[k] = indptr[v + 1] - indptr[v];
-    }
-    if (blockIdx.x == 0 && threadIdx.x == 0) m_deg[mb] = 0;
-}
-
-template <WKind K>
-__global__ void agg_giant_extract_single_kernel(
-    const i64* __restrict__ indptr, const int* __restrict__ indices, EdgeW<K> w,
-    const int* __restrict__ cmap, const int* __restrict__ members, i64 m_start,
-    const i64* __restrict__ m_eoff, i64 mb, i64 e_lo, i64 e_hi, int c,
-    int cu_lo, int cu_hi, u32* __restrict__ keys_out,
-    i64* __restrict__ vals_out, int* __restrict__ kept_count) {
-    __shared__ i64 s_k0, s_k1;
-    const int tid = threadIdx.x;
-    const int lane = tid & (kWarp - 1);
-    const i64 slice_len = e_hi - e_lo;
-    const i64 ntiles = (slice_len + kBlock - 1) / kBlock;
-    for (i64 tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
-        const i64 t0 = e_lo + tile * kBlock;
-        const i64 t1 = t0 + kBlock < e_hi ? t0 + kBlock : e_hi;
-        if (tid == 0) {
-            s_k0 = csr_find_row(m_eoff, mb, t0);
-            s_k1 = csr_find_row(m_eoff, mb, t1 - 1);
+    if (write_cdeg) {
+        for (int g = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+             g < G; g += stride) {
+            cdeg[g_c[g]] = g_end[g] - g_start[g];
         }
-        __syncthreads();
-        const i64 k0 = s_k0, k1 = s_k1;
-        const i64 t = t0 + tid;
-        bool keep = false;
-        u32 key = 0;
-        i64 val = 0;
-        if (t < t1) {
-            i64 km = k0;
-            if (k0 < k1) {
-                i64 lo = k0, hi = k1 + 1;
-                while (lo + 1 < hi) {
-                    const i64 mid = lo + ((hi - lo) >> 1);
-                    if (m_eoff[mid] <= t)
-                        lo = mid;
-                    else
-                        hi = mid;
-                }
-                km = lo;
-            }
-            const int v = members[m_start + km];
-            const i64 j = indptr[v] + (t - m_eoff[km]);
-            const int u = __ldcs(&indices[j]);
-            if (u != v) {
-                const i64 x = w.cs(j);
-                if (x > 0) {
-                    const int cu = cmap[u];
-                    if (!agg_drop_entry(cu, c) && cu >= cu_lo && cu < cu_hi) {
-                        keep = true;
-                        key = static_cast<u32>(cu);
-                        val = x;
-                    }
-                }
-            }
-        }
-        const unsigned bm = __ballot_sync(kFullMask, keep);
-        int base = 0;
-        if (lane == 0 && bm) base = atomicAdd(kept_count, __popc(bm));
-        base = __shfl_sync(kFullMask, base, 0);
-        if (keep) {
-            const int pos = base + __popc(bm & ((1u << lane) - 1u));
-            keys_out[pos] = key;
-            vals_out[pos] = val;
-        }
-        __syncthreads();
-    }
-}
-
-__global__ void agg_giant_write_single_kernel(
-    const u32* __restrict__ uniq_keys, const i64* __restrict__ uniq_vals,
-    int n_unique, int c, i64 out_written, const i64* __restrict__ woff,
-    int* __restrict__ h_idx, float* __restrict__ h_w) {
-    const i64 base = woff[c] + out_written;
-    const int stride = static_cast<int>(gridDim.x * blockDim.x);
-    for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-         i < n_unique; i += stride) {
-        h_idx[base + i] = static_cast<int>(uniq_keys[i]);
-        h_w[base + i] = __ll2float_rn(uniq_vals[i]);
     }
 }
 
@@ -1118,186 +1013,19 @@ struct GiantTempBlock {
     }
 };
 
-// Bounded-VRAM path for a single oversized giant coarse vertex (win or M above
-// kAggGiantChunkWin). Partitions coarse-neighbour keys into disjoint ranges of
-// width <= cap/2 so n_acc <= cap/2 always holds, streams member batches and
-// edge slices of size <= cap - n_acc, merges duplicate keys in exact int64
-// across slices, and rounds each final sum once via __ll2float_rn.
-template <WKind K>
-void aggregate_finish_single_giant(const i64* indptr, const int* indices,
-                                   EdgeW<K> w, const int* cmap,
-                                   const AggregatePlan& plan,
-                                   const AggregateBufs& ab, LevelArena& arena,
-                                   int c, i64 m0, i64 M, i64 n_next,
-                                   int cu_bits, cudaStream_t s) {
-    const i64 cap = kAggGiantChunkWin;
-    const i64 key_step = cap / 2;
-    const i64 mb_cap = std::min(M, kAggGiantChunkMem);
-
-    const int w_items = cub_items(cap, "giant single sort");
-    const int m_items = cub_items(mb_cap + 1, "giant single members");
-    std::size_t cub_need = 0, tb = 0;
-    cuda_check(
-        cub::DeviceScan::ExclusiveSum(nullptr, tb, static_cast<i64*>(nullptr),
-                                      static_cast<i64*>(nullptr), m_items, s),
-        "leiden: giant single scan query");
-    cub_need = std::max(cub_need, tb);
-    tb = 0;
-    cub::DoubleBuffer<u32> dummy_k(nullptr, nullptr);
-    cub::DoubleBuffer<i64> dummy_v(nullptr, nullptr);
-    cuda_check(cub::DeviceRadixSort::SortPairs(nullptr, tb, dummy_k, dummy_v,
-                                               w_items, 0, cu_bits, s),
-               "leiden: giant single sort query");
-    cub_need = std::max(cub_need, tb);
-    tb = 0;
-    cuda_check(
-        cub::DeviceReduce::ReduceByKey(
-            nullptr, tb, static_cast<u32*>(nullptr), static_cast<u32*>(nullptr),
-            static_cast<i64*>(nullptr), static_cast<i64*>(nullptr),
-            static_cast<int*>(nullptr), AggI64Sum{}, w_items, s),
-        "leiden: giant single reduce query");
-    cub_need = std::max(cub_need, tb);
-
-    Carver cv;
-    auto carve_single = [&](Carver& crv) {
-        struct Ptrs {
-            int* kept;
-            i64* m_deg;
-            i64* m_eoff;
-            u32* keys_a;
-            u32* keys_b;
-            i64* vals_a;
-            i64* vals_b;
-            char* tmp;
-        } pt{};
-        pt.kept = crv.take<int>(2);
-        pt.m_deg = crv.take<i64>(mb_cap + 1);
-        pt.m_eoff = crv.take<i64>(mb_cap + 1);
-        pt.keys_a = crv.take<u32>(cap);
-        pt.keys_b = crv.take<u32>(cap);
-        pt.vals_a = crv.take<i64>(cap);
-        pt.vals_b = crv.take<i64>(cap);
-        pt.tmp = crv.bytes(cub_need);
-        return pt;
-    };
-    carve_single(cv);
-    GiantTempBlock blk(arena.grow, cv.used(), s);
-    Carver c2{blk.p, 0};
-    auto p = carve_single(c2);
-
-    const bool single_member_batch = (M <= mb_cap);
-    i64 single_batch_W = 0;
-    auto prepare_member_batch = [&](i64 mb0, i64 mb) -> i64 {
-        agg_giant_members_single_kernel<<<grid_items(mb), kBlock, 0, s>>>(
-            indptr, ab.members, m0 + mb0, mb, p.m_deg);
-        CUDA_CHECK_LAST_ERROR(agg_giant_members_single_kernel);
-        tb = cub_need;
-        cuda_check(cub::DeviceScan::ExclusiveSum(
-                       p.tmp, tb, p.m_deg, p.m_eoff,
-                       cub_items(mb + 1, "giant single members"), s),
-                   "leiden: giant single member scan");
-        i64 w_batch = 0;
-        cuda_check(cudaMemcpyAsync(&w_batch, &p.m_eoff[mb], sizeof(i64),
-                                   cudaMemcpyDeviceToHost, s),
-                   "leiden: giant single batch edge count");
-        cuda_check(cudaStreamSynchronize(s), "leiden: giant single batch sync");
-        return w_batch;
-    };
-    if (single_member_batch) {
-        single_batch_W = prepare_member_batch(0, M);
-    }
-
-    i64 out_written = 0;
-    for (i64 cu_lo_64 = 0; cu_lo_64 < n_next; cu_lo_64 += key_step) {
-        const int cu_lo = static_cast<int>(cu_lo_64);
-        const int cu_hi =
-            static_cast<int>(std::min(n_next, cu_lo_64 + key_step));
-        int n_acc = 0;
-        u32* acc_k = p.keys_a;
-        i64* acc_v = p.vals_a;
-        u32* alt_k = p.keys_b;
-        i64* alt_v = p.vals_b;
-
-        for (i64 mb0 = 0; mb0 < M; mb0 += mb_cap) {
-            const i64 mb = std::min(mb_cap, M - mb0);
-            const i64 w_batch = single_member_batch
-                                    ? single_batch_W
-                                    : prepare_member_batch(mb0, mb);
-            i64 e_lo = 0;
-            while (e_lo < w_batch) {
-                const i64 space = cap - n_acc;
-                const i64 e_hi = std::min(w_batch, e_lo + space);
-                const i64 slice_len = e_hi - e_lo;
-                cuda_check(cudaMemsetAsync(&p.kept[0], 0, sizeof(int), s),
-                           "leiden: giant single kept clear");
-                const i64 ntiles = (slice_len + kBlock - 1) / kBlock;
-                agg_giant_extract_single_kernel<K>
-                    <<<grid_occ(agg_giant_extract_single_kernel<K>, ntiles, 1),
-                       kBlock, 0, s>>>(indptr, indices, w, cmap, ab.members,
-                                       m0 + mb0, p.m_eoff, mb, e_lo, e_hi, c,
-                                       cu_lo, cu_hi, acc_k + n_acc,
-                                       acc_v + n_acc, &p.kept[0]);
-                CUDA_CHECK_LAST_ERROR(agg_giant_extract_single_kernel);
-                int k_kept = 0;
-                cuda_check(cudaMemcpyAsync(&k_kept, &p.kept[0], sizeof(int),
-                                           cudaMemcpyDeviceToHost, s),
-                           "leiden: giant single kept read");
-                cuda_check(cudaStreamSynchronize(s),
-                           "leiden: giant single kept sync");
-                if (k_kept > 0) {
-                    const int total = n_acc + k_kept;
-                    cub::DoubleBuffer<u32> d_keys(acc_k, alt_k);
-                    cub::DoubleBuffer<i64> d_vals(acc_v, alt_v);
-                    tb = cub_need;
-                    cuda_check(
-                        cub::DeviceRadixSort::SortPairs(
-                            p.tmp, tb, d_keys, d_vals, total, 0, cu_bits, s),
-                        "leiden: giant single radix sort");
-                    tb = cub_need;
-                    cuda_check(
-                        cub::DeviceReduce::ReduceByKey(
-                            p.tmp, tb, d_keys.Current(), d_keys.Alternate(),
-                            d_vals.Current(), d_vals.Alternate(), &p.kept[1],
-                            AggI64Sum{}, total, s),
-                        "leiden: giant single reduce by key");
-                    int n_unique = 0;
-                    cuda_check(
-                        cudaMemcpyAsync(&n_unique, &p.kept[1], sizeof(int),
-                                        cudaMemcpyDeviceToHost, s),
-                        "leiden: giant single unique read");
-                    cuda_check(cudaStreamSynchronize(s),
-                               "leiden: giant single unique sync");
-                    n_acc = n_unique;
-                    acc_k = d_keys.Alternate();
-                    acc_v = d_vals.Alternate();
-                    alt_k = d_keys.Current();
-                    alt_v = d_vals.Current();
-                }
-                e_lo = e_hi;
-            }
-        }
-        if (n_acc > 0) {
-            agg_giant_write_single_kernel<<<grid_items(n_acc), kBlock, 0, s>>>(
-                acc_k, acc_v, n_acc, c, out_written, ab.window_offset,
-                plan.h_idx, plan.h_w);
-            CUDA_CHECK_LAST_ERROR(agg_giant_write_single_kernel);
-            out_written += n_acc;
-        }
-    }
-    cuda_check(cudaMemcpyAsync(&ab.cdeg[c], &out_written, sizeof(i64),
-                               cudaMemcpyHostToDevice, s),
-               "leiden: giant single cdeg write");
-    blk.release();
-}
-
-template <WKind K>
-void aggregate_finish_giants(const i64* indptr, const int* indices, EdgeW<K> w,
-                             i64 n, const int* cmap, const AggregatePlan& plan,
-                             const AggregateOptions& opt,
-                             const AggregateBufs& ab, LevelArena& arena,
-                             void* cub, std::size_t cub_bytes, Control* d_ctl,
-                             Control& h_ctl, cudaStream_t s,
-                             void* pinned = nullptr) {
+// Unified bounded-VRAM sort+reduce pipeline for all deferred giant coarse
+// vertices: batches normal giants up to (kAggGiantChunkWin, kAggGiantChunkMem)
+// and streams any oversized single giant via disjoint key-range partitioning
+// (width <= cap/2) and edge slicing, merging duplicate keys in exact int64
+// before a single __ll2float_rn rounding.
+inline void aggregate_finish_giants(const i64* indptr, const int* indices,
+                                    RuntimeEdgeW w, i64 n, const int* cmap,
+                                    const AggregatePlan& plan,
+                                    const AggregateOptions& opt,
+                                    const AggregateBufs& ab, LevelArena& arena,
+                                    void* cub, std::size_t cub_bytes,
+                                    Control* d_ctl, Control& h_ctl,
+                                    cudaStream_t s, void* pinned = nullptr) {
     const int n_giant = h_ctl.gather_giant_count;
     if (n_giant <= 0) return;
     // Gather (c, m0, nm, win) for all giant coarse vertices.
@@ -1323,31 +1051,34 @@ void aggregate_finish_giants(const i64* indptr, const int* indices, EdgeW<K> w,
     while (g0 < n_giant) {
         const i64 nm0 = h_meta[4 * g0 + 2];
         const i64 win0 = h_meta[4 * g0 + 3];
-        if (win0 > kAggGiantChunkWin || nm0 > kAggGiantChunkWin) {
-            if (win0 > 0 && nm0 > 0) {
-                const int c = static_cast<int>(h_meta[4 * g0 + 0]);
-                const i64 m0 = h_meta[4 * g0 + 1];
-                aggregate_finish_single_giant(indptr, indices, w, cmap, plan,
-                                              ab, arena, c, m0, nm0,
-                                              h_ctl.n_next, cu_bits, s);
-            }
-            ++g0;
-            continue;
-        }
+        const bool oversized =
+            (win0 > kAggGiantChunkWin || nm0 > kAggGiantChunkMem);
         int g1 = g0;
-        i64 M = 0, W = 0;
-        while (g1 < n_giant) {
-            const i64 nm = h_meta[4 * g1 + 2];
-            const i64 win = h_meta[4 * g1 + 3];
-            if (g1 > g0 &&
-                (W + win > kAggGiantChunkWin || M + nm > kAggGiantChunkWin))
-                break;
-            M += nm;
-            W += win;
-            ++g1;
+        i64 M_total = 0, W_total = 0;
+        if (oversized) {
+            g1 = g0 + 1;
+            M_total = nm0;
+            W_total = win0;
+        } else {
+            while (g1 < n_giant) {
+                const i64 nm = h_meta[4 * g1 + 2];
+                const i64 win = h_meta[4 * g1 + 3];
+                if (g1 > g0 && (W_total + win > kAggGiantChunkWin ||
+                                M_total + nm > kAggGiantChunkMem))
+                    break;
+                M_total += nm;
+                W_total += win;
+                ++g1;
+            }
         }
         const int G = g1 - g0;
-        if (W > 0 && M > 0) {
+        if (W_total > 0 && M_total > 0) {
+            const i64 W_buf = oversized ? kAggGiantChunkWin : W_total;
+            const i64 M_buf =
+                oversized ? std::min(M_total, kAggGiantChunkMem) : M_total;
+            const i64 key_step =
+                oversized ? (W_buf / 2) : std::max<i64>(1, h_ctl.n_next);
+
             std::vector<int> h_gc(G);
             std::vector<i64> h_gm0(G), h_gmoff(G + 1);
             i64 mo = 0;
@@ -1364,8 +1095,8 @@ void aggregate_finish_giants(const i64* indptr, const int* indices, EdgeW<K> w,
                 g_bits = 32 - __builtin_clz(static_cast<unsigned>(G - 1));
             const int end_bit = std::min(64, cu_bits + g_bits);
 
-            const int w_items = cub_items(W, "giant gather");
-            const int m_items = cub_items(M + 1, "giant members");
+            const int w_items = cub_items(W_buf, "giant gather");
+            const int m_items = cub_items(M_buf + 1, "giant members");
             std::size_t cub_need = 0, tb = 0;
             cuda_check(cub::DeviceScan::ExclusiveSum(
                            nullptr, tb, static_cast<i64*>(nullptr),
@@ -1415,14 +1146,14 @@ void aggregate_finish_giants(const i64* indptr, const int* indices, EdgeW<K> w,
                 p.g_start = c.take<int>(G);
                 p.g_end = c.take<int>(G);
                 p.kept = c.take<int>(2);
-                p.m_deg = c.take<i64>(M + 1);
-                p.m_eoff = c.take<i64>(M + 1);
-                p.m_v = c.take<int>(M);
-                p.m_g = c.take<int>(M);
-                p.keys_a = c.take<u64>(W);
-                p.keys_b = c.take<u64>(W);
-                p.vals_a = c.take<i64>(W);
-                p.vals_b = c.take<i64>(W);
+                p.m_deg = c.take<i64>(M_buf + 1);
+                p.m_eoff = c.take<i64>(M_buf + 1);
+                p.m_v = c.take<int>(M_buf);
+                p.m_g = c.take<int>(M_buf);
+                p.keys_a = c.take<u64>(W_buf);
+                p.keys_b = c.take<u64>(W_buf);
+                p.vals_a = c.take<i64>(W_buf);
+                p.vals_b = c.take<i64>(W_buf);
                 p.tmp = c.bytes(cub_need);
                 return p;
             };
@@ -1434,72 +1165,149 @@ void aggregate_finish_giants(const i64* indptr, const int* indices, EdgeW<K> w,
             cuda_check(cudaMemcpyAsync(p.g_c, h_gc.data(), G * sizeof(int),
                                        cudaMemcpyHostToDevice, s),
                        "leiden: giant g_c");
-            cuda_check(cudaMemcpyAsync(p.g_m0, h_gm0.data(), G * sizeof(i64),
-                                       cudaMemcpyHostToDevice, s),
-                       "leiden: giant g_m0");
-            cuda_check(
-                cudaMemcpyAsync(p.g_moff, h_gmoff.data(), (G + 1) * sizeof(i64),
-                                cudaMemcpyHostToDevice, s),
-                "leiden: giant g_moff");
             cuda_check(cudaMemsetAsync(p.g_start, 0, G * sizeof(int), s),
                        "leiden: giant g_start");
             cuda_check(cudaMemsetAsync(p.g_end, 0, G * sizeof(int), s),
                        "leiden: giant g_end");
-            cuda_check(cudaMemsetAsync(p.kept, 0, 2 * sizeof(int), s),
-                       "leiden: giant kept");
 
-            agg_giant_members_kernel<<<grid_items(M), kBlock, 0, s>>>(
-                indptr, ab.members, p.g_m0, p.g_moff, G, M, p.m_v, p.m_g,
-                p.m_deg);
-            CUDA_CHECK_LAST_ERROR(agg_giant_members_kernel);
-            tb = cub_need;
-            cuda_check(cub::DeviceScan::ExclusiveSum(p.tmp, tb, p.m_deg,
-                                                     p.m_eoff, m_items, s),
-                       "leiden: giant member scan");
-            const i64 ntiles = (W + kBlock - 1) / kBlock;
-            agg_giant_extract_kernel<K>
-                <<<grid_occ(agg_giant_extract_kernel<K>, ntiles, 1), kBlock, 0,
-                   s>>>(indptr, indices, w, cmap, p.g_c, p.m_v, p.m_g, p.m_eoff,
-                        M, W, cu_bits, p.keys_a, p.vals_a, &p.kept[0]);
-            CUDA_CHECK_LAST_ERROR(agg_giant_extract_kernel);
-
-            int k_kept = 0;
-            cuda_check(cudaMemcpyAsync(&k_kept, &p.kept[0], sizeof(int),
-                                       cudaMemcpyDeviceToHost, s),
-                       "leiden: giant kept read");
-            cuda_check(cudaStreamSynchronize(s), "leiden: giant kept sync");
-            if (k_kept > 0) {
-                cub::DoubleBuffer<u64> d_keys(p.keys_a, p.keys_b);
-                cub::DoubleBuffer<i64> d_vals(p.vals_a, p.vals_b);
-                tb = cub_need;
-                cuda_check(
-                    cub::DeviceRadixSort::SortPairs(p.tmp, tb, d_keys, d_vals,
-                                                    k_kept, 0, end_bit, s),
-                    "leiden: giant radix sort");
-                tb = cub_need;
-                cuda_check(cub::DeviceReduce::ReduceByKey(
-                               p.tmp, tb, d_keys.Current(), d_keys.Alternate(),
-                               d_vals.Current(), d_vals.Alternate(), &p.kept[1],
-                               AggI64Sum{}, k_kept, s),
-                           "leiden: giant reduce by key");
-                int n_unique = 0;
-                cuda_check(cudaMemcpyAsync(&n_unique, &p.kept[1], sizeof(int),
-                                           cudaMemcpyDeviceToHost, s),
-                           "leiden: giant unique read");
-                cuda_check(cudaStreamSynchronize(s),
-                           "leiden: giant unique sync");
-                if (n_unique > 0) {
-                    agg_giant_runs_kernel<<<grid_items(n_unique), kBlock, 0,
-                                            s>>>(d_keys.Alternate(), n_unique,
-                                                 cu_bits, p.g_start, p.g_end);
-                    CUDA_CHECK_LAST_ERROR(agg_giant_runs_kernel);
-                    const int nmax = n_unique > G ? n_unique : G;
-                    agg_giant_write_kernel<<<grid_items(nmax), kBlock, 0, s>>>(
-                        d_keys.Alternate(), d_vals.Alternate(), n_unique,
-                        cu_bits, cu_mask, p.g_c, p.g_start, p.g_end, G,
-                        ab.window_offset, plan.h_idx, plan.h_w, ab.cdeg);
-                    CUDA_CHECK_LAST_ERROR(agg_giant_write_kernel);
+            const i64 single_m0 = h_gm0[0];
+            auto prepare_members = [&](i64 mb0, i64 mb) -> i64 {
+                if (oversized) {
+                    const i64 m0_batch = single_m0 + mb0;
+                    const i64 moff_batch[2] = {0, mb};
+                    cuda_check(cudaMemcpyAsync(p.g_m0, &m0_batch, sizeof(i64),
+                                               cudaMemcpyHostToDevice, s),
+                               "leiden: giant g_m0");
+                    cuda_check(
+                        cudaMemcpyAsync(p.g_moff, moff_batch, 2 * sizeof(i64),
+                                        cudaMemcpyHostToDevice, s),
+                        "leiden: giant g_moff");
+                } else {
+                    cuda_check(
+                        cudaMemcpyAsync(p.g_m0, h_gm0.data(), G * sizeof(i64),
+                                        cudaMemcpyHostToDevice, s),
+                        "leiden: giant g_m0");
+                    cuda_check(cudaMemcpyAsync(p.g_moff, h_gmoff.data(),
+                                               (G + 1) * sizeof(i64),
+                                               cudaMemcpyHostToDevice, s),
+                               "leiden: giant g_moff");
                 }
+                agg_giant_members_kernel<<<grid_items(mb), kBlock, 0, s>>>(
+                    indptr, ab.members, p.g_m0, p.g_moff, G, mb, p.m_v, p.m_g,
+                    p.m_deg);
+                CUDA_CHECK_LAST_ERROR(agg_giant_members_kernel);
+                tb = cub_need;
+                cuda_check(cub::DeviceScan::ExclusiveSum(
+                               p.tmp, tb, p.m_deg, p.m_eoff,
+                               cub_items(mb + 1, "giant members"), s),
+                           "leiden: giant member scan");
+                if (!oversized) return W_total;
+                i64 w_batch = 0;
+                cuda_check(cudaMemcpyAsync(&w_batch, &p.m_eoff[mb], sizeof(i64),
+                                           cudaMemcpyDeviceToHost, s),
+                           "leiden: giant batch edge count");
+                cuda_check(cudaStreamSynchronize(s),
+                           "leiden: giant batch sync");
+                return w_batch;
+            };
+
+            const bool single_member_batch = (M_total <= M_buf);
+            const i64 single_batch_W =
+                single_member_batch ? prepare_members(0, M_total) : 0;
+
+            i64 out_written = 0;
+            for (i64 cu_lo_64 = 0; cu_lo_64 < h_ctl.n_next;
+                 cu_lo_64 += key_step) {
+                const int cu_lo = static_cast<int>(cu_lo_64);
+                const int cu_hi = static_cast<int>(
+                    std::min(h_ctl.n_next, cu_lo_64 + key_step));
+                int n_acc = 0;
+                u64* acc_k = p.keys_a;
+                i64* acc_v = p.vals_a;
+                u64* alt_k = p.keys_b;
+                i64* alt_v = p.vals_b;
+
+                for (i64 mb0 = 0; mb0 < M_total; mb0 += M_buf) {
+                    const i64 mb = std::min(M_buf, M_total - mb0);
+                    const i64 w_batch = single_member_batch
+                                            ? single_batch_W
+                                            : prepare_members(mb0, mb);
+                    i64 e_lo = 0;
+                    while (e_lo < w_batch) {
+                        const i64 space = W_buf - n_acc;
+                        const i64 e_hi = std::min(w_batch, e_lo + space);
+                        cuda_check(
+                            cudaMemsetAsync(&p.kept[0], 0, sizeof(int), s),
+                            "leiden: giant kept clear");
+                        const i64 ntiles = (e_hi - e_lo + kBlock - 1) / kBlock;
+                        agg_giant_extract_kernel<<<
+                            grid_occ(agg_giant_extract_kernel, ntiles, 1),
+                            kBlock, 0, s>>>(
+                            indptr, indices, w, cmap, p.g_c, p.m_v, p.m_g,
+                            p.m_eoff, mb, e_lo, e_hi, cu_lo, cu_hi, cu_bits,
+                            acc_k + n_acc, acc_v + n_acc, &p.kept[0]);
+                        CUDA_CHECK_LAST_ERROR(agg_giant_extract_kernel);
+                        int k_kept = 0;
+                        cuda_check(
+                            cudaMemcpyAsync(&k_kept, &p.kept[0], sizeof(int),
+                                            cudaMemcpyDeviceToHost, s),
+                            "leiden: giant kept read");
+                        cuda_check(cudaStreamSynchronize(s),
+                                   "leiden: giant kept sync");
+                        if (k_kept > 0) {
+                            const int total = n_acc + k_kept;
+                            cub::DoubleBuffer<u64> d_keys(acc_k, alt_k);
+                            cub::DoubleBuffer<i64> d_vals(acc_v, alt_v);
+                            tb = cub_need;
+                            cuda_check(cub::DeviceRadixSort::SortPairs(
+                                           p.tmp, tb, d_keys, d_vals, total, 0,
+                                           end_bit, s),
+                                       "leiden: giant radix sort");
+                            tb = cub_need;
+                            cuda_check(cub::DeviceReduce::ReduceByKey(
+                                           p.tmp, tb, d_keys.Current(),
+                                           d_keys.Alternate(), d_vals.Current(),
+                                           d_vals.Alternate(), &p.kept[1],
+                                           AggI64Sum{}, total, s),
+                                       "leiden: giant reduce by key");
+                            int n_unique = 0;
+                            cuda_check(cudaMemcpyAsync(
+                                           &n_unique, &p.kept[1], sizeof(int),
+                                           cudaMemcpyDeviceToHost, s),
+                                       "leiden: giant unique read");
+                            cuda_check(cudaStreamSynchronize(s),
+                                       "leiden: giant unique sync");
+                            n_acc = n_unique;
+                            acc_k = d_keys.Alternate();
+                            acc_v = d_vals.Alternate();
+                            alt_k = d_keys.Current();
+                            alt_v = d_vals.Current();
+                        }
+                        e_lo = e_hi;
+                    }
+                }
+                if (n_acc > 0) {
+                    if (!oversized) {
+                        agg_giant_runs_kernel<<<grid_items(n_acc), kBlock, 0,
+                                                s>>>(acc_k, n_acc, cu_bits,
+                                                     p.g_start, p.g_end);
+                        CUDA_CHECK_LAST_ERROR(agg_giant_runs_kernel);
+                    }
+                    const int nmax = n_acc > G ? n_acc : G;
+                    agg_giant_write_kernel<<<grid_items(nmax), kBlock, 0, s>>>(
+                        acc_k, acc_v, n_acc, cu_bits, cu_mask, p.g_c, p.g_start,
+                        p.g_end, G, oversized ? out_written : i64{0},
+                        !oversized, ab.window_offset, plan.h_idx, plan.h_w,
+                        ab.cdeg);
+                    CUDA_CHECK_LAST_ERROR(agg_giant_write_kernel);
+                    out_written += n_acc;
+                }
+            }
+            if (oversized) {
+                cuda_check(
+                    cudaMemcpyAsync(&ab.cdeg[h_gc[0]], &out_written,
+                                    sizeof(i64), cudaMemcpyHostToDevice, s),
+                    "leiden: giant cdeg write");
             }
             blk.release();
         }
@@ -1542,7 +1350,7 @@ AggregatePlan aggregate_begin(const i64* indptr, const int* indices, EdgeW<K> w,
                n, ab.member_count, ab.window, ab.cdeg, ctl);
     c[k++].set(on, agg_count_kernel, dim3(grid_items(n)), dim3(kBlock), 0,
                indptr, cmap, n, ab.member_count, ab.window, ctl);
-    scan_calls(&c[k], ScanArray<int, i64>{ab.member_count}, ab.member_start,
+    scan_calls(&c[k], ScanArray<int, int>{ab.member_count}, ab.member_start,
                n + 1, cub, cub_bytes);
     k += 3;
     scan_calls(&c[k], ScanArray<i64, i64>{ab.window}, ab.window_offset, n + 1,
@@ -1551,9 +1359,10 @@ AggregatePlan aggregate_begin(const i64* indptr, const int* indices, EdgeW<K> w,
     c[k++].set(on, agg_scatter_kernel, dim3(grid_items(n)), dim3(kBlock), 0,
                cmap, n, ab.member_start, ab.member_count, ab.members,
                ab.window_offset, opt.gather, ab.clist, ab.clist_wide, ctl);
+    const HubScratch hs{hub.base, hub.cap, &ctl->hub_next};
     gather_calls<K>(&c[k], on, indptr, indices, w, khat, n, nnz, cmap, ab,
                     opt.gather, ab.window_offset, plan.h_idx, plan.h_w, ctl,
-                    HubScratch{hub.base, hub.cap, &ctl->hub_next});
+                    hs);
     k += 4;
     scan_calls(&c[k], ScanArray<i64, i64>{ab.cdeg}, ab.indptr_next, n + 1, cub,
                cub_bytes);
@@ -1591,22 +1400,18 @@ inline CoarseLevel aggregate_finish(i64 n, const int* cmap,
     if (nh) lv.hub = HubScratch{arena.push_bottom<int>(nh), hub_ints};
     arena.reserve_bottom(0);
     if (n_next > 0) {
-        if (has_heavy && nnz_next > kHeavyRowDeg) {
-            agg_compact_kernel<true><<<grid_rows(n_next), kBlock, 0, s>>>(
-                ab.window_offset, ab.cdeg, ab.indptr_next, n_next, plan.h_idx,
-                plan.h_w, lv.indices, lv.weights);
-            CUDA_CHECK_LAST_ERROR(agg_compact_kernel);
+        const bool split_heavy = has_heavy && nnz_next > kHeavyRowDeg;
+        agg_compact_kernel<<<grid_rows(n_next), kBlock, 0, s>>>(
+            ab.window_offset, ab.cdeg, ab.indptr_next, n_next, split_heavy,
+            plan.h_idx, plan.h_w, lv.indices, lv.weights);
+        CUDA_CHECK_LAST_ERROR(agg_compact_kernel);
+        if (split_heavy) {
             const i64 ntiles = (nnz_next + kHeavyTile - 1) / kHeavyTile;
             agg_compact_heavy_kernel<<<
                 grid_occ(agg_compact_heavy_kernel, ntiles, 1), kBlock, 0, s>>>(
                 ab.window_offset, ab.indptr_next, n_next, nnz_next, plan.h_idx,
                 plan.h_w, lv.indices, lv.weights);
             CUDA_CHECK_LAST_ERROR(agg_compact_heavy_kernel);
-        } else {
-            agg_compact_kernel<false><<<grid_rows(n_next), kBlock, 0, s>>>(
-                ab.window_offset, ab.cdeg, ab.indptr_next, n_next, plan.h_idx,
-                plan.h_w, lv.indices, lv.weights);
-            CUDA_CHECK_LAST_ERROR(agg_compact_kernel);
         }
     }
     arena.release_top();

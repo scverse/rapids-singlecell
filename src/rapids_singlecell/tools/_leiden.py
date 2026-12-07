@@ -626,7 +626,11 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
         # Each binding takes contiguous arrays of a single memory kind.
         kind = _current_memory_kind()
         if kind is None:
-            kind = _memory_kind(cp.empty(1, dtype=cp.uint8))
+            kind = (
+                _memory_kind(arrays[0])
+                if isinstance(arrays[0], cp.ndarray)
+                else _memory_kind(cp.empty(1, dtype=cp.uint8))
+            )
         arrays = tuple(a if a.flags.c_contiguous and _memory_kind(a) == kind else a.copy(order="C") for a in arrays)
         graph = SimpleNamespace(indptr=arrays[0], indices=arrays[1], data=arrays[2], host=False)
     elif host_input:
@@ -638,6 +642,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
         )
     else:
         graph = _to_device(csr)
+    pinned = _get_pinned(cp.cuda.Device().id).ptr
     fixed = set()
     while True:
         graph.nnz = int(graph.indices.shape[0])
@@ -646,6 +651,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
             indices=graph.indices,
             data=graph.data,
             use_weights=use_weights,
+            pinned=pinned,
             stream=cp.cuda.get_current_stream().ptr,
         )
         if info["neg"] or info["nonfinite"]:
@@ -791,6 +797,7 @@ _WORKSPACE_CACHE: dict[int, cp.ndarray] = {}
 _ARENA_CACHE: dict[int, list[cp.ndarray]] = {}
 _PINNED_CACHE: dict[int, cp.cuda.PinnedMemoryPointer] = {}
 _TOTAL_MEM: dict[int, int] = {}
+_READS_HOST_MEM: dict[int, bool] = {}
 _MAX_ARENA_CACHE_BLOCKS = 16
 
 
@@ -868,18 +875,6 @@ def _pop_cached_arena(device: int, kind: int | None) -> list[cp.ndarray]:
     return [b for b in blocks if kind in (None, _memory_kind(b))]
 
 
-def _allocate_workspace(nbytes: int, kind: int | None = None) -> cp.ndarray:
-    """A workspace of at least ``nbytes``: the cached one if large enough and in memory of ``kind`` (`_memory_kind`; None: active allocator)."""
-    if kind is None:
-        kind = _current_memory_kind()
-    buffer = _WORKSPACE_CACHE.pop(cp.cuda.Device().id, None)
-    reuse = buffer is not None and buffer.nbytes >= nbytes and kind in (None, _memory_kind(buffer))
-    if not (reuse and _workspace_cache_applies()):
-        buffer = None  # free the cached buffer first
-        buffer = cp.empty(nbytes, dtype=cp.uint8)
-    return buffer
-
-
 def _cache_workspace(buffer: cp.ndarray) -> int:
     device = cp.cuda.Device().id
     limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(device) // 16)
@@ -916,14 +911,18 @@ def _reads_host_memory(device: int) -> bool:
 
     True through the host page tables (ATS, e.g. GB10); HMM-only systems and discrete GPUs get a device copy.
     """
-    rt = cp.cuda.runtime
-    return all(
-        rt.deviceGetAttribute(attr, device)
-        for attr in (
-            rt.cudaDevAttrPageableMemoryAccess,
-            rt.cudaDevAttrPageableMemoryAccessUsesHostPageTables,
+    reads = _READS_HOST_MEM.get(device)
+    if reads is None:
+        rt = cp.cuda.runtime
+        reads = all(
+            rt.deviceGetAttribute(attr, device)
+            for attr in (
+                rt.cudaDevAttrPageableMemoryAccess,
+                rt.cudaDevAttrPageableMemoryAccessUsesHostPageTables,
+            )
         )
-    )
+        _READS_HOST_MEM[device] = reads
+    return reads
 
 
 def _host_labels(shape: tuple[int, int]) -> np.ndarray:
