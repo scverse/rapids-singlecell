@@ -788,7 +788,7 @@ void gather_calls(KernelCall* c, bool on, const i64* indptr, const int* indices,
         std::min<i64>(kAggSmallWindow, static_cast<i64>(gc.block));
     const bool need_small = on && nnz > gc.wide;
     const bool need_big = on && nnz > small_hi;
-    if (need_big) agg_block_smem_optin<K>();
+    agg_block_smem_optin<K>();
     const std::size_t small_smem = kAggSmallSlots * (sizeof(u64) + sizeof(int));
     const i64 gs = need_small ? grid_occ(agg_gather_block_kernel<K>, n, 1,
                                          kBlock, small_smem)

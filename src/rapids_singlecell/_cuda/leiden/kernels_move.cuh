@@ -1233,7 +1233,10 @@ __global__ void __launch_bounds__(kBlock)
             s_skip = skip;
         }
         __syncthreads();
-        if (s_skip) continue;
+        if (s_skip) {
+            __syncthreads();
+            continue;
+        }
         int* off = hs.base + m.off_at;
         int* cnt = hs.base + m.cnt_at;
         const int nb = m.nb;

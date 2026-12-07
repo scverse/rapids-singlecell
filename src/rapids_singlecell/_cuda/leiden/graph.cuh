@@ -277,7 +277,6 @@ class GraphChain {
         for (int i = 0; i < count; ++i) {
             const KernelCall& c = in_[static_cast<std::size_t>(i)];
             if (c.same(cur_[static_cast<std::size_t>(i)])) continue;
-            cur_[static_cast<std::size_t>(i)] = c;
             if (c.enabled()) {
                 const cudaKernelNodeParams p = c.params(args);
                 cuda_check(
@@ -293,6 +292,7 @@ class GraphChain {
                            "leiden: graph node disable");
                 on_[i] = 0;
             }
+            cur_[static_cast<std::size_t>(i)] = c;
         }
     }
 

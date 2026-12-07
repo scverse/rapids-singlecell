@@ -22,6 +22,7 @@ from scipy import sparse
 from scverse_misc import deprecated_arg
 
 import rapids_singlecell
+from rapids_singlecell._compat import DaskArray
 from rapids_singlecell._cuda import _leiden_cuda as _ld
 from rapids_singlecell._utils._multi_gpu import _copy_to_device as _copy_to_gpu
 from rapids_singlecell._utils._random import (
@@ -132,7 +133,8 @@ def leiden(
         Defaults to the connectivities written by :func:`~rapids_singlecell.pp.neighbors`.
         ``flavor='rsc'`` sums duplicate entries, clusters
         an asymmetric matrix as A + A.T (with a warning) and ignores the
-        diagonal (self-loops).
+        diagonal (self-loops; stored diagonal weights are still validated when
+        ``use_weights=True``).
     directed
         Must not be ``True``: the graph is treated as undirected.
     use_weights
@@ -197,7 +199,9 @@ def leiden(
         Further arguments for the clustering. ``flavor='rsc'`` accepts
         ``beta`` (randomness of the refinement, theta in :cite:t:`Traag2019`;
         only the default 0, which merges along the best edge, is supported),
-        ``initial_membership`` and ``objective_function='modularity'``.
+        ``initial_membership`` (1-D integer ids of length ``n_obs``, or the
+        restricted subset length when ``restrict_to`` is set) and
+        ``objective_function='modularity'``.
         ``flavor='cugraph'`` accepts ``max_iter`` (maximum number of levels,
         default 100) and ``objective_function='modularity'``.
 
@@ -421,8 +425,9 @@ def _leiden_rsc(
         del csr
         membership = _compact_initial_membership(initial_membership, n)
     if info["nnz_counted"] == 0:
-        codes = np.arange(n, dtype=np.int32)
-        return [SimpleNamespace(membership=codes, modularity=0.0, n_clusters=n) for _ in resolutions]
+        return [
+            SimpleNamespace(membership=np.arange(n, dtype=np.int32), modularity=0.0, n_clusters=n) for _ in resolutions
+        ]
     args = {
         "indices": graph.indices,
         "data": graph.data,
@@ -576,6 +581,9 @@ def _check_csr_storage(csr):
 
 def _as_csr(adjacency):
     """CSR with float weights, kept on the host or device it lives on."""
+    if isinstance(adjacency, DaskArray):
+        msg = "flavor='rsc' does not support Dask arrays as adjacency input."
+        raise TypeError(msg)
     device = cpx_sparse.issparse(adjacency)
     if (device or sparse.issparse(adjacency)) and adjacency.format == "coo":
         # tocsr sums duplicates in the data dtype (cupyx: with float atomics, in

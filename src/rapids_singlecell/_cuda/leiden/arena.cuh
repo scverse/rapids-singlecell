@@ -144,9 +144,9 @@ struct LayoutParams {
             throw std::invalid_argument("n and nnz must be >= 0");
         if (replicas < 1 || replicas > kMaxReplicas)
             throw std::invalid_argument("replicas must be in [1, 4]");
-        if (n_union() >= kMaxVertices)
+        if (n_union() >= kMaxVertices - 1)
             throw std::invalid_argument(
-                "graph too large: replicas * n must be < 2^30");
+                "graph too large: replicas * n must be < 2^30 - 1");
         if (subrounds < 1 || subrounds > kMaxSubrounds)
             throw std::invalid_argument("subrounds must be in [1, 4]");
     }

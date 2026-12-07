@@ -831,6 +831,22 @@ def test_dense_input():
 
 
 @needs_native
+@pytest.mark.parametrize("fmt", [sparse.csc_matrix, sparse.csr_array, cpx_sparse.csc_matrix])
+def test_sparse_input_formats(fmt):
+    """CSC and SciPy sparse array inputs match CSR."""
+    a = _graph("sbm")
+    assert_same(native(fmt(a)), native(a))
+
+
+@needs_native
+def test_dask_array_rejected():
+    da = pytest.importorskip("dask.array")
+    a = da.from_array(np.eye(4, dtype=np.float32), chunks=(2, 2))
+    with pytest.raises(TypeError, match="Dask"):
+        native(a)
+
+
+@needs_native
 def test_asymmetric_input_warns(adata_neighbors, unpatched_warn):
     a = _graph("pbmc68k")
     directed = sparse.triu(a, k=1, format="csr")
@@ -925,15 +941,43 @@ def test_bucketed_hub_rows(monkeypatch):
 
 
 @needs_native
+def test_multi_hub_pruning():
+    """Many hub rows (deg > 8192) with pruning enabled stay deterministic and connected."""
+    h, leaves = 256, 8200
+    n = h + leaves
+    hub_idx = np.tile(np.arange(h, n, dtype=np.int32), h)
+    leaf_idx = np.tile(np.arange(h, dtype=np.int32), leaves)
+    indptr = np.concatenate(
+        [
+            np.arange(h, dtype=np.int64) * leaves,
+            h * leaves + np.arange(leaves + 1, dtype=np.int64) * h,
+        ]
+    )
+    indices = np.concatenate([hub_idx, leaf_idx])
+    half_h, half_l = h // 2, leaves // 2
+    w_hl = np.full((h, leaves), 0.1, dtype=np.float32)
+    w_hl[:half_h, :half_l] = 2.0
+    w_hl[half_h:, half_l:] = 2.0
+    data = np.concatenate([w_hl.ravel(), w_hl.T.ravel()])
+    a = sparse.csr_matrix((data, indices, indptr), shape=(n, n))
+    a.has_sorted_indices = True
+    parts = native(a, 1.0, n_iterations=2)
+    assert_same(native(a, 1.0, n_iterations=2), parts)
+    assert _disconnected(a, parts[0].membership) == 0
+    assert parts[0].modularity == pytest.approx(_fp64_modularity(a, parts[0].membership, 1.0), rel=0, abs=1e-9)
+
+
+@needs_native
 @pytest.mark.parametrize(
     "adjacency",
     [
         sparse.csr_matrix((0, 0), dtype=np.float32),
+        sparse.csr_matrix((1, 1), dtype=np.float32),
         sparse.csr_matrix((5, 5), dtype=np.float32),
         sparse.identity(5, dtype=np.float32, format="csr"),  # diagonal only
         sparse.csr_matrix((np.zeros(2, np.float32), ([0, 1], [1, 0])), shape=(5, 5)),  # explicit zeros
     ],
-    ids=["no_vertices", "empty", "diagonal", "zeros"],
+    ids=["no_vertices", "single_vertex", "empty", "diagonal", "zeros"],
 )
 def test_no_counted_edges(adjacency):
     n = adjacency.shape[0]
@@ -942,6 +986,11 @@ def test_no_counted_edges(adjacency):
     for key in ("leiden_0.5", "leiden_1"):
         assert adata.obs[key].tolist() == [str(i) for i in range(n)]
     assert adata.uns["leiden"]["modularity"] == [0.0, 0.0]
+    parts = native(adjacency, [0.5, 1.0])
+    assert parts[0].membership is not parts[1].membership
+    if n:
+        parts[0].membership[0] = -1
+        assert parts[1].membership[0] == 0
 
 
 @needs_native
