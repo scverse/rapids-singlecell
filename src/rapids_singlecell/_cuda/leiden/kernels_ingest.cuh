@@ -1484,6 +1484,7 @@ nb::tuple canonicalize_impl(IdxPtr ip, const std::vector<i64>& raw, IdxPtr ix,
 struct SymDirMeta {
     u64 sym_wmax_bits;
     int not_exact;
+    int has_heavy;
 };
 
 __device__ __forceinline__ i64 sym_dir_lower_bound(IdxPtr arr, i64 lo, i64 hi,
@@ -1499,26 +1500,29 @@ __device__ __forceinline__ i64 sym_dir_lower_bound(IdxPtr arr, i64 lo, i64 hi,
 }
 
 __device__ __forceinline__ void flush_sym_meta(u64 max_bits, int not_exact,
+                                               int has_heavy,
                                                SymDirMeta* meta) {
     __shared__ u64 s_max[kWarpsPerBlock];
-    __shared__ int s_ne[kWarpsPerBlock];
+    __shared__ int s_flags[kWarpsPerBlock];
+    int flags = (not_exact ? 1 : 0) | (has_heavy ? 2 : 0);
     max_bits = warp_max(max_bits);
-    not_exact = warp_or(not_exact);
+    flags = warp_or(flags);
     const int lane = threadIdx.x & (kWarp - 1), w = threadIdx.x / kWarp;
     if (lane == 0) {
         s_max[w] = max_bits;
-        s_ne[w] = not_exact;
+        s_flags[w] = flags;
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         u64 bm = 0;
-        int bne = 0;
+        int bflags = 0;
         for (int i = 0; i < kWarpsPerBlock; ++i) {
             if (s_max[i] > bm) bm = s_max[i];
-            bne |= s_ne[i];
+            bflags |= s_flags[i];
         }
         if (bm) atomicMax(&meta->sym_wmax_bits, bm);
-        if (bne) atomicExch(&meta->not_exact, 1);
+        if (bflags & 1) atomicExch(&meta->not_exact, 1);
+        if (bflags & 2) atomicExch(&meta->has_heavy, 1);
     }
 }
 
@@ -1681,6 +1685,7 @@ __global__ void sym_dir_emit_linear_kernel(
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
     u64 max_bits = 0;
     int not_exact = 0;
+    int has_heavy = 0;
     auto track = [&](OutW wo, OutW wi) {
         const u64 sb =
             weight_bits(static_cast<double>(wo) + static_cast<double>(wi));
@@ -1694,6 +1699,7 @@ __global__ void sym_dir_emit_linear_kernel(
         const i64 e = indptr[v + 1];
         const int dc = drop_cnt[v];
         i64 ob = out_indptr[v];
+        if (lane == 0 && out_indptr[v + 1] - ob > kHeavyRowDeg) has_heavy = 1;
         if (dc == 0) {
             for (i64 j = b + lane; j < e; j += kWarp) {
                 const OutW rw = rev_w[j];
@@ -1750,7 +1756,7 @@ __global__ void sym_dir_emit_linear_kernel(
             }
         }
     }
-    flush_sym_meta(max_bits, not_exact, meta);
+    flush_sym_meta(max_bits, not_exact, has_heavy, meta);
 }
 
 // Build a symmetric traversal CSR with unique columns per row (surviving
@@ -1777,7 +1783,7 @@ nb::tuple run_symmetrize_directed(IdxPtr indptr, IdxPtr indices, const WI* data,
         }
         return nb::make_tuple(indptr_out, empty(0, "int32"),
                               empty(0, out_dtype), empty(0, out_dtype), 0.0,
-                              true);
+                              true, false);
     }
 
     std::size_t scan_bytes = 0;
@@ -1851,7 +1857,7 @@ nb::tuple run_symmetrize_directed(IdxPtr indptr, IdxPtr indices, const WI* data,
     nb::object in_out = empty(out_nnz, out_dtype);
     if (out_nnz == 0)
         return nb::make_tuple(indptr_out, indices_out, data_out, in_out, 0.0,
-                              true);
+                              true, false);
 
     auto d_idx_out =
         nb::cast<nb::ndarray<int, nb::c_contig>>(indices_out).data();
@@ -1884,7 +1890,7 @@ nb::tuple run_symmetrize_directed(IdxPtr indptr, IdxPtr indices, const WI* data,
         }
     }
 
-    SymDirMeta h_meta{0, 0};
+    SymDirMeta h_meta{0, 0, 0};
     {
         nb::gil_scoped_release release;
         run_synced(s, [&] {
@@ -1912,8 +1918,9 @@ nb::tuple run_symmetrize_directed(IdxPtr indptr, IdxPtr indices, const WI* data,
     }
     const double sym_wmax = value_from_bits(h_meta.sym_wmax_bits, false);
     const bool exact_f32 = h_meta.not_exact == 0;
+    const bool has_heavy = h_meta.has_heavy != 0;
     return nb::make_tuple(indptr_out, indices_out, data_out, in_out, sym_wmax,
-                          exact_f32);
+                          exact_f32, has_heavy);
 }
 
 inline void register_ingest_api(nb::module_& m) {
@@ -1926,9 +1933,12 @@ inline void register_ingest_api(nb::module_& m) {
                     "indptr must be 1-D with n + 1 entries");
             const i64 n = static_cast<i64>(indptr.size()) - 1;
             const i64 nnz = static_cast<i64>(indices.size());
-            if (n >= kMaxVertices || static_cast<i64>(data.size()) != nnz)
+            if (n >= kMaxVertices - 1)
                 throw std::invalid_argument(
-                    "leiden: invalid symmetrize_directed shape");
+                    "leiden: n must be in [0, 2^30 - 1)");
+            if (static_cast<i64>(data.size()) != nnz)
+                throw std::invalid_argument(
+                    "data and indices must have equal length");
             check_csr_devices(indptr, indices, data);
             const IdxPtr ip = check_idx_array(indptr, "indptr");
             const IdxPtr ix = check_idx_array(indices, "indices");
@@ -2112,6 +2122,7 @@ void register_narrow_indices(nb::module_& m) {
 
 inline void register_ingest(nb::module_& m) {
     m.attr("FLAG_DIRECTED_EXACT_F32") = static_cast<u32>(kFlagDirectedExactF32);
+    m.attr("HEAVY_ROW_DEG") = kHeavyRowDeg;
     register_ingest_api(m);
     REGISTER_GPU_BINDINGS(register_narrow_indices, m);
 }
