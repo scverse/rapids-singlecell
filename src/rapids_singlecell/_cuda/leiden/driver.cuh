@@ -826,6 +826,18 @@ inline ArenaGrower python_grower(nb::handle alloc, nb::handle free,
         nb::gil_scoped_acquire gil;
         free(reinterpret_cast<std::uintptr_t>(p));
     };
+    g.free_nothrow = [free](void* p) noexcept {
+        try {
+            nb::gil_scoped_acquire gil;
+            nb::error_scope scope;
+            try {
+                free(reinterpret_cast<std::uintptr_t>(p));
+            } catch (nb::python_error& e) {
+                e.discard_as_unraisable(free);
+            }
+        } catch (...) {
+        }
+    };
     return g;
 }
 

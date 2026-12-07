@@ -378,10 +378,12 @@ inline std::size_t arena_bytes(const LayoutParams& p) {
 }
 
 // Device blocks of the caller's allocator (both called with the stream's work
-// that used a freed block ordered or finished).
+// that used a freed block ordered or finished). `free_nothrow`, when set,
+// frees best-effort without letting exceptions escape (used from destructors).
 struct ArenaGrower {
     std::function<void*(std::size_t)> alloc;
     std::function<void(void*)> free;
+    std::function<void(void*)> free_nothrow;
 };
 
 // The level stack and the holey contraction output, bump-allocated on the
