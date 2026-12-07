@@ -9,7 +9,6 @@ import cupy as cp
 import numpy as np
 import pandas as pd
 from natsort import natsorted
-from scanpy.tools._utils_clustering import restrict_adjacency
 from scverse_misc import Deprecation, deprecated, deprecated_arg
 
 from rapids_singlecell._keys import _resolve_obsm_key
@@ -273,7 +272,7 @@ def louvain(
     adjacency = _use_graph(adata, use, adjacency=adjacency, obsp=obsp, neighbors_key=neighbors_key)
     if restrict_to is not None:
         restrict_key, restrict_categories = restrict_to
-        adjacency, restrict_indices = restrict_adjacency(
+        adjacency, restrict_indices = _restrict_adjacency(
             adata,
             restrict_key,
             restrict_categories=restrict_categories,
@@ -408,6 +407,25 @@ def kmeans(
         return labels
     adata.obs[key] = labels
     return None
+
+
+def _restrict_adjacency(
+    adata: AnnData,
+    restrict_key: str,
+    *,
+    restrict_categories: Sequence[str],
+    adjacency: sparse.spmatrix,
+) -> tuple[sparse.spmatrix, np.ndarray]:
+    """Subset `adjacency` to cells in `restrict_categories` of `adata.obs[restrict_key]`."""
+    if not isinstance(restrict_categories[0], str):
+        raise ValueError("You need to use strings to label categories, e.g. '1' instead of 1.")
+    for c in restrict_categories:
+        if c not in adata.obs[restrict_key].cat.categories:
+            raise ValueError(f"{c!r} is not a valid category for {restrict_key!r}")
+    restrict_indices = adata.obs[restrict_key].isin(restrict_categories).to_numpy()
+    adjacency = adjacency[restrict_indices, :]
+    adjacency = adjacency[:, restrict_indices]
+    return adjacency, restrict_indices
 
 
 def _rename_groups(adata, *, restrict_key, restrict_categories, restrict_indices, groups):
