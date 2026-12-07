@@ -58,6 +58,7 @@ if TYPE_CHECKING:
 _HOST_ZERO_COPY = True
 _H2D_CHUNK_BYTES = 1 << 23
 _MAX_MASK_SIZE = np.iinfo(np.int32).max  # CuPy's boolean indexing counts positions in int32
+_DIRECTED_PACK_THRESHOLD = 2**31  # above this: fall back to complex-packed symmetrization
 _WORKSPACE_CACHE_BYTES = 1 << 31  # see `_WORKSPACE_CACHE`; 0 disables it
 _N_ITER_WARN = 20  # above this: warn and run the -1 rule
 _MAX_RESOLUTION = 2.0**20  # bound of the integer no-overflow proof
@@ -919,7 +920,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool, directed: bool = False)
                 msg = f"The adjacency is still not {problem} after fixing it."
                 raise RuntimeError(msg)
             fixed.add(problem)
-            if problem == "symmetric" and directed and 2 * graph.nnz < 2**31:
+            if problem == "symmetric" and directed and 2 * graph.nnz < _DIRECTED_PACK_THRESHOLD:
                 # Each arc contributes twice to the traversal volume (outgoing and incoming).
                 info["nnz_counted"] *= 2
                 return _symmetrize_directed(graph, info, use_weights=use_weights), info, True
@@ -942,7 +943,11 @@ def _ingest(csr, *, use_weights: bool, host_input: bool, directed: bool = False)
                     graph.nnz = int(graph.indices.shape[0])
                 # Each arc contributes twice to the traversal volume (outgoing and incoming).
                 info["nnz_counted"] *= 2
-                return _symmetrize(graph, n, info["wmax"], directed=True), info, True
+                sym = _symmetrize(graph, n, info["wmax"], directed=True)
+                if n > 0:
+                    xp = np if sym.host else cp
+                    info["has_heavy"] = bool(int(xp.diff(sym.indptr).max()) > _ld.HEAVY_ROW_DEG)
+                return sym, info, True
             else:
                 asymmetric_underflow = False
                 msg = "adjacency is not symmetric; clustering A + A.T instead."
@@ -1116,7 +1121,7 @@ def _symmetrize_directed(graph: SimpleNamespace, info: dict, *, use_weights: boo
 
     Surviving outgoing entries stay in sorted order, followed by an appended incoming-only tail that may be unsorted.
     """
-    indptr, indices, data, incoming, sym_wmax, exact_f32 = _ld.symmetrize_directed(
+    indptr, indices, data, incoming, sym_wmax, exact_f32, has_heavy = _ld.symmetrize_directed(
         graph.indptr,
         indices=graph.indices,
         data=graph.data,
@@ -1124,6 +1129,7 @@ def _symmetrize_directed(graph: SimpleNamespace, info: dict, *, use_weights: boo
         stream=cp.cuda.get_current_stream().ptr,
     )
     info["sym_wmax"] = float(sym_wmax)
+    info["has_heavy"] = bool(has_heavy)
     if exact_f32:
         info["flags"] |= _ld.FLAG_DIRECTED_EXACT_F32
     return SimpleNamespace(indptr=indptr, indices=indices, data=data, incoming=incoming, host=False)
@@ -1147,17 +1153,23 @@ def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float, *, directed: 
             # power-of-two fixed-point quantization (shifting s0 by +1).
             min_pos = float(np.nextafter(0.0, 1.0))
             data = xp.maximum(data * 0.5, min_pos)
-    a = sp.csr_matrix((data, indices, indptr), shape=(n, n))
     # Packing A and A.T into separate components gives both directions the
     # same CSR offsets. Even reciprocal float64 maxima stay representable.
     if directed:
-        reverse = xp.zeros(data.shape, dtype=xp.result_type(data.dtype, np.complex64))
+        complex_dtype = xp.result_type(data.dtype, np.complex64)
+        forward = xp.zeros(data.shape, dtype=complex_dtype)
+        forward.real = data
+        reverse = xp.zeros(data.shape, dtype=complex_dtype)
         reverse.imag = data  # a copy preserves fp32 subnormals, unlike multiplication by 1j
-        a = (a + sp.csr_matrix((reverse, indices, indptr), shape=a.shape).T).tocsr()
+        a = (
+            sp.csr_matrix((forward, indices, indptr), shape=(n, n))
+            + sp.csr_matrix((reverse, indices, indptr), shape=(n, n)).T
+        ).tocsr()
         a.sort_indices()
         incoming = xp.ascontiguousarray(a.data.imag)
         a.data = xp.ascontiguousarray(a.data.real)
     else:
+        a = sp.csr_matrix((data, indices, indptr), shape=(n, n))
         a = (a + a.T).tocsr()
     if host and not graph.host:
         result = _to_device(a)

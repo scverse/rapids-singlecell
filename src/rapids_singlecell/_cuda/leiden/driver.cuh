@@ -932,9 +932,6 @@ inline DriverResult call_leiden(
     const i64 nnz = static_cast<i64>(indices.size());
     if (static_cast<i64>(data.size()) != nnz)
         throw std::invalid_argument("data and indices must have equal length");
-    if (incoming && !use_weights)
-        throw std::invalid_argument(
-            "directed inputs require explicit arc weights");
     if (n >= kMaxVertices - 1)
         throw std::invalid_argument("leiden: n must be < 2^30 - 1");
     const bool host = check_csr_devices(indptr, indices, data);

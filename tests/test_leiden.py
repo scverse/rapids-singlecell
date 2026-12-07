@@ -2050,6 +2050,65 @@ def test_directed_reciprocal_weights_at_float64_limit():
 
 
 @needs_native
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("device", [False, True])
+def test_directed_complex_pack_fallback(dtype, device, monkeypatch):
+    a = _graph("rings")
+    back = sparse.tril(a, k=-1, format="csr")
+    back.data[::2] = 0
+    back.eliminate_zeros()
+    arcs = (sparse.triu(a, k=1, format="csr") + back.multiply(0.25)).astype(dtype)
+    arcs.setdiag(dtype(2.0))
+    arcs.sort_indices()
+    resolutions = [0.5, 1.5]
+    expected = native(arcs, resolutions, directed=True)
+    monkeypatch.setattr(_leiden, "_DIRECTED_PACK_THRESHOLD", 0)
+    mat = cpx_sparse.csr_matrix(arcs) if device else arcs
+    assert_same(native(mat, resolutions, directed=True), expected)
+    if not device:
+        # Exercise the CPU scipy.sparse complex-packing path even on non-ATS GPUs.
+        clean = arcs.copy()
+        clean.setdiag(0)
+        clean.eliminate_zeros()
+        g = SimpleNamespace(indptr=clean.indptr, indices=clean.indices, data=clean.data, nnz=clean.nnz, host=True)
+        sym = _leiden._symmetrize(g, clean.shape[0], float(clean.data.max()), directed=True)
+        out_m = sparse.csr_matrix((sym.data, sym.indices, sym.indptr), shape=clean.shape)
+        in_m = sparse.csr_matrix((sym.incoming, sym.indices, sym.indptr), shape=clean.shape)
+        np.testing.assert_array_equal((out_m - clean).data, 0)
+        np.testing.assert_array_equal((in_m - clean.T).data, 0)
+
+
+@needs_native
+def test_directed_int64_indices_hub_and_determinism(monkeypatch):
+    a = _graph("rings")
+    arcs = sparse.triu(a, k=1, format="csr") + sparse.tril(a, k=-1, format="csr").multiply(0.5)
+    arcs64 = _with_index_dtypes(arcs, np.int64, np.int64)
+    expected = native(arcs, [0.5, 1.5], directed=True)
+    assert_same(native(arcs64, [0.5, 1.5], directed=True), expected)
+    assert_same(native(cpx_sparse.csr_matrix(arcs64), [0.5, 1.5], directed=True), expected)
+    # Hub with out-degree 0 and in-degree > 1024: only crosses HEAVY_ROW_DEG after adding in-edges.
+    n = _leiden._ld.HEAVY_ROW_DEG + 100
+    leaves = np.arange(1, n, dtype=np.int32)
+    nxt = np.roll(leaves, -1)
+    rows = np.concatenate([leaves, leaves])
+    cols = np.concatenate([np.zeros_like(leaves), nxt])
+    vals = np.concatenate([np.full(leaves.size, 0.5, dtype=np.float32), np.ones(leaves.size, dtype=np.float32)])
+    hub = sparse.csr_matrix((vals, (rows, cols)), shape=(n, n))
+    hub.sort_indices()
+    _, info_sym, _ = _leiden._ingest(hub, use_weights=True, host_input=False, directed=True)
+    assert info_sym["has_heavy"] is True
+    parts = native(hub, [0.5, 1.0], directed=True)
+    assert_same(parts, native(hub, [0.5, 1.0], directed=True))
+    for res, part in zip([0.5, 1.0], parts, strict=True):
+        assert part.modularity == pytest.approx(_fp64_modularity(hub, part.membership, res, directed=True), abs=1e-9)
+        assert _disconnected(hub, part.membership) == 0
+    monkeypatch.setattr(_leiden, "_DIRECTED_PACK_THRESHOLD", 0)
+    _, info_pack, _ = _leiden._ingest(hub, use_weights=True, host_input=False, directed=True)
+    assert info_pack["has_heavy"] is True
+    assert_same(native(hub, [0.5, 1.0], directed=True), parts)
+
+
+@needs_native
 def test_explicit_zeros_self_loops_and_unweighted():
     """Stored zeros and the diagonal change nothing; use_weights=False equals
     weight 1 on every stored nonzero (explicit zeros stay uncounted)."""
