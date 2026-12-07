@@ -91,10 +91,10 @@ __device__ __forceinline__ void flush_scan_partial(ScanPartial p,
 template <typename WI>
 __device__ __forceinline__ void ingest_scan_entry(IdxPtr indices,
                                                   EntryValue<WI> val, i64 v,
-                                                  i64 rb, i64 j, i64 n,
+                                                  i64 rb, i64 j, i64 n_global,
                                                   ScanPartial& p) {
     const i64 u = indices[j];
-    if (u < 0 || u >= n) {
+    if (u < 0 || u >= n_global) {
         p.flags |= kFlagBadIndex;
         return;
     }
@@ -120,18 +120,19 @@ __device__ __forceinline__ void ingest_scan_entry(IdxPtr indices,
 
 template <typename WI>
 __global__ void ingest_scan_kernel(IdxPtr indptr, IdxPtr indices,
-                                   EntryValue<WI> val, i64 n, i64 nnz,
-                                   Control* ctl) {
+                                   EntryValue<WI> val, i64 n_local, i64 nnz,
+                                   i64 v0, i64 n_global, Control* ctl) {
     const int lane = threadIdx.x & (kWarp - 1);
     const i64 warp0 =
         static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
     ScanPartial p;
-    for (i64 v = warp0; v < n; v += nwarps) {
-        const i64 b = indptr[v];
-        const i64 e = indptr[v + 1];
+    for (i64 lv = warp0; lv < n_local; lv += nwarps) {
+        const i64 v = v0 + lv;
+        const i64 b = indptr[lv];
+        const i64 e = indptr[lv + 1];
         if (lane == 0) {
-            if (e < b || (v == 0 && b != 0) || (v == n - 1 && e != nnz))
+            if (e < b || (lv == 0 && b != 0) || (lv == n_local - 1 && e != nnz))
                 p.flags |= kFlagBadIndptr;
             if (e - b >= (1ll << 31)) p.flags |= kFlagRowTooLong;
         }
@@ -141,14 +142,15 @@ __global__ void ingest_scan_kernel(IdxPtr indptr, IdxPtr indices,
             continue;  // handled by edge-partitioned heavy kernel
         }
         for (i64 j = b + lane; j < e; j += kWarp)
-            ingest_scan_entry(indices, val, v, b, j, n, p);
+            ingest_scan_entry(indices, val, v, b, j, n_global, p);
     }
     flush_scan_partial(p, ctl);
 }
 
 template <typename WI>
 __global__ void ingest_scan_heavy_kernel(IdxPtr indptr, IdxPtr indices,
-                                         EntryValue<WI> val, i64 n, i64 nnz,
+                                         EntryValue<WI> val, i64 n_local,
+                                         i64 nnz, i64 v0, i64 n_global,
                                          Control* ctl) {
     __shared__ i64 s_rows[3];
     const int tid = threadIdx.x;
@@ -158,9 +160,11 @@ __global__ void ingest_scan_heavy_kernel(IdxPtr indptr, IdxPtr indices,
         const i64 e0 = t * kHeavyTile;
         const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
         for_each_heavy_row_in_tile(
-            indptr, n, e0, e1, s_rows, [&](i64 v, i64 rb, i64, i64 sb, i64 se) {
+            indptr, n_local, e0, e1, s_rows,
+            [&](i64 lv, i64 rb, i64, i64 sb, i64 se) {
+                const i64 v = v0 + lv;
                 for (i64 j = sb + tid; j < se; j += blockDim.x)
-                    ingest_scan_entry(indices, val, v, rb, j, n, p);
+                    ingest_scan_entry(indices, val, v, rb, j, n_global, p);
             });
     }
     flush_scan_partial(p, ctl);
@@ -171,6 +175,7 @@ struct IngestInfo {
     u64 wmax_bits = 0;
     double wmax = 0.0;  // max counted value (1.0 for unit weights)
     i64 n_counted = 0;  // nnz_c
+    i64 n_upper = 0;    // counted entries with v < u
     u64 h_fwd = 0, h_rev = 0;
     bool has_heavy = false;
 };
@@ -365,11 +370,15 @@ __global__ void __launch_bounds__(kBlock)
 // errors raise; weight errors and the fix-up conditions come back as flags.
 template <typename WI>
 IngestInfo run_ingest_check(IdxPtr indptr, IdxPtr indices, const WI* data,
-                            i64 n, i64 nnz, bool use_weights, Control* ctl,
-                            void* pinned, cudaStream_t s) {
-    if (n < 0 || n >= kMaxVertices - 1)  // and its CUB scans fit
+                            i64 n_local, i64 nnz, bool use_weights,
+                            Control* ctl, void* pinned, cudaStream_t s,
+                            i64 v0 = 0, i64 n_global = -1) {
+    if (n_global < 0) n_global = n_local;
+    if (n_global < 0 || n_global >= kMaxVertices - 1)  // and its CUB scans fit
         throw std::invalid_argument("leiden: n must be in [0, 2^30 - 1)");
-    if (n == 0) {
+    if (v0 < 0 || n_local < 0 || v0 + n_local > n_global)
+        throw std::invalid_argument("leiden: row range out of bounds");
+    if (n_local == 0) {
         if (nnz != 0)
             throw std::invalid_argument("leiden: indptr must end at nnz");
         i64 first = 0;
@@ -392,8 +401,8 @@ IngestInfo run_ingest_check(IdxPtr indptr, IdxPtr indices, const WI* data,
     const EntryValue<WI> val{data, use_weights};
     clear_control(ctl, s);
     ingest_scan_kernel<WI>
-        <<<grid_occ(ingest_scan_kernel<WI>, n, kWarpsPerBlock), kBlock, 0, s>>>(
-            indptr, indices, val, n, nnz, ctl);
+        <<<grid_occ(ingest_scan_kernel<WI>, n_local, kWarpsPerBlock), kBlock, 0,
+           s>>>(indptr, indices, val, n_local, nnz, v0, n_global, ctl);
     CUDA_CHECK_LAST_ERROR(ingest_scan_kernel);
     Control h = read_control(ctl, s, pinned);
     const bool has_heavy = (h.flags & kFlagHasHeavy) != 0;
@@ -401,7 +410,7 @@ IngestInfo run_ingest_check(IdxPtr indptr, IdxPtr indices, const WI* data,
         const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
         ingest_scan_heavy_kernel<WI>
             <<<grid_occ(ingest_scan_heavy_kernel<WI>, ntiles, 1), kBlock, 0,
-               s>>>(indptr, indices, val, n, nnz, ctl);
+               s>>>(indptr, indices, val, n_local, nnz, v0, n_global, ctl);
         CUDA_CHECK_LAST_ERROR(ingest_scan_heavy_kernel);
         h = read_control(ctl, s, pinned);
     }
@@ -416,18 +425,23 @@ IngestInfo run_ingest_check(IdxPtr indptr, IdxPtr indices, const WI* data,
     if (info.n_counted >= kMaxCountedEntries)
         throw std::invalid_argument(
             "leiden: graphs with >= 2^40 counted entries are not supported");
-    if (info.h_fwd != info.h_rev || 2 * h.n_upper != info.n_counted) {
+    info.n_upper = h.n_upper;
+    if (v0 == 0 && n_local == n_global) {
+        if (info.h_fwd != info.h_rev || 2 * info.n_upper != info.n_counted) {
+            info.flags |= kFlagAsymmetric;
+        } else if (info.n_counted > 0 &&
+                   !(info.flags &
+                     (kFlagNonCanonical | kFlagNegative | kFlagNonFinite))) {
+            const i64 ntiles = (nnz + kSymTile - 1) / kSymTile;
+            ingest_verify_sym_kernel<WI>
+                <<<grid_occ(ingest_verify_sym_kernel<WI>, ntiles, 1), kBlock, 0,
+                   s>>>(indptr, indices, val, n_local, nnz, ctl);
+            CUDA_CHECK_LAST_ERROR(ingest_verify_sym_kernel);
+            h = read_control(ctl, s, pinned);
+            info.flags = h.flags & ~kFlagHasHeavy;
+        }
+    } else if (info.h_fwd != info.h_rev || 2 * info.n_upper != info.n_counted) {
         info.flags |= kFlagAsymmetric;
-    } else if (info.n_counted > 0 &&
-               !(info.flags &
-                 (kFlagNonCanonical | kFlagNegative | kFlagNonFinite))) {
-        const i64 ntiles = (nnz + kSymTile - 1) / kSymTile;
-        ingest_verify_sym_kernel<WI>
-            <<<grid_occ(ingest_verify_sym_kernel<WI>, ntiles, 1), kBlock, 0,
-               s>>>(indptr, indices, val, n, nnz, ctl);
-        CUDA_CHECK_LAST_ERROR(ingest_verify_sym_kernel);
-        h = read_control(ctl, s, pinned);
-        info.flags = h.flags & ~kFlagHasHeavy;
     }
     info.wmax = value_from_bits(info.wmax_bits,
                                 !val.weighted || std::is_same_v<WI, float>);
@@ -744,7 +758,7 @@ struct QSrcUnit {
 // I2, warp per row; also writes the int64 offsets and int32 indices copies.
 template <typename Src>
 __global__ void quantize_degrees_kernel(IdxPtr indptr, IdxPtr indices, Src src,
-                                        i64 n, ClassThresholds th,
+                                        i64 n_local, i64 v0, ClassThresholds th,
                                         bool split_heavy,
                                         i64* __restrict__ indptr64,
                                         int* __restrict__ idx32,
@@ -758,15 +772,18 @@ __global__ void quantize_degrees_kernel(IdxPtr indptr, IdxPtr indices, Src src,
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
     i64 two_m = 0, hub = 0, heavy = 0;
     i64 cls[kNumClasses] = {};
-    for (i64 v = warp0; v < n; v += nwarps) {
-        const i64 b = indptr[v];
-        const i64 e = indptr[v + 1];
+    for (i64 lv = warp0; lv < n_local; lv += nwarps) {
+        const i64 v = v0 + lv;
+        const i64 b = indptr[lv];
+        const i64 e = indptr[lv + 1];
         const i64 deg = e - b;
         if (split_heavy && deg > kHeavyRowDeg) {
             if (lane == 0) {
                 const int c = degree_class(deg, th);
-                indptr64[v] = b;
-                if (v == n - 1) indptr64[n] = e;
+                if (indptr64) {
+                    indptr64[lv] = b;
+                    if (lv == n_local - 1) indptr64[n_local] = e;
+                }
                 khat[v] = 0;
                 hub += hub_ints(deg);
                 ++heavy;
@@ -783,8 +800,10 @@ __global__ void quantize_degrees_kernel(IdxPtr indptr, IdxPtr indices, Src src,
         k = warp_sum(k);
         if (lane == 0) {
             const int c = degree_class(deg, th);
-            indptr64[v] = b;
-            if (v == n - 1) indptr64[n] = e;
+            if (indptr64) {
+                indptr64[lv] = b;
+                if (lv == n_local - 1) indptr64[n_local] = e;
+            }
             khat[v] = k;
             two_m += k;
             hub += hub_ints(deg);
@@ -825,8 +844,8 @@ __global__ void quantize_degrees_kernel(IdxPtr indptr, IdxPtr indices, Src src,
 
 template <typename Src>
 __global__ void quantize_degrees_heavy_kernel(IdxPtr indptr, IdxPtr indices,
-                                              Src src, i64 n, i64 nnz,
-                                              int* __restrict__ idx32,
+                                              Src src, i64 n_local, i64 v0,
+                                              i64 nnz, int* __restrict__ idx32,
                                               i64* __restrict__ khat,
                                               Control* ctl) {
     __shared__ i64 s_rows[3];
@@ -839,7 +858,9 @@ __global__ void quantize_degrees_heavy_kernel(IdxPtr indptr, IdxPtr indices,
         const i64 e0 = t * kHeavyTile;
         const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
         for_each_heavy_row_in_tile(
-            indptr, n, e0, e1, s_rows, [&](i64 v, i64, i64, i64 sb, i64 se) {
+            indptr, n_local, e0, e1, s_rows,
+            [&](i64 lv, i64, i64, i64 sb, i64 se) {
+                const i64 v = v0 + lv;
                 i64 k = 0;
                 for (i64 j = sb + tid; j < se; j += blockDim.x) {
                     const i64 u = indices[j];
@@ -925,12 +946,12 @@ inline void check_gamma(double gamma) {
 }
 
 // I2 (+ I4) for one scale; the input passed I1 without a pending fix-up.
-inline QuantizeResult run_quantize(IdxPtr indptr, IdxPtr indices,
-                                   const void* data, bool data_f32, i64 n,
-                                   i64 nnz, bool use_weights, double gamma,
-                                   const IngestInfo& info, Layout& L,
-                                   const ClassThresholds& th,
-                                   cudaStream_t stream) {
+inline QuantizeResult run_quantize(
+    IdxPtr indptr, IdxPtr indices, const void* data, bool data_f32, i64 n,
+    i64 nnz, bool use_weights, double gamma, const IngestInfo& info, Layout& L,
+    const ClassThresholds& th, cudaStream_t stream, i64 v0 = 0, i64 v1 = -1) {
+    if (v1 < 0) v1 = n;
+    const i64 n_local = v1 - v0;
     check_gamma(gamma);
     if (info.flags & (kFlagNonCanonical | kFlagAsymmetric))
         throw std::invalid_argument(
@@ -963,7 +984,9 @@ inline QuantizeResult run_quantize(IdxPtr indptr, IdxPtr indices,
     clear_control(ctl, stream);
     int* idx32 = idx_is_32 && !host ? nullptr : L.l0.indices;
     float* wf32_copy = host ? L.l0.wf32 : nullptr;
-    res.indptr = L.l0.indptr;
+    res.indptr = (L.p.borrow_indptr && indptr.is64)
+                     ? static_cast<const i64*>(indptr.p)
+                     : L.l0.indptr;
     res.indices = idx32 != nullptr ? idx32 : static_cast<const int*>(indices.p);
     res.wf32 = res.wkind != WKind::F32 ? nullptr
                : wf32_copy != nullptr  ? wf32_copy
@@ -971,21 +994,21 @@ inline QuantizeResult run_quantize(IdxPtr indptr, IdxPtr indices,
     res.wq = res.wkind == WKind::I64 ? L.l0.wq : nullptr;
 
     const bool split_heavy = info.has_heavy && nnz > kHeavyRowDeg;
-    if (n > 0) {
+    if (n_local > 0) {
         auto launch = [&](auto src) {
             using Src = decltype(src);
             const unsigned g =
-                grid_occ(quantize_degrees_kernel<Src>, n, kWarpsPerBlock);
+                grid_occ(quantize_degrees_kernel<Src>, n_local, kWarpsPerBlock);
             quantize_degrees_kernel<Src><<<g, kBlock, 0, stream>>>(
-                indptr, indices, src, n, th, split_heavy, L.l0.indptr, idx32,
-                L.l0.khat, ctl);
+                indptr, indices, src, n_local, v0, th, split_heavy, L.l0.indptr,
+                idx32, L.l0.khat, ctl);
             CUDA_CHECK_LAST_ERROR(quantize_degrees_kernel);
             if (split_heavy) {
                 const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
                 quantize_degrees_heavy_kernel<Src>
                     <<<grid_occ(quantize_degrees_heavy_kernel<Src>, ntiles, 1),
-                       kBlock, 0, stream>>>(indptr, indices, src, n, nnz, idx32,
-                                            L.l0.khat, ctl);
+                       kBlock, 0, stream>>>(indptr, indices, src, n_local, v0,
+                                            nnz, idx32, L.l0.khat, ctl);
                 CUDA_CHECK_LAST_ERROR(quantize_degrees_heavy_kernel);
             }
         };
@@ -1009,7 +1032,7 @@ inline QuantizeResult run_quantize(IdxPtr indptr, IdxPtr indices,
             else
                 launch(QSrcF32{wf, std::ldexp(1.0f, res.s)});
         }
-    } else {
+    } else if (L.l0.indptr) {
         cuda_check(cudaMemsetAsync(L.l0.indptr, 0, sizeof(i64), stream),
                    "leiden: empty indptr");
     }
@@ -1017,7 +1040,7 @@ inline QuantizeResult run_quantize(IdxPtr indptr, IdxPtr indices,
     // I4: replica union (iteration 1; rebuilt when s changes)
     if (L.p.replicas > 1 && n > 0) {
         replicate_union_verts_kernel<<<grid_items(L.p.n_union()), kBlock, 0,
-                                       stream>>>(L.l0.indptr, L.l0.khat, n, nnz,
+                                       stream>>>(res.indptr, L.l0.khat, n, nnz,
                                                  L.p.replicas, L.uni.indptr,
                                                  L.uni.khat);
         CUDA_CHECK_LAST_ERROR(replicate_union_verts_kernel);
@@ -1046,6 +1069,7 @@ inline nb::dict info_dict(const IngestInfo& r, bool idx64) {
     d["canonical"] = (r.flags & kFlagNonCanonical) == 0;
     d["symmetric"] = (r.flags & kFlagAsymmetric) == 0;
     d["nnz_counted"] = r.n_counted;
+    d["n_upper"] = r.n_upper;
     d["wmax_bits"] = r.wmax_bits;
     d["idx64"] = idx64;
     d["flags"] = r.flags;
@@ -1067,12 +1091,13 @@ inline IngestInfo info_from_dict(const nb::dict& d) {
     return r;
 }
 
-// Device accumulators of ingest_check, serialised by a host mutex.
+// Device accumulators of ingest_check, serialised per device by a host mutex
+// so parallel multi-GPU ingest across distinct GPUs runs concurrently.
 __device__ Control g_ingest_check_ctl;
 
-inline std::mutex& ingest_check_mutex() {
-    static std::mutex m;
-    return m;
+inline std::mutex& ingest_check_mutex(int device) {
+    static std::mutex m[64];
+    return m[static_cast<unsigned>(device) & 63u];
 }
 
 using any_ro_array = nb::ndarray<nb::ro, nb::c_contig>;
@@ -1316,11 +1341,12 @@ inline void register_ingest_api(nb::module_& m) {
     m.def(
         "ingest_check",
         [](any_ro_array indptr, any_ro_array indices, any_ro_array data,
-           bool use_weights, std::uintptr_t pinned, std::uintptr_t stream) {
+           bool use_weights, std::uintptr_t pinned, std::uintptr_t stream,
+           long long row_offset, long long n_vertices) {
             if (indptr.ndim() != 1 || indptr.size() < 1)
                 throw std::invalid_argument(
                     "indptr must be 1-D with n + 1 entries");
-            const i64 n = static_cast<i64>(indptr.size()) - 1;
+            const i64 n_local = static_cast<i64>(indptr.size()) - 1;
             const i64 nnz = static_cast<i64>(indices.size());
             if (static_cast<i64>(data.size()) != nnz)
                 throw std::invalid_argument(
@@ -1336,27 +1362,34 @@ inline void register_ingest_api(nb::module_& m) {
             IngestInfo r;
             {
                 nb::gil_scoped_release release;
+                int dev = 0;
+                cuda_check(cudaGetDevice(&dev), "leiden: current device");
                 const auto s = (cudaStream_t)stream;
-                std::lock_guard<std::mutex> lock(ingest_check_mutex());
+                std::lock_guard<std::mutex> lock(ingest_check_mutex(dev));
                 void* ctl = nullptr;
                 cuda_check(cudaGetSymbolAddress(&ctl, g_ingest_check_ctl),
                            "leiden: ingest_check accumulators");
                 r = run_synced(s, [&] {
                     if (f32)
                         return run_ingest_check<float>(
-                            ip, ix, static_cast<const float*>(wdata), n, nnz,
-                            use_weights, static_cast<Control*>(ctl),
-                            reinterpret_cast<void*>(pinned), s);
+                            ip, ix, static_cast<const float*>(wdata), n_local,
+                            nnz, use_weights, static_cast<Control*>(ctl),
+                            reinterpret_cast<void*>(pinned), s,
+                            static_cast<i64>(row_offset),
+                            static_cast<i64>(n_vertices));
                     return run_ingest_check<double>(
-                        ip, ix, static_cast<const double*>(wdata), n, nnz,
+                        ip, ix, static_cast<const double*>(wdata), n_local, nnz,
                         use_weights, static_cast<Control*>(ctl),
-                        reinterpret_cast<void*>(pinned), s);
+                        reinterpret_cast<void*>(pinned), s,
+                        static_cast<i64>(row_offset),
+                        static_cast<i64>(n_vertices));
                 });
             }
             return info_dict(r, ix.is64);
         },
         "indptr"_a.noconvert(), nb::kw_only(), "indices"_a.noconvert(),
-        "data"_a.noconvert(), "use_weights"_a, "pinned"_a = 0, "stream"_a = 0);
+        "data"_a.noconvert(), "use_weights"_a, "pinned"_a = 0, "stream"_a = 0,
+        "row_offset"_a = 0ll, "n_vertices"_a = -1ll);
 
     m.def(
         "canonicalize",
@@ -1478,6 +1511,41 @@ void register_narrow_indices(nb::module_& m) {
 inline void register_ingest(nb::module_& m) {
     register_ingest_api(m);
     REGISTER_GPU_BINDINGS(register_narrow_indices, m);
+    m.def(
+        "merge_ingest_checks",
+        [](const std::vector<nb::dict>& parts) {
+            if (parts.empty())
+                throw std::invalid_argument(
+                    "leiden: merge_ingest_checks needs at least one part");
+            IngestInfo r;
+            r.has_heavy = false;
+            bool idx64 = false;
+            for (const nb::dict& d : parts) {
+                r.flags |= nb::cast<u32>(d["flags"]) & ~kFlagAsymmetric;
+                r.n_counted += nb::cast<i64>(d["nnz_counted"]);
+                if (d.contains("n_upper"))
+                    r.n_upper += nb::cast<i64>(d["n_upper"]);
+                const double w = nb::cast<double>(d["wmax"]);
+                if (w > r.wmax) {
+                    r.wmax = w;
+                    if (d.contains("wmax_bits"))
+                        r.wmax_bits = nb::cast<u64>(d["wmax_bits"]);
+                }
+                r.h_fwd += nb::cast<u64>(d["h_fwd"]);
+                r.h_rev += nb::cast<u64>(d["h_rev"]);
+                if (d.contains("has_heavy"))
+                    r.has_heavy = r.has_heavy || nb::cast<bool>(d["has_heavy"]);
+                idx64 = idx64 || nb::cast<bool>(d["idx64"]);
+            }
+            if (r.n_counted >= kMaxCountedEntries)
+                throw std::invalid_argument(
+                    "leiden: graphs with >= 2^40 counted entries are not "
+                    "supported");
+            if (r.h_fwd != r.h_rev || 2 * r.n_upper != r.n_counted)
+                r.flags |= kFlagAsymmetric;
+            return info_dict(r, idx64);
+        },
+        "parts"_a);
 }
 
 }  // namespace leiden

@@ -81,6 +81,8 @@ constexpr i64 kReplicaNnzBudget = 1ll << 19;
 struct DriverParams {
     int n_iterations = 2;  // >= 1, or -1 (Python maps > 20 to -1)
     int max_replicas = kMaxReplicas;
+    bool low_memory = false;  // two-pass AGGREGATE (skips holey arena-top copy)
+    i64 handoff_edges = -1;   // multi-GPU coarse handoff threshold (-1: auto)
 };
 
 // The level loop's next step after local moving at level lvl (n vertices) gave
@@ -253,8 +255,12 @@ struct LevelGraph {
 
 class LeidenDriver {
    public:
-    LeidenDriver(Layout& L, const DriverParams& dp, cudaStream_t s)
-        : L_(L), dp_(dp), s_(s) {
+    LeidenDriver(Layout& L, const DriverParams& dp, cudaStream_t s,
+                 LevelArena* arena_override = nullptr)
+        : L_(L),
+          arena_(arena_override ? *arena_override : L.arena),
+          dp_(dp),
+          s_(s) {
     }
 
     void set_level0(const QuantizeResult& q, i64 n, i64 nnz) {
@@ -282,6 +288,34 @@ class LeidenDriver {
         gamma_ = gamma;
         seed_ = seed;
         s64_ = seed64(seed);
+    }
+
+    void set_upper_state(double lam, double gamma, u32 seed, i64 n, i64 nnz) {
+        lam_ = lam;
+        gamma_ = gamma;
+        seed_ = seed;
+        s64_ = seed64(seed);
+        n_ = n;
+        nnz_ = nnz;
+    }
+
+    // Runs levels >= start_lvl (start_lvl >= 1) on the root device using the
+    // caller's arena and scratch partitions (P_start holds level start_lvl's
+    // initial partition on entry and its projected partition on exit).
+    void upper_levels(const LevelGraph& g_start, int start_lvl, int* P_start,
+                      int* P_alt, i64 idb, int it, bool vcycle, i64& Ccur,
+                      bool& moved) {
+        p_upper_[0] = (start_lvl & 1) ? P_alt : P_start;
+        p_upper_[1] = (start_lvl & 1) ? P_start : P_alt;
+        std::vector<LevelGraph> G(static_cast<std::size_t>(start_lvl));
+        G.reserve(static_cast<std::size_t>(kMaxLevels) + 1);
+        G.push_back(g_start);
+        int lvl = start_lvl;
+        const u32 uit = static_cast<u32>(it);
+        level_loop(G, lvl, idb, uit, moved);
+        Ccur = idb;
+        project(G, lvl, vcycle, uit, Ccur, moved, start_lvl);
+        p_upper_[0] = p_upper_[1] = nullptr;
     }
 
     // One resolution; its labels go to the host array `labels_out` [n].
@@ -342,7 +376,7 @@ class LeidenDriver {
             }
             if (final) break;
         }
-        L_.arena.reset();
+        arena_.reset();
         launch_quality(P0, C);
         // ranked in place: P0 is rewritten by the next resolution (stream
         // order)
@@ -358,6 +392,7 @@ class LeidenDriver {
 
    private:
     Layout& L_;
+    LevelArena& arena_;
     DriverParams dp_;
     cudaStream_t s_;
     QuantizeResult q_;
@@ -366,6 +401,7 @@ class LeidenDriver {
     double lam_ = 0.0, gamma_ = 0.0;
     u32 seed_ = 0;
     u64 s64_ = 0;
+    int* p_upper_[2] = {nullptr, nullptr};
     MoveLaunch ml_;                // sweep calls, reused by every LOCAL_MOVE
     GraphChain graphs_[3];         // one sweep graph per weight kind (WKind)
     GraphChain refine_graphs_[3];  // PLEIDEN_R R1 - R8, per weight kind
@@ -379,6 +415,7 @@ class LeidenDriver {
     }
 
     int* level_partition(int l) const {
+        if (p_upper_[0] != nullptr) return p_upper_[l & 1];
         if (l == 0) return L_.persist.P0;
         return (l & 1) ? L_.persist.Pa : L_.persist.Pb;
     }
@@ -453,7 +490,7 @@ class LeidenDriver {
     // PLEIDEN_R + AGGREGATE stage 1 of level l (C on the device; SL2 next).
     void launch_refine_begin(const LevelGraph& g, const int* P, int l, u32 it,
                              int* cmap, const AggregateOptions& opt,
-                             AggregatePlan& plan,
+                             AggregatePlan<float>& plan,
                              std::vector<KernelCall> pre = {}) {
         RefineParams rp;
         rp.lam = lam_;
@@ -470,7 +507,7 @@ class LeidenDriver {
                        g.heavy_rows > 0, L_.pinned);
             plan =
                 aggregate_begin(g.indptr, g.indices, w, g.khat, g.n, g.nnz,
-                                cmap, opt, L_.aggregate, L_.arena, L_.cub,
+                                cmap, opt, L_.aggregate, arena_, L_.cub,
                                 L_.cub_bytes, L_.ctl, s_, g.hub, std::move(r9));
         });
     }
@@ -513,14 +550,14 @@ class LeidenDriver {
     // One iteration on the level-0 graph g0 with partition P0 (ids < id_bound).
     void leiden_iteration(const LevelGraph& g0, int* P0, i64 id_bound, int it,
                           bool vcycle, bool& moved) {
-        L_.arena.reset();
+        arena_.reset();
         std::vector<LevelGraph> G;
         G.reserve(static_cast<std::size_t>(kMaxLevels) + 1);
         G.push_back(g0);
         if (g0.hub_ints > 0)  // level 0's hub scratch, for the iteration
-            G[0].hub = HubScratch{L_.arena.push_bottom<int>(
-                                      static_cast<std::size_t>(g0.hub_ints)),
-                                  g0.hub_ints};
+            G[0].hub = HubScratch{
+                arena_.push_bottom<int>(static_cast<std::size_t>(g0.hub_ints)),
+                g0.hub_ints};
         const u32 uit = static_cast<u32>(it);
         int lvl = 0;
         i64 idb = id_bound;
@@ -532,12 +569,13 @@ class LeidenDriver {
     // The levels from G[lvl] up (lvl, idb: the last level and its id bound).
     void level_loop(std::vector<LevelGraph>& G, int& lvl, i64& idb, u32 uit,
                     bool& moved) {
-        LevelArena& arena = L_.arena;
+        LevelArena& arena = arena_;
         u32 phase = kPhaseDown;
         int reentry = 0;
         u32 top_done = 0;  // TOP sweeps run at this level (cumulative)
         AggregateOptions opt;
         opt.stage1 = use_aux_graphs() ? &stage1_graph_ : nullptr;
+        opt.low_memory = dp_.low_memory;
         while (true) {
             LevelGraph& g = G[lvl];
             int* P = level_partition(lvl);
@@ -555,7 +593,7 @@ class LeidenDriver {
                 speculate
                     ? arena.push_bottom<int>(static_cast<std::size_t>(g.n))
                     : nullptr;
-            AggregatePlan plan;
+            AggregatePlan<float> plan;
             if (cmap) {  // COMPACT runs in refinement's graph
                 launch_refine_begin(g, P, lvl, uit, cmap, opt, plan,
                                     std::move(compact));
@@ -663,11 +701,11 @@ class LeidenDriver {
         }
     }
 
-    // Projection from level lvl down to level 0, with the V-cycle's UP
+    // Projection from level lvl down to level stop_lvl, with the V-cycle's UP
     // sweeps (Ccur: the id bound of the current level's partition).
     void project(std::vector<LevelGraph>& G, int lvl, bool vcycle, u32 uit,
-                 i64& Ccur, bool& moved) {
-        for (int lp = lvl - 1; lp >= 0; --lp) {
+                 i64& Ccur, bool& moved, int stop_lvl = 0) {
+        for (int lp = lvl - 1; lp >= stop_lvl; --lp) {
             const LevelGraph& g = G[lp];
             int* P = level_partition(lp);
             run_project(level_partition(lp + 1), g.cmap, g.n, P, s_);

@@ -73,15 +73,27 @@ struct alignas(16) Control {
     i64 coarse_hub_ints;    // the next level's hub scratch
     i64 coarse_heavy_rows;  // the next level's rows with deg > kHeavyRowDeg
     // LOCAL_MOVE results of the caller's next readback (no per-sweep sync)
-    i64 move_C;    // C after COMPACT
-    int move_err;  // kMoveErr* bits
-    int pad1;
+    i64 move_C;                   // C after COMPACT
+    int move_err;                 // kMoveErr* bits
+    int refine_large_members;     // R5: owned large-tree member count
+                                  // (partitioned)
     unsigned long long hub_next;  // HubScratch::next of this Control's level
     // movers per (sweep of the current chunk, sub-round)
     int sweep_movers[kSweepChunk][kMaxSubrounds];
 };
 static_assert(sizeof(Control) <= 4096, "Control block must fit in 4 KB");
 constexpr std::size_t kControlBytes = 4096;
+// The rest of the control region: small i64 values a partitioned run reads
+// back (partition.cuh).
+constexpr std::size_t kScratchOffset = 2048;
+constexpr int kScratchValues = (kControlBytes - kScratchOffset) / 8;
+static_assert(sizeof(Control) <= kScratchOffset,
+              "Control overlaps the scratch");
+
+inline i64* ctl_scratch(Control* ctl) {
+    return reinterpret_cast<i64*>(reinterpret_cast<char*>(ctl) +
+                                  kScratchOffset);
+}
 
 // Python passes a pinned buffer of PINNED_BYTES (null: pageable, slower).
 constexpr std::size_t kPinnedBytes = 4096;
@@ -128,13 +140,19 @@ struct LayoutParams {
     i64 n = 0;    // level-0 vertices (one copy)
     i64 nnz = 0;  // stored entries of the input
     WKind wkind = WKind::F32;
-    bool host_input = false;   // host arrays: level-0 device copies
-    bool idx64_input = false;  // int64 indices: int32 level-0 copy
+    bool host_input = false;     // host arrays: level-0 device copies
+    bool idx64_input = false;    // int64 indices: int32 level-0 copy
+    bool borrow_indptr = false;  // the input already owns device int64 offsets
+    bool partitioned = false;    // multi-GPU partitioned run (sharded buffers)
+    i64 n_local = -1;            // owned rows of this partition (-1: n_union)
     int replicas = 1;
     int subrounds = kNumSubrounds;
 
     i64 n_union() const {
         return static_cast<i64>(replicas) * n;
+    }
+    i64 n_owned() const {
+        return n_local >= 0 ? n_local : n_union();
     }
     i64 nnz_union() const {
         return static_cast<i64>(replicas) * nnz;
@@ -148,6 +166,8 @@ struct LayoutParams {
         if (n_union() >= kMaxVertices - 1)
             throw std::invalid_argument(
                 "graph too large: replicas * n must be < 2^30 - 1");
+        if (n_local > n_union())
+            throw std::invalid_argument("n_local must be <= replicas * n");
         if (subrounds < 1 || subrounds > kMaxSubrounds)
             throw std::invalid_argument("subrounds must be in [1, 4]");
     }
@@ -223,26 +243,79 @@ inline std::size_t cub_temp_bytes(i64 n_u) {
 
 // LOCAL_MOVE + COMPACT; community ids lie in [0, 2 n_U).
 struct MoveBufs {
-    i64* K = nullptr;           // [2 n_U] community volumes
-    int* csize = nullptr;       // [2 n_U] vertices per community
-    int* rank = nullptr;        // [2 n_U + 2] COMPACT ranks / activity bitmaps
+    i64* K = nullptr;      // [2 n_U] community volumes
+    int* csize = nullptr;  // [2 n_U] vertices per community
+    int* rank = nullptr;   // [2 n_U + 2] COMPACT ranks (/ bitmaps on 1-GPU)
     int* defer_slot = nullptr;  // [n_U] deferred activation target
-    i64* dest = nullptr;        // [n_U] (stamp << 32) | community
-    int* buckets = nullptr;     // [S * n_U] per sub-round vertex lists
+    i64* dest = nullptr;        // [n_U] (stamp << 32) | community (1-GPU only)
+    int* buckets = nullptr;     // [S * n_owned] per sub-round vertex lists
+    i64 buckets_cap = 0;        // n_owned per sub-round
     int* bucket_count = nullptr;    // [S * kNumClasses]
-    int* movers = nullptr;          // [n_U]
+    int* movers = nullptr;          // [n_U] (1-GPU only)
     unsigned char* desc = nullptr;  // MoveState
+    // Partitioned-mode fused packed-mover & bitmap buffers (null on 1-GPU):
+    // - packed_send: [n_owned] local M2 packed (v << 32) | code
+    // - xbuf: [xbuf_cap] global packed movers recv buffer (spills if > cap)
+    // - bitmaps: [5 * ceil(n_U / 32)] u32 for bm0, bm1, ap, ap_in, ap_scr
+    // During COMPACT, `rank` aliases sweep-only buffers (defer_slot..xbuf).
+    u64* packed_send = nullptr;
+    i64 packed_send_cap = 0;
+    u64* xbuf = nullptr;
+    i64 xbuf_cap = 0;
+    u32* bitmaps = nullptr;
+    i64 bitmap_words = 0;
 
-    void carve(Carver& c, i64 n_u, int S) {
+    void carve(Carver& c, i64 n_u, int S, i64 n_owned = -1,
+               bool partitioned = false) {
+        const i64 nl = n_owned >= 0 ? n_owned : n_u;
         K = c.take<i64>(2 * n_u);
         csize = c.take<int>(2 * n_u);
-        rank = c.take<int>(2 * n_u + 2);
-        defer_slot = c.take<int>(n_u);
-        dest = c.take<i64>(n_u);
-        buckets = c.take<int>(static_cast<std::size_t>(S) * n_u);
+        if (!partitioned) {
+            rank = c.take<int>(2 * n_u + 2);
+            defer_slot = c.take<int>(n_u);
+            dest = c.take<i64>(n_u);
+            buckets = c.take<int>(static_cast<std::size_t>(S) * nl);
+            buckets_cap = nl;
+            bucket_count =
+                c.take<int>(static_cast<std::size_t>(S) * kNumClasses);
+            movers = c.take<int>(n_u);
+            desc = c.take<unsigned char>(kMoveStateBytes);
+            packed_send = nullptr;
+            packed_send_cap = 0;
+            xbuf_cap = 0;
+            xbuf = nullptr;
+            bitmaps = nullptr;
+            bitmap_words = 0;
+            return;
+        }
+        // Partitioned mode: sweep-only buffers alias COMPACT's `rank`.
+        const i64 words = (n_u + 31) / 32;
+        bitmap_words = words;
+        bitmaps = c.take<u32>(static_cast<std::size_t>(5) *
+                              static_cast<std::size_t>(words));
         bucket_count = c.take<int>(static_cast<std::size_t>(S) * kNumClasses);
-        movers = c.take<int>(n_u);
         desc = c.take<unsigned char>(kMoveStateBytes);
+        const std::size_t alias_start = c.used();
+        std::size_t alias_end = alias_start;
+        {
+            Carver sw{c.base, alias_start};
+            defer_slot = sw.take<int>(n_u);
+            buckets = sw.take<int>(static_cast<std::size_t>(S) * nl);
+            buckets_cap = nl;
+            packed_send_cap = nl;
+            packed_send = sw.take<u64>(static_cast<std::size_t>(nl));
+            xbuf_cap = std::min<i64>(n_u, n_u / S + 32);
+            xbuf = sw.take<u64>(static_cast<std::size_t>(xbuf_cap));
+            alias_end = std::max(alias_end, sw.used());
+        }
+        {
+            Carver cmp{c.base, alias_start};
+            rank = cmp.take<int>(2 * n_u + 2);
+            alias_end = std::max(alias_end, cmp.used());
+        }
+        c.off = alias_end;
+        dest = nullptr;
+        movers = nullptr;
     }
 };
 
@@ -254,66 +327,122 @@ struct RefineBufs {
     unsigned char* flipped = nullptr;
     int* hn = nullptr;
     int* root = nullptr;
-    int* tree_count = nullptr;   // [n_U + 2]
-    int* tree_offset = nullptr;  // [n_U + 2]
+    int* tree_count = nullptr;   // [n_U + 2] (partitioned: [n_owned + 2])
+    int* tree_offset = nullptr;  // [n_U + 2] (partitioned: [n_owned + 2])
     int* members = nullptr;
     int* r = nullptr;
     int* cid = nullptr;          // [n_U + 2]
-    u64* sort_keys_a = nullptr;  // segmented sort of trees > 32
-    u64* sort_keys_b = nullptr;
-    int* sort_vals_a = nullptr;
-    int* sort_vals_b = nullptr;
-    int* tree_list = nullptr;   // thread class front, warp class back
-    int* large_list = nullptr;  // trees > 32
+    u64* sort_keys_a = nullptr;  // segmented sort of trees > 32 (1-GPU only)
+    u64* sort_keys_b = nullptr;  // aliases hn + root (1-GPU only)
+    int* sort_vals_a = nullptr;  // (1-GPU only)
+    int* sort_vals_b = nullptr;  // aliases members (1-GPU only)
+    int* tree_list = nullptr;    // thread class front, warp class back
+    int* large_list = nullptr;   // trees > 32
+    i64 local_cap = 0;           // capacity of partitioned local arrays
 
-    void carve(Carver& c, i64 n_u) {
-        tree_list = c.take<int>(n_u);
-        large_list = c.take<int>(n_u);
+    void carve(Carver& c, i64 n_u, i64 n_owned = -1, bool partitioned = false) {
+        if (!partitioned) {
+            local_cap = n_u;
+            tree_list = c.take<int>(n_u);
+            large_list = c.take<int>(n_u);
+            ext = c.take<i64>(n_u);
+            inner = c.take<i64>(n_u);
+            U = c.take<unsigned char>(n_u);
+            flipped = c.take<unsigned char>(n_u);
+            // hn, root, members are dead once tree_commit_warp finishes and
+            // refine_large starts, so sort_keys_b (8 n_u) and sort_vals_b
+            // (4 n_u) safely alias that 12 n_u region.
+            const std::size_t dead_start = c.used();
+            hn = c.take<int>(n_u);
+            root = c.take<int>(n_u);
+            members = c.take<int>(n_u);
+            const std::size_t dead_end = c.used();
+            {
+                Carver alias{c.base, dead_start};
+                sort_keys_b = alias.take<u64>(n_u);
+                sort_vals_b = alias.take<int>(n_u);
+                c.off = std::max(dead_end, alias.used());
+            }
+            tree_count = c.take<int>(n_u + 2);
+            tree_offset = c.take<int>(n_u + 2);
+            r = c.take<int>(n_u);
+            cid = c.take<int>(n_u + 2);
+            sort_keys_a = c.take<u64>(n_u);
+            sort_vals_a = c.take<int>(n_u);
+            return;
+        }
+        // Partitioned mode: R8 is partitioned by root in [v0, v1), so
+        // tree_list, large_list, tree_count, tree_offset scale with n_owned,
+        // and large/giant sort buffers are allocated dynamically only for the
+        // owned large-tree members L_p.
+        const i64 nl = n_owned >= 0 ? n_owned : n_u;
+        local_cap = nl;
+        tree_list = c.take<int>(nl);
+        large_list = c.take<int>(nl);
+        tree_count = c.take<int>(nl + 2);
+        tree_offset = c.take<int>(nl + 2);
         ext = c.take<i64>(n_u);
         inner = c.take<i64>(n_u);
         U = c.take<unsigned char>(n_u);
         flipped = c.take<unsigned char>(n_u);
         hn = c.take<int>(n_u);
         root = c.take<int>(n_u);
-        tree_count = c.take<int>(n_u + 2);
-        tree_offset = c.take<int>(n_u + 2);
         members = c.take<int>(n_u);
         r = c.take<int>(n_u);
         cid = c.take<int>(n_u + 2);
-        sort_keys_a = c.take<u64>(n_u);
-        sort_keys_b = c.take<u64>(n_u);
-        sort_vals_a = c.take<int>(n_u);
-        sort_vals_b = c.take<int>(n_u);
+        sort_keys_a = nullptr;
+        sort_keys_b = nullptr;
+        sort_vals_a = nullptr;
+        sort_vals_b = nullptr;
     }
 };
 
 struct AggregateBufs {
-    int* member_count = nullptr;   // [n_U + 2]
-    int* member_start = nullptr;   // [n_U + 2]
-    int* members = nullptr;        // [n_U]
+    int* member_count = nullptr;  // [n_U + 2]
+    int* member_start = nullptr;  // [n_U + 2] (aliases mg_scratch when part.)
+    i64* mg_scratch = nullptr;    // [n_U + 2] A2/A4 i64 scratch (partitioned)
+    int* members = nullptr;       // [n_owned]
+    i64 members_cap = 0;
     i64* window = nullptr;         // [n_U + 2] sum of member degrees
     i64* window_offset = nullptr;  // [n_U + 2]
     i64* cdeg = nullptr;           // [n_U + 2] coarse row lengths
     int* clist = nullptr;          // [n_U] warp class front, block class back
     int* clist_wide = nullptr;     // [n_U] wide-warp class
-    i64* khat_next = nullptr;      // [n_U + 2] member sums of k_hat
+    i64* khat_next = nullptr;      // [n_U + 2] member sums of k_hat (1-GPU)
     i64* indptr_next = nullptr;    // [n_U + 2] scan of cdeg
 
-    void carve(Carver& c, i64 n_u) {
+    void carve(Carver& c, i64 n_u, i64 n_owned = -1, bool partitioned = false) {
+        const i64 nl = n_owned >= 0 ? n_owned : n_u;
         member_count = c.take<int>(n_u + 2);
-        member_start = c.take<int>(n_u + 2);
-        members = c.take<int>(n_u);
+        if (partitioned) {
+            mg_scratch = c.take<i64>(n_u + 2);
+            member_start = reinterpret_cast<int*>(mg_scratch);
+        } else {
+            mg_scratch = nullptr;
+            member_start = c.take<int>(n_u + 2);
+        }
+        members = c.take<int>(nl);
+        members_cap = nl;
         window = c.take<i64>(n_u + 2);
         window_offset = c.take<i64>(n_u + 2);
         cdeg = c.take<i64>(n_u + 2);
         clist = c.take<int>(n_u);
         clist_wide = c.take<int>(n_u);
-        khat_next = c.take<i64>(n_u + 2);
-        indptr_next = c.take<i64>(n_u + 2);
+        if (partitioned) {
+            // Partitioned A1 sets write_khat=false, and `window` is dead once
+            // scanned into `window_offset` before `indptr_next` is written.
+            khat_next = nullptr;
+            indptr_next = window;
+        } else {
+            khat_next = c.take<i64>(n_u + 2);
+            indptr_next = c.take<i64>(n_u + 2);
+        }
     }
 };
 
-// CC split, Q, labels.
+// CC split, Q, labels (sequential stages on the same stream; disjoint sets
+// alias cleanly while keeping cc_split's parent/flags/rank disjoint from
+// keys_in, which partitioned cc_split uses as merge scratch).
 struct FinalBufs {
     int* parent = nullptr;  // all [n_U] unless noted
     int* flags = nullptr;   // [n_U + 2]
@@ -330,38 +459,60 @@ struct FinalBufs {
     int* label_of = nullptr;
 
     void carve(Carver& c, i64 n_u) {
-        parent = c.take<int>(n_u);
-        flags = c.take<int>(n_u + 2);
-        rank = c.take<int>(n_u + 2);
-        K = c.take<i64>(n_u);
-        t = c.take<double>(n_u);
-        rep = c.take<int>(n_u);
-        size = c.take<int>(n_u);
-        minv = c.take<int>(n_u);
-        keys_in = c.take<u64>(n_u);
-        keys_out = c.take<u64>(n_u);
-        vals_in = c.take<int>(n_u);
-        vals_out = c.take<int>(n_u);
-        label_of = c.take<int>(n_u);
+        const std::size_t start = c.used();
+        std::size_t best = start;
+        // Stage 1: cc_split (parent, flags, rank, plus keys_in as merge
+        // scratch)
+        {
+            Carver g{c.base, start};
+            parent = g.take<int>(n_u);
+            flags = g.take<int>(n_u + 2);
+            rank = g.take<int>(n_u + 2);
+            keys_in = g.take<u64>(n_u);
+            best = std::max(best, g.used());
+        }
+        // Stage 2: quality (K, t, rep)
+        {
+            Carver g{c.base, start};
+            K = g.take<i64>(n_u);
+            t = g.take<double>(n_u);
+            rep = g.take<int>(n_u);
+            best = std::max(best, g.used());
+        }
+        // Stage 3: rank_labels (size, minv, keys_in, keys_out, vals_in,
+        // vals_out, label_of) — keep keys_in at the same offset as Stage 1
+        {
+            Carver g{c.base, start};
+            size = g.take<int>(n_u);
+            minv = g.take<int>(n_u + 2);
+            label_of = g.take<int>(n_u + 2);
+            // keys_in already placed right after 3*int arrays in Stage 1
+            (void)g.take<u64>(n_u);
+            keys_out = g.take<u64>(n_u);
+            vals_in = g.take<int>(n_u);
+            vals_out = g.take<int>(n_u);
+            best = std::max(best, g.used());
+        }
+        c.off = best;
     }
 };
 
 struct PersistBufs {
     int* P0 = nullptr;  // [n_U] partition carried across iterations
-    int* Pa = nullptr;  // [n_U] ping-pong partitions of the levels
+    int* Pa = nullptr;  // [n_U] ping-pong partitions of the levels (single-GPU)
     int* Pb = nullptr;
     i64* KS = nullptr;  // [n_U] K_S after COMPACT
 
-    void carve(Carver& c, i64 n_u) {
+    void carve(Carver& c, i64 n_u, bool alloc_coarse = true) {
         P0 = c.take<int>(n_u);
-        Pa = c.take<int>(n_u);
-        Pb = c.take<int>(n_u);
+        Pa = alloc_coarse ? c.take<int>(n_u) : nullptr;
+        Pb = alloc_coarse ? c.take<int>(n_u) : nullptr;
         KS = c.take<i64>(n_u);
     }
 };
 
 struct Level0Bufs {
-    i64* indptr = nullptr;   // [n + 1]
+    i64* indptr = nullptr;   // [n_owned + 1]
     int* indices = nullptr;  // [nnz] (null: device int32 input read in place)
     float* wf32 = nullptr;   // [nnz] fp32 copy of host input
     i64* wq = nullptr;       // [nnz] W0q
@@ -369,7 +520,7 @@ struct Level0Bufs {
 
     void carve(Carver& c, const LayoutParams& p) {
         const bool need_idx = p.idx64_input || p.host_input;
-        indptr = c.take<i64>(p.n + 1);
+        indptr = p.borrow_indptr ? nullptr : c.take<i64>(p.n_owned() + 1);
         indices = need_idx ? c.take<int>(p.nnz) : nullptr;
         wf32 = (p.host_input && p.wkind == WKind::F32) ? c.take<float>(p.nnz)
                                                        : nullptr;
@@ -412,6 +563,81 @@ struct ArenaGrower {
     std::function<void*(std::size_t)> alloc;
     std::function<void(void*)> free;
     std::function<void(void*)> free_nothrow;
+};
+
+struct GiantTempBlock {
+    const ArenaGrower* grow = nullptr;
+    char* p = nullptr;
+    cudaStream_t s = nullptr;
+    GiantTempBlock(const ArenaGrower* g, std::size_t bytes, cudaStream_t st)
+        : grow(g), s(st) {
+        if (bytes == 0) return;
+        if (grow && grow->alloc) {
+            p = static_cast<char*>(grow->alloc(bytes));
+        } else {
+            cuda_check(cudaMalloc(&p, bytes), "leiden: giant temp alloc");
+        }
+    }
+    // Explicit completion on normal return paths so sync errors and Python
+    // callback exceptions (MemoryError / KeyboardInterrupt) propagate cleanly.
+    void release() {
+        if (!p) return;
+        char* ptr = p;
+        p = nullptr;
+        const cudaError_t err = cudaStreamSynchronize(s);
+        if (err != cudaSuccess) {
+            free_nothrow(ptr);
+            cuda_check(err, "leiden: giant temp sync");
+        }
+        if (grow && grow->free) {
+            grow->free(ptr);
+        } else {
+            cudaFree(ptr);
+        }
+    }
+    ~GiantTempBlock() noexcept {
+        if (!p) return;
+        char* ptr = p;
+        p = nullptr;
+        cudaStreamSynchronize(s);
+        cudaGetLastError();
+        free_nothrow(ptr);
+    }
+    GiantTempBlock(const GiantTempBlock&) = delete;
+    GiantTempBlock& operator=(const GiantTempBlock&) = delete;
+    GiantTempBlock(GiantTempBlock&& o) noexcept : grow(o.grow), p(o.p), s(o.s) {
+        o.p = nullptr;
+    }
+    GiantTempBlock& operator=(GiantTempBlock&& o) noexcept {
+        if (this != &o) {
+            if (p) {
+                char* ptr = p;
+                p = nullptr;
+                cudaStreamSynchronize(s);
+                cudaGetLastError();
+                free_nothrow(ptr);
+            }
+            p = o.p;
+            grow = o.grow;
+            s = o.s;
+            o.p = nullptr;
+        }
+        return *this;
+    }
+
+   private:
+    void free_nothrow(char* ptr) noexcept {
+        if (grow && grow->free_nothrow) {
+            grow->free_nothrow(ptr);
+        } else if (grow && grow->free) {
+            try {
+                grow->free(ptr);
+            } catch (...) {
+            }
+        } else {
+            cudaFree(ptr);
+        }
+    }
 };
 
 // The level stack and the holey contraction output, bump-allocated on the
@@ -514,7 +740,9 @@ struct Layout {
     void* pinned = nullptr;
     void* cub = nullptr;
     std::size_t cub_bytes = 0;
-    MoveBufs move;  // the phase groups start at the same address
+    char* phase_base = nullptr;   // base of the aliased phase region
+    std::size_t phase_bytes = 0;  // size of the aliased phase region
+    MoveBufs move;                // the phase groups start at the same address
     RefineBufs refine;
     AggregateBufs aggregate;
     FinalBufs final_;
@@ -525,23 +753,31 @@ struct Layout {
     std::size_t total = 0;
 };
 
-// The prefix of every layout (control, cub, phase) for n_u = R * n vertices.
-inline void carve_prefix(Layout& L, Carver& c, i64 n_u, int S) {
-    L.ctl = reinterpret_cast<Control*>(c.bytes(kControlBytes));
-    L.cub_bytes = cub_temp_bytes(n_u);
-    L.cub = c.bytes(L.cub_bytes);
+inline void carve_phase(Layout& L, Carver& c, i64 n_u, int S, i64 n_owned = -1,
+                        bool partitioned = false) {
     const std::size_t start = c.used();
+    L.phase_base = c.base + start;
     std::size_t phase = 0;
     auto group = [&](auto&& fn) {
         Carver g{c.base, start};
         fn(g);
         phase = std::max(phase, g.used() - start);
     };
-    group([&](Carver& g) { L.move.carve(g, n_u, S); });
-    group([&](Carver& g) { L.refine.carve(g, n_u); });
-    group([&](Carver& g) { L.aggregate.carve(g, n_u); });
+    group([&](Carver& g) { L.move.carve(g, n_u, S, n_owned, partitioned); });
+    group([&](Carver& g) { L.refine.carve(g, n_u, n_owned, partitioned); });
+    group([&](Carver& g) { L.aggregate.carve(g, n_u, n_owned, partitioned); });
     group([&](Carver& g) { L.final_.carve(g, n_u); });
+    L.phase_bytes = phase;
     c.off = start + phase;
+}
+
+// The prefix of every layout (control, cub, phase) for n_u = R * n vertices.
+inline void carve_prefix(Layout& L, Carver& c, i64 n_u, int S, i64 n_owned = -1,
+                         bool partitioned = false) {
+    L.ctl = reinterpret_cast<Control*>(c.bytes(kControlBytes));
+    L.cub_bytes = cub_temp_bytes(n_u);
+    L.cub = c.bytes(L.cub_bytes);
+    carve_phase(L, c, n_u, S, n_owned, partitioned);
 }
 
 inline Layout make_layout(const LayoutParams& p, void* base) {
@@ -549,8 +785,8 @@ inline Layout make_layout(const LayoutParams& p, void* base) {
     Layout L;
     L.p = p;
     Carver c{static_cast<char*>(base), 0};
-    carve_prefix(L, c, p.n_union(), p.subrounds);
-    L.persist.carve(c, p.n_union());
+    carve_prefix(L, c, p.n_union(), p.subrounds, p.n_owned(), p.partitioned);
+    L.persist.carve(c, p.n_union(), !p.partitioned);
     L.l0.carve(c, p);
     L.uni.carve(c, p);
     const std::size_t ab = arena_bytes(p);
