@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
@@ -165,6 +166,7 @@ def test_pseudobulk_multi_gpu_falls_back_with_warning(
     [
         "X_dense",
         "X_sparse",
+        "X_dask_csc",
         "obsm_numpy",
         "obsm_dataframe",
         "layer_dense",
@@ -185,6 +187,9 @@ def test_pseudobulk_input_variants(input_kind: str) -> None:
         layer_key = "X"
     elif input_kind == "X_sparse":
         adata.X = sparse.csr_matrix(X)
+        layer_key = "X"
+    elif input_kind == "X_dask_csc":
+        adata.X = da.from_array(sparse.csc_matrix(X), chunks=(-1, 2))
         layer_key = "X"
     elif input_kind == "obsm_numpy":
         adata.obsm["X_pca"] = X.copy()

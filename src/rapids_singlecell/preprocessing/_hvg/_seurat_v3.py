@@ -14,6 +14,7 @@ from rapids_singlecell.preprocessing._utils import (
     _check_gpu_X,
     _check_nonnegative_integers,
     _get_mean_var,
+    _sum_dask_partials,
 )
 
 if TYPE_CHECKING:
@@ -34,14 +35,13 @@ _seurat_v3_elementwise_kernel = cp.ElementwiseKernel(
 
 
 def _clip_square_sum_sparse(X, clip_val):
-    """Compute clipped sum and sum-of-squares for a sparse CSR matrix."""
-    if isspmatrix_csc(X):
-        X = X.tocsr()
+    """Compute clipped sum and sum-of-squares for a compressed sparse matrix."""
+    genes = X.tocoo(copy=False).col if isspmatrix_csc(X) else X.indices
     squared_batch_counts_sum = cp.zeros(clip_val.shape, dtype=cp.float64)
     batch_counts_sum = cp.zeros(clip_val.shape, dtype=cp.float64)
     _seurat_v3_elementwise_kernel(
         X.data,
-        X.indices,
+        genes,
         clip_val,
         squared_batch_counts_sum,
         batch_counts_sum,
@@ -71,24 +71,13 @@ def _clip_square_sum(X, clip_val):
 
 def _clip_square_sum_dask(X, clip_val):
     """Compute clipped sum and sum-of-squares for a Dask array via map_blocks."""
-    n_blocks = X.blocks.size
+    import dask.array as da
 
-    def _block_clip_square_sum(block):
-        sq_sum, b_sum = _clip_square_sum(block, clip_val)
-        return cp.stack([sq_sum, b_sum])[None, ...]
+    def block_sums(block, limits):
+        return cp.stack(_clip_square_sum(block, limits))
 
-    squared_batch_counts_sum, batch_counts_sum = (
-        X.map_blocks(
-            _block_clip_square_sum,
-            new_axis=(1,),
-            chunks=((1,) * n_blocks, (2,), (X.shape[1],)),
-            meta=cp.array([], dtype=cp.float64),
-            dtype=cp.float64,
-        )
-        .sum(axis=0)
-        .compute()
-    )
-    return squared_batch_counts_sum, batch_counts_sum
+    limits = da.from_array(clip_val, chunks=X.chunks[1])
+    return _sum_dask_partials(X, 0, block_sums, limits).compute()
 
 
 def _highly_variable_genes_seurat_v3(

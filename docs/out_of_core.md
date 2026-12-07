@@ -55,7 +55,7 @@ client = Client(cluster)
 
 ## Loading AnnData lazily from Zarr (from the multi-GPU notebook)
 
-Load `AnnData` from a Zarr store with dense or CSR-encoded `X` as a Dask array, and `obs/var` read eagerly. Chunk by rows, keeping all genes in each chunk.
+Read `X` as a Dask array and load `obs` and `var` eagerly. For dense or CSR-encoded `X`, chunk by cells and keep all genes in each chunk.
 
 ```python
 import anndata as ad
@@ -74,6 +74,10 @@ adata = ad.AnnData(
     var=ad.io.read_elem(f["var"]),
 )
 ```
+
+For CSC-encoded `X`, set the chunk size along genes, e.g. `chunks=(-1, 128)`.
+{func}`~.get.anndata_to_GPU` preserves the CSC format and chunk layout. The preprocessing pipeline below works with these gene chunks up to PCA, which needs chunks along cells.
+For integer sparse counts, cast lazily before GPU transfer with `adata.X = adata.X.astype("float32")`. Use `float64` when the counts require more precision.
 
 ## Example: out-of-core preprocessing pipeline
 
@@ -133,6 +137,7 @@ The functions below are implemented to run on Dask‑backed `AnnData` with GPU a
 - {func}`~.pp.filter_cells`
 - {func}`~.pp.filter_genes`
 - {func}`~.pp.normalize_total`
+- {func}`~.pp.normalize_shifted_clr`
 - {func}`~.pp.log1p`
 - {func}`~.pp.sqrt`
 - {func}`~.pp.highly_variable_genes` (flavors: `seurat`, `cell_ranger`, `seurat_v3`, `seurat_v3_paper`, `poisson_gene_selection`)
@@ -145,13 +150,16 @@ The functions below are implemented to run on Dask‑backed `AnnData` with GPU a
 - {func}`~.tl.leiden` (`use_dask=True` is deprecated; graphs larger than one GPU's memory can run in RMM managed memory)
 - {func}`~.tl.rank_genes_groups` (methods: `logreg`, `t-test`, `t-test_overestim_var`, `wilcoxon_binned`; not exact `wilcoxon`)
 - {func}`~rapids_singlecell.get.aggregate`
-- {func}`~rapids_singlecell.dcg.aucell`, {func}`~rapids_singlecell.dcg.gsea`, {func}`~rapids_singlecell.dcg.mlm`, {func}`~rapids_singlecell.dcg.ora`, {func}`~rapids_singlecell.dcg.ulm`, {func}`~rapids_singlecell.dcg.waggr` and {func}`~rapids_singlecell.dcg.zscore`
-- {func}`~rapids_singlecell.dcg.gsva` (computes Dask input into memory first)
+- {func}`~rapids_singlecell.dcg.aucell`, {func}`~rapids_singlecell.dcg.gsea`, {func}`~rapids_singlecell.dcg.mlm`, {func}`~rapids_singlecell.dcg.ora`, {func}`~rapids_singlecell.dcg.ulm`, {func}`~rapids_singlecell.dcg.viper`, {func}`~rapids_singlecell.dcg.waggr` and {func}`~rapids_singlecell.dcg.zscore`
+
+PCA, `logreg`, and the listed decoupler methods require CSR or dense chunks along cells.
 
 For Dask inputs, {func}`~.pp.normalize_total` does not support
 `exclude_highly_expressed=True`. {func}`~.pp.pca` uses the
 `covariance_eigh` solver by default; `chunked=True`, `lanczos`, and `randomized` are not
 supported.
+
+For row-chunked inputs, cuML logistic regression and dense PCA with `svd_solver="full"` require each worker’s input partitions to fit together in memory. Leiden and Louvain distribute an already constructed graph and require memory for its edge list.
 
 ## Troubleshooting
 

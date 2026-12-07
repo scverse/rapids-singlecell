@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask
+import dask.array as da
 import decoupler as dc_cpu
 import numpy as np
 import pandas as pd
@@ -10,6 +12,7 @@ from anndata import AnnData
 
 import rapids_singlecell.decoupler_gpu as dc
 from rapids_singlecell.decoupler_gpu import _method_gsva as g
+from rapids_singlecell.get import X_to_GPU
 
 
 def _data(kcdf):
@@ -63,9 +66,7 @@ def test_public_gsva_matches_decoupler(kcdf, nonblocking, maxdiff, absrnk, tau):
 
 @pytest.mark.parametrize("kcdf", ["gaussian", "poisson", None])
 @pytest.mark.parametrize("sparse", [False, True])
-def test_dask_filters_empty_values_before_ranking(kcdf, sparse):
-    import dask.array as da
-
+def test_filters_empty_values_before_ranking(kcdf, sparse):
     frame, net = _data("poisson")
     frame.iloc[0, :] = 0
     frame.iloc[:, 3] = 0
@@ -74,7 +75,7 @@ def test_dask_filters_empty_values_before_ranking(kcdf, sparse):
     if sparse:
         mat = sps.csr_matrix(mat)
     adata = AnnData(
-        da.from_array(mat, chunks=(2, 11)),
+        mat,
         obs=pd.DataFrame(index=frame.index.astype(str)),
         var=pd.DataFrame(index=frame.columns),
     )
@@ -86,36 +87,45 @@ def test_dask_filters_empty_values_before_ranking(kcdf, sparse):
 
 @pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
 @pytest.mark.parametrize("sparse", [False, True])
-def test_dask_rejects_nonfinite_values(value, sparse):
-    import dask.array as da
-
+def test_rejects_nonfinite_values(value, sparse):
     frame, net = _data("gaussian")
     mat = frame.to_numpy().copy()
     mat[0, 0] = value
     if sparse:
         mat = sps.csr_matrix(mat)
-    adata = AnnData(da.from_array(mat, chunks=(2, 11)), var=pd.DataFrame(index=frame.columns))
+    adata = AnnData(mat, var=pd.DataFrame(index=frame.columns))
     with pytest.raises(ValueError, match="non finite"):
         dc.gsva(adata, net, tmin=0, kcdf=None)
 
 
-def test_sparse_anndata_and_dask_match_dense():
-    import dask.array as da
+@pytest.mark.parametrize("storage", [np.asarray, sps.csr_matrix, sps.csc_matrix], ids=["dense", "csr", "csc"])
+@pytest.mark.parametrize("gpu", [False, True])
+def test_gsva_rejects_dask_before_compute(adata, net, storage, gpu):
+    chunks = (-1, 7) if storage is sps.csc_matrix else (7, -1)
+    mat = da.from_array(storage(adata.X), chunks=chunks)
+    adata.X = X_to_GPU(mat) if gpu else mat
 
+    def fail_on_compute(*args, **kwargs):
+        pytest.fail("GSVA evaluated Dask input")
+
+    with dask.config.set(scheduler=fail_on_compute):
+        for data in (adata, [adata.X, adata.obs_names, adata.var_names]):
+            with pytest.raises(ValueError, match="does not support Dask arrays"):
+                dc.gsva(data, net, tmin=0)
+
+
+@pytest.mark.parametrize("storage", [sps.csr_matrix, sps.csc_matrix])
+def test_sparse_anndata_matches_dense(storage):
     frame, net = _data("gaussian")
     dense, _ = dc.gsva(frame, net, tmin=0)
 
-    adata = AnnData(sps.csr_matrix(frame.to_numpy()), var=pd.DataFrame(index=frame.columns))
+    adata = AnnData(storage(frame.to_numpy()), var=pd.DataFrame(index=frame.columns))
     dc.gsva(adata, net, tmin=0)
     pd.testing.assert_frame_equal(adata.obsm["score_gsva"], dense)
 
     dense_ecdf, _ = dc.gsva(frame, net, tmin=0, kcdf=None)
     dc.gsva(adata, net, tmin=0, kcdf=None)
     pd.testing.assert_frame_equal(adata.obsm["score_gsva"], dense_ecdf)
-
-    adata.X = da.from_array(frame.to_numpy(), chunks=(2, 11))
-    dc.gsva(adata, net, tmin=0)
-    pd.testing.assert_frame_equal(adata.obsm["score_gsva"], dense)
 
 
 @pytest.mark.parametrize("nobs", [1, 9])
