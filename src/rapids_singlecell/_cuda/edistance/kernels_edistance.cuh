@@ -176,7 +176,9 @@ struct EdFma {
     __device__ static void window(Frag& f, const unsigned char* a, int pa,
                                   const unsigned char* b, int kn, int ma,
                                   int mb) {
-        a += tm() * pa, b += tn() * ED_PITCH;
+        const int r0 = tm(), c0 = tn();
+        if (r0 >= ma || c0 >= mb) return;
+        a += r0 * pa, b += c0 * ED_PITCH;
 #pragma unroll 2
         for (int kb = 0; kb < kn * (int)sizeof(T); kb += 16) {
             V av[RI];
@@ -185,12 +187,12 @@ struct EdFma {
                 av[i] = *reinterpret_cast<const V*>(a + 16 * i * pa + kb);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                if (sizeof(T) == 8 && tn() + 16 * j >= mb) break;
+                if (sizeof(T) == 8 && c0 + 16 * j >= mb) break;
                 const V bv =
                     *reinterpret_cast<const V*>(b + 16 * j * ED_PITCH + kb);
 #pragma unroll
                 for (int i = 0; i < RI; ++i) {
-                    if (sizeof(T) == 8 && tm() + 16 * i >= ma) break;
+                    if (sizeof(T) == 8 && r0 + 16 * i >= ma) break;
                     dot(f.c[i][j], av[i], bv);
                 }
             }
@@ -198,11 +200,26 @@ struct EdFma {
     }
     template <class F>
     __device__ static void each(const Frag& f, F&& fn) {
+        const int r0 = tm(), c0 = tn();
 #pragma unroll
         for (int i = 0; i < RI; ++i)
 #pragma unroll
             for (int j = 0; j < 8; ++j)
-                fn(tm() + 16 * i, tn() + 16 * j, 8 * i + j, f.c[i][j]);
+                fn(r0 + 16 * i, c0 + 16 * j, 8 * i + j, f.c[i][j]);
+    }
+    template <class F>
+    __device__ static void each_norm(const Frag& f, const T* s_norm, F&& fn) {
+        const int r0 = tm(), c0 = tn();
+        T nc[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) nc[j] = s_norm[TA + c0 + 16 * j];
+#pragma unroll
+        for (int i = 0; i < RI; ++i) {
+            const T nr = s_norm[r0 + 16 * i];
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                fn(r0 + 16 * i, c0 + 16 * j, 8 * i + j, f.c[i][j], nr, nc[j]);
+        }
     }
 };
 
@@ -274,10 +291,13 @@ struct EdMma16 {
         return (threadIdx.x >> 5 & 3) * 32;
     }
     __device__ static void window(Frag& f, const unsigned char* a, int pa,
-                                  const unsigned char* b, int kn, int, int) {
+                                  const unsigned char* b, int kn, int ma,
+                                  int mb) {
+        const int wm0 = wm(), wn0 = wn();
+        if (wm0 >= ma || wn0 >= mb) return;
         const int lane = threadIdx.x & 31, nb = kn * (int)sizeof(E);
-        a += wm() * pa + (lane & 15) * pa + (lane >> 4) * 16;
-        b += wn() * ED_PITCH + ((lane & 7) + (lane >> 4 << 3)) * ED_PITCH +
+        a += wm0 * pa + (lane & 15) * pa + (lane >> 4) * 16;
+        b += wn0 * ED_PITCH + ((lane & 7) + (lane >> 4 << 3)) * ED_PITCH +
              (lane >> 3 & 1) * 16;
 #pragma unroll
         for (int kb = 0; kb < ED_WB; kb += 32) {
@@ -303,15 +323,43 @@ struct EdMma16 {
     template <class F>
     __device__ static void each(const Frag& f, F&& fn) {
         const int lane = threadIdx.x & 31;
+        const int r0 = wm() + (lane >> 2), c0 = wn() + 2 * (lane & 3);
 #pragma unroll
         for (int i = 0; i < 4; ++i)
 #pragma unroll
             for (int j = 0; j < 4; ++j)
 #pragma unroll
                 for (int q = 0; q < 4; ++q)
-                    fn(wm() + 16 * i + (lane >> 2) + 8 * (q >> 1),
-                       wn() + 8 * j + 2 * (lane & 3) + (q & 1),
+                    fn(r0 + 16 * i + 8 * (q >> 1), c0 + 8 * j + (q & 1),
                        16 * i + 4 * j + q, f.c[i][j][q]);
+    }
+    template <class F>
+    __device__ static void each_norm(const Frag& f, const float* s_norm,
+                                     F&& fn) {
+        const int lane = threadIdx.x & 31;
+        const int r0 = wm() + (lane >> 2), c0 = wn() + 2 * (lane & 3);
+        float nc[4][2];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            nc[j][0] = s_norm[TA + c0 + 8 * j];
+            nc[j][1] = s_norm[TA + c0 + 8 * j + 1];
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float nr0 = s_norm[r0 + 16 * i];
+            const float nr1 = s_norm[r0 + 16 * i + 8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                fn(r0 + 16 * i, c0 + 8 * j, 16 * i + 4 * j, f.c[i][j][0], nr0,
+                   nc[j][0]);
+                fn(r0 + 16 * i, c0 + 8 * j + 1, 16 * i + 4 * j + 1,
+                   f.c[i][j][1], nr0, nc[j][1]);
+                fn(r0 + 16 * i + 8, c0 + 8 * j, 16 * i + 4 * j + 2,
+                   f.c[i][j][2], nr1, nc[j][0]);
+                fn(r0 + 16 * i + 8, c0 + 8 * j + 1, 16 * i + 4 * j + 3,
+                   f.c[i][j][3], nr1, nc[j][1]);
+            }
+        }
     }
 };
 
@@ -480,6 +528,18 @@ struct EdCsrRows {
     }
 };
 
+// Rows loaded into smem for a tile of m real rows: EdMma16 ldmatrix reads
+// 16-row blocks, so round up to 16 (clamped to cap) to avoid uninitialized
+// smem reads; EdFma only reads real rows.
+template <class M>
+__device__ __forceinline__ int edistance_load_rows(int m, int cap) {
+    if constexpr (std::is_same_v<M, EdMma16>) {
+        return min(cap, (m + 15) & ~15);
+    } else {
+        return m;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // One (A tile, B tile): the feature-window loop. With a_loaded the A rows
 // of every window already sit in sA (pitch pa); otherwise they stream with B.
@@ -492,10 +552,12 @@ __device__ __forceinline__ void edistance_tile(typename M::Frag& f, L& l,
                                                const int* rows, int kp,
                                                bool a_loaded, int ma, int mb) {
     constexpr int KW = ED_WB / sizeof(typename M::E);
+    const int nr_a = edistance_load_rows<M>(ma, M::TA);
+    const int nr_b = edistance_load_rows<M>(mb, ED_TB);
     M::zero(f);
     for (int w = 0; w * KW < kp; ++w) {
-        if (!a_loaded) l.load(sA, ED_PITCH, rows, 0, M::TA, w);
-        l.load(sB, ED_PITCH, rows, M::TA, ED_TB, w);
+        if (!a_loaded) l.load(sA, ED_PITCH, rows, 0, nr_a, w);
+        l.load(sB, ED_PITCH, rows, M::TA, nr_b, w);
         __syncthreads();
         M::window(f, a_loaded ? sA + w * ED_WB : sA, pa, sB,
                   min(KW, kp - w * KW), ma, mb);
@@ -506,17 +568,19 @@ __device__ __forceinline__ void edistance_tile(typename M::Frag& f, L& l,
 // Pair sums: pairwise_sums[p] += the distances of pair p (cross: all i, j;
 // within: i < j), in the units of the scaled rows. block_offsets[p] is the
 // first block of pair p (prefix sums of per-pair block counts).
+// For EdFma<float>, cell pairs at risk of cancellation (or subnormal d2) are
+// appended to retry_buf and recomputed in a separate kernel so the main loop
+// avoids ABI calls and register spills.
 template <class M, class L>
-__global__ void __launch_bounds__(ED_THREADS, M::min_blocks)
-    edistance_kernel(const L ld, const int* __restrict__ slots, int n_splits,
-                     const typename M::Acc* __restrict__ norms,
-                     const int* __restrict__ cat_offsets,
-                     const int* __restrict__ cell_indices,
-                     const int* __restrict__ pair_left,
-                     const int* __restrict__ pair_right,
-                     const int* __restrict__ block_offsets, int num_pairs,
-                     int kp, bool a_resident,
-                     double* __restrict__ pairwise_sums) {
+__global__ void __launch_bounds__(ED_THREADS, M::min_blocks) edistance_kernel(
+    const L ld, const int* __restrict__ slots, int n_splits,
+    const typename M::Acc* __restrict__ norms,
+    const int* __restrict__ cat_offsets, const int* __restrict__ cell_indices,
+    const int* __restrict__ pair_left, const int* __restrict__ pair_right,
+    const int* __restrict__ block_offsets, int num_pairs, int kp,
+    bool a_resident, double* __restrict__ pairwise_sums,
+    unsigned int* __restrict__ retry_count, int4* __restrict__ retry_buf,
+    unsigned int retry_cap, unsigned int* __restrict__ retry_overflow) {
     if constexpr (M::ok) {
         using T = typename M::Acc;
         constexpr int TA = M::TA, KW = ED_WB / sizeof(typename M::E);
@@ -535,22 +599,27 @@ __global__ void __launch_bounds__(ED_THREADS, M::min_blocks)
         const EDistancePairTiles t = edistance_pair_tiles(
             pair_left[pair_id], pair_right[pair_id], cat_offsets);
         const int n_a = t.end_a - t.start_a, n_b = t.end_b - t.start_b;
-        // Recompute when the Gram subtraction loses half the float32 digits
-        // or its result approaches the rounding error of kp multiply-adds.
+        // Recompute when the Gram subtraction loses half the float32 digits,
+        // approaches the rounding error of kp multiply-adds, or is subnormal.
         const float cancellation_tol =
             fmaxf(sqrtf(FLT_EPSILON), (8 * FLT_EPSILON) * kp);
         const int pa = a_resident ? (kp + KW - 1) / KW * ED_WB + 16 : ED_PITCH;
         unsigned char* sA = smem;
         unsigned char* sB = smem + TA * pa;
         // centered as the split of the A cells (any, for a pair without cells)
+        const int split_id = edistance_last(slots, 0, n_splits - 1, t.start_a);
         L l = ld;
-        l.split(edistance_last(slots, 0, n_splits - 1, t.start_a));
+        l.split(split_id);
         typename M::Frag f;
-        EDistanceKahan<T> sum[4];  // a tile adds one partial sum per chain
+        // float32 / float16 accumulate tiles directly in float64 (53 bits, 2
+        // regs); float64 keeps 4 Kahan chains.
+        double total_f4 = 0.0;
+        EDistanceKahan<double> sum64[sizeof(T) == 8 ? 4 : 1];
 
         for (int ia = block_in_pair * TA; ia < n_a;
              ia += blocks_per_pair * TA) {
             const int ma = min(TA, n_a - ia);
+            const int nr_a = edistance_load_rows<M>(ma, TA);
             // Within-group pairs: B tiles holding only j <= the tile's first A
             // cell add nothing.
             const int jb_start = diag ? (ia + 1) / ED_TB * ED_TB : 0;
@@ -558,63 +627,161 @@ __global__ void __launch_bounds__(ED_THREADS, M::min_blocks)
                 const int mb = min(ED_TB, n_b - jb);
                 // the previous tile's epilogue is done with s_rows / s_norm
                 __syncthreads();
-                if (threadIdx.x < TA + ED_TB) {
-                    const bool is_a = threadIdx.x < TA;
-                    const int r = is_a ? threadIdx.x : threadIdx.x - TA;
-                    const int pos = (is_a ? t.start_a + ia : t.start_b + jb) +
-                                    min(r, (is_a ? ma : mb) - 1);
+                if (jb == jb_start) {
+                    if (threadIdx.x < TA + ED_TB) {
+                        const bool is_a = threadIdx.x < TA;
+                        const int r = is_a ? threadIdx.x : threadIdx.x - TA;
+                        const int pos =
+                            (is_a ? t.start_a + ia : t.start_b + jb) +
+                            min(r, (is_a ? ma : mb) - 1);
+                        const int row = cell_indices[pos];
+                        s_rows[threadIdx.x] = row;
+                        s_norm[threadIdx.x] = norms[row];
+                    }
+                } else if (threadIdx.x < ED_TB) {
+                    const int pos =
+                        t.start_b + jb + min((int)threadIdx.x, mb - 1);
                     const int row = cell_indices[pos];
-                    s_rows[threadIdx.x] = row;
-                    s_norm[threadIdx.x] = norms[row];
+                    s_rows[TA + threadIdx.x] = row;
+                    s_norm[TA + threadIdx.x] = norms[row];
                 }
                 __syncthreads();
                 if (a_resident && jb == jb_start) {
                     for (int w = 0; w * KW < kp; ++w)
-                        l.load(sA + w * ED_WB, pa, s_rows, 0, TA, w);
+                        l.load(sA + w * ED_WB, pa, s_rows, 0, nr_a, w);
                 }
                 edistance_tile<M>(f, l, sA, pa, sB, s_rows, kp, a_resident, ma,
                                   mb);
+                if constexpr (std::is_same_v<M, EdMma16>) {
+                    if (M::wm() >= ma || M::wn() >= mb ||
+                        (diag && ia + M::wm() >= jb + M::wn() + 32))
+                        continue;
+                }
                 T part[4] = {};
                 unsigned long long retry = 0;
-                M::each(f, [&](int i, int j, int k, T v) {
-                    if (i >= ma || j >= mb || (diag && ia + i >= jb + j))
-                        return;
-                    const T nr = s_norm[i], nc = s_norm[TA + j];
-                    if constexpr (std::is_same_v<M, EdFma<float>>) {
-                        const float norm = nr + nc;
-                        if (fmaf(-2.f, v, norm) <= cancellation_tol * norm) {
-                            retry |= 1ULL << k;
+                M::each_norm(
+                    f, s_norm, [&](int i, int j, int k, T v, T nr, T nc) {
+                        if (i >= ma || j >= mb || (diag && ia + i >= jb + j))
                             return;
+                        if constexpr (std::is_same_v<M, EdFma<float>>) {
+                            const float norm = nr + nc;
+                            const float d2 = fmaf(-2.f, v, norm);
+                            if (d2 <= fmaxf(cancellation_tol * norm, FLT_MIN)) {
+                                retry |= 1ULL << k;
+                                return;
+                            }
+                            part[k & 3] += edistance_sqrt_approx(d2);
+                        } else {
+                            part[k & 3] += M::dist(v, nr, nc);
+                        }
+                    });
+                if constexpr (std::is_same_v<M, EdFma<float>>) {
+                    if (retry) {
+                        while (retry) {
+                            const int k = __ffsll(retry) - 1;
+                            retry &= retry - 1;
+                            const int a = s_rows[M::tm() + 16 * (k / 8)];
+                            const int b = s_rows[TA + M::tn() + 16 * (k % 8)];
+                            if (a != b) {
+                                const unsigned int idx =
+                                    atomicAdd(retry_count, 1u);
+                                if (idx < retry_cap) {
+                                    retry_buf[idx] =
+                                        make_int4(pair_id, a, b, split_id);
+                                } else {
+                                    atomicOr(&retry_overflow[pair_id >> 5],
+                                             1u << (pair_id & 31));
+                                }
+                            }
                         }
                     }
-                    part[k & 3] += M::dist(v, nr, nc);
-                });
-                if constexpr (std::is_same_v<M, EdFma<float>>) {
-                    while (retry) {
-                        const int k = __ffsll(retry) - 1;
-                        retry &= retry - 1;
-                        const int a = s_rows[M::tm() + 16 * (k / 8)];
-                        const int b = s_rows[TA + M::tn() + 16 * (k % 8)];
-                        if (a != b) part[k & 3] += l.direct(a, b);
-                    }
                 }
+                if constexpr (sizeof(T) == 4) {
+                    total_f4 += (double(part[0]) + double(part[1])) +
+                                (double(part[2]) + double(part[3]));
+                } else {
 #pragma unroll
-                for (int q = 0; q < 4; ++q) sum[q].add(part[q]);
+                    for (int q = 0; q < 4; ++q) sum64[q].add(part[q]);
+                }
             }
         }
         double total = 0.0;
+        if constexpr (sizeof(T) == 4) {
+            total = total_f4;
+        } else {
 #pragma unroll
-        for (int q = 0; q < 4; ++q)
-            total += double(sum[q].s) - double(sum[q].c);
+            for (int q = 0; q < 4; ++q) total += sum64[q].s - sum64[q].c;
+        }
         edistance_block_reduce_add(total, pairwise_sums, pair_id, threadIdx.x,
                                    ED_THREADS);
     }
 }
 
+// Recompute queued float32 cell pairs via direct double differences.
+template <class L>
+__global__ void edistance_direct_kernel(
+    const L ld, const int4* __restrict__ retry_buf, unsigned int n,
+    const unsigned int* __restrict__ retry_overflow,
+    double* __restrict__ pairwise_sums) {
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const int4 e = retry_buf[idx];
+    if (retry_overflow && ((retry_overflow[e.x >> 5] >> (e.x & 31)) & 1u))
+        return;
+    L l = ld;
+    l.split(e.w);
+    atomicAdd(&pairwise_sums[e.x], double(l.direct(e.y, e.z)));
+}
+
+// Zero pairwise_sums for any pair whose retries overflowed retry_cap.
+static __global__ void edistance_zero_overflow_kernel(
+    const unsigned int* __restrict__ retry_overflow, int num_pairs,
+    double* __restrict__ pairwise_sums) {
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p < num_pairs && ((retry_overflow[p >> 5] >> (p & 31)) & 1u))
+        pairwise_sums[p] = 0.0;
+}
+
+// Exact fallback for pairs whose float32 retries exceeded retry_cap: recomputes
+// every cell pair of flagged pairs directly in double, reusing the pair grid.
+template <class L>
+__global__ void edistance_direct_overflow_kernel(
+    const L ld, const int* __restrict__ slots, int n_splits,
+    const int* __restrict__ cat_offsets, const int* __restrict__ cell_indices,
+    const int* __restrict__ pair_left, const int* __restrict__ pair_right,
+    const int* __restrict__ block_offsets, int num_pairs,
+    const unsigned int* __restrict__ retry_overflow,
+    double* __restrict__ pairwise_sums) {
+    const int b = blockIdx.x, extra = block_offsets[num_pairs] - num_pairs;
+    const int pair_id = edistance_last(block_offsets, max(0, b - extra),
+                                       min(b, num_pairs - 1), b);
+    if (!((retry_overflow[pair_id >> 5] >> (pair_id & 31)) & 1u)) return;
+    const int block_in_pair = blockIdx.x - block_offsets[pair_id];
+    const int blocks_per_pair =
+        block_offsets[pair_id + 1] - block_offsets[pair_id];
+    const bool diag = pair_left[pair_id] == pair_right[pair_id];
+    const EDistancePairTiles t = edistance_pair_tiles(
+        pair_left[pair_id], pair_right[pair_id], cat_offsets);
+    const int n_a = t.end_a - t.start_a, n_b = t.end_b - t.start_b;
+    L l = ld;
+    l.split(edistance_last(slots, 0, n_splits - 1, t.start_a));
+    EDistanceKahan<double> sum;
+    for (int i = block_in_pair; i < n_a; i += blocks_per_pair) {
+        const int a = cell_indices[t.start_a + i];
+        const int j0 = diag ? i + 1 : 0;
+        for (int j = j0 + (int)threadIdx.x; j < n_b; j += ED_THREADS) {
+            const int b_row = cell_indices[t.start_b + j];
+            if (a != b_row) sum.add(double(l.direct(a, b_row)));
+        }
+    }
+    edistance_block_reduce_add(sum.s - sum.c, pairwise_sums, pair_id,
+                               threadIdx.x, ED_THREADS);
+}
+
 // Norms of the cells of the splits, each centered as its split: norms[row] of
 // row rows[p] for the cell at position p (null: row p). block_offsets[s] is
-// the first block of split s: a block loads TA of its cells as A rows and
-// again as B rows and keeps the diagonal of A A^T.
+// the first block of split s: a block loads TA of its cells once into smem and
+// keeps the diagonal of A A^T.
 template <class M, class L>
 __global__ void __launch_bounds__(ED_THREADS, 1)
     edistance_norms_kernel(const L ld, const int* __restrict__ rows,
@@ -622,23 +789,29 @@ __global__ void __launch_bounds__(ED_THREADS, 1)
                            const int* __restrict__ block_offsets, int n_splits,
                            int kp, typename M::Acc* __restrict__ norms) {
     if constexpr (M::ok) {
-        constexpr int TA = M::TA;
+        constexpr int TA = M::TA, KW = ED_WB / sizeof(typename M::E);
         extern __shared__ __align__(16) unsigned char smem[];
-        __shared__ int s_rows[TA + ED_TB];
+        __shared__ int s_rows[TA];
         const int b = blockIdx.x;
         const int s = edistance_last(block_offsets, 0, n_splits - 1, b);
         const int p0 = slots[s] + (b - block_offsets[s]) * TA;
         const int m = min(TA, slots[s + 1] - p0);
-        if (threadIdx.x < TA + ED_TB) {
-            const int p = p0 + min((int)threadIdx.x % TA, m - 1);
+        const int nr = edistance_load_rows<M>(m, TA);
+        if (threadIdx.x < TA) {
+            const int p = p0 + min((int)threadIdx.x, m - 1);
             s_rows[threadIdx.x] = rows ? rows[p] : p;
         }
         __syncthreads();
         L l = ld;
         l.split(s);
         typename M::Frag f;
-        edistance_tile<M>(f, l, smem, ED_PITCH, smem + TA * ED_PITCH, s_rows,
-                          kp, false, m, m);
+        M::zero(f);
+        for (int w = 0; w * KW < kp; ++w) {
+            l.load(smem, ED_PITCH, s_rows, 0, nr, w);
+            __syncthreads();
+            M::window(f, smem, ED_PITCH, smem, min(KW, kp - w * KW), m, m);
+            __syncthreads();
+        }
         bool has_nan = false;
         M::each(f, [&](int i, int j, int, typename M::Acc v) {
             if (i == j && i < m) {
@@ -649,15 +822,15 @@ __global__ void __launch_bounds__(ED_THREADS, 1)
         if constexpr (std::is_same_v<M, EdMma16>) {
             // A NaN norm can hide an overflowing feature in the same row.
             if (__syncthreads_or(has_nan)) {
-                constexpr int KW = ED_WB / sizeof(__half);
                 bool overflow = false;
                 for (int w = 0; w * KW < kp; ++w) {
+                    const int kn = min(KW, kp - w * KW);
                     l.load(smem, ED_PITCH, s_rows, 0, m, w);
                     __syncthreads();
                     if (threadIdx.x < m) {
                         const auto* row = reinterpret_cast<const __half*>(
                             smem + threadIdx.x * ED_PITCH);
-                        for (int c = 0; c < KW; ++c)
+                        for (int c = 0; c < kn; ++c)
                             overflow |= __hisinf(row[c]) != 0;
                     }
                     __syncthreads();
@@ -737,11 +910,12 @@ template <typename In, class R>
 __global__ void edistance_mean_kernel(R rd, const int* sample, int n, int d,
                                       const In* kept, double* means) {
     constexpr int CW = 8;
-    const int warp =
-        blockIdx.x * (ED_THREADS / WARP_SIZE) + threadIdx.x / WARP_SIZE;
-    const int windows = (d - 1) / CW + 1, s = warp / windows;
+    const long long warp = (long long)blockIdx.x * (ED_THREADS / WARP_SIZE) +
+                           threadIdx.x / WARP_SIZE;
+    const int windows = (d - 1) / CW + 1;
+    const long long s = warp / windows;
     if (s >= n) return;
-    const int c0 = (warp % windows) * CW, nw = min(CW, d - c0);
+    const int c0 = (int)(warp % windows) * CW, nw = min(CW, d - c0);
     const int* slots = sample + n + 1;
     const int lane = threadIdx.x % WARP_SIZE;
     int count = 0;
@@ -819,14 +993,25 @@ __global__ void edistance_trim_kernel(const int* __restrict__ first, In trim,
     K* key = reinterpret_cast<K*>(out) + first[s];
     const K inf = edistance_bits(In(INFINITY));
     __shared__ int count;
+    __shared__ int ws[ED_THREADS / WARP_SIZE];
     // how many of the values in (0, inf) lie below bound
     auto below = [&](K bound) {
-        if (threadIdx.x == 0) count = 0;
-        __syncthreads();
         int c = 0;
         for (int i = threadIdx.x; i < m; i += blockDim.x)
             c += key[i] > 0 && key[i] < inf && key[i] < bound;
-        atomicAdd(&count, c);
+#pragma unroll
+        for (int off = WARP_SIZE / 2; off; off >>= 1)
+            c += __shfl_down_sync(0xffffffff, c, off);
+        if ((threadIdx.x & (WARP_SIZE - 1)) == 0)
+            ws[threadIdx.x / WARP_SIZE] = c;
+        __syncthreads();
+        if (threadIdx.x < ED_THREADS / WARP_SIZE) {
+            c = ws[threadIdx.x];
+#pragma unroll
+            for (int off = (ED_THREADS / WARP_SIZE) / 2; off; off >>= 1)
+                c += __shfl_down_sync(0xff, c, off);
+            if (threadIdx.x == 0) count = c;
+        }
         __syncthreads();
         c = count;
         __syncthreads();
@@ -843,7 +1028,7 @@ __global__ void edistance_trim_kernel(const int* __restrict__ first, In trim,
     In med = 0;
     if (n) {
         med = nth((n - 1) / 2);
-        if (n % 2 == 0) med = (med + nth(n / 2)) / 2;
+        if (n % 2 == 0) med = med + (nth(n / 2) - med) / 2;
     }
     K big = 0;
     for (int i = threadIdx.x; i < m; i += blockDim.x) {

@@ -27,14 +27,15 @@ static void set_smem(K* kernel, int bytes) {
 // when that keeps the blocks per SM of the launch that streams them with B.
 struct EdPlan {
     bool a_resident;
-    int smem, streamed;
+    int smem, norms_smem;
 };
 template <class M>
 static EdPlan plan(int kp) {
     constexpr int TA = M::TA, KW = ED_WB / sizeof(typename M::E);
     const int streamed = (TA + ED_TB) * ED_PITCH;
+    const int norms_smem = TA * ED_PITCH;
     const long long nwin = (kp + KW - 1) / KW;
-    const long long resident = TA * (nwin * ED_WB + 16) + ED_TB * ED_PITCH;
+    const long long res = TA * (nwin * ED_WB + 16) + ED_TB * ED_PITCH;
     const int fixed = (TA + ED_TB) * (4 + (int)sizeof(typename M::Acc)) +
                       WARP_SIZE * 8 + 1024;  // static + reserved
     const int opt_in =
@@ -46,8 +47,9 @@ static EdPlan plan(int kp) {
                    ? 0LL
                    : std::min<long long>(M::min_blocks, per_sm / (dyn + fixed));
     };
-    const bool a_resident = blocks(resident) == blocks(streamed);
-    return {a_resident, a_resident ? (int)resident : streamed, streamed};
+    const long long target = blocks(streamed);
+    if (blocks(res) == target) return {true, (int)res, norms_smem};
+    return {false, streamed, norms_smem};
 }
 
 #define ED_LAUNCH_ARGS                                                         \
@@ -57,7 +59,8 @@ static EdPlan plan(int kp) {
         arr<const int, Device> pair_right,                                     \
         arr<const int, Device> block_offsets, int grid,                        \
         arr<double, Device> pairwise_sums, bool norms_only,                    \
-        std::uintptr_t stream
+        arr<unsigned int, Device> retry_count, arr<int, Device> retry_buf,     \
+        arr<unsigned int, Device> retry_overflow, std::uintptr_t stream
 
 // norms_only: norms[row] of the rows cell_indices lists, of every row without
 // it, on grid = block_offsets[splits] blocks. Otherwise the pair sums of one
@@ -74,31 +77,80 @@ static void launch(const L& ld, size_t centers, ED_LAUNCH_ARGS) {
     if (norms_only) {
         nb_require(block_offsets.size() == centers + 1,
                    "edistance: block_offsets and slots do not match");
-        set_smem(edistance_norms_kernel<M, L>, p.streamed);
-        edistance_norms_kernel<M, L><<<grid, ED_THREADS, p.streamed, s>>>(
+        set_smem(edistance_norms_kernel<M, L>, p.norms_smem);
+        edistance_norms_kernel<M, L><<<grid, ED_THREADS, p.norms_smem, s>>>(
             ld, cell_indices.is_valid() ? cell_indices.data() : nullptr,
             slots.data(), block_offsets.data(), n_splits, kp, norms.data());
         CUDA_CHECK_LAST_ERROR(edistance_norms_kernel);
         return;
     }
+    const int num_pairs = static_cast<int>(pair_left.size());
+    unsigned int retry_cap = 0;
+    if constexpr (std::is_same_v<M, EdFma<float>>) {
+        nb_require(retry_count.is_valid() && retry_buf.is_valid() &&
+                       retry_overflow.is_valid(),
+                   "edistance: float32 pair_sums requires retry buffers");
+        retry_cap = static_cast<unsigned int>(retry_buf.size() / 4);
+    }
     set_smem(edistance_kernel<M, L>, p.smem);
     edistance_kernel<M, L><<<grid, ED_THREADS, p.smem, s>>>(
         ld, slots.data(), n_splits, norms.data(), cat_offsets.data(),
         cell_indices.data(), pair_left.data(), pair_right.data(),
-        block_offsets.data(), static_cast<int>(pair_left.size()), kp,
-        p.a_resident, pairwise_sums.data());
+        block_offsets.data(), num_pairs, kp, p.a_resident, pairwise_sums.data(),
+        retry_count.is_valid() ? retry_count.data() : nullptr,
+        retry_buf.is_valid() ? reinterpret_cast<int4*>(retry_buf.data())
+                             : nullptr,
+        retry_cap, retry_overflow.is_valid() ? retry_overflow.data() : nullptr);
     CUDA_CHECK_LAST_ERROR(edistance_kernel);
+    if constexpr (std::is_same_v<M, EdFma<float>>) {
+        unsigned int host_count = 0;
+        cuda_check(
+            cudaMemcpyAsync(&host_count, retry_count.data(),
+                            sizeof(unsigned int), cudaMemcpyDeviceToHost, s),
+            "cudaMemcpyAsync(retry_count)");
+        cuda_check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        if (host_count > 0) {
+            const bool overflowed = host_count > retry_cap;
+            const unsigned int n_queued = overflowed ? retry_cap : host_count;
+            if (n_queued > 0) {
+                edistance_direct_kernel<L>
+                    <<<(n_queued + ED_THREADS - 1) / ED_THREADS, ED_THREADS, 0,
+                       s>>>(ld, reinterpret_cast<const int4*>(retry_buf.data()),
+                            n_queued,
+                            overflowed ? retry_overflow.data() : nullptr,
+                            pairwise_sums.data());
+                CUDA_CHECK_LAST_ERROR(edistance_direct_kernel);
+            }
+            if (overflowed) {
+                edistance_zero_overflow_kernel<<<(num_pairs + ED_THREADS - 1) /
+                                                     ED_THREADS,
+                                                 ED_THREADS, 0, s>>>(
+                    retry_overflow.data(), num_pairs, pairwise_sums.data());
+                CUDA_CHECK_LAST_ERROR(edistance_zero_overflow_kernel);
+                edistance_direct_overflow_kernel<L><<<grid, ED_THREADS, 0, s>>>(
+                    ld, slots.data(), n_splits, cat_offsets.data(),
+                    cell_indices.data(), pair_left.data(), pair_right.data(),
+                    block_offsets.data(), num_pairs, retry_overflow.data(),
+                    pairwise_sums.data());
+                CUDA_CHECK_LAST_ERROR(edistance_direct_overflow_kernel);
+            }
+        }
+    }
 }
 
 #define ED_LAUNCH_PASS                                                  \
     slots, kp, norms, cat_offsets, cell_indices, pair_left, pair_right, \
-        block_offsets, grid, pairwise_sums, norms_only, stream
+        block_offsets, grid, pairwise_sums, norms_only, retry_count,    \
+        retry_buf, retry_overflow, stream
 #define ED_LAUNCH_NAMES                                                   \
     "slots"_a.noconvert(), "kp"_a, "norms"_a.noconvert(),                 \
         "cat_offsets"_a.noconvert(), "cell_indices"_a.noconvert().none(), \
         "pair_left"_a.noconvert(), "pair_right"_a.noconvert(),            \
         "block_offsets"_a.noconvert(), "grid"_a,                          \
-        "pairwise_sums"_a.noconvert(), "norms_only"_a, "stream"_a = 0
+        "pairwise_sums"_a.noconvert(), "norms_only"_a,                    \
+        "retry_count"_a.noconvert().none() = nb::none(),                  \
+        "retry_buf"_a.noconvert().none() = nb::none(),                    \
+        "retry_overflow"_a.noconvert().none() = nb::none(), "stream"_a = 0
 
 template <class M, typename In, typename IndptrT, typename Device>
 static void def_sparse(nb::module_& m, const char* name) {
@@ -165,7 +217,7 @@ static void def_math(nb::module_& m, const char* name) {
         arr<In, Device> out, arr<double, Device> sums, arr<In, Device> top, \
         std::uintptr_t stream
 #define ED_CENTER_NAMES                                                   \
-    "sample"_a.noconvert(), "rows_read"_a, "pass"_a, "out"_a.noconvert(), \
+    "sample"_a.noconvert(), "rows_read"_a, "step"_a, "out"_a.noconvert(), \
         "sums"_a.noconvert(), "top"_a.noconvert(), "stream"_a = 0
 
 // One pass of the center kernel over the sampled rows i < out.size() of the
@@ -180,10 +232,10 @@ static void center(const R& rd, ED_CENTER_ARGS) {
     if (m == 0 || d == 0) return;
     if (pass == 1) {
         const int n = static_cast<int>(sums.shape(0));
-        const int warps = n * ((d - 1) / 8 + 1);
+        const long long warps = (long long)n * ((d - 1) / 8 + 1);
         constexpr int per_block = ED_THREADS / WARP_SIZE;
         edistance_mean_kernel<In, R>
-            <<<(warps + per_block - 1) / per_block, ED_THREADS, 0,
+            <<<(unsigned)((warps + per_block - 1) / per_block), ED_THREADS, 0,
                reinterpret_cast<cudaStream_t>(stream)>>>(
                 rd, sample.data(), n, d, out.data(), sums.data());
         CUDA_CHECK_LAST_ERROR(edistance_mean_kernel);
