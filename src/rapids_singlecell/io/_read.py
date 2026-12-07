@@ -68,39 +68,37 @@ def read_lazy(path: StoreLike, *, chunks: int | Literal["auto"] = "auto") -> ad.
         msg = '`chunks` must be "auto", a positive integer, or -1 for all rows.'
         raise ValueError(msg)
 
-    g = zarr.open_group(path, mode="r")
-    x = _open_X(g)
-    if (problem := _read_lazy_problem(x)) is not None:
-        raise ValueError(problem)
+    with _ZARR_CONFIG_LOCK:
+        g = zarr.open_group(path, mode="r")
+        x = _open_X(g)
+        if (problem := _read_lazy_problem(x)) is not None:
+            raise ValueError(problem)
 
-    with (
-        _ZARR_CONFIG_LOCK,
-        zarr.config.set({"buffer": "zarr.buffer.cpu.Buffer", "ndbuffer": "zarr.buffer.cpu.NDBuffer"}),
-    ):
-        adata = ad.experimental.read_lazy(g)
-        obs, var = ad.io.read_elem(g["obs"]), ad.io.read_elem(g["var"])
-        assert isinstance(obs, pd.DataFrame) and isinstance(var, pd.DataFrame)
-        adata.obs, adata.var = obs, var
+        with zarr.config.set({"buffer": "zarr.buffer.cpu.Buffer", "ndbuffer": "zarr.buffer.cpu.NDBuffer"}):
+            adata = ad.experimental.read_lazy(g)
+            obs, var = ad.io.read_elem(g["obs"]), ad.io.read_elem(g["var"])
+            assert isinstance(obs, pd.DataFrame) and isinstance(var, pd.DataFrame)
+            adata.obs, adata.var = obs, var
 
-    _warn_unsupported_sparse_slots(g)
+        _warn_unsupported_sparse_slots(g)
 
-    if chunks == "auto":
-        n_gpus = None
-        if zarr.config.get("codec_pipeline.path") == PIPELINE_PATH:
-            client = _client()
-            gpu_buffers = (
-                _worker_gpu_reads(client) if client is not None else issubclass(get_ndbuffer_class(), gpu.NDBuffer)
+        if chunks == "auto":
+            n_gpus = None
+            if zarr.config.get("codec_pipeline.path") == PIPELINE_PATH:
+                client = _client()
+                gpu_buffers = (
+                    _worker_gpu_reads(client) if client is not None else issubclass(get_ndbuffer_class(), gpu.NDBuffer)
+                )
+                if gpu_buffers and _describe_X(x)["local_fast_path"]:
+                    n_gpus = _n_gpus(client)
+            rows = _chunk_size(
+                adata.n_obs,
+                n_gpus=n_gpus,
+                row_bytes=adata.n_vars * x.dtype.itemsize if isinstance(x, zarr.Array) else None,
             )
-            if gpu_buffers and _describe_X(x)["local_fast_path"]:
-                n_gpus = _n_gpus(client)
-        rows = _chunk_size(
-            adata.n_obs,
-            n_gpus=n_gpus,
-            row_bytes=adata.n_vars * x.dtype.itemsize if isinstance(x, zarr.Array) else None,
-        )
-    else:
-        rows = chunks
-    matrix = read_elem_lazy(x, chunks=(rows, -1))
+        else:
+            rows = chunks
+        matrix = read_elem_lazy(x, chunks=(rows, -1))
     assert isinstance(matrix, DaskArray)
     adata.X = X_to_GPU(matrix)
     return adata
@@ -124,16 +122,17 @@ def _warn_unsupported_sparse_slots(group: zarr.Group) -> None:
     if not _gpu_reads_active():
         return
     unsupported: list[str] = []
-    if "layers" in group and isinstance(layers := group["layers"], zarr.Group):
-        for name in layers:
-            elem = layers[name]
-            if (
-                isinstance(elem, zarr.Group)
-                and elem.attrs.get("encoding-type") in {"csr_matrix", "csc_matrix"}
-                and isinstance(data := elem.get("data"), zarr.Array)
-                and data.dtype.name not in _CUPY_SPARSE_DTYPES
-            ):
-                unsupported.append(f"layers[{name!r}] ({data.dtype})")
+    for slot in ("layers", "obsp", "varp", "obsm", "varm"):
+        if slot in group and isinstance(mapping := group[slot], zarr.Group):
+            for name in mapping:
+                elem = mapping[name]
+                if (
+                    isinstance(elem, zarr.Group)
+                    and elem.attrs.get("encoding-type") in {"csr_matrix", "csc_matrix"}
+                    and isinstance(data := elem.get("data"), zarr.Array)
+                    and data.dtype.name not in _CUPY_SPARSE_DTYPES
+                ):
+                    unsupported.append(f"{slot}[{name!r}] ({data.dtype})")
     if "raw" in group and isinstance(raw := group["raw"], zarr.Group) and "X" in raw:
         raw_x = raw["X"]
         if (

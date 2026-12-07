@@ -119,7 +119,7 @@ def test_convert_complex_matrix_by_shard(tmp_path, monkeypatch):
 @pytest.mark.parametrize("dtype", [np.float64, np.bool_])
 def test_convert_large_sparse_indices(tmp_path, dtype):
     col = 2**31
-    matrix = sparse.csr_matrix((np.array([1], dtype=dtype), ([0], [col])), shape=(1, col + 1))
+    matrix = sparse.csr_matrix((np.array([1], dtype=dtype), ([0], [col])), shape=(2, col + 10))
     src = tmp_path / "src.zarr"
     ad.io.write_elem(zarr.open_group(src, mode="w"), "X", matrix)
     dst = tmp_path / "dst.zarr"
@@ -129,6 +129,12 @@ def test_convert_large_sparse_indices(tmp_path, dtype):
     assert x["indices"].chunks[0] * x["indices"].dtype.itemsize <= 256 << 10
     assert rio.check(dst, verbose=False)["problems"] == []
     np.testing.assert_array_equal(x["indices"][:], [col])
+    block = cpx.csr_matrix(
+        (cp.asarray(x["data"][:]), cp.asarray(x["indices"][:]), cp.asarray(x["indptr"][:])),
+        shape=tuple(x.attrs["shape"]),
+    )
+    assert block.indices.dtype == block.indptr.dtype == np.int64
+    np.testing.assert_array_equal(block.indices.get(), [col])
 
 
 @needs_zarr_kvikio
@@ -185,9 +191,14 @@ def test_convert_overlapping_store_handles(tmp_path):
     backing: dict[str, object] = {}
     mem_src = StorePath(MemoryStore(backing), "src")
     ad.io.write_elem(zarr.open_group(mem_src, mode="w"), "X", np.eye(2))
-    for overlapping in (StorePath(MemoryStore(backing), "src/child"), MemoryStore(backing)):
+    for overlapping in (StorePath(MemoryStore(backing), "src/child"), MemoryStore(backing), backing):
         with pytest.raises(ValueError, match="must not contain one another"):
             rio.convert_zarr(mem_src, overlapping)
+
+    raw_backing: dict[str, object] = {}
+    ad.io.write_elem(zarr.open_group(raw_backing, mode="w"), "X", np.eye(2))
+    with pytest.raises(ValueError, match="must not contain one another"):
+        rio.convert_zarr(raw_backing, StorePath(MemoryStore(raw_backing), "child"))
 
     prefix = f"memory://{tmp_path.name}_handles"
     fs_src = FsspecStore.from_url(f"{prefix}/src")
@@ -332,6 +343,7 @@ def test_read_lazy_preserves_slots(tmp_path):
 def test_read_lazy_warns_unsupported_sparse_layer_with_gpu_reads(tmp_path):
     adata = make_adata(n_obs=8, n_vars=6)
     adata.layers["counts"] = sparse.csr_matrix(np.eye(8, 6, dtype=np.int32))
+    adata.obsp["connectivities"] = sparse.csr_matrix(np.eye(8, dtype=np.int32))
     src = write_blosc(adata, tmp_path / "src.zarr")
 
     with warnings.catch_warnings(record=True) as caught:
@@ -340,7 +352,10 @@ def test_read_lazy_warns_unsupported_sparse_layer_with_gpu_reads(tmp_path):
     assert not caught
 
     with zarr.config.set({"codec_pipeline.path": PIPELINE_PATH}):
-        with pytest.warns(UserWarning, match=r"layers\['counts'\] \(int32\)"):
+        with pytest.warns(
+            UserWarning,
+            match=r"layers\['counts'\] \(int32\), obsp\['connectivities'\] \(int32\)",
+        ):
             rio.read_lazy(src, chunks=4)
 
 

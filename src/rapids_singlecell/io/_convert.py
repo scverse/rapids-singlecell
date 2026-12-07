@@ -145,6 +145,8 @@ def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
         store = Path(url.path.lstrip("/") if url.scheme and url.netloc else url.path)
     if isinstance(store, PathLike) and getattr(store, "protocol", "") in {"", "file"}:
         return None, Path(store).resolve()
+    if isinstance(store, dict):
+        return ("memory", id(store)), PurePosixPath("/")
     return None
 
 

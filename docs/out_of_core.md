@@ -20,26 +20,21 @@ rsc.pp.normalize_total(adata, target_sum=1e4)
 rsc.pp.log1p(adata)
 rsc.pp.highly_variable_genes(adata, flavor="cell_ranger", n_top_genes=2000)
 adata = adata[:, adata.var["highly_variable"]].copy()
-adata.X = adata.X.persist()  # keep the smaller HVG matrix in worker GPU memory
 
 rsc.pp.scale(adata, zero_center=False, max_value=10)
-adata.X = adata.X.persist()
 rsc.pp.pca(adata, n_comps=100)
 adata.obsm["X_pca"] = rsc.get.X_to_CPU(adata.obsm["X_pca"]).compute()
-# Save scaled X first if you need it later; neighbors and UMAP use X_pca.
-adata.X = None
-client.restart()  # release worker GPU memory
-
-rsc.pp.neighbors(adata)
-rsc.tl.umap(adata)
 
 client.close()
 client.cluster.close()
+
+rsc.pp.neighbors(adata)
+rsc.tl.umap(adata)
 ```
 
 - {func}`~rapids_singlecell.dask.start_cluster` starts a local Dask-CUDA cluster with one worker per GPU, RMM's asynchronous allocator capped at 75% VRAM, and `protocol="tcp"`, returning a standard Dask {class}`~distributed.Client` (pass a nonzero `pool_size` or `rmm_async=False` to enable RMM's pool allocator and automatic UCX peer-to-peer transfers when available; see the function reference for overrides).
 - {func}`~rapids_singlecell.io.read_lazy` opens the full AnnData Zarr store with in-memory `obs`/`var` and a row-chunked GPU-backed Dask `X` (pass `chunks` to override automatic block sizing; see the function reference). When worker GPU reads are enabled, computing other lazy Zarr matrices (`layers`, `raw.X`, `obsm`, `obsp`) on the cluster also decodes them on the GPU, so sparse layers and `raw.X` require CuPy-supported dtypes (or `start_cluster(gpu_reads=False)`).
-- Call `.persist()` after steps that shrink `X` so downstream operations do not recompute from disk (e.g., {func}`~rapids_singlecell.pp.pca` reads its input twice), and call `client.restart()` once worker-resident arrays are no longer needed to release GPU memory for client-side steps.
+- With direct GPU reads, lazy chunks stream directly from storage so the pipeline stays out-of-core without calling `.persist()`. If a reduced matrix (such as the 2,000-gene HVG subset) fits comfortably across worker GPUs and you want to avoid rereading chunks during multi-pass steps like {func}`~rapids_singlecell.pp.pca`, you can optionally call `adata.X = adata.X.persist()` and release worker memory afterward with `client.restart()`.
 
 ```{important}
 In Python scripts (rather than notebooks), call {func}`~rapids_singlecell.dask.start_cluster` inside an `if __name__ == "__main__":` block.
