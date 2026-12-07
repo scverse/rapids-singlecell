@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Any, Literal
 
 import anndata as ad
@@ -13,8 +14,8 @@ from dask.utils import parse_bytes
 from zarr.buffer import gpu
 from zarr.registry import get_ndbuffer_class
 
-from ._check import _describe_X, _open_X, _read_lazy_problem
-from ._config import PIPELINE_PATH
+from ._check import _CUPY_SPARSE_DTYPES, _describe_X, _open_X, _read_lazy_problem
+from ._config import _SKIP, _ZARR_CONFIG_LOCK, PIPELINE_PATH
 
 if TYPE_CHECKING:
     from zarr.storage import StoreLike
@@ -32,7 +33,10 @@ def read_lazy(path: StoreLike, *, chunks: int | Literal["auto"] = "auto") -> ad.
 
     Reads the full object with :func:`anndata.experimental.read_lazy`, loads `obs` and `var`
     as pandas DataFrames, and presents `X` as a Dask array of GPU (CuPy) chunks.
-    Other matrices, including layers and raw counts, retain AnnData's lazy representation.
+    Other matrices, including `layers`, `raw.X`, `obsm`, and `obsp`, retain AnnData's lazy
+    representation. When worker GPU reads are enabled, computing those lazy Zarr matrices on the
+    cluster also decodes them on the GPU, so sparse layers and `raw.X` require CuPy-supported
+    dtypes (or `start_cluster(gpu_reads=False)` to decode on the CPU).
 
     By default, chunks are decompressed on the CPU and copied to the GPU.
     With `zarr_kvikio.enable()` (or in a cluster from :func:`rapids_singlecell.dask.start_cluster`),
@@ -69,11 +73,16 @@ def read_lazy(path: StoreLike, *, chunks: int | Literal["auto"] = "auto") -> ad.
     if (problem := _read_lazy_problem(x)) is not None:
         raise ValueError(problem)
 
-    with zarr.config.set({"buffer": "zarr.buffer.cpu.Buffer", "ndbuffer": "zarr.buffer.cpu.NDBuffer"}):
+    with (
+        _ZARR_CONFIG_LOCK,
+        zarr.config.set({"buffer": "zarr.buffer.cpu.Buffer", "ndbuffer": "zarr.buffer.cpu.NDBuffer"}),
+    ):
         adata = ad.experimental.read_lazy(g)
         obs, var = ad.io.read_elem(g["obs"]), ad.io.read_elem(g["var"])
         assert isinstance(obs, pd.DataFrame) and isinstance(var, pd.DataFrame)
         adata.obs, adata.var = obs, var
+
+    _warn_unsupported_sparse_slots(g)
 
     if chunks == "auto":
         n_gpus = None
@@ -105,6 +114,44 @@ def _client() -> Any:
         return get_client()
     except (ImportError, ValueError):  # no distributed, or no client
         return None
+
+
+def _gpu_reads_active() -> bool:
+    return zarr.config.get("codec_pipeline.path") == PIPELINE_PATH or issubclass(get_ndbuffer_class(), gpu.NDBuffer)
+
+
+def _warn_unsupported_sparse_slots(group: zarr.Group) -> None:
+    if not _gpu_reads_active():
+        return
+    unsupported: list[str] = []
+    if "layers" in group and isinstance(layers := group["layers"], zarr.Group):
+        for name in layers:
+            elem = layers[name]
+            if (
+                isinstance(elem, zarr.Group)
+                and elem.attrs.get("encoding-type") in {"csr_matrix", "csc_matrix"}
+                and isinstance(data := elem.get("data"), zarr.Array)
+                and data.dtype.name not in _CUPY_SPARSE_DTYPES
+            ):
+                unsupported.append(f"layers[{name!r}] ({data.dtype})")
+    if "raw" in group and isinstance(raw := group["raw"], zarr.Group) and "X" in raw:
+        raw_x = raw["X"]
+        if (
+            isinstance(raw_x, zarr.Group)
+            and raw_x.attrs.get("encoding-type") in {"csr_matrix", "csc_matrix"}
+            and isinstance(data := raw_x.get("data"), zarr.Array)
+            and data.dtype.name not in _CUPY_SPARSE_DTYPES
+        ):
+            unsupported.append(f"raw.X ({data.dtype})")
+    if unsupported:
+        slots = ", ".join(unsupported)
+        warnings.warn(
+            f"GPU reads are enabled, so computing sparse slots with unsupported CuPy dtypes "
+            f"({slots}) on the cluster will fail. CuPy sparse matrices support "
+            f"{', '.join(_CUPY_SPARSE_DTYPES)}; use `start_cluster(gpu_reads=False)` to decode on the CPU.",
+            UserWarning,
+            skip_file_prefixes=_SKIP,
+        )
 
 
 def _worker_gpu_reads(client: Any) -> bool:

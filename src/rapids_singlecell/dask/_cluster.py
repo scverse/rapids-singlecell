@@ -3,12 +3,12 @@ from __future__ import annotations
 import multiprocessing
 import os
 import warnings
+from collections.abc import Sequence
 from contextlib import ExitStack, suppress
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
     from contextlib import AbstractContextManager
 
     from distributed import Client
@@ -78,7 +78,8 @@ def start_cluster(
         defaults to `0.2` and the asynchronous allocator reserves nothing up front.
     max_pool_size
         Maximum pool size per worker, in the same units as `pool_size`. `"auto"` uses
-        75% of GPU memory, or no limit with managed memory. Use `0` or `None` for no limit.
+        75% of GPU memory, or no limit with managed memory or when `pool_size` exceeds
+        75%. Use `0` or `None` for no limit.
     gpu_reads
         `"auto"` enables GPU reads when the workers support them. `True` requires the
         GPU I/O dependencies and raises :class:`ImportError` if they are missing.
@@ -114,35 +115,64 @@ def start_cluster(
         raise ValueError(msg)
 
     devices = _devices(gpus)
+    for native, param in (("rmm_pool_size", "pool_size"), ("rmm_maximum_pool_size", "max_pool_size")):
+        if native in cluster_kwargs:
+            msg = f"Use `{param}` instead of `{native}`."
+            raise TypeError(msg)
+    if devices is not None and "CUDA_VISIBLE_DEVICES" in cluster_kwargs:
+        msg = "Pass either `gpus` or `CUDA_VISIBLE_DEVICES`, not both."
+        raise TypeError(msg)
+
     _warn_if_busy(devices)
+    device_index = _first_device_index(devices, cluster_kwargs)
     managed = cluster_kwargs.get("rmm_managed_memory", False)
-    if isinstance(pool_size, str) and parse_device_bytes(pool_size) is None:
+    if isinstance(pool_size, str) and parse_device_bytes(pool_size, device_index=device_index) is None:
         pool_size = 0
     # RMM's pool allocator fragments with large chunks; managed memory needs it
     use_async = cluster_kwargs.setdefault("rmm_async", not (managed or pool_size))
     if use_async and pool_size:
         msg = "An initial pool_size requires rmm_async=False."
         raise ValueError(msg)
-    if max_pool_size == "auto":
+    initial_pool = None if use_async else pool_size or _POOL_SIZE
+    auto_max = max_pool_size == "auto"
+    if auto_max:
         max_pool_size = None if managed else 0.75
+    if initial_pool is not None and max_pool_size is not None:
+        initial_bytes = parse_device_bytes(initial_pool, device_index=device_index)
+        max_bytes = parse_device_bytes(max_pool_size, device_index=device_index)
+        if initial_bytes is not None and max_bytes is not None and initial_bytes > max_bytes:
+            if auto_max:
+                max_pool_size = None
+            else:
+                msg = f"`pool_size` ({initial_pool!r}) cannot exceed `max_pool_size` ({max_pool_size!r})."
+                raise ValueError(msg)
     if protocol == "auto":
         # UCX CUDA IPC does not work with CUDA managed memory or cudaMallocAsync (rmm_async)
         ucx = find_spec("distributed_ucxx") is not None
         protocol = "ucx" if ucx and not managed and not use_async else "tcp"
-    elif protocol in {"ucx", "ucxx"} and use_async:
-        warnings.warn(
-            f'protocol="{protocol}" with rmm_async=True disables UCX CUDA IPC and falls back '
-            'to slow host-staged TCP transfers. Use protocol="tcp" (the default with '
-            "rmm_async=True), or pass a nonzero pool_size / rmm_async=False for fast UCX.",
-            UserWarning,
-            stacklevel=2,
-        )
+    elif protocol in {"ucx", "ucxx"}:
+        if use_async:
+            warnings.warn(
+                f'protocol="{protocol}" with rmm_async=True disables UCX CUDA IPC and falls back '
+                'to slow host-staged TCP transfers. Use protocol="tcp" (the default with '
+                "rmm_async=True), or pass a nonzero pool_size / rmm_async=False for fast UCX.",
+                UserWarning,
+                stacklevel=2,
+            )
+        if managed:
+            warnings.warn(
+                f'protocol="{protocol}" with rmm_managed_memory=True is incompatible with UCX CUDA IPC '
+                'and falls back to slow host-staged TCP transfers. Use protocol="tcp" or '
+                'protocol="auto" (which selects TCP with rmm_managed_memory=True).',
+                UserWarning,
+                stacklevel=2,
+            )
     cluster_kwargs.setdefault("rmm_allocator_external_lib_list", ["cupy"])
     local_cluster = LocalCUDACluster(
         **({"CUDA_VISIBLE_DEVICES": ",".join(map(str, devices))} if devices is not None else {}),
         threads_per_worker=threads_per_worker,
         protocol=protocol,
-        rmm_pool_size=None if use_async else pool_size or _POOL_SIZE,
+        rmm_pool_size=initial_pool,
         rmm_maximum_pool_size=max_pool_size,
         **cluster_kwargs,
     )
@@ -174,17 +204,23 @@ def _restore_on_close(client: Client, cluster: Any, config_set: AbstractContextM
             config_set.__exit__(None, None, None)
 
     client_close = client.close
+    client_shutdown = client.shutdown
     cluster_close = cluster.close
 
     def close_client(*args: Any, **kwargs: Any) -> Any:
         undo()
         return client_close(*args, **kwargs)
 
+    def shutdown_client(*args: Any, **kwargs: Any) -> Any:
+        undo()
+        return client_shutdown(*args, **kwargs)
+
     def close_cluster(*args: Any, **kwargs: Any) -> Any:
         undo()
         return cluster_close(*args, **kwargs)
 
     client.close = close_client
+    client.shutdown = shutdown_client
     cluster.close = close_cluster
 
 
@@ -209,6 +245,23 @@ def _devices(gpus: Sequence[int] | str | None) -> list[int] | None:
         msg = "`gpus` must contain at least one GPU index."
         raise ValueError(msg)
     return devices
+
+
+def _first_device_index(devices: list[int] | None, cluster_kwargs: dict[str, Any]) -> int | str:
+    if devices is not None:
+        return devices[0]
+    visible = cluster_kwargs.get("CUDA_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES"))
+    if isinstance(visible, str):
+        first = next((g.strip() for g in visible.split(",") if g.strip()), None)
+        if first is not None:
+            return int(first) if first.isdigit() else first
+    elif isinstance(visible, Sequence) and visible:
+        first = visible[0]
+        if isinstance(first, str):
+            first = first.strip()
+            return int(first) if first.isdigit() else first
+        return int(first)
+    return 0
 
 
 def _warn_if_busy(devices: list[int] | None) -> None:

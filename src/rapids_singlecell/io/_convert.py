@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from os import PathLike
 from pathlib import Path, PurePath, PurePosixPath
-from threading import Lock
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
@@ -11,14 +10,13 @@ import numpy as np
 import zarr
 from zarr.abc.store import Store
 from zarr.codecs import ZstdCodec
-from zarr.storage import LocalStore, StorePath
+from zarr.storage import FsspecStore, LocalStore, MemoryStore, StorePath
 
 from ._check import _open_X, _zarr_kvikio
+from ._config import _ZARR_CONFIG_LOCK
 
 if TYPE_CHECKING:
     from zarr.storage import StoreLike
-
-_CONVERT_LOCK = Lock()
 
 
 def convert_zarr(
@@ -75,7 +73,7 @@ def convert_zarr(
         "n_threads": _positive_int("n_threads", n_threads),
         "verify": verify,
     }
-    with _CONVERT_LOCK, zk.cpu_pipeline():
+    with _ZARR_CONFIG_LOCK, zk.cpu_pipeline():
         src_g = zarr.open_group(src, mode="r")
         x = _open_X(src_g)
         fmt = x.attrs.get("encoding-type")
@@ -105,17 +103,45 @@ def _positive_int(name: str, value: int) -> int:
     return int(value)
 
 
+def _freeze(value: Any) -> object:
+    if isinstance(value, dict):
+        return tuple(sorted(((k, _freeze(v)) for k, v in value.items()), key=lambda item: repr(item[0])))
+    if isinstance(value, list | tuple):
+        return tuple(_freeze(v) for v in value)
+    if isinstance(value, set | frozenset):
+        return frozenset(_freeze(v) for v in value)
+    try:
+        hash(value)
+    except TypeError:
+        return id(value)
+    return value
+
+
 def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
     if isinstance(store, Store):
         store = StorePath(store)
     if isinstance(store, StorePath):
-        if not isinstance(store.store, LocalStore):
-            return id(store.store), PurePosixPath(store.path)
-        store = store.store.root / store.path
+        inner = store.store
+        if isinstance(inner, LocalStore):
+            store = inner.root / store.path
+        elif isinstance(inner, MemoryStore):
+            return ("memory", id(inner._store_dict)), PurePosixPath("/", store.path.lstrip("/"))
+        elif isinstance(inner, FsspecStore):
+            proto = inner.fs.protocol
+            protocols = (proto,) if isinstance(proto, str) else tuple(proto)
+            raw_opts = getattr(inner.fs, "storage_options", None)
+            opts = {k: v for k, v in raw_opts.items() if k != "asynchronous"} if isinstance(raw_opts, dict) else None
+            if "file" in protocols and opts == {}:
+                return None, (Path(inner.path) / store.path.lstrip("/")).resolve()
+            opts_key = id(inner.fs) if opts is None else _freeze(opts)
+            key = ("fsspec", protocols[0] if protocols else proto, opts_key)
+            return key, PurePosixPath("/", inner.path.lstrip("/"), store.path.lstrip("/"))
+        else:
+            return id(inner), PurePosixPath("/", store.path.lstrip("/"))
     if isinstance(store, str):
         url = urlparse(store)
         if url.scheme not in {"", "file"}:
-            return (url.scheme, url.netloc), PurePosixPath(url.path or "/")
+            return ("fsspec", url.scheme, ()), PurePosixPath("/", url.netloc, url.path.lstrip("/"))
         store = Path(url.path.lstrip("/") if url.scheme and url.netloc else url.path)
     if isinstance(store, PathLike) and getattr(store, "protocol", "") in {"", "file"}:
         return None, Path(store).resolve()

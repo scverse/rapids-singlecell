@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import importlib.metadata
 import warnings
 from importlib.util import find_spec
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Any
+
+from packaging.version import Version
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
@@ -14,6 +18,8 @@ if TYPE_CHECKING:
 PIPELINE_PATH = "zarr_kvikio.KvikioCodecPipeline"
 # warnings point at the caller of rapids_singlecell
 _SKIP = (str(Path(__file__).parents[1]),)
+_MIN_ANNDATA_FOR_GPU_READS = Version("0.13")
+_ZARR_CONFIG_LOCK = Lock()
 
 
 def zarr_kvikio_or_none() -> Any:
@@ -32,6 +38,15 @@ def zarr_kvikio_or_none() -> Any:
 
 def enable_worker_gpu_reads(client: Client, *, required: bool) -> AbstractContextManager[object] | None:
     """Configure the workers with zarr-kvikio, letting automatic mode fall back to CPU decoding."""
+    if not required and zarr_kvikio_or_none() is None:
+        return None
+    anndata_version = Version(importlib.metadata.version("anndata"))
+    if anndata_version < _MIN_ANNDATA_FOR_GPU_READS:
+        msg = f"GPU reads require anndata>={_MIN_ANNDATA_FOR_GPU_READS}, but anndata {anndata_version} is installed."
+        if required:
+            raise ImportError(msg)
+        warnings.warn(f"{msg} The workers will decode chunks on the CPU.", skip_file_prefixes=_SKIP)
+        return None
     if required:
         if find_spec("zarr_kvikio") is None:
             msg = "GPU reads require zarr-kvikio on the client. Install it with `pip install zarr-kvikio`."
@@ -39,8 +54,6 @@ def enable_worker_gpu_reads(client: Client, *, required: bool) -> AbstractContex
         from zarr_kvikio.dask import enable
 
         return enable(client)
-    if zarr_kvikio_or_none() is None:
-        return None
     try:
         from zarr_kvikio.dask import enable
 

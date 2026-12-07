@@ -244,8 +244,20 @@ def test_protocol_auto_resolution(monkeypatch, has_ucxx, kwargs, expected_protoc
     assert not caught
 
 
-@pytest.mark.parametrize("protocol", ["ucx", "ucxx"])
-def test_explicit_ucx_with_rmm_async_warns(monkeypatch, protocol):
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"rmm_pool_size": "1MiB"}, "pool_size"),
+        ({"rmm_maximum_pool_size": "2GB"}, "max_pool_size"),
+        ({"CUDA_VISIBLE_DEVICES": "0"}, "CUDA_VISIBLE_DEVICES"),
+    ],
+)
+def test_start_cluster_rejected_kwargs(kwargs, match):
+    with pytest.raises(TypeError, match=match):
+        rsc.dask.start_cluster(gpus=[0], gpu_reads=False, **kwargs)
+
+
+def test_pool_size_vs_max_pool_size(monkeypatch):
     seen: dict[str, object] = {}
     cluster = Mock(worker_spec={0: {}})
     client = Mock()
@@ -258,8 +270,41 @@ def test_explicit_ucx_with_rmm_async_warns(monkeypatch, protocol):
     monkeypatch.setattr("dask_cuda.LocalCUDACluster", fake_cluster)
     monkeypatch.setattr("distributed.Client", lambda _: client)
 
-    with pytest.warns(UserWarning, match=r"rmm_async=True.*UCX CUDA IPC"):
-        result = rsc.dask.start_cluster(gpus=[0], protocol=protocol, gpu_reads=False)
+    result = rsc.dask.start_cluster(gpus=[0], protocol="tcp", gpu_reads=False, pool_size=0.8)
+    assert result is client
+    assert seen["rmm_pool_size"] == 0.8
+    assert seen["rmm_maximum_pool_size"] is None
+
+    with pytest.raises(ValueError, match="cannot exceed"):
+        rsc.dask.start_cluster(gpus=[0], protocol="tcp", gpu_reads=False, pool_size=0.8, max_pool_size=0.5)
+
+    with pytest.raises(ValueError, match="cannot exceed"):
+        rsc.dask.start_cluster(gpus=[0], protocol="tcp", gpu_reads=False, rmm_async=False, max_pool_size=0.1)
+
+
+@pytest.mark.parametrize("protocol", ["ucx", "ucxx"])
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({}, r"rmm_async=True.*UCX CUDA IPC"),
+        ({"rmm_managed_memory": True}, r"rmm_managed_memory=True.*UCX CUDA IPC"),
+    ],
+)
+def test_explicit_ucx_with_rmm_async_warns(monkeypatch, protocol, kwargs, match):
+    seen: dict[str, object] = {}
+    cluster = Mock(worker_spec={0: {}})
+    client = Mock()
+
+    def fake_cluster(**cluster_kw):
+        seen.update(cluster_kw)
+        return cluster
+
+    monkeypatch.setattr("rapids_singlecell.dask._cluster._warn_if_busy", lambda _: None)
+    monkeypatch.setattr("dask_cuda.LocalCUDACluster", fake_cluster)
+    monkeypatch.setattr("distributed.Client", lambda _: client)
+
+    with pytest.warns(UserWarning, match=match):
+        result = rsc.dask.start_cluster(gpus=[0], protocol=protocol, gpu_reads=False, **kwargs)
     assert result is client
     assert seen["protocol"] == protocol
 
@@ -306,3 +351,33 @@ def test_enable_worker_gpu_reads_broken_import(monkeypatch):
 
     with pytest.warns(UserWarning, match="incompatible zarr internals"):
         assert enable_worker_gpu_reads(Mock(), required=False) is None
+
+
+def test_enable_worker_gpu_reads_old_anndata(monkeypatch):
+    monkeypatch.setattr("rapids_singlecell.io._config.importlib.metadata.version", lambda pkg: "0.12.14")
+    monkeypatch.setattr("rapids_singlecell.io._config.zarr_kvikio_or_none", lambda: object())
+
+    with pytest.raises(ImportError, match="anndata>=0.13"):
+        enable_worker_gpu_reads(Mock(), required=True)
+
+    with pytest.warns(UserWarning, match="anndata>=0.13"):
+        assert enable_worker_gpu_reads(Mock(), required=False) is None
+
+
+def test_client_shutdown_restores_zarr_config():
+    zarr_kvikio = pytest.importorskip("zarr_kvikio")
+    if not zarr_kvikio.available():
+        pytest.skip("needs KvikIO and nvCOMP on the workers")
+
+    before = zarr.config.get("codec_pipeline.path")
+    client = rsc.dask.start_cluster(**CLUSTER_KW, gpu_reads=True, dashboard_address=None)
+    assert zarr.config.get("codec_pipeline.path") == PIPELINE_PATH
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            client.shutdown()
+    finally:
+        client.close()
+        client.cluster.close()
+    assert zarr.config.get("codec_pipeline.path") == before
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]

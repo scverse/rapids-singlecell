@@ -38,7 +38,7 @@ client.cluster.close()
 ```
 
 - {func}`~rapids_singlecell.dask.start_cluster` starts a local Dask-CUDA cluster with one worker per GPU, RMM's asynchronous allocator capped at 75% VRAM, and `protocol="tcp"`, returning a standard Dask {class}`~distributed.Client` (pass a nonzero `pool_size` or `rmm_async=False` to enable RMM's pool allocator and automatic UCX peer-to-peer transfers when available; see the function reference for overrides).
-- {func}`~rapids_singlecell.io.read_lazy` opens the full AnnData Zarr store with in-memory `obs`/`var` and a row-chunked GPU-backed Dask `X` (pass `chunks` to override automatic block sizing; see the function reference).
+- {func}`~rapids_singlecell.io.read_lazy` opens the full AnnData Zarr store with in-memory `obs`/`var` and a row-chunked GPU-backed Dask `X` (pass `chunks` to override automatic block sizing; see the function reference). When worker GPU reads are enabled, computing other lazy Zarr matrices (`layers`, `raw.X`, `obsm`, `obsp`) on the cluster also decodes them on the GPU, so sparse layers and `raw.X` require CuPy-supported dtypes (or `start_cluster(gpu_reads=False)`).
 - Call `.persist()` after steps that shrink `X` so downstream operations do not recompute from disk (e.g., {func}`~rapids_singlecell.pp.pca` reads its input twice), and call `client.restart()` once worker-resident arrays are no longer needed to release GPU memory for client-side steps.
 
 ```{important}

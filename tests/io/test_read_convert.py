@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import warnings
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -15,11 +16,11 @@ import zarr
 from dask.array import Array as DaskArray
 from scipy import sparse
 from zarr.codecs import BloscCodec
-from zarr.storage import LocalStore, MemoryStore, StorePath
+from zarr.storage import FsspecStore, LocalStore, MemoryStore, StorePath
 
 import rapids_singlecell.io as rio
 from rapids_singlecell.io import _read
-from rapids_singlecell.io._config import zarr_kvikio_or_none
+from rapids_singlecell.io._config import PIPELINE_PATH, zarr_kvikio_or_none
 from rapids_singlecell.io._read import _chunk_size
 
 zk = zarr_kvikio_or_none()
@@ -180,6 +181,27 @@ def test_convert_store_subgroups(tmp_path, use_uri):
 
 
 @needs_zarr_kvikio
+def test_convert_overlapping_store_handles(tmp_path):
+    backing: dict[str, object] = {}
+    mem_src = StorePath(MemoryStore(backing), "src")
+    ad.io.write_elem(zarr.open_group(mem_src, mode="w"), "X", np.eye(2))
+    for overlapping in (StorePath(MemoryStore(backing), "src/child"), MemoryStore(backing)):
+        with pytest.raises(ValueError, match="must not contain one another"):
+            rio.convert_zarr(mem_src, overlapping)
+
+    prefix = f"memory://{tmp_path.name}_handles"
+    fs_src = FsspecStore.from_url(f"{prefix}/src")
+    ad.io.write_elem(zarr.open_group(fs_src, mode="w"), "X", np.eye(2))
+    for overlapping in (
+        FsspecStore.from_url(f"{prefix}/src/child"),
+        FsspecStore.from_url(prefix),
+        f"{prefix}/src/child",
+    ):
+        with pytest.raises(ValueError, match="must not contain one another"):
+            rio.convert_zarr(fs_src, overlapping)
+
+
+@needs_zarr_kvikio
 @pytest.mark.parametrize(("group", "encoding"), [(False, "array"), (False, "csr_matrix"), (True, "array")])
 def test_convert_requires_matrix(tmp_path, group, encoding):
     src, dst = tmp_path / "src", tmp_path / "dst"
@@ -305,6 +327,21 @@ def test_read_lazy_preserves_slots(tmp_path):
     assert lazy.uns["neighbors"] == adata.uns["neighbors"]
     assert isinstance(lazy.raw.X, DaskArray)
     assert (lazy.layers["counts"].compute() != adata.layers["counts"]).nnz == 0
+
+
+def test_read_lazy_warns_unsupported_sparse_layer_with_gpu_reads(tmp_path):
+    adata = make_adata(n_obs=8, n_vars=6)
+    adata.layers["counts"] = sparse.csr_matrix(np.eye(8, 6, dtype=np.int32))
+    src = write_blosc(adata, tmp_path / "src.zarr")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", UserWarning)
+        rio.read_lazy(src, chunks=4)
+    assert not caught
+
+    with zarr.config.set({"codec_pipeline.path": PIPELINE_PATH}):
+        with pytest.warns(UserWarning, match=r"layers\['counts'\] \(int32\)"):
+            rio.read_lazy(src, chunks=4)
 
 
 @gpu_io

@@ -22,7 +22,7 @@ client = Client(cluster)
 
 - Workers get RMM from the cluster arguments.
   `rmm.reinitialize` in the notebook process does not reach them.
-- `protocol="ucx"` enables NVLink peer-to-peer transfers, but requires RMM's pool allocator (`rmm_async=False` / nonzero `pool_size`) and must not be combined with `rmm_async=True` or `rmm_managed_memory=True`.
+- `protocol="ucx"` enables NVLink peer-to-peer transfers, but requires RMM's pool allocator (`rmm_async=False`, or a nonzero `pool_size` in `start_cluster` / `rmm_pool_size` in `LocalCUDACluster`) and must not be combined with `rmm_async=True` or `rmm_managed_memory=True`.
   TCP is the robust default.
 
 ## Load lazily

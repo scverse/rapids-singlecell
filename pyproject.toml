@@ -48,20 +48,20 @@ optional-dependencies.io-cu12 = [ "anndata>=0.13", "zarr-kvikio[cuda12]>=0.1.1" 
 optional-dependencies.io-cu13 = [ "anndata>=0.13", "zarr-kvikio[cuda13]>=0.1.1" ]
 optional-dependencies.rapids-cu12 = [
   "anndata>=0.13",
-  "cudf-cu12>=25.12",
-  "cugraph-cu12>=25.12",
-  "cuml-cu12>=25.12",
-  "cupy-cuda12x[ctk]>=14",
-  "cuvs-cu12>=25.12",
+  "cudf-cu12>=26.6",
+  "cugraph-cu12>=26.6",
+  "cuml-cu12>=26.6",
+  "cupy-cuda12x[ctk]>=14.1.1",
+  "cuvs-cu12>=26.6",
   "zarr-kvikio[cuda12]>=0.1.1",
 ]
 optional-dependencies.rapids-cu13 = [
   "anndata>=0.13",
-  "cudf-cu13>=25.12",
-  "cugraph-cu13>=25.12",
-  "cuml-cu13>=25.12",
-  "cupy-cuda13x[ctk]>=14",
-  "cuvs-cu13>=25.12",
+  "cudf-cu13>=26.6",
+  "cugraph-cu13>=26.6",
+  "cuml-cu13>=26.6",
+  "cupy-cuda13x[ctk]>=14.1.1",
+  "cuvs-cu13>=26.6",
   "zarr-kvikio[cuda13]>=0.1.1",
 ]
 urls.Documentation = "https://rapids-singlecell.scverse.org/"
