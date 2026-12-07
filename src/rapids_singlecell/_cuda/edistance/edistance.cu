@@ -59,7 +59,7 @@ static EdPlan plan(int kp) {
         arr<const int, Device> pair_right,                                     \
         arr<const int, Device> block_offsets, int grid,                        \
         arr<double, Device> pairwise_sums, bool norms_only,                    \
-        arr<unsigned int, Device> retry_count, arr<int, Device> retry_buf,     \
+        arr<uint64_t, Device> retry_count, arr<int, Device> retry_buf,         \
         arr<unsigned int, Device> retry_overflow, std::uintptr_t stream
 
 // norms_only: norms[row] of the rows cell_indices lists, of every row without
@@ -86,52 +86,74 @@ static void launch(const L& ld, size_t centers, ED_LAUNCH_ARGS) {
     }
     const int num_pairs = static_cast<int>(pair_left.size());
     unsigned int retry_cap = 0;
+    unsigned long long* retry_count_ptr = nullptr;
+    int4* retry_buf_ptr = nullptr;
+    unsigned int* retry_overflow_ptr = nullptr;
     if constexpr (std::is_same_v<M, EdFma<float>>) {
+        static_assert(sizeof(unsigned long long) == sizeof(uint64_t));
         nb_require(retry_count.is_valid() && retry_buf.is_valid() &&
                        retry_overflow.is_valid(),
                    "edistance: float32 pair_sums requires retry buffers");
+        nb_require(retry_count.size() >= 1,
+                   "edistance: retry_count must have at least 1 element");
+        nb_require(
+            retry_overflow.size() >= (static_cast<size_t>(num_pairs) + 31) / 32,
+            "edistance: retry_overflow too small for num_pairs");
+        nb_require(reinterpret_cast<std::uintptr_t>(retry_buf.data()) %
+                           alignof(int4) ==
+                       0,
+                   "edistance: retry_buf must be 16-byte aligned");
         retry_cap = static_cast<unsigned int>(retry_buf.size() / 4);
+        retry_count_ptr =
+            reinterpret_cast<unsigned long long*>(retry_count.data());
+        retry_buf_ptr = reinterpret_cast<int4*>(retry_buf.data());
+        retry_overflow_ptr = retry_overflow.data();
     }
+    const int* slots_ptr = slots.data();
+    const typename M::Acc* norms_ptr = norms.data();
+    const int* cat_offsets_ptr = cat_offsets.data();
+    const int* cell_indices_ptr = cell_indices.data();
+    const int* pair_left_ptr = pair_left.data();
+    const int* pair_right_ptr = pair_right.data();
+    const int* block_offsets_ptr = block_offsets.data();
+    double* pairwise_sums_ptr = pairwise_sums.data();
+
     set_smem(edistance_kernel<M, L>, p.smem);
     edistance_kernel<M, L><<<grid, ED_THREADS, p.smem, s>>>(
-        ld, slots.data(), n_splits, norms.data(), cat_offsets.data(),
-        cell_indices.data(), pair_left.data(), pair_right.data(),
-        block_offsets.data(), num_pairs, kp, p.a_resident, pairwise_sums.data(),
-        retry_count.is_valid() ? retry_count.data() : nullptr,
-        retry_buf.is_valid() ? reinterpret_cast<int4*>(retry_buf.data())
-                             : nullptr,
-        retry_cap, retry_overflow.is_valid() ? retry_overflow.data() : nullptr);
+        ld, slots_ptr, n_splits, norms_ptr, cat_offsets_ptr, cell_indices_ptr,
+        pair_left_ptr, pair_right_ptr, block_offsets_ptr, num_pairs, kp,
+        p.a_resident, pairwise_sums_ptr, retry_count_ptr, retry_buf_ptr,
+        retry_cap, retry_overflow_ptr);
     CUDA_CHECK_LAST_ERROR(edistance_kernel);
     if constexpr (std::is_same_v<M, EdFma<float>>) {
-        unsigned int host_count = 0;
-        cuda_check(
-            cudaMemcpyAsync(&host_count, retry_count.data(),
-                            sizeof(unsigned int), cudaMemcpyDeviceToHost, s),
-            "cudaMemcpyAsync(retry_count)");
+        nb::gil_scoped_release release;
+        uint64_t host_count = 0;
+        cuda_check(cudaMemcpyAsync(&host_count, retry_count_ptr,
+                                   sizeof(uint64_t), cudaMemcpyDeviceToHost, s),
+                   "cudaMemcpyAsync(retry_count)");
         cuda_check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
         if (host_count > 0) {
             const bool overflowed = host_count > retry_cap;
-            const unsigned int n_queued = overflowed ? retry_cap : host_count;
+            const unsigned int n_queued =
+                overflowed ? retry_cap : static_cast<unsigned int>(host_count);
             if (n_queued > 0) {
                 edistance_direct_kernel<L>
                     <<<(n_queued + ED_THREADS - 1) / ED_THREADS, ED_THREADS, 0,
-                       s>>>(ld, reinterpret_cast<const int4*>(retry_buf.data()),
-                            n_queued,
-                            overflowed ? retry_overflow.data() : nullptr,
-                            pairwise_sums.data());
+                       s>>>(ld, retry_buf_ptr, n_queued,
+                            overflowed ? retry_overflow_ptr : nullptr,
+                            pairwise_sums_ptr);
                 CUDA_CHECK_LAST_ERROR(edistance_direct_kernel);
             }
             if (overflowed) {
                 edistance_zero_overflow_kernel<<<(num_pairs + ED_THREADS - 1) /
                                                      ED_THREADS,
                                                  ED_THREADS, 0, s>>>(
-                    retry_overflow.data(), num_pairs, pairwise_sums.data());
+                    retry_overflow_ptr, num_pairs, pairwise_sums_ptr);
                 CUDA_CHECK_LAST_ERROR(edistance_zero_overflow_kernel);
                 edistance_direct_overflow_kernel<L><<<grid, ED_THREADS, 0, s>>>(
-                    ld, slots.data(), n_splits, cat_offsets.data(),
-                    cell_indices.data(), pair_left.data(), pair_right.data(),
-                    block_offsets.data(), num_pairs, retry_overflow.data(),
-                    pairwise_sums.data());
+                    ld, slots_ptr, n_splits, cat_offsets_ptr, cell_indices_ptr,
+                    pair_left_ptr, pair_right_ptr, block_offsets_ptr, num_pairs,
+                    retry_overflow_ptr, pairwise_sums_ptr);
                 CUDA_CHECK_LAST_ERROR(edistance_direct_overflow_kernel);
             }
         }

@@ -36,7 +36,7 @@ _MATH = {
 }
 _TILE_B = 128  # B-tile rows
 _PAIR_CHUNK = 1 << 20  # pairs per kernel launch
-_RETRY_CAP = 1 << 16  # queued float32 cell pairs recomputed directly before per-pair fallback
+_RETRY_CAP = 1 << 20  # queued float32 cell pairs recomputed directly before per-pair fallback (16 MiB)
 _BLOCKS_PER_SM = 64  # blocks per multiprocessor a launch aims for
 _SAMPLE_ROWS = 1 << 14  # rows the center is estimated from
 _CENTER_VALUES = 1 << 22  # values of the centers of a source of several splits (a row each), at most; more if sparse
@@ -243,7 +243,7 @@ class _Source:
             sizes = cp.diff(cat_offsets).astype(cp.int64)
             out = cp.empty(pair_left.size, dtype=self.dtype)
             if self.precision == "float32":
-                retry_count = cp.empty(1, dtype=cp.uint32)
+                retry_count = cp.empty(1, dtype=cp.uint64)
                 retry_buf = cp.empty((_RETRY_CAP, 4), dtype=cp.int32)
             for start in range(0, pair_left.size, _PAIR_CHUNK):
                 left, right = pair_left[start : start + _PAIR_CHUNK], pair_right[start : start + _PAIR_CHUNK]
