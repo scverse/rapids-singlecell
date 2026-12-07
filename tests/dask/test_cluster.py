@@ -207,6 +207,85 @@ def test_override_external_lib_list(monkeypatch):
     assert seen["rmm_allocator_external_lib_list"] == ["cupy", "torch"]
 
 
+@pytest.mark.parametrize(
+    ("has_ucxx", "kwargs", "expected_protocol"),
+    [
+        (True, {}, "tcp"),
+        (True, {"pool_size": "1MiB"}, "ucx"),
+        (True, {"rmm_async": False}, "ucx"),
+        (True, {"pool_size": "1MiB", "rmm_managed_memory": True}, "tcp"),
+        (True, {"rmm_async": False, "rmm_managed_memory": True}, "tcp"),
+        (False, {"pool_size": "1MiB"}, "tcp"),
+        (False, {"rmm_async": False}, "tcp"),
+    ],
+)
+def test_protocol_auto_resolution(monkeypatch, has_ucxx, kwargs, expected_protocol):
+    seen: dict[str, object] = {}
+    cluster = Mock(worker_spec={0: {}})
+    client = Mock()
+
+    def fake_cluster(**cluster_kw):
+        seen.update(cluster_kw)
+        return cluster
+
+    monkeypatch.setattr("rapids_singlecell.dask._cluster._warn_if_busy", lambda _: None)
+    monkeypatch.setattr(
+        "rapids_singlecell.dask._cluster.find_spec",
+        lambda name: object() if has_ucxx and name == "distributed_ucxx" else None,
+    )
+    monkeypatch.setattr("dask_cuda.LocalCUDACluster", fake_cluster)
+    monkeypatch.setattr("distributed.Client", lambda _: client)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = rsc.dask.start_cluster(gpus=[0], gpu_reads=False, **kwargs)
+    assert result is client
+    assert seen["protocol"] == expected_protocol
+    assert not caught
+
+
+@pytest.mark.parametrize("protocol", ["ucx", "ucxx"])
+def test_explicit_ucx_with_rmm_async_warns(monkeypatch, protocol):
+    seen: dict[str, object] = {}
+    cluster = Mock(worker_spec={0: {}})
+    client = Mock()
+
+    def fake_cluster(**cluster_kw):
+        seen.update(cluster_kw)
+        return cluster
+
+    monkeypatch.setattr("rapids_singlecell.dask._cluster._warn_if_busy", lambda _: None)
+    monkeypatch.setattr("dask_cuda.LocalCUDACluster", fake_cluster)
+    monkeypatch.setattr("distributed.Client", lambda _: client)
+
+    with pytest.warns(UserWarning, match=r"rmm_async=True.*UCX CUDA IPC"):
+        result = rsc.dask.start_cluster(gpus=[0], protocol=protocol, gpu_reads=False)
+    assert result is client
+    assert seen["protocol"] == protocol
+
+
+@pytest.mark.parametrize("kwargs", [{"pool_size": "1MiB"}, {"rmm_async": False}])
+def test_explicit_ucx_with_pool_allocator_no_warning(monkeypatch, kwargs):
+    seen: dict[str, object] = {}
+    cluster = Mock(worker_spec={0: {}})
+    client = Mock()
+
+    def fake_cluster(**cluster_kw):
+        seen.update(cluster_kw)
+        return cluster
+
+    monkeypatch.setattr("rapids_singlecell.dask._cluster._warn_if_busy", lambda _: None)
+    monkeypatch.setattr("dask_cuda.LocalCUDACluster", fake_cluster)
+    monkeypatch.setattr("distributed.Client", lambda _: client)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = rsc.dask.start_cluster(gpus=[0], protocol="ucx", gpu_reads=False, **kwargs)
+    assert result is client
+    assert seen["protocol"] == "ucx"
+    assert not caught
+
+
 def test_enable_worker_gpu_reads_broken_import(monkeypatch):
     real_import = builtins.__import__
 

@@ -37,7 +37,7 @@ client.close()
 client.cluster.close()
 ```
 
-- {func}`~rapids_singlecell.dask.start_cluster` starts a local Dask-CUDA cluster with one worker per GPU, RMM's asynchronous allocator capped at 75% VRAM, and UCX when available, returning a standard Dask {class}`~distributed.Client` (see the function reference for overrides).
+- {func}`~rapids_singlecell.dask.start_cluster` starts a local Dask-CUDA cluster with one worker per GPU, RMM's asynchronous allocator capped at 75% VRAM, and `protocol="tcp"`, returning a standard Dask {class}`~distributed.Client` (pass a nonzero `pool_size` or `rmm_async=False` to enable RMM's pool allocator and automatic UCX peer-to-peer transfers when available; see the function reference for overrides).
 - {func}`~rapids_singlecell.io.read_lazy` opens the full AnnData Zarr store with in-memory `obs`/`var` and a row-chunked GPU-backed Dask `X` (pass `chunks` to override automatic block sizing; see the function reference).
 - Call `.persist()` after steps that shrink `X` so downstream operations do not recompute from disk (e.g., {func}`~rapids_singlecell.pp.pca` reads its input twice), and call `client.restart()` once worker-resident arrays are no longer needed to release GPU memory for client-side steps.
 
@@ -113,7 +113,7 @@ with zarr_kvikio.dask.enable(client):
 
 `````{tab-set}
 ````{tab-item} Speed (default)
-Best when working sets fit across GPU VRAM and you want fast peer-to-peer transfers.
+Best when working sets fit across GPU VRAM.
 
 ```python
 import rapids_singlecell as rsc
@@ -126,7 +126,7 @@ client = rsc.dask.start_cluster(
 )
 ```
 
-Uses RMM's asynchronous allocator capped at 75% VRAM per GPU (leaving headroom for client-side steps and GPU decompression) and UCX when available.
+Uses RMM's asynchronous allocator capped at 75% VRAM per GPU (leaving headroom for client-side steps and GPU decompression) with `protocol="tcp"`. For communication-heavy workloads (such as NVLink peer-to-peer transfers or distributed graph clustering), pass a nonzero `pool_size` (e.g., `pool_size=0.2`) or `rmm_async=False` to use RMM's pool allocator and enable UCX automatically when available.
 ````
 ````{tab-item} Capacity (managed memory)
 Best when datasets exceed GPU VRAM and need to oversubscribe to host RAM.
@@ -145,7 +145,7 @@ Enables CUDA managed memory (spilling to host RAM), switches to RMM's pool alloc
 ````
 `````
 
-- **UCX and managed memory**: UCX (`protocol="ucx"`) enables NVLink peer-to-peer transfers for best multi-GPU throughput, but is incompatible with CUDA managed memory. Use `protocol="tcp"` (selected automatically when `rmm_managed_memory=True`) with managed memory.
+- **UCX, managed memory, and `rmm_async`**: UCX (`protocol="ucx"`) enables NVLink peer-to-peer transfers via CUDA IPC for best multi-GPU throughput, but requires RMM's pool allocator (`pool_size > 0` or `rmm_async=False`, with `rmm_managed_memory=False`). Neither CUDA managed memory nor `rmm_async=True` (`cudaMallocAsync` cannot export `cudaIpcGetMemHandle`) supports UCX CUDA IPC — combining `protocol="ucx"` with `rmm_async=True` falls back to slow, fragmented host-staged TCP transfers. Use `protocol="tcp"` (selected automatically by `start_cluster` whenever `rmm_async=True` or `rmm_managed_memory=True`).
 - **`threads_per_worker` trade-offs**: Multiple threads per worker (default `4`) overlap chunk reads with computation for higher throughput, but increase peak temporary GPU allocations; lower toward `1` if workers encounter VRAM spikes or OOM errors.
 - **Further configuration**: See {doc}`memory_management` for RMM allocator trade-offs and {doc}`gpu_configuration` for GPU selection and `CUDA_VISIBLE_DEVICES` isolation.
 
@@ -191,14 +191,14 @@ The functions below support Dask-backed `AnnData` objects with GPU array chunks:
 ## Troubleshooting
 
 - **CUDA OOM**: Reduce chunk size (`read_lazy(..., chunks=...)`), filter cells or genes earlier, avoid `.persist()` on matrices larger than cluster VRAM, or enable managed memory (`rmm_managed_memory=True`).
-- **VRAM spikes or leaks**: Lower `threads_per_worker` (down to `1`), switch to `protocol="tcp"` if UCX memory overhead is too high, and call `client.restart()` to clear worker allocator state between stages.
+- **VRAM spikes, leaks, or slow inter-worker transfers**: Lower `threads_per_worker` (down to `1`), use `protocol="tcp"` with `rmm_async=True` or if UCX memory overhead is too high (do not combine `protocol="ucx"` with `rmm_async=True` or `rmm_managed_memory=True`), and call `client.restart()` to clear worker allocator state between stages.
 - **Worker startup timeout in scripts**: Start the cluster inside `if __name__ == "__main__":` so spawned worker processes do not recursively launch clusters.
 - **Unexpected CPU decompression**: Run `rsc.io.check("data.zarr")` to inspect chunk layout and codecs, convert incompatible stores with `rsc.io.convert_zarr(...)`, and verify GPU I/O dependencies with `zarr_kvikio.check()`.
 
 ## Manual setup (without helpers)
 
 ````{dropdown} Manual LocalCUDACluster setup
-**Speed preset** (matches `start_cluster` defaults: RMM async allocator, UCX):
+**Speed preset** (matches `start_cluster` defaults: RMM async allocator, TCP):
 
 ```python
 from dask.distributed import Client
@@ -206,7 +206,7 @@ from dask_cuda import LocalCUDACluster
 
 cluster = LocalCUDACluster(
     CUDA_VISIBLE_DEVICES="0,1",
-    protocol="ucx",  # use "tcp" if UCX is unavailable
+    protocol="tcp",  # use rmm_async=False + rmm_pool_size=0.2 with protocol="ucx" for NVLink P2P
     threads_per_worker=4,
     rmm_async=True,
     rmm_maximum_pool_size=0.75,

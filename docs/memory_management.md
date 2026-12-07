@@ -25,7 +25,9 @@ overhead while retaining oversubscription, but it requires deliberate
 must be large enough to grow beyond VRAM if oversubscription is required.
 For Dask-CUDA clusters, managed memory cannot be combined with the NVLink
 transport option; see the [Dask-CUDA API](https://docs.nvidia.com/dask-cuda/latest/api/).
-In out-of-core workflows, {func}`~rapids_singlecell.dask.start_cluster` configures Dask worker RMM automatically (see {doc}`out_of_core`).
+In Dask-CUDA clusters, UCX peer-to-peer (`cuda_ipc`) also requires RMM’s pool
+allocator rather than `rmm_async=True` (see {doc}`out_of_core`).
+In out-of-core workflows, {func}`~rapids_singlecell.dask.start_cluster` configures Dask worker RMM automatically.
 
 ## Managed Memory
 

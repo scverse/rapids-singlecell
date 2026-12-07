@@ -23,7 +23,7 @@ def start_cluster(
     gpus: Sequence[int] | str | None = None,
     *,
     threads_per_worker: int = 4,
-    protocol: Literal["auto", "ucx", "tcp"] = "auto",
+    protocol: Literal["auto", "ucx", "ucxx", "tcp"] = "auto",
     pool_size: float | str = 0,
     max_pool_size: float | str | None = "auto",
     gpu_reads: bool | Literal["auto"] = "auto",
@@ -52,8 +52,11 @@ def start_cluster(
       e.g. before using the GPUs in this process.
       Unlike RMM's pool allocator, it does not fragment with the large chunks of out-of-core work.
       With CUDA managed memory (`rmm_managed_memory=True`), RMM's pool allocator is used.
-    * UCX for communication between workers if available (`protocol="auto"`), else TCP.
-      With CUDA managed memory (`rmm_managed_memory=True`), which UCX does not support, TCP.
+    * Communication between workers (`protocol="auto"`): TCP when using RMM's asynchronous
+      allocator (`rmm_async=True`, the default) or CUDA managed memory (`rmm_managed_memory=True`),
+      since UCX CUDA IPC does not support either. With RMM's pool allocator (`pool_size > 0` or
+      `rmm_async=False`, and `rmm_managed_memory=False`), UCX is selected automatically when
+      `distributed_ucxx` is installed.
     * If zarr-kvikio is installed and the workers have KvikIO and nvCOMP, the workers read eligible zarr chunks
       into GPU memory with ``zarr_kvikio.dask.enable(client)``. This process keeps zarr-kvikio's codec pipeline
       selected (for the arrays opened here), with host buffers, until the client or cluster closes.
@@ -65,7 +68,10 @@ def start_cluster(
     threads_per_worker
         Threads per worker.
     protocol
-        Communication protocol between workers.
+        Communication protocol between workers. `"auto"` selects `"tcp"` with
+        `rmm_async=True` or `rmm_managed_memory=True`, and `"ucx"` with RMM's pool
+        allocator (`pool_size > 0` or `rmm_async=False`) when `distributed_ucxx` is
+        installed.
     pool_size
         Initial reservation as a fraction of GPU memory (e.g. `0.2`), bytes, or a string
         like `"20GB"`. A nonzero size selects RMM's pool allocator. The pool allocator
@@ -120,9 +126,17 @@ def start_cluster(
     if max_pool_size == "auto":
         max_pool_size = None if managed else 0.75
     if protocol == "auto":
-        # UCX does not work with CUDA managed memory
+        # UCX CUDA IPC does not work with CUDA managed memory or cudaMallocAsync (rmm_async)
         ucx = find_spec("distributed_ucxx") is not None
-        protocol = "ucx" if ucx and not managed else "tcp"
+        protocol = "ucx" if ucx and not managed and not use_async else "tcp"
+    elif protocol in {"ucx", "ucxx"} and use_async:
+        warnings.warn(
+            f'protocol="{protocol}" with rmm_async=True disables UCX CUDA IPC and falls back '
+            'to slow host-staged TCP transfers. Use protocol="tcp" (the default with '
+            "rmm_async=True), or pass a nonzero pool_size / rmm_async=False for fast UCX.",
+            UserWarning,
+            stacklevel=2,
+        )
     cluster_kwargs.setdefault("rmm_allocator_external_lib_list", ["cupy"])
     local_cluster = LocalCUDACluster(
         **({"CUDA_VISIBLE_DEVICES": ",".join(map(str, devices))} if devices is not None else {}),
