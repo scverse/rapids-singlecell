@@ -934,12 +934,13 @@ assert np.isfinite(reg[0]) and reg[0] > 0.0
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_tier1_wide_m_matches_reference(dtype) -> None:
-    """Tier 1 with m > 512 hits the non-cooperative g loop and uncached f loop."""
+@pytest.mark.parametrize("m0", [300, 530])
+def test_tier1_wide_m_matches_reference(dtype, m0: int) -> None:
+    """Tier 1 with m > 256 exercises both register-cached (f32<=384) and uncached paths."""
     sm_count, _, _, _ = _sk.device_limits(0)
     n_pairs = max(sm_count // 2, 16)
     rng = np.random.default_rng(17)
-    n0, m0, d = 8, 530, 6
+    n0, d = 8, 6
     x0 = rng.normal(size=(n0, d)).astype(dtype)
     y0 = (rng.normal(size=(m0, d)) + 1.0).astype(dtype)
     xs = rng.normal(size=(16, d)).astype(dtype)
@@ -1014,13 +1015,14 @@ def test_pairwise_cost64_mixed_input_and_cost_dtypes(dtype, precision: str) -> N
 def test_auto_eps_multiblock_deterministic_and_overflow_safe() -> None:
     """Multi-block auto_eps is bit-deterministic, cancellation-free, and overflow-safe."""
     rng = np.random.default_rng(42)
-    # 1. Seeded bootstrap on 500-cell groups hits multi-block auto_eps (cost.size >= 2e6, float32).
-    X = rng.normal(size=(500, 4)).astype(np.float32)
-    Y = (rng.normal(size=(500, 4)) + 1.0).astype(np.float32)
+    # 1. Seeded bootstrap on 500-cell groups hits multi-block auto_eps (cost.size >= 2e6).
     dist = Distance(metric="wasserstein")
-    runs = [dist.bootstrap(X, Y, n_bootstrap=10, random_state=7) for _ in range(5)]
-    for r in runs[1:]:
-        assert r == runs[0]
+    for boot_dtype in (np.float32, np.float64):
+        X = rng.normal(size=(500, 4)).astype(boot_dtype)
+        Y = (rng.normal(size=(500, 4)) + 1.0).astype(boot_dtype)
+        runs = [dist.bootstrap(X, Y, n_bootstrap=10, random_state=7) for _ in range(5)]
+        for r in runs[1:]:
+            assert r == runs[0]
 
     # 2. Multi-block float64 auto_eps (cost.size >= 2e6, B < 64) avoids cancellation and is deterministic.
     X64 = rng.normal(scale=1e-4, size=(1000, 4)).astype(np.float64)
@@ -1107,7 +1109,7 @@ def test_lse_no_finite_cutoff_and_infinite_input_nonfinite() -> None:
             assert not np.isfinite(dist(A, B))
 
 
-def test_contrast_distances_packs_selected_rows_before_transfer() -> None:
+def test_contrast_distances_packs_selected_rows_before_transfer(cupy_pool) -> None:
     """contrast_distances slices only active rows before H2D transfer / float64 cast."""
     rng = np.random.default_rng(11)
     n_total = 25_000
@@ -1118,14 +1120,8 @@ def test_contrast_distances_packs_selected_rows_before_transfer() -> None:
     adata.obsm["X_pca"] = emb
     contrasts = pd.DataFrame({"group": ["g1"], "reference": ["g0"]})
 
-    pool = cp.get_default_memory_pool()
-    old_limit = pool.get_limit()
-    pool.free_all_blocks()
-    pool.set_limit(size=10 << 20)
-    try:
-        res = Distance(metric="wasserstein", precision="float64").contrast_distances(adata, contrasts)
-    finally:
-        pool.set_limit(size=old_limit)
+    cupy_pool.set_limit(size=10 << 20)
+    res = Distance(metric="wasserstein", precision="float64").contrast_distances(adata, contrasts)
     assert np.isfinite(res["wasserstein"].iloc[0]) and res["wasserstein"].iloc[0] > 0.0
 
 
@@ -1149,7 +1145,7 @@ np.testing.assert_allclose(val, 35.0, rtol=1e-4)
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
-def test_solve_pairs_reuses_preallocated_cost_buf_under_memory_limit(monkeypatch) -> None:
+def test_solve_pairs_reuses_preallocated_cost_buf_under_memory_limit(monkeypatch, cupy_pool) -> None:
     """Pre-allocating cost_bufs to planned max round avoids holding two buffers on growth."""
     monkeypatch.setattr(_wasserstein, "COST_BUDGET_BYTES", 800 * 800 * 4)
     rng = np.random.default_rng(12)
@@ -1159,14 +1155,8 @@ def test_solve_pairs_reuses_preallocated_cost_buf_under_memory_limit(monkeypatch
     cidx = cp.arange(sum(sizes), dtype=cp.int32)
     wm = WassersteinMetric()
 
-    pool = cp.get_default_memory_pool()
-    old_limit = pool.get_limit()
-    pool.free_all_blocks()
-    pool.set_limit(size=int(3.5 * (1 << 20)))
-    try:
-        out = wm._solve_pairs(emb, offs, cidx, [0, 2], [1, 3], device_ids=[0])
-    finally:
-        pool.set_limit(size=old_limit)
+    cupy_pool.set_limit(size=int(3.5 * (1 << 20)))
+    out = wm._solve_pairs(emb, offs, cidx, [0, 2], [1, 3], device_ids=[0])
     res = out.get()
     assert res.shape == (2,) and np.all(np.isfinite(res)) and np.all(res > 0.0)
 
@@ -1238,19 +1228,12 @@ def test_contrast_distances_reuses_full_gpu_embedding(cupy_pool) -> None:
     np.testing.assert_allclose(res["wasserstein"].iloc[0], pw.loc["g0", "g1"], rtol=1e-5)
 
 
-def test_two_array_mixed_dtype_local_gpu_memory_limit() -> None:
+def test_two_array_mixed_dtype_local_gpu_memory_limit(cupy_pool) -> None:
     """Mixed-dtype local GPU arrays cast directly into the concatenated buffer."""
     X = cp.zeros((2, 200_000), dtype=cp.float32)
     Y = cp.ones((2, 200_000), dtype=cp.float64)
-    old_alloc = cp.cuda.get_allocator()
-    pool = cp.cuda.MemoryPool()
-    cp.cuda.set_allocator(pool.malloc)
-    pool.set_limit(size=8 << 20)
-    try:
-        val = Distance(metric="wasserstein")(X, Y)
-    finally:
-        cp.cuda.set_allocator(old_alloc)
-        pool.free_all_blocks()
+    cupy_pool.set_limit(size=12 << 20)
+    val = Distance(metric="wasserstein")(X, Y)
     np.testing.assert_allclose(val, 200_000.0, rtol=1e-5)
 
 

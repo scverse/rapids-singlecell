@@ -108,26 +108,44 @@ struct Welford {
     double var;
 };
 
-__device__ __forceinline__ void welford_add(Welford& s, double x) {
-    if (!isfinite(x)) {
-        s.count += 1.0;
-        s.mean = NAN;
-        s.var = NAN;
-        return;
+template <typename T>
+__device__ __forceinline__ Welford
+welford_from_strided(const T* __restrict__ Cb, int64_t size, int64_t k0,
+                     int64_t stride, double ref) {
+    double s1 = 0.0;
+    double s2 = 0.0;
+    int64_t count = 0;
+    for (int64_t k = k0; k < size; k += stride) {
+        const double d = static_cast<double>(Cb[k]) - ref;
+        s1 += d;
+        s2 = fma(d, d, s2);
+        ++count;
     }
-    if (s.count == 0.0) {
-        s.count = 1.0;
-        s.mean = x;
-        s.var = 0.0;
-        return;
+    if (count == 0) return {0.0, 0.0, 0.0};
+    const double cnt = static_cast<double>(count);
+    if (isfinite(s1) && isfinite(s2)) {
+        const double md = s1 / cnt;
+        return {cnt, md, fmax(0.0, s2 / cnt - md * md)};
     }
-    const double n = s.count + 1.0;
-    const double d = x - s.mean;
-    const double mean_new = s.mean + d / n;
-    const double d2 = x - mean_new;
-    s.var = s.var * (s.count / n) + (d / n) * d2;
-    s.mean = mean_new;
-    s.count = n;
+    double max_abs = 0.0;
+    for (int64_t k = k0; k < size; k += stride) {
+        const double v = static_cast<double>(Cb[k]);
+        if (!isfinite(v)) return {cnt, NAN, NAN};
+        max_abs = fmax(max_abs, fabs(v - ref));
+    }
+    if (!isfinite(max_abs)) return {cnt, NAN, NAN};
+    if (max_abs == 0.0) return {cnt, 0.0, 0.0};
+    const double inv_scale = 1.0 / max_abs;
+    double ss1 = 0.0;
+    double ss2 = 0.0;
+    for (int64_t k = k0; k < size; k += stride) {
+        const double ds = (static_cast<double>(Cb[k]) - ref) * inv_scale;
+        ss1 += ds;
+        ss2 = fma(ds, ds, ss2);
+    }
+    const double md_s = ss1 / cnt;
+    const double var_s = fmax(0.0, ss2 / cnt - md_s * md_s);
+    return {cnt, md_s * max_abs, (var_s * max_abs) * max_abs};
 }
 
 __device__ __forceinline__ Welford welford_merge(Welford a, Welford b) {
@@ -324,10 +342,8 @@ __device__ __forceinline__ void lse_acc(T m, T& rmax, T& rsum) {
     if (m > rmax) {
         rsum = (rsum > T(0) ? rsum * sk_exp<T>(rmax - m) : rsum) + T(1);
         rmax = m;
-    } else if (m != rmax || isfinite(m)) {
+    } else {
         rsum += sk_exp<T>(m - rmax);
-    } else if (m > T(0)) {
-        rsum += m;
     }
 }
 
@@ -340,13 +356,8 @@ __device__ __forceinline__ void lse_acc4(T v0, T v1, T v2, T v3, T& rmax,
         if (rsum > T(0)) rsum *= sk_exp<T>(rmax - m4);
         rmax = m4;
     }
-    if (isfinite(rmax)) {
-        rsum += sk_exp<T>(v0 - rmax) + sk_exp<T>(v1 - rmax) +
-                sk_exp<T>(v2 - rmax) + sk_exp<T>(v3 - rmax);
-    } else {
-        rsum += sk_exp_diff<T>(v0, rmax) + sk_exp_diff<T>(v1, rmax) +
-                sk_exp_diff<T>(v2, rmax) + sk_exp_diff<T>(v3, rmax);
-    }
+    rsum += sk_exp<T>(v0 - rmax) + sk_exp<T>(v1 - rmax) + sk_exp<T>(v2 - rmax) +
+            sk_exp<T>(v3 - rmax);
 }
 
 // Normalize lane sums to the warp maximum, then sum into lane zero.
@@ -552,10 +563,7 @@ __global__ void auto_eps_kernel(const T* __restrict__ cost,
     const int64_t size = (int64_t)n_b * m_b;
     double ref = (size > 0) ? static_cast<double>(Cb[0]) : 0.0;
     if (!isfinite(ref)) ref = 0.0;
-    Welford s = {0.0, 0.0, 0.0};
-    for (int64_t k = threadIdx.x; k < size; k += BLOCK) {
-        welford_add(s, static_cast<double>(Cb[k]) - ref);
-    }
+    Welford s = welford_from_strided<T>(Cb, size, threadIdx.x, BLOCK, ref);
     if (block_reduce_welford<BLOCK>(s)) {
         sk_write_auto_eps<T>(s, ref, n_b, m_b, scale, floor, eps, log_a, log_b,
                              conv, b);
@@ -578,11 +586,8 @@ __global__ void auto_eps_partial_kernel(const T* __restrict__ cost,
     double ref = (size > 0) ? static_cast<double>(Cb[0]) : 0.0;
     if (!isfinite(ref)) ref = 0.0;
     const int64_t stride = (int64_t)blocks_per_pair * BLOCK;
-    Welford s = {0.0, 0.0, 0.0};
-    for (int64_t k = (int64_t)sub * BLOCK + threadIdx.x; k < size;
-         k += stride) {
-        welford_add(s, static_cast<double>(Cb[k]) - ref);
-    }
+    Welford s = welford_from_strided<T>(
+        Cb, size, (int64_t)sub * BLOCK + threadIdx.x, stride, ref);
     if (block_reduce_welford<BLOCK>(s)) {
         const int64_t slot = ((int64_t)b * blocks_per_pair + sub) * 3;
         partials[slot] = s.count;
