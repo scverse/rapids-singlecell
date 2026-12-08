@@ -20,8 +20,7 @@ constexpr int COOC_WINDOW_HIST_SIZE = 64;
 // 2^30 < 2^32).
 constexpr int COOC_MAX_TILES_BEFORE_FLUSH = 1 << 20;
 
-// One warp per radius, with the same FP32 reduction order for every category
-// count.
+// One warp per radius, with exact uint64 totals and category marginals.
 __global__ void cooc_normalize(const cooc_count_t* counts, const int64_t* order,
                                float* marginals, float* out, int k, int bins) {
     int r = blockIdx.x, lane = threadIdx.x;
@@ -35,25 +34,31 @@ __global__ void cooc_normalize(const cooc_count_t* counts, const int64_t* order,
         size_t pair = static_cast<size_t>(min(i, j)) * k + max(i, j);
         cooc_count_t c = counts[pair * bins + r];
         if (i == j) c += c;  // Both directions of a same-category pair.
-        y[idx * bins] = static_cast<float>(c);
         total_u64 += c;
     }
     for (int offset = 16; offset; offset >>= 1)
         total_u64 += __shfl_down_sync(0xffffffff, total_u64, offset);
     total_u64 = __shfl_sync(0xffffffff, total_u64, 0);
-    if (total_u64 == 0) return;
-    float total = static_cast<float>(total_u64);
+    if (total_u64 == 0) {
+        for (size_t idx = lane; idx < cells; idx += COOC_WARP_SIZE)
+            y[idx * bins] = 0.0f;
+        return;
+    }
+    double total = static_cast<double>(total_u64);
     __syncwarp();
 
     for (int i = lane; i < k; i += COOC_WARP_SIZE) {
         float* row = y + static_cast<size_t>(i) * k * bins;
-        float sum = 0;
+        cooc_count_t row_sum = 0;
         for (int j = 0; j < k; ++j) {
-            float& value = row[static_cast<size_t>(j) * bins];
-            value /= total;
-            sum += value;
+            size_t pair = static_cast<size_t>(min(i, j)) * k + max(i, j);
+            cooc_count_t c = counts[pair * bins + r];
+            if (i == j) c += c;
+            row_sum += c;
+            row[static_cast<size_t>(j) * bins] =
+                static_cast<float>(static_cast<double>(c) / total);
         }
-        marginals[i] = sum;
+        marginals[i] = static_cast<float>(static_cast<double>(row_sum) / total);
     }
     __syncwarp();
     for (size_t idx = lane; idx < cells; idx += COOC_WARP_SIZE) {
@@ -403,8 +408,11 @@ __global__ void cooc_count_tiles(
     int n_tiles, const float* __restrict__ thresholds, int bins, int k,
     bool within_categories, cooc_count_t* __restrict__ counts, int rank,
     int n_devices) {
-    int row = rank + blockIdx.x * n_devices;
-    if (row >= n_tiles) return;
+    size_t row_idx =
+        static_cast<size_t>(rank) +
+        static_cast<size_t>(blockIdx.x) * static_cast<size_t>(n_devices);
+    if (row_idx >= static_cast<size_t>(n_tiles)) return;
+    int row = static_cast<int>(row_idx);
 
     CoocSpatialTile a = tiles[row];
     int col_limit = within_categories ? a.cat_end : n_tiles;

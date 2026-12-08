@@ -492,7 +492,7 @@ def test_spatial_tiles_2d_fast_paths_and_pruning(thresholds, add_nonfinite):
     rng = np.random.default_rng(5)
     n, k = 2600, 4
     points = rng.integers(0, 1000, size=(n, 2)).astype(np.float32)
-    labels = rng.choice(k, n, p=[0.55, 0.30, 0.0, 0.15]).astype(np.int32)
+    labels = rng.choice(k, n, p=[0.85, 0.0, 0.0, 0.15]).astype(np.int32)
     if add_nonfinite:
         points[rng.integers(0, n, 7), rng.integers(0, 2, 7)] = [
             np.nan,
@@ -576,6 +576,71 @@ def test_co_occurrence_auto_interval_with_nonfinite():
     occ, interval = co_occurrence(adata, "cluster", interval=5, multi_gpu=False, copy=True)
     assert np.all(np.isfinite(interval))
     assert np.any(occ > 0)
+
+
+def test_co_occurrence_auto_interval_precision():
+    adata_large = AnnData(shape=(3, 0))
+    adata_large.obsm["spatial"] = np.array([[0.0, 0.0], [1e19, 0.0], [2e19, 0.0]], dtype=np.float32)
+    adata_large.obs["cluster"] = pd.Categorical([0, 0, 0])
+    _, interval_large = co_occurrence(adata_large, "cluster", interval=3, multi_gpu=False, copy=True)
+    assert np.all(np.isfinite(interval_large))
+    np.testing.assert_array_equal(interval_large, np.array([1e19, 1e19, 1e19], dtype=np.float32))
+
+    adata_diag = AnnData(shape=(2, 0))
+    adata_diag.obsm["spatial"] = np.array([[0.0, 0.0], [1.0, 1.0]], dtype=np.float32)
+    adata_diag.obs["cluster"] = pd.Categorical([0, 0])
+    occ_diag, _ = co_occurrence(adata_diag, "cluster", interval=3, multi_gpu=False, copy=True)
+    np.testing.assert_array_equal(occ_diag[0, 0], np.array([0.0, 1.0], dtype=np.float32))
+
+
+def test_co_occurrence_managed_memory_allocator():
+    prev_alloc = cp.cuda.get_allocator()
+    cp.cuda.set_allocator(cp.cuda.memory.malloc_managed)
+    try:
+        managed_pts = cp.zeros((3, 2), dtype=cp.float32)
+        managed_labs = cp.zeros(3, dtype=cp.int32)
+        managed_thresh = cp.array([1.0], dtype=cp.float32)
+        same_managed = _co_oc._to_device_array(managed_pts, managed_pts.device.id, dtype=cp.float32, order="C")
+        assert same_managed.data.ptr == managed_pts.data.ptr
+    finally:
+        cp.cuda.set_allocator(prev_alloc)
+
+    ordinary_pts = cp.zeros((3, 2), dtype=cp.float32)
+    same_ordinary = _co_oc._to_device_array(ordinary_pts, ordinary_pts.device.id, dtype=cp.float32, order="C")
+    assert same_ordinary.data.ptr == ordinary_pts.data.ptr
+
+    adata = AnnData(shape=(3, 0))
+    adata.obsm["spatial"] = managed_pts
+    adata.obs["cluster"] = pd.Categorical([0, 0, 0])
+    occ, _ = co_occurrence(adata, "cluster", interval=[0, 1], multi_gpu=False, copy=True)
+    np.testing.assert_array_equal(occ, np.ones((1, 1, 1), dtype=np.float32))
+
+    counts = _count_spatial_tiles(managed_pts, managed_labs, managed_thresh, 1, [managed_pts.device.id]).get()
+    np.testing.assert_array_equal(counts, np.array([[[3]]], dtype=np.uint64))
+
+
+def test_normalize_category_renumbering_invariance():
+    pts = np.vstack(
+        [
+            np.zeros((5000, 2), dtype=np.float32),
+            np.array([[1.0, 0.0]], dtype=np.float32),
+            np.tile(np.array([2.0, 0.0], dtype=np.float32), (4095, 1)),
+        ]
+    )
+    labels_fwd = np.array([0] * 5001 + list(range(1, 4096)), dtype=np.int32)
+    labels_rev = 4095 - labels_fwd
+
+    scores = []
+    for labels, cat_a in ((labels_fwd, 0), (labels_rev, 4095)):
+        adata = AnnData(shape=(len(pts), 0))
+        adata.obsm["spatial"] = pts
+        adata.obs["cluster"] = pd.Categorical.from_codes(labels, categories=range(4096))
+        occ, _ = co_occurrence(adata, "cluster", interval=[0.0, 1.0], multi_gpu=False, copy=True)
+        scores.append(float(occ[cat_a, cat_a, 0]))
+
+    assert scores[0] == scores[1]
+    analytical = 25_005_000 * 41_778_120 / (25_009_095**2)
+    assert np.isclose(scores[0], analytical, rtol=1e-6)
 
 
 @pytest.mark.two_gpus

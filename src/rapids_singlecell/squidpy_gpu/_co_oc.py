@@ -121,12 +121,26 @@ def co_occurrence(
     return None
 
 
+def _pointer_memory_type(array: cp.ndarray) -> int:
+    return cp.cuda.runtime.pointerGetAttributes(array.data.ptr).type
+
+
+def _match_allocator(array: cp.ndarray, *, dtype=None, order: str = "K") -> cp.ndarray:
+    if array.data.ptr != 0:
+        probe = cp.empty(1, dtype=cp.uint8)
+        if _pointer_memory_type(array) != _pointer_memory_type(probe):
+            return cp.array(array, dtype=dtype, order=order, copy=True)
+    return cp.asarray(array, dtype=dtype, order=order)
+
+
 def _to_device_array(array, device: int, *, dtype, order: str = "K") -> cp.ndarray:
     if isinstance(array, cp.ndarray) and array.device.id != device:
         with cp.cuda.Device(array.device.id):
             array = cp.asarray(array, dtype=dtype, order=order)
         return _copy_to_device(array, device)
     with cp.cuda.Device(device):
+        if isinstance(array, cp.ndarray):
+            return _match_allocator(array, dtype=dtype, order=order)
         return cp.asarray(array, dtype=dtype, order=order)
 
 
@@ -136,14 +150,20 @@ def _find_min_max(spatial: cp.ndarray) -> tuple[float, float]:
         spatial = spatial[finite]
     if len(spatial) < 2:
         return 0.0, 0.0
-    coord_sum = cp.sum(spatial, axis=1)
+    coord_sum = cp.sum(spatial, axis=1, dtype=cp.float64)
     min_idx, min_idx2 = cp.argpartition(coord_sum, min(2, len(spatial) - 1))[:2]
     max_idx = cp.argmax(coord_sum)
-    p_min = spatial[min_idx]
-    thres_max = cp.linalg.norm(p_min - spatial[max_idx]) / 2.0
-    thres_min = cp.linalg.norm(p_min - spatial[min_idx2])
-    low = cp.minimum(thres_min, thres_max).astype(np.float32)
-    high = cp.maximum(thres_min, thres_max).astype(np.float32)
+    p_min = spatial[min_idx].astype(cp.float64)
+    p_min2 = spatial[min_idx2].astype(cp.float64)
+    p_max = spatial[max_idx].astype(cp.float64)
+    thres_max = float(cp.linalg.norm(p_min - p_max) / 2.0)
+    thres_min = float(cp.linalg.norm(p_min - p_min2))
+    low = np.float32(min(thres_min, thres_max))
+    high = np.float32(max(thres_min, thres_max))
+    if thres_min >= thres_max and np.isfinite(high):
+        d2_def = float(cp.sum(cp.square(p_min - p_min2)))
+        if float(high) * float(high) < d2_def:
+            high = np.nextafter(high, np.float32(np.inf))
     return low, high
 
 
@@ -164,6 +184,9 @@ def _count_spatial_tiles(
         shape = (k, len(thresholds)) if within_categories else (k, k, len(thresholds))
         if not len(labs) or not len(thresholds):
             return cp.zeros(shape, dtype=cp.uint64)
+        spatial = _to_device_array(spatial, source_device, dtype=cp.float32, order="C")
+        labs = _to_device_array(labs, source_device, dtype=cp.int32, order="C")
+        thresholds = _to_device_array(thresholds, source_device, dtype=cp.float32, order="C")
         n = len(labs)
         max_int32 = np.iinfo(np.int32).max
         if n > max_int32:
@@ -172,8 +195,6 @@ def _count_spatial_tiles(
         cat_counts_cpu = cp.bincount(labs, minlength=k).get()
         tile_counts_cpu = (cat_counts_cpu.astype(np.int64) + (_co.TILE_WIDTH - 1)) // _co.TILE_WIDTH
         n_tiles = int(tile_counts_cpu.sum())
-        if n_tiles > max_int32:
-            raise ValueError(f"Expected at most {max_int32} spatial tiles, found {n_tiles}.")
         both_cpu = np.zeros((2, k + 1), dtype=np.int32)
         np.cumsum(cat_counts_cpu, out=both_cpu[0, 1:])
         np.cumsum(tile_counts_cpu, out=both_cpu[1, 1:])
