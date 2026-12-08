@@ -13,12 +13,14 @@ import numpy as np
 import pandas as pd
 import pytest
 import zarr
+from anndata.experimental import read_elem_lazy
 from dask.array import Array as DaskArray
 from scipy import sparse
 from zarr.codecs import BloscCodec
-from zarr.storage import FsspecStore, LocalStore, MemoryStore, StorePath
+from zarr.storage import FsspecStore, LocalStore, MemoryStore, StorePath, WrapperStore
 
 import rapids_singlecell.io as rio
+from rapids_singlecell.get import X_to_GPU
 from rapids_singlecell.io import _read
 from rapids_singlecell.io._config import PIPELINE_PATH, zarr_kvikio_or_none
 from rapids_singlecell.io._read import _chunk_size
@@ -116,6 +118,35 @@ def test_convert_complex_matrix_by_shard(tmp_path, monkeypatch):
 
 
 @needs_zarr_kvikio
+def test_convert_3d_array_chunked(tmp_path, monkeypatch):
+    img = np.arange(12 * 8 * 3, dtype=np.uint8).reshape(12, 8, 3)
+    src, dst = tmp_path / "src.zarr", tmp_path / "dst.zarr"
+    root = zarr.open_group(src, mode="w")
+    ad.io.write_elem(root, "X", np.eye(2, dtype=np.float32))
+    uns = root.create_group("uns")
+    uns.attrs.update({"encoding-type": "dict", "encoding-version": "0.1.0"})
+    arr = uns.create_array("img", data=img, chunks=(3, 8, 3))
+    arr.attrs.update({"encoding-type": "array", "encoding-version": "0.2.0", "custom": "meta"})
+
+    slices_per_read = []
+    getitem = zarr.Array.__getitem__
+
+    def record_read(array, key):
+        block = getitem(array, key)
+        if array.store.root == src and array.path == "uns/img":
+            slices_per_read.append(block.shape[0])
+        return block
+
+    monkeypatch.setattr(zarr.Array, "__getitem__", record_read)
+    rio.convert_zarr(src, dst)
+    assert slices_per_read
+    assert max(slices_per_read) <= 3
+    converted = zarr.open_group(dst, mode="r")["uns"]["img"]
+    np.testing.assert_array_equal(converted[:], img)
+    assert dict(converted.attrs) == dict(arr.attrs)
+
+
+@needs_zarr_kvikio
 @pytest.mark.parametrize("dtype", [np.float64, np.bool_])
 def test_convert_large_sparse_indices(tmp_path, dtype):
     col = 2**31
@@ -129,10 +160,7 @@ def test_convert_large_sparse_indices(tmp_path, dtype):
     assert x["indices"].chunks[0] * x["indices"].dtype.itemsize <= 256 << 10
     assert rio.check(dst, verbose=False)["problems"] == []
     np.testing.assert_array_equal(x["indices"][:], [col])
-    block = cpx.csr_matrix(
-        (cp.asarray(x["data"][:]), cp.asarray(x["indices"][:]), cp.asarray(x["indptr"][:])),
-        shape=tuple(x.attrs["shape"]),
-    )
+    block = X_to_GPU(read_elem_lazy(x, chunks=(2, -1))).compute()
     assert block.indices.dtype == block.indptr.dtype == np.int64
     np.testing.assert_array_equal(block.indices.get(), [col])
 
@@ -191,9 +219,16 @@ def test_convert_overlapping_store_handles(tmp_path):
     backing: dict[str, object] = {}
     mem_src = StorePath(MemoryStore(backing), "src")
     ad.io.write_elem(zarr.open_group(mem_src, mode="w"), "X", np.eye(2))
-    for overlapping in (StorePath(MemoryStore(backing), "src/child"), MemoryStore(backing), backing):
+    keys_before = set(backing)
+    for overlapping in (
+        StorePath(MemoryStore(backing), "src/child"),
+        StorePath(WrapperStore(MemoryStore(backing)), "src/dst"),
+        MemoryStore(backing),
+        backing,
+    ):
         with pytest.raises(ValueError, match="must not contain one another"):
             rio.convert_zarr(mem_src, overlapping)
+    assert set(backing) == keys_before
 
     raw_backing: dict[str, object] = {}
     ad.io.write_elem(zarr.open_group(raw_backing, mode="w"), "X", np.eye(2))

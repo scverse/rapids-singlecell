@@ -154,10 +154,10 @@ To add GPU I/O to an existing pip environment, keep the native nvCOMP version re
 For CUDA 13 in Bash, run
 
 ```bash
-pip install -c <(pip freeze | grep '^nvidia-libnvcomp-') 'anndata[lazy]>=0.13' 'zarr-kvikio[cuda13]>=0.1.1'
+pip install -c <(pip freeze | grep '^nvidia-libnvcomp-') --extra-index-url=https://pypi.nvidia.com 'rapids-singlecell-cu13[io]'
 ```
 
-Use `'zarr-kvikio[cuda12]>=0.1.1'` for CUDA 12.
+Use `'rapids-singlecell-cu12[io]'` for CUDA 12.
 
 ### Install from GitHub
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from os import PathLike
 from pathlib import Path, PurePath, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
@@ -10,7 +11,7 @@ import numpy as np
 import zarr
 from zarr.abc.store import Store
 from zarr.codecs import ZstdCodec
-from zarr.storage import FsspecStore, LocalStore, MemoryStore, StorePath
+from zarr.storage import FsspecStore, LocalStore, MemoryStore, StorePath, WrapperStore
 
 from ._check import _open_X, _zarr_kvikio
 from ._config import _ZARR_CONFIG_LOCK
@@ -122,6 +123,8 @@ def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
         store = StorePath(store)
     if isinstance(store, StorePath):
         inner = store.store
+        while isinstance(inner, WrapperStore):
+            inner = inner._store
         if isinstance(inner, LocalStore):
             store = inner.root / store.path
         elif isinstance(inner, MemoryStore):
@@ -153,6 +156,7 @@ def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
 _SPARSE = {"csr_matrix", "csc_matrix"}
 # elements whose children are copied one by one, so no matrix is read into memory at once
 _MAPPINGS = {"dict", "raw"}
+_ARRAY_COPY_BYTES = 64 << 20
 
 
 def _copy(zk: Any, src_g: zarr.Group, dst_g: zarr.Group, key: str, opts: dict) -> None:
@@ -169,8 +173,29 @@ def _copy(zk: Any, src_g: zarr.Group, dst_g: zarr.Group, key: str, opts: dict) -
         sub.attrs.update(dict(elem.attrs))
         for k in elem:
             _copy(zk, elem, sub, k, opts)
+    elif (
+        enc == "array" and isinstance(elem, zarr.Array) and elem.ndim >= 1 and elem.dtype.kind in "biufc" and elem.size
+    ):
+        _copy_array_chunked(elem, dst_g, key)
     else:
         ad.io.write_elem(dst_g, key, ad.io.read_elem(elem))
+
+
+def _copy_array_chunked(elem: zarr.Array, dst_g: zarr.Group, key: str) -> None:
+    dst_arr = dst_g.create_array(
+        key,
+        shape=elem.shape,
+        chunks=elem.chunks,
+        shards=elem.shards,
+        dtype=elem.dtype,
+    )
+    dst_arr.attrs.update(dict(elem.attrs))
+    slab_bytes = math.prod(elem.shape[1:]) * elem.dtype.itemsize
+    max_rows = max(1, _ARRAY_COPY_BYTES // max(1, slab_bytes))
+    step = max(1, min(elem.chunks[0], max_rows))
+    for start in range(0, elem.shape[0], step):
+        stop = min(start + step, elem.shape[0])
+        dst_arr[start:stop] = elem[start:stop]
 
 
 def _convert_sparse(zk: Any, sx: zarr.Group, dx: zarr.Group, opts: dict) -> None:
