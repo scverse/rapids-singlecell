@@ -305,14 +305,15 @@ def test_multiplex_large_layer_indices(layers, monkeypatch):
 
 
 def test_multiplex_strength_cancellation_preserves_residual():
-    # Layer 0 has vol ~= 4, k_norm[1] = 0.5, k_norm[3] = 0.25, k_norm[2] = 2**-60.
-    # Starting with {1, 2} in community 0 makes K_0[0] = 0.5 + 2**-60, which rounds
-    # to 0.5 in float64. When vertex 1 leaves to join vertex 0 (driven by layer 1),
-    # K_0[0] must remain 2**-60 (not cancel to 0), so vertex 3 (resolution=10) does
-    # not falsely merge with vertex 2 (e = 2**-60 < 10 * 0.25 * 2**-60).
+    # Layer 0 has vol ~= 4, k_norm[1] = 0.5, k_norm[3] = 0.25, k_norm[2] = 2**-59.
+    # Edge (1, 2) keeps initial community 0 = {1, 2} connected through mpx_cc_split,
+    # so K_0[0] = 0.5 + 2**-59 (which rounds to 0.5 in float64). When vertex 1 leaves
+    # to join vertex 0 (driven by layer 1), K_0[0] must remain 2**-59 (not cancel to 0),
+    # so vertex 3 (resolution=10) does not falsely merge with vertex 2
+    # (e = 2**-60 < 10 * 0.25 * 2**-59 = 5 * 2**-60).
     eps = 2.0**-58
     layer0 = sparse.csr_matrix(
-        ([1.0, 1.0, 1.0, 1.0, eps, eps], ([0, 1, 1, 3, 2, 3], [1, 0, 3, 1, 3, 2])),
+        ([1.0, 1.0, 1.0, 1.0, eps, eps, eps, eps], ([0, 1, 1, 3, 1, 2, 2, 3], [1, 0, 3, 1, 2, 1, 3, 2])),
         shape=(4, 4),
         dtype=np.float64,
     )
@@ -336,9 +337,10 @@ def test_multiplex_strength_cancellation_preserves_residual():
 
 def test_multiplex_strength_cancellation_heavy_delta_path():
     # Exercise mpx_apply_k_deltas_heavy_kernel (> kMpxHeavyRunLen = 4096 deltas
-    # on one community): 4200 vertices leave community 0 while a 2**-60-strength
-    # vertex remains.
-    n_pairs = 4200
+    # on one community in ONE sub-round): with 4 sub-rounds, 20000 movers leaving
+    # connected community 0 puts ~5000 > 4096 deltas on community 0 per sub-round
+    # while a ~2**-60-strength vertex remains.
+    n_pairs = 20000
     v_weak = 2 * n_pairs
     v_partner = v_weak + 1
     n = v_partner + 1
@@ -346,11 +348,21 @@ def test_multiplex_strength_cancellation_heavy_delta_path():
     pair_v = pair_u + 1
     w_pair = 1.0 / n_pairs  # total weight across pairs = 1.0 (vol contribution = 2.0)
     # Vertex v_partner gets strength 1.0 via edge (0, v_partner) so vol_0 ~= 4.0,
-    # k_norm[v_partner] = 0.25, and k_norm[v_weak] = 2**-60.
+    # k_norm[v_partner] = 0.25, and k_norm[v_weak] ~= 2**-60. Tiny chain edges
+    # keep initial community 0 = pair_u U {v_weak} connected through mpx_cc_split.
     eps = 2.0**-58
-    r0 = np.concatenate([pair_u, pair_v, [0, v_partner, v_weak, v_partner]])
-    c0 = np.concatenate([pair_v, pair_u, [v_partner, 0, v_partner, v_weak]])
-    d0 = np.concatenate([np.full(2 * n_pairs, w_pair), [1.0, 1.0, eps, eps]])
+    eps_chain = 2.0**-65
+    chain_u = np.concatenate([pair_u[:-1], [pair_u[-1]]])
+    chain_v = np.concatenate([pair_u[1:], [v_weak]])
+    r0 = np.concatenate([pair_u, pair_v, chain_u, chain_v, [0, v_partner, v_weak, v_partner]])
+    c0 = np.concatenate([pair_v, pair_u, chain_v, chain_u, [v_partner, 0, v_partner, v_weak]])
+    d0 = np.concatenate(
+        [
+            np.full(2 * n_pairs, w_pair),
+            np.full(2 * chain_u.size, eps_chain),
+            [1.0, 1.0, eps, eps],
+        ]
+    )
     layer0 = sparse.csr_matrix((d0, (r0, c0)), shape=(n, n), dtype=np.float64)
 
     r1 = np.concatenate([pair_u, pair_v])
@@ -520,20 +532,36 @@ def test_multiplex_rejects_dtype_and_theta(layers):
 
 
 def test_multiplex_hub_heavy_tier_and_reproducibility():
-    # n > 4096 with hubs of degree > 1024 exercises multiplex_fuse heavy rows and mpx_move_decide_hubs.
-    n = 4200
+    # n = 5000 with hub 0 connected to 4500 > kMpxHeavyRunLen (4096) vertices
+    # sharing one community exercises multiplex_fuse heavy rows, mpx_move_decide_hubs,
+    # AND mpx_hub_reduce_heavy_kernel (cnts + 6 heavy runs).
+    n = 5000
+    n_big = 4500
 
     def _layer(offset):
         r = np.random.default_rng(17 + offset)
         rows, cols = [], []
-        for b in range(7):
-            lo = b * 600
-            rows.append(r.integers(lo, lo + 600, size=2400, dtype=np.int32))
-            cols.append(r.integers(lo, lo + 600, size=2400, dtype=np.int32))
-        for h in range(2):
-            nbrs = r.choice(n, size=1200, replace=False).astype(np.int32)
-            rows.append(np.full(nbrs.size, h, dtype=np.int32))
-            cols.append(nbrs)
+        # Connected ring inside [1..n_big] so initial community 1 stays connected.
+        big_v = np.arange(1, n_big + 1, dtype=np.int32)
+        rows.append(big_v)
+        cols.append(np.roll(big_v, -1))
+        for b in range(9):
+            lo = 1 + b * 500
+            rows.append(r.integers(lo, lo + 500, size=2000, dtype=np.int32))
+            cols.append(r.integers(lo, lo + 500, size=2000, dtype=np.int32))
+        # Second block [n_big+1 .. n-1]
+        tail_v = np.arange(n_big + 1, n, dtype=np.int32)
+        rows.append(tail_v)
+        cols.append(np.roll(tail_v, -1))
+        rows.append(r.integers(n_big + 1, n, size=2000, dtype=np.int32))
+        cols.append(r.integers(n_big + 1, n, size=2000, dtype=np.int32))
+        # Hub 0 connected to ALL 4500 vertices in community 1 -> >4096 run in hub reduce.
+        rows.append(np.zeros(n_big, dtype=np.int32))
+        cols.append(big_v)
+        # Hub 1 connected to 1200 vertices across blocks.
+        nbrs = r.choice(n, size=1200, replace=False).astype(np.int32)
+        rows.append(np.ones(nbrs.size, dtype=np.int32))
+        cols.append(nbrs)
         rr = np.concatenate(rows)
         cc = np.concatenate(cols)
         ww = r.uniform(0.2, 1.0, size=rr.size).astype(np.float32)
@@ -545,16 +573,217 @@ def test_multiplex_hub_heavy_tier_and_reproducibility():
         return m
 
     l0, l1 = _layer(0), _layer(1)
-    assert np.diff(l0.indptr).max() > 1024
-    assert np.diff(l1.indptr).max() > 1024
+    assert np.diff(l0.indptr).max() > 4096
+    assert np.diff(l1.indptr).max() > 4096
+    init = np.empty(n, dtype=np.int32)
+    init[0] = 0
+    init[1 : n_big + 1] = 1
+    init[n_big + 1 :] = 2
     res1 = leiden_multiplex(
-        [l0, l1], [1.0, 0.8], [1.0, 0.5], use_weights=True, n_iterations=2, rng=np.random.default_rng(0)
+        [l0, l1],
+        [1.0, 0.8],
+        [1.0, 0.5],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+        initial_membership=init,
     )
     res2 = leiden_multiplex(
-        [l0, l1], [1.0, 0.8], [1.0, 0.5], use_weights=True, n_iterations=2, rng=np.random.default_rng(0)
+        [l0, l1],
+        [1.0, 0.8],
+        [1.0, 0.5],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+        initial_membership=init,
     )
     np.testing.assert_array_equal(res1.membership, res2.membership)
     assert res1.modularity == res2.modularity
     assert float.hex(res1.quality) == float.hex(res2.quality)
     assert 2 <= res1.n_clusters < n
     assert np.isfinite(res1.quality) and res1.quality > 0.0
+
+
+def test_multiplex_subfloor_strength_joins_weak_leaf():
+    # 3-vertex path with weights (1, 2**-150) and resolution=0.5:
+    # k_norm[2] = 2**-151 < 2**-126 must NOT be clamped up to 2**-125;
+    # vertex 2 has strictly positive RB gain joining {0, 1}.
+    eps = 2.0**-150
+    path = sparse.csr_matrix(
+        ([1.0, 1.0, eps, eps], ([0, 1, 1, 2], [1, 0, 2, 1])),
+        shape=(3, 3),
+        dtype=np.float64,
+    )
+    for seed in (0, 1, 2):
+        res = leiden_multiplex(
+            [path, path],
+            [0.5, 0.5],
+            [1.0, 1.0],
+            use_weights=True,
+            n_iterations=2,
+            rng=np.random.default_rng(seed),
+        )
+        np.testing.assert_array_equal(res.membership, [0, 0, 0])
+        assert res.n_clusters == 1
+
+
+def test_multiplex_stale_receiver_no_negative_merge():
+    # 5-vertex path with edge weights (2, 1, 1, 2) and resolution=1.18:
+    # simultaneous moves 1->2 and 3->2 using stale K[2] would be net-negative
+    # and collapse the path into one negative-modularity community.
+    path = sparse.csr_matrix(
+        (
+            [2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0],
+            ([0, 1, 1, 2, 2, 3, 3, 4], [1, 0, 2, 1, 3, 2, 4, 3]),
+        ),
+        shape=(5, 5),
+        dtype=np.float64,
+    )
+    for seed in range(6):
+        res = leiden_multiplex(
+            [path, path],
+            [1.18, 1.18],
+            [0.5, 0.5],
+            use_weights=True,
+            n_iterations=2,
+            rng=np.random.default_rng(seed),
+        )
+        assert res.n_clusters == 2
+        assert res.quality > 2.5
+        assert all(m > 0.0 for m in res.modularity)
+
+
+def test_multiplex_asymmetric_fp64_halving_scale_propagation():
+    # Directed arc 0->1 with weight 1.5 * 2**1023 exceeds DBL_MAX / 2, so
+    # _symmetrize halves FP64 weights (scale_exp=1). True A + A.T volume is
+    # 3.0 * 2**1023, so layer_weight=2**-1023 with resolution=0 gives exact Q == 3.0.
+    arc = sparse.csr_matrix(([1.5 * (2.0**1023)], ([0], [1])), shape=(2, 2), dtype=np.float64)
+    empty = sparse.csr_matrix((2, 2), dtype=np.float64)
+    with pytest.warns(UserWarning, match="not symmetric"):
+        res = leiden_multiplex(
+            [arc, empty],
+            [0.0, 0.0],
+            [2.0**-1023, 1.0],
+            use_weights=True,
+            n_iterations=2,
+            rng=np.random.default_rng(0),
+        )
+    np.testing.assert_array_equal(res.membership, [0, 0])
+    assert res.quality == 3.0
+
+    # Also verify optimization uses the true mass (3.0) rather than halved mass (1.5):
+    # layer 0 wants {0, 1} together (gain +1.5 at res=0.5, weight 3.0), while
+    # layer 1 wants {0, 1} apart (weight 1.0, vol 2.0, res=2.0 -> delta = -2.0).
+    # Wait: compare competing edges on 3 nodes: arc (0->1, mass 3.0) vs symmetric (1--2, mass 2.0).
+    arc3 = sparse.csr_matrix(([1.5 * (2.0**1023)], ([0], [1])), shape=(3, 3), dtype=np.float64)
+    other3 = sparse.csr_matrix(([1.0, 1.0], ([1, 2], [2, 1])), shape=(3, 3), dtype=np.float64)
+    with pytest.warns(UserWarning, match="not symmetric"):
+        res3 = leiden_multiplex(
+            [arc3, other3],
+            [1.0, 1.0],
+            [2.0**-1023, 1.0],
+            use_weights=True,
+            n_iterations=2,
+            rng=np.random.default_rng(0),
+        )
+    # Merging (0, 1) gives Q_0 = 3*(1 - 1) = 0 vs singletons 3*(0 - 0.5) = -1.5 (delta +1.5);
+    # merging (1, 2) gives delta +1.0. If halving were lost, delta_0 would be +0.75 < +1.0!
+    assert res3.membership[0] == res3.membership[1]
+
+
+def test_multiplex_cancelling_huge_layer_qualities():
+    # Two identical symmetric 1e308 layers (vol = 2e308 > DBL_MAX) with
+    # resolutions [0, 2] have individual quality terms +2e308 and -2e308 whose
+    # exact sum is 0.0 (must not overflow float64 during summation).
+    huge = sparse.csr_matrix(([1e308, 1e308], ([0, 1], [1, 0])), shape=(2, 2), dtype=np.float64)
+    res0 = leiden_multiplex(
+        [huge, huge],
+        [0.0, 2.0],
+        [1.0, 1.0],
+        use_weights=True,
+        n_iterations=0,
+        rng=np.random.default_rng(0),
+        initial_membership=np.array([0, 0], dtype=np.int32),
+    )
+    assert res0.quality == 0.0
+
+    res2 = leiden_multiplex(
+        [huge, huge],
+        [0.0, 2.0],
+        [1.0, 1.0],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+    )
+    np.testing.assert_array_equal(res2.membership, [0, 0])
+    assert res2.quality == 0.0
+
+
+def test_multiplex_hub_refine_zero_unique_targets():
+    # Hub vertex 0 has deg = 299 > kMpxWideMaxDeg (256), weakly attached to a
+    # dense 299-clique {1..299}. Local move places {1..299} in one community and
+    # leaves hub 0 alone, so during mpx_refine hub 0 has P[u] != P[0] for every
+    # neighbor -> h_n_uniq == 0. prop[0] must stay -1 (no stale target merge).
+    n = 300
+    rows, cols, vals = [], [], []
+    # Dense clique on 1..299 with strong weight 10.0
+    idx = np.arange(1, n, dtype=np.int32)
+    u, v = np.meshgrid(idx, idx, indexing="ij")
+    mask = u != v
+    rows.append(u[mask])
+    cols.append(v[mask])
+    vals.append(np.full(int(mask.sum()), 10.0, dtype=np.float64))
+    # Hub 0 connected to all 1..299 with very weak weight 1e-4
+    rows.append(np.zeros(n - 1, dtype=np.int32))
+    cols.append(idx)
+    vals.append(np.full(n - 1, 1e-4, dtype=np.float64))
+    rows.append(idx)
+    cols.append(np.zeros(n - 1, dtype=np.int32))
+    vals.append(np.full(n - 1, 1e-4, dtype=np.float64))
+    g = sparse.csr_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(n, n),
+        dtype=np.float64,
+    )
+    res = leiden_multiplex(
+        [g, g],
+        [2.0, 2.0],
+        [1.0, 1.0],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+    )
+    assert res.n_clusters >= 2
+    assert np.all(res.membership[1:] != res.membership[0])
+
+
+def test_multiplex_native_binding_rejects_host_arrays():
+    indptr = cp.array([0, 1, 2], dtype=cp.int64)
+    indices = cp.array([1, 0], dtype=cp.int32)
+    data = cp.array([0.5, 0.5], dtype=cp.float64)
+    k_norm = cp.array([[0.5], [0.5]], dtype=cp.float64)
+    alpha = cp.array([1.0], dtype=cp.float64)
+    labels_out = cp.empty(2, dtype=cp.int32)
+    stream = cp.cuda.get_current_stream().ptr
+
+    # Baseline GPU call succeeds.
+    _leiden._ld.multiplex_leiden(indptr, indices, data, k_norm, alpha, 1, 0, None, labels_out, stream)
+
+    # Host arrays for indices, data, k_norm, or labels_out must raise ValueError.
+    with pytest.raises(ValueError, match="CUDA array"):
+        _leiden._ld.multiplex_leiden(indptr, cp.asnumpy(indices), data, k_norm, alpha, 1, 0, None, labels_out, stream)
+    with pytest.raises(ValueError, match="CUDA array"):
+        _leiden._ld.multiplex_leiden(indptr, indices, cp.asnumpy(data), k_norm, alpha, 1, 0, None, labels_out, stream)
+    with pytest.raises(ValueError, match="CUDA array"):
+        _leiden._ld.multiplex_leiden(indptr, indices, data, cp.asnumpy(k_norm), alpha, 1, 0, None, labels_out, stream)
+    with pytest.raises(ValueError, match="CUDA array"):
+        _leiden._ld.multiplex_leiden(
+            indptr, indices, data, k_norm, alpha, 1, 0, None, np.empty(2, dtype=np.int32), stream
+        )
+
+
+def test_multiplex_rejects_directed_true(layers):
+    rna, atac = layers
+    adata = AnnData(shape=(4, 0), obsp={"rna": rna, "atac": atac})
+    with pytest.raises(NotImplementedError, match="directed=True"):
+        rsc.tl.leiden(adata, use=["obsp.rna", "obsp.atac"], directed=True)

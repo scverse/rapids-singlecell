@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -74,46 +75,62 @@ def _ingest_layer(
     use_weights: bool,
     device: int,
     host_zero_copy: bool,
-) -> tuple[SimpleNamespace | None, bool, int]:
+) -> tuple[SimpleNamespace | None, bool, int, int]:
     """Apply native Leiden's CSR and weight semantics without CPU float32 widening."""
     source = _input_device(adjacency)
     device_ctx: Any = cp.cuda.Device(device if source is None else source)
     with device_ctx:
         csr = _as_csr(adjacency, wide_int=True)
     if not csr.nnz:
-        return None, use_weights, 0
+        return None, use_weights, 0, 0
     if source not in (None, device):
         csr = X_to_GPU(csr, device=device)
     host_input = host_zero_copy and source is None
-    graph, info, weighted = _ingest(csr, use_weights=use_weights, host_input=host_input)
+    graph, info, weighted, scale_exp = _ingest(csr, use_weights=use_weights, host_input=host_input)
     if _CSR_NNZ_LIMIT is not None and info["nnz_counted"] > _CSR_NNZ_LIMIT:
         raise ValueError("Multiplex layers with 2**31 or more stored edges require CuPy 14.1 or later.")
     if not info["nnz_counted"]:
-        return None, weighted, 0
+        return None, weighted, 0, 0
     wmax = float(info["wmax"])
     if weighted and wmax > 0.0:
         _, exp_w = math.frexp(wmax)
         val_shift = -exp_w
     else:
         val_shift = 0
-    return graph, weighted, val_shift
+    return graph, weighted, val_shift, scale_exp
 
 
-def _scaled_mass(weight: float, scaled_vol: float, val_shift: int) -> tuple[float, int]:
-    """Represent ``weight * scaled_vol * 2**(-val_shift)`` as ``(mantissa, exp)`` without overflow/underflow."""
+def _scaled_mass(weight: float, scaled_vol: float, val_shift: int, scale_exp: int = 0) -> tuple[float, int]:
+    """Represent ``weight * scaled_vol * 2**(scale_exp - val_shift)`` as ``(mantissa, exp)`` without overflow/underflow."""
     if weight <= 0.0 or scaled_vol <= 0.0:
         return 0.0, 0
     mw, ew = math.frexp(weight)
     mv, ev = math.frexp(scaled_vol)
     mm, em = math.frexp(mw * mv)
-    return mm, ew + ev + em - val_shift
+    return mm, ew + ev + em - val_shift + scale_exp
 
 
-def _scale_quality_term(mass_mant: float, mass_exp: int, modularity: float) -> float:
-    """Evaluate ``mass_mant * 2**mass_exp * modularity`` with exact exponent shifting."""
-    if mass_mant == 0.0 or modularity == 0.0:
-        return 0.0
-    return math.ldexp(mass_mant * modularity, mass_exp)
+def _sum_quality_terms(masses: Sequence[tuple[float, int]], modularities: Sequence[float]) -> float:
+    """Sum ``mass_mant * 2**mass_exp * modularity`` exactly before converting to float64."""
+    total = Fraction(0)
+    for (mass_mant, mass_exp), q in zip(masses, modularities, strict=True):
+        if mass_mant == 0.0 or q == 0.0:
+            continue
+        if not math.isfinite(q):
+            raise ValueError("Multiplex quality exceeds float64 range. Rescale the layer weights.")
+        term = Fraction(mass_mant) * Fraction(q)
+        if mass_exp >= 0:
+            term *= 1 << mass_exp
+        else:
+            term /= 1 << -mass_exp
+        total += term
+    try:
+        quality = float(total)
+    except OverflowError as err:
+        raise ValueError("Multiplex quality exceeds float64 range. Rescale the layer weights.") from err
+    if not math.isfinite(quality):
+        raise ValueError("Multiplex quality exceeds float64 range. Rescale the layer weights.")
+    return quality
 
 
 def _compute_active_scales(
@@ -186,8 +203,9 @@ def leiden_multiplex(
     layer_graphs: list[SimpleNamespace | None] = []
     layer_weighted: list[bool] = []
     layer_shifts: list[int] = []
+    layer_scale_exps: list[int] = []
     for graph in graphs:
-        ingested, weighted, val_shift = _ingest_layer(
+        ingested, weighted, val_shift, scale_exp = _ingest_layer(
             graph,
             use_weights=use_weights,
             device=device,
@@ -196,6 +214,7 @@ def leiden_multiplex(
         layer_graphs.append(ingested)
         layer_weighted.append(weighted)
         layer_shifts.append(val_shift)
+        layer_scale_exps.append(scale_exp)
 
     init_labels = _compact_initial_membership(initial_membership, n)
 
@@ -227,7 +246,10 @@ def leiden_multiplex(
 
     if any(not math.isfinite(v) for v in volumes):
         raise ValueError("Multiplex layer volumes must be finite. Rescale the input weights.")
-    masses = [_scaled_mass(w, v, shift) for w, v, shift in zip(weight_list, volumes, layer_shifts, strict=True)]
+    masses = [
+        _scaled_mass(w, v, shift, scale_exp)
+        for w, v, shift, scale_exp in zip(weight_list, volumes, layer_shifts, layer_scale_exps, strict=True)
+    ]
 
     active = [i for i in range(n_layers) if weight_list[i] > 0.0 and volumes[i] > 0.0]
     labels_out: cp.ndarray
@@ -299,14 +321,7 @@ def leiden_multiplex(
             )
         )
 
-    try:
-        quality = math.fsum(
-            _scale_quality_term(mant, exp, q) for (mant, exp), q in zip(masses, modularity, strict=True)
-        )
-    except OverflowError as err:
-        raise ValueError("Multiplex quality exceeds float64 range. Rescale the layer weights.") from err
-    if not math.isfinite(quality):
-        raise ValueError("Multiplex quality exceeds float64 range. Rescale the layer weights.")
+    quality = _sum_quality_terms(masses, modularity)
 
     membership, n_clusters = _size_ordered_codes(labels_out.get())
     return SimpleNamespace(

@@ -258,6 +258,9 @@ def leiden(
     """
     is_multiplex = isinstance(use, Mapping | Sequence) and not isinstance(use, str)
     if is_multiplex:
+        if directed:
+            msg = "directed=True is not supported for multiplex/multilayer Leiden."
+            raise NotImplementedError(msg)
         if use_dask:
             msg = "Multiplex Leiden does not support `use_dask=True`; it runs on one GPU with flavor='rsc'."
             raise ValueError(msg)
@@ -705,7 +708,7 @@ def _leiden_rsc(
         graph, info = None, {"nnz_counted": 0}
         if csr.nnz:
             host_input = _HOST_ZERO_COPY and source is None and _reads_host_memory(home)
-            graph, info, use_weights = _ingest(csr, use_weights=use_weights, host_input=host_input)
+            graph, info, use_weights, _ = _ingest(csr, use_weights=use_weights, host_input=host_input)
         del csr
         membership = _compact_initial_membership(initial_membership, n)
     if info["nnz_counted"] == 0:
@@ -1132,6 +1135,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
     with _lease_pinned(cp.cuda.Device().id) as pinned:
         fixed = set()
         asymmetric_underflow = False
+        scale_exp = 0
         while True:
             graph.nnz = int(graph.indices.shape[0])
             info = _ld.ingest_check(
@@ -1153,7 +1157,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                 if 0 < counted < graph.nnz and _ld.n_replicas(graph.nnz, n) < _ld.n_replicas(counted, n):
                     graph = _drop_ignored_entries(graph, counted)
                     continue
-                return graph, info, use_weights
+                return graph, info, use_weights, scale_exp
             if problem in fixed:  # each fix-up runs at most once
                 msg = f"The adjacency is still not {problem} after fixing it."
                 raise RuntimeError(msg)
@@ -1180,7 +1184,8 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                 if info["nnz_counted"] < graph.nnz:
                     graph = _drop_ignored_entries(graph, info["nnz_counted"])
                     graph.nnz = int(graph.indices.shape[0])
-                graph = _symmetrize(graph, n, info["wmax"])
+                graph, sym_scale_exp = _symmetrize(graph, n, info["wmax"])
+                scale_exp += sym_scale_exp
 
 
 def _nonzero_mask(data: np.ndarray | cp.ndarray) -> np.ndarray | cp.ndarray:
@@ -1339,7 +1344,7 @@ def _canonicalize(
     return SimpleNamespace(indptr=indptr, indices=indices, data=out_data, host=False), asymmetric_underflow
 
 
-def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> SimpleNamespace:
+def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> tuple[SimpleNamespace, int]:
     """A + A.T (two-operand sums: deterministic) on the device, or on the host for host input and graphs too large for cupyx."""
     host = graph.host or 2 * graph.nnz >= 2**31  # cupyx indexes up to 2 * nnz entries with int32
     if host:
@@ -1349,6 +1354,7 @@ def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> SimpleName
         xp, sp = cp, cpx_sparse
         data = graph.data
         indices, indptr = (x.astype(cp.int32, copy=False) for x in (graph.indices, graph.indptr))
+    scale_exp = 0
     if data.dtype == np.float32:
         if max_weight > np.finfo(np.float32).max / 2:
             data = data.astype(np.float64)
@@ -1357,15 +1363,19 @@ def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> SimpleName
         # power-of-two fixed-point quantization (shifting s0 by +1).
         min_pos = float(np.nextafter(0.0, 1.0))
         data = xp.maximum(data * 0.5, min_pos)
+        scale_exp = 1
     a = sp.csr_matrix((data, indices, indptr), shape=(n, n))
     a = (a + a.T).tocsr()
     if host and not graph.host:
-        return _to_device(a)
-    return SimpleNamespace(
-        indptr=xp.ascontiguousarray(a.indptr),
-        indices=xp.ascontiguousarray(a.indices),
-        data=xp.ascontiguousarray(a.data),
-        host=graph.host,
+        return _to_device(a), scale_exp
+    return (
+        SimpleNamespace(
+            indptr=xp.ascontiguousarray(a.indptr),
+            indices=xp.ascontiguousarray(a.indices),
+            data=xp.ascontiguousarray(a.data),
+            host=graph.host,
+        ),
+        scale_exp,
     )
 
 
