@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
-from cuml.metrics import pairwise_distances
 
 from rapids_singlecell._cuda import _cooc_cuda as _co
 from rapids_singlecell._utils import _copies_on_device, _sum_on_device, parse_device_ids
@@ -16,7 +15,6 @@ from ._utils import _assert_categorical_obs, _assert_spatial_basis
 if TYPE_CHECKING:
     from anndata import AnnData
     from spatialdata import SpatialData
-
 
 # CuPy's batched scan uses 32-bit indices and can pad each row to twice its width.
 _MAX_SCAN_ELEMENTS = 1 << 30
@@ -74,7 +72,7 @@ def co_occurrence(
 
     _assert_categorical_obs(adata, key=cluster_key)
     _assert_spatial_basis(adata, key=spatial_key)
-    spatial = cp.array(adata.obsm[spatial_key], dtype=cp.float32, order="C")
+    spatial = cp.asarray(adata.obsm[spatial_key], dtype=cp.float32, order="C")
     if spatial.ndim != 2 or 0 in spatial.shape:
         raise ValueError("Expected a spatial coordinate matrix with at least one cell and one coordinate.")
     clusters = adata.obs[cluster_key]
@@ -117,8 +115,9 @@ def _find_min_max(spatial: cp.ndarray) -> tuple[float, float]:
     coord_sum = cp.sum(spatial, axis=1)
     min_idx, min_idx2 = cp.argpartition(coord_sum, min(2, len(spatial) - 1))[:2]
     max_idx = cp.argmax(coord_sum)
-    thres_max = pairwise_distances(spatial[min_idx, :].reshape(1, -1), spatial[max_idx, :].reshape(1, -1))[0, 0] / 2.0
-    thres_min = pairwise_distances(spatial[min_idx, :].reshape(1, -1), spatial[min_idx2, :].reshape(1, -1))[0, 0]
+    p_min = spatial[min_idx]
+    thres_max = cp.linalg.norm(p_min - spatial[max_idx]) / 2.0
+    thres_min = cp.linalg.norm(p_min - spatial[min_idx2])
     return thres_min.astype(np.float32), thres_max.astype(np.float32)
 
 
@@ -132,41 +131,69 @@ def _count_spatial_tiles(
     within_categories: bool = False,
 ) -> cp.ndarray:
     """Count all unordered cell pairs by processing one triangle of spatially sorted tiles."""
-    shape = (k, len(thresholds)) if within_categories else (k, k, len(thresholds))
-    if not len(labs) or not len(thresholds):
-        return cp.zeros(shape, dtype=cp.uint64)
-    n = len(labs)
-    keys = cp.empty(n, dtype=cp.uint64)
-    stream = cp.cuda.get_current_stream().ptr
-    _co.spatial_keys(spatial, labs, spatial.min(axis=0), spatial.max(axis=0), keys, stream)
-    order = cp.argsort(keys)
-    points = spatial[order]
-    offsets = cp.searchsorted(keys[order], cp.arange(k + 1, dtype=cp.uint64) << 32).astype(cp.int32)
-    tile_offsets = cp.zeros(k + 1, dtype=cp.int32)
-    cp.cumsum((cp.diff(offsets).astype(cp.int64) + 31) // 32, out=tile_offsets[1:])
-    n_tiles = int(tile_offsets[-1])
-    tiles = cp.empty((n_tiles, _co.TILE_BYTES), dtype=cp.uint8)
-    bounds = cp.empty((n_tiles, spatial.shape[1], 2), dtype=cp.float32)
-    _co.build_tiles(points, offsets, tile_offsets, tiles, bounds, stream)
+    source_device = spatial.device.id
+    with cp.cuda.Device(source_device):
+        shape = (k, len(thresholds)) if within_categories else (k, k, len(thresholds))
+        if not len(labs) or not len(thresholds):
+            return cp.zeros(shape, dtype=cp.uint64)
+        n = len(labs)
+        dims = spatial.shape[1]
+        cat_counts_cpu = cp.bincount(labs, minlength=k).get()
+        tile_counts_cpu = (cat_counts_cpu.astype(np.int64) + (_co.TILE_WIDTH - 1)) // _co.TILE_WIDTH
+        both_cpu = np.zeros((2, k + 1), dtype=np.int32)
+        np.cumsum(cat_counts_cpu, out=both_cpu[0, 1:])
+        np.cumsum(tile_counts_cpu, out=both_cpu[1, 1:])
+        n_tiles = int(both_cpu[1, -1])
+        max_cat_tiles = int(tile_counts_cpu.max()) if within_categories else 0
+        both = cp.asarray(both_cpu)
+        offsets, tile_offsets = both[0], both[1]
+
+        keys = cp.empty(n, dtype=cp.uint64)
+        lower = cp.empty(dims, dtype=cp.float32)
+        upper = cp.empty(dims, dtype=cp.float32)
+        stream = cp.cuda.get_current_stream().ptr
+        _co.spatial_bounds(spatial, lower, upper, stream)
+        _co.spatial_keys(spatial, labs, lower, upper, keys, stream)
+        order = cp.argsort(keys)
+        points = spatial[order]
+        tiles = cp.empty((n_tiles, _co.TILE_BYTES), dtype=cp.uint8)
+        bounds = cp.empty((n_tiles, dims, 2), dtype=cp.float32)
+        _co.build_tiles(points, offsets, tile_offsets, tiles, bounds, stream)
+        n_super = (n_tiles + _co.SUPER_SIZE - 1) // _co.SUPER_SIZE
+        super_bounds = cp.empty((n_super, dims, 2), dtype=cp.float32)
+        _co.build_super_bounds(tiles, bounds, super_bounds, stream)
 
     device_ids = device_ids[:n_tiles]
     parts = []
     with ExitStack() as stack:
-        inputs = (points, tiles, bounds, thresholds)
+        inputs = (points, tiles, bounds, super_bounds, thresholds)
         replicas = [stack.enter_context(_copies_on_device(inputs, dev)) for dev in device_ids]
         for rank, (device, replica) in enumerate(zip(device_ids, replicas, strict=True)):
             with cp.cuda.Device(device):
+                dev_points, dev_tiles, dev_bounds, dev_super, dev_thresh = replica
                 counts = cp.zeros(shape, dtype=cp.uint64)
-                _co.count_tiles(*replica, counts, rank, len(device_ids), cp.cuda.get_current_stream().ptr)
+                _co.count_tiles(
+                    dev_points,
+                    dev_tiles,
+                    dev_bounds,
+                    dev_thresh,
+                    counts,
+                    rank,
+                    len(device_ids),
+                    cp.cuda.get_current_stream().ptr,
+                    dev_super,
+                    max_cat_tiles,
+                )
                 parts.append(counts)
-    counts = _sum_on_device(parts, spatial.device.id)
-    rows = counts.reshape(-1, len(thresholds))
-    rows_per_batch = max(1, _MAX_SCAN_ELEMENTS // len(thresholds))
-    for start in range(0, len(rows), rows_per_batch):
-        batch = rows[start : start + rows_per_batch]
-        if rows_per_batch == 1:
-            row = batch[0]
-            cp.cumsum(row, out=row)
-        else:
-            cp.cumsum(batch, axis=-1, out=batch)
-    return counts
+    with cp.cuda.Device(source_device):
+        counts = _sum_on_device(parts, source_device)
+        rows = counts.reshape(-1, len(thresholds))
+        rows_per_batch = max(1, _MAX_SCAN_ELEMENTS // len(thresholds))
+        for start in range(0, len(rows), rows_per_batch):
+            batch = rows[start : start + rows_per_batch]
+            if rows_per_batch == 1:
+                row = batch[0]
+                cp.cumsum(row, out=row)
+            else:
+                cp.cumsum(batch, axis=-1, out=batch)
+        return counts

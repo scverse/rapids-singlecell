@@ -67,15 +67,32 @@ def test_co_occurrence_explicit_interval(adata: AnnData, size: int):
         cp.testing.assert_allclose(interval, interval_1)  # allclose because in the func, we use f32
 
 
-@pytest.mark.parametrize("n", [1, 2])
-def test_co_occurrence_smallest_inputs(n):
+@pytest.mark.parametrize(
+    ("n", "interval"),
+    [(1, 3), (2, 3), (2, np.array([0.0, 0.5, 1.0], dtype=np.float32))],
+)
+def test_co_occurrence_smallest_inputs(n, interval):
     adata = AnnData(shape=(n, 0))
     adata.obsm["spatial"] = np.arange(n, dtype=np.float32)[:, None]
     adata.obs["cluster"] = pd.Categorical(np.zeros(n, dtype=int))
-    occ, interval = co_occurrence(adata, "cluster", interval=3, multi_gpu=False, copy=True)
+    occ, out_interval = co_occurrence(adata, "cluster", interval=interval, multi_gpu=False, copy=True)
 
-    expected = (interval[1:] >= 1).astype(np.float32) if n == 2 else np.zeros(2)
+    expected = (out_interval[1:] >= 1).astype(np.float32) if n == 2 else np.zeros(2)
     np.testing.assert_array_equal(occ[0, 0], expected)
+
+
+@pytest.mark.parametrize(
+    ("spatial", "lower", "upper"),
+    [((0, 3), 3, 3), ((2, 0), 0, 0), ((2, 3), 2, 3), ((2, 3), 3, 2)],
+)
+def test_spatial_bounds_rejects_inconsistent_shapes(spatial, lower, upper):
+    with pytest.raises(ValueError, match="spatial_bounds"):
+        _cooc_cuda.spatial_bounds(
+            cp.zeros(spatial, cp.float32),
+            cp.empty(lower, cp.float32),
+            cp.empty(upper, cp.float32),
+            cp.cuda.get_current_stream().ptr,
+        )
 
 
 @pytest.mark.parametrize(
@@ -113,27 +130,51 @@ def tile_inputs():
 def test_build_tiles_rejects_inconsistent_shapes(tile_inputs):
     points, offsets, tiles, bounds, stream = tile_inputs
     with pytest.raises(ValueError, match="build_tiles"):
+        _cooc_cuda.build_tiles(points[:, :0], offsets, offsets, tiles, bounds[:, :0, :], stream)
+    with pytest.raises(ValueError, match="build_tiles"):
+        _cooc_cuda.build_tiles(points, offsets[:1], offsets[:1], tiles, bounds, stream)
+    with pytest.raises(ValueError, match="build_tiles"):
+        _cooc_cuda.build_tiles(points, offsets, cp.zeros(3, cp.int32), tiles, bounds, stream)
+    with pytest.raises(ValueError, match="build_tiles"):
         _cooc_cuda.build_tiles(points, offsets, offsets, tiles[:, :-1], bounds, stream)
     with pytest.raises(ValueError, match="build_tiles"):
         _cooc_cuda.build_tiles(points, offsets, offsets, tiles, bounds.reshape(1, 2, 3), stream)
+    super_bounds = cp.empty((1, 3, 2), cp.float32)
+    with pytest.raises(ValueError, match="build_super_bounds"):
+        _cooc_cuda.build_super_bounds(tiles[:, :-1], bounds, super_bounds, stream)
+    with pytest.raises(ValueError, match="build_super_bounds"):
+        _cooc_cuda.build_super_bounds(tiles, bounds, cp.empty((2, 3, 2), cp.float32), stream)
 
 
 @pytest.mark.parametrize(
-    ("bins", "count_shape"),
-    [(0, (2, 0)), (3, (2, 2)), (3, (2, 2, 2)), (3, (2, 1, 3)), (3, (6,))],
+    ("bins", "count_shape", "rank", "n_devices", "super_shape"),
+    [
+        (0, (2, 0), 0, 1, None),
+        (3, (2, 2), 0, 1, None),
+        (3, (2, 2, 2), 0, 1, None),
+        (3, (2, 1, 3), 0, 1, None),
+        (3, (6,), 0, 1, None),
+        (3, (2, 2, 3), -1, 1, None),
+        (3, (2, 2, 3), 1, 1, None),
+        (3, (2, 2, 3), 0, 0, None),
+        (3, (2, 2, 3), 0, 1, (1, 2, 2)),
+        (3, (2, 2, 3), 0, 1, (2, 3, 2)),
+    ],
 )
-def test_count_tiles_rejects_inconsistent_shapes(tile_inputs, bins, count_shape):
+def test_count_tiles_rejects_inconsistent_shapes(tile_inputs, bins, count_shape, *, rank, n_devices, super_shape):
     points, offsets, tiles, bounds, stream = tile_inputs
     _cooc_cuda.build_tiles(points, offsets, offsets, tiles, bounds, stream)
     thresholds = cp.zeros(bins, cp.float32)
     counts = cp.zeros(count_shape, cp.uint64)
+    extra = () if super_shape is None else (cp.empty(super_shape, cp.float32),)
     with pytest.raises(ValueError, match="count_tiles"):
-        _cooc_cuda.count_tiles(points, tiles, bounds, thresholds, counts, 0, 1, stream)
+        _cooc_cuda.count_tiles(points, tiles, bounds, thresholds, counts, rank, n_devices, stream, *extra)
 
 
 @pytest.mark.parametrize(
     ("buffer", "shape"),
     [
+        ("counts", (0, 0, 3)),
         ("counts", (4, 3)),
         ("counts", (2, 1, 3)),
         ("counts", (2, 2, 1)),
@@ -168,12 +209,15 @@ def _reference_counts(points, labels, thresholds):
     return np.stack(counts, axis=-1).reshape(k, k, len(thresholds))
 
 
-@pytest.mark.parametrize("dims", [1, 2, 3, 7])
-def test_spatial_tiles_count_partial_and_empty_categories(dims):
+@pytest.mark.parametrize(
+    ("dims", "bins"),
+    [(1, 513), (2, 513), (3, 513), (7, 513), (2, 3500), (3, 3500)],
+)
+def test_spatial_tiles_count_partial_and_empty_categories(dims, bins):
     rng = np.random.default_rng(42)
     points = rng.integers(0, 32, size=(75, dims)).astype(np.float32)
     labels = rng.permutation(np.repeat([0, 2], [34, 41])).astype(np.int32)
-    thresholds = np.arange(513, dtype=np.float32)
+    thresholds = np.arange(bins, dtype=np.float32)
     counts = _count_spatial_tiles(cp.asarray(points), cp.asarray(labels), cp.asarray(thresholds), 3, [0]).get()
 
     np.testing.assert_array_equal(counts, _reference_counts(points, labels, thresholds))
@@ -282,6 +326,23 @@ def test_co_occurrence_uses_requested_devices(adata: AnnData, devices, monkeypat
 
     assert sorted(launched) == sorted(devices)
     np.testing.assert_array_equal(actual, single)
+
+
+@pytest.mark.two_gpus
+def test_spatial_tiles_prep_uses_source_device():
+    rng = np.random.default_rng(42)
+    points = rng.integers(0, 32, size=(64, 2)).astype(np.float32)
+    labels = rng.integers(0, 3, size=64, dtype=np.int32)
+    thresholds = np.arange(32, dtype=np.float32)
+    with cp.cuda.Device(1):
+        dev_points = cp.asarray(points)
+        dev_labels = cp.asarray(labels)
+        dev_thresholds = cp.asarray(thresholds)
+    with cp.cuda.Device(0):
+        counts = _count_spatial_tiles(dev_points, dev_labels, dev_thresholds, 3, [0, 1])
+
+    assert counts.device.id == 1
+    np.testing.assert_array_equal(counts.get(), _reference_counts(points, labels, thresholds))
 
 
 def test_co_occurrence_with_multi_gpu_param(adata: AnnData):
