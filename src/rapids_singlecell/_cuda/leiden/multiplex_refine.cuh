@@ -68,8 +68,11 @@ __global__ void mpx_refine_init_kernel(i64 n, int L,
         R[v] = static_cast<int>(v);
         sub_size[v] = 1;
         for (int l = 0; l < L; ++l) {
-            K_sub[v * L + l] = k_acc[v * L + l];
-            if (K_sub_f64) K_sub_f64[v * L + l] = k_norm[v * L + l];
+            const MpxKAcc kv = k_acc[v * L + l];
+            K_sub[v * L + l] = kv;
+            if (K_sub_f64)
+                K_sub_f64[v * L + l] =
+                    (kv.hi == 0ll && kv.lo == 0ull) ? k_norm[v * L + l] : 0.0;
         }
     }
 }
@@ -320,16 +323,19 @@ __global__ void mpx_refine_well_conn_kernel(
             const MpxKAcc kc_q = kc_ptr[l];
             const MpxKAcc ks_q = ks_ptr[l];
             const bool kc_nz = (kc_q.hi != 0ll || kc_q.lo != 0ull);
-            const bool ks_nz = (ks_q.hi != 0ll || ks_q.lo != 0ull);
             const double kc =
                 kc_nz ? mpx_acc_to_f64(kc_q)
                       : (K_sub_f64 != nullptr ? fmax(K_sub_f64[c * L + l], 0.0)
                                               : 0.0);
+            const MpxKAcc rem_q = mpx_acc_sub(ks_q, kc_q);
             double rem;
-            if (ks_nz) {
-                rem = mpx_acc_to_f64(mpx_acc_sub(ks_q, kc_q));
+            if (rem_q.hi != 0ll || rem_q.lo != 0ull) {
+                rem = mpx_acc_to_f64(rem_q);
             } else if (K_parent_f64 != nullptr) {
-                rem = fmax(__dsub_rn(K_parent_f64[S * L + l], kc), 0.0);
+                const double kc_sub = (K_sub_f64 != nullptr)
+                                          ? fmax(K_sub_f64[c * L + l], 0.0)
+                                          : 0.0;
+                rem = fmax(__dsub_rn(K_parent_f64[S * L + l], kc_sub), 0.0);
             } else {
                 rem = 0.0;
             }
@@ -483,8 +489,10 @@ __global__ void __launch_bounds__(kWarps* kWarp) mpx_refine_decide_warp_kernel(
                         : nullptr;
 #pragma unroll 4
                 for (int l = 0; l < L; ++l) {
-                    mpx_acc_atomic_add_nonneg(&ik_ptr[l], kv_ptr[l]);
-                    if (ikf_ptr) atomicAdd(&ikf_ptr[l], kvn_ptr[l]);
+                    const MpxKAcc kv_q = kv_ptr[l];
+                    mpx_acc_atomic_add_nonneg(&ik_ptr[l], kv_q);
+                    if (ikf_ptr && kv_q.hi == 0ll && kv_q.lo == 0ull)
+                        atomicAdd(&ikf_ptr[l], kvn_ptr[l]);
                 }
             }
         }
@@ -599,8 +607,10 @@ __global__ void mpx_refine_decide_hub_block_kernel(
                                    : nullptr;
 #pragma unroll 4
                 for (int l = 0; l < L; ++l) {
-                    mpx_acc_atomic_add_nonneg(&ik_ptr[l], kv_ptr[l]);
-                    if (ikf_ptr) atomicAdd(&ikf_ptr[l], kvn_ptr[l]);
+                    const MpxKAcc kv_q = kv_ptr[l];
+                    mpx_acc_atomic_add_nonneg(&ik_ptr[l], kv_q);
+                    if (ikf_ptr && kv_q.hi == 0ll && kv_q.lo == 0ull)
+                        atomicAdd(&ikf_ptr[l], kvn_ptr[l]);
                 }
             }
         }
@@ -878,7 +888,7 @@ inline i64 mpx_refine(const i64* indptr, const int* indices, const double* data,
     double* ext_v = ws.ext_v.as<double>(static_cast<std::size_t>(n));
 
     mpx_compute_K_from_P(n, L, C, P, k_acc, K_parent, nullptr, ws, s, nullptr,
-                         nullptr, nullptr, k_norm, K_parent_f64);
+                         nullptr, nullptr, k_norm, K_parent_f64, true);
     mpx_refine_init_kernel<<<grid_items(n), kBlock, 0, s>>>(
         n, L, k_acc, k_norm, R, sub_size, K_sub, K_sub_f64);
     CUDA_CHECK_LAST_ERROR(mpx_refine_init_kernel);

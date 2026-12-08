@@ -421,6 +421,7 @@ def test_multiplex_extreme_fp64_scales(layers):
         np.testing.assert_array_equal(res.membership, ref.membership)
         np.testing.assert_allclose(res.modularity, ref.modularity)
         assert np.isfinite(res.quality)
+        assert res.quality != 0.0
         assert res.quality == pytest.approx(ref.quality * factor)
 
     # Quality exceeding float64 max still raises a clear ValueError.
@@ -651,6 +652,54 @@ def test_multiplex_stale_receiver_no_negative_merge():
         assert res.n_clusters == 2
         assert res.quality > 2.5
         assert all(m > 0.0 for m in res.modularity)
+
+
+def test_multiplex_stale_source_no_negative_split():
+    # Two unconnected donors (0, 1) in source community {0, 1, 2} each have a
+    # positive move (0->4, 1->5) individually (+0.25 each), but leaving source
+    # community 0 together incurs a source cross-penalty (-1.0) for net-negative
+    # joint gain (-0.5) and strands vertex 2 into {3} at a worse local optimum.
+    g0 = sparse.csr_matrix(
+        (
+            [1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 10.05, 10.05, 10.05, 10.05],
+            ([0, 2, 1, 2, 2, 3, 0, 4, 1, 5], [2, 0, 2, 1, 3, 2, 4, 0, 5, 1]),
+        ),
+        shape=(7, 7),
+        dtype=np.float64,
+    )
+    g1 = sparse.csr_matrix(
+        (
+            [1.0, 1.0, 1.0, 1.0, 0.2, 0.2, 2.0, 2.0, 10.0, 10.0, 10.0, 10.0],
+            ([0, 6, 1, 6, 2, 6, 3, 6, 4, 6, 5, 6], [6, 0, 6, 1, 6, 2, 6, 3, 6, 4, 6, 5]),
+        ),
+        shape=(7, 7),
+        dtype=np.float64,
+    )
+    vol1 = float(g1.sum())
+    w1 = 1e-4
+    res1 = vol1 / w1
+    init = np.array([0, 0, 0, 1, 2, 3, 4], dtype=np.int32)
+    q_init = leiden_multiplex(
+        [g0, g1],
+        [0.0, res1],
+        [1.0, w1],
+        use_weights=True,
+        n_iterations=0,
+        rng=np.random.default_rng(0),
+        initial_membership=init,
+    ).quality
+    for seed in range(25):
+        res = leiden_multiplex(
+            [g0, g1],
+            [0.0, res1],
+            [1.0, w1],
+            use_weights=True,
+            n_iterations=1,
+            rng=np.random.default_rng(seed),
+            initial_membership=init,
+        )
+        assert res.quality > q_init + 0.4
+        assert (res.membership[0] == res.membership[2]) != (res.membership[1] == res.membership[2])
 
 
 def test_multiplex_asymmetric_fp64_halving_scale_propagation():

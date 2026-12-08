@@ -378,7 +378,7 @@ inline double mpx_compute_quality(const i64* indptr, const int* indices,
     }
 
     mpx_compute_K_from_P(n, L, C, P, k_acc, K, nullptr, ws, s, nullptr, nullptr,
-                         nullptr, has_subfloor ? k_norm : nullptr, K_f64);
+                         nullptr, has_subfloor ? k_norm : nullptr, K_f64, true);
     mpx_comm_pen_kernel<<<grid_items(C), kBlock, 0, s>>>(K, K_f64, alpha, C, L,
                                                          pen_c);
     CUDA_CHECK_LAST_ERROR(mpx_comm_pen_kernel);
