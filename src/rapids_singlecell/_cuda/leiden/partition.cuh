@@ -152,6 +152,9 @@ class Exchange {
     }
     virtual void wait_aux_on_compute() {
     }
+    virtual bool is_nccl() const {
+        return false;
+    }
     virtual void check_async_error() {
     }
 };
@@ -1114,9 +1117,44 @@ class PartitionedDriver {
             [&](std::size_t i, Part& p) { cached_free_[i] = free_vram(p); });
     }
 
+    static void poll_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+    }
+
+    void sync_stream(Part& p, const char* what) {
+        use(p);
+        if (!ex_.is_nccl()) {
+            cuda_check(cudaStreamSynchronize(p.s), what);
+            return;
+        }
+        for (int spin = 0;; ++spin) {
+            const cudaError_t q = cudaStreamQuery(p.s);
+            if (q == cudaSuccess) return;
+            if (q != cudaErrorNotReady) cuda_check(q, what);
+            if ((spin & 63) == 0) ex_.check_async_error();
+            if (spin < 64) {
+                poll_pause();
+            } else if (spin < 512) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        }
+    }
+
     Control read(Part& p) {
         use(p);
-        const Control c = read_control(p.L.ctl, p.s, p.pinned);
+        Control c{};
+        void* dst = p.pinned ? p.pinned : static_cast<void*>(&c);
+        cuda_check(cudaMemcpyAsync(dst, p.L.ctl, sizeof(Control),
+                                   cudaMemcpyDeviceToHost, p.s),
+                   "leiden: control readback");
+        sync_stream(p, "leiden: control sync");
+        if (p.pinned) std::memcpy(&c, p.pinned, sizeof(Control));
         check_device_flags(c.flags);
         return c;
     }
@@ -1134,7 +1172,7 @@ class PartitionedDriver {
             cuda_check(cudaMemcpyAsync(dst, src(p), bytes,
                                        cudaMemcpyDeviceToHost, p.s),
                        "leiden: partition readback");
-            cuda_check(cudaStreamSynchronize(p.s), "leiden: partition sync");
+            sync_stream(p, "leiden: partition sync");
             if (dst != out[i].data()) std::memcpy(out[i].data(), dst, bytes);
         });
     }
@@ -2035,7 +2073,7 @@ class PartitionedDriver {
                                 &p.L.ctl->sweep_movers[0][r], sizeof(int),
                                 cudaMemcpyDeviceToHost, p.s),
                 "leiden: mover count");
-            cuda_check(cudaStreamSynchronize(p.s), "leiden: mover count sync");
+            sync_stream(p, "leiden: mover count sync");
             int c = 0;
             std::memcpy(&c, static_cast<char*>(p.pinned) + kScratchOffset,
                         sizeof(int));
@@ -2558,7 +2596,7 @@ class PartitionedDriver {
                                            n_meta * sizeof(i64),
                                            cudaMemcpyDeviceToHost, p.s),
                            "leiden: slab offs");
-                cuda_check(cudaStreamSynchronize(p.s), "leiden: slab sync");
+                sync_stream(p, "leiden: slab sync");
                 auto& mc = per_part_counts[i];
                 mc.reserve(static_cast<std::size_t>(P) * n_slabs);
                 for (int q = 0; q < P; ++q) {
@@ -2722,8 +2760,7 @@ class PartitionedDriver {
                                                slab_off + len, sizeof(i64),
                                                cudaMemcpyDeviceToHost, p.s),
                                "leiden: slab nnz");
-                    cuda_check(cudaStreamSynchronize(p.s),
-                               "leiden: slab nnz sync");
+                    sync_stream(p, "leiden: slab nnz sync");
                     std::memcpy(&slab_nnz,
                                 static_cast<char*>(p.pinned) + kScratchOffset,
                                 sizeof(i64));
@@ -3010,8 +3047,7 @@ class PartitionedDriver {
                                static_cast<char*>(p.pinned) + kScratchOffset,
                                b.nu, sizeof(int), cudaMemcpyDeviceToHost, p.s),
                            "leiden: giant merge chunk count");
-                cuda_check(cudaStreamSynchronize(p.s),
-                           "leiden: giant merge chunk count sync");
+                sync_stream(p, "leiden: giant merge chunk count sync");
                 std::memcpy(&n_unique,
                             static_cast<char*>(p.pinned) + kScratchOffset,
                             sizeof(int));
@@ -3124,8 +3160,7 @@ class PartitionedDriver {
                                 &b.kept[0], sizeof(int), cudaMemcpyDeviceToHost,
                                 p.s),
                             "leiden: giant merge kept read");
-                        cuda_check(cudaStreamSynchronize(p.s),
-                                   "leiden: giant merge kept sync");
+                        sync_stream(p, "leiden: giant merge kept sync");
                         std::memcpy(
                             &k_kept,
                             static_cast<char*>(p.pinned) + kScratchOffset,
@@ -3153,8 +3188,8 @@ class PartitionedDriver {
                                                 &b.kept[1], sizeof(int),
                                                 cudaMemcpyDeviceToHost, p.s),
                                 "leiden: giant merge window count");
-                            cuda_check(cudaStreamSynchronize(p.s),
-                                       "leiden: giant merge window count sync");
+                            sync_stream(
+                                p, "leiden: giant merge window count sync");
                             std::memcpy(
                                 &n_unique,
                                 static_cast<char*>(p.pinned) + kScratchOffset,
@@ -3235,8 +3270,7 @@ class PartitionedDriver {
                             meta.g_off + G, sizeof(i64), cudaMemcpyDeviceToHost,
                             p.s),
             "leiden: giant merge total");
-        cuda_check(cudaStreamSynchronize(p.s),
-                   "leiden: giant merge total sync");
+        sync_stream(p, "leiden: giant merge total sync");
         std::memcpy(&M, static_cast<char*>(p.pinned) + kScratchOffset,
                     sizeof(i64));
         if (M <= 0) {
@@ -3258,8 +3292,7 @@ class PartitionedDriver {
                                 static_cast<std::size_t>(G) * sizeof(i64),
                                 cudaMemcpyDeviceToHost, p.s),
                 "leiden: giant merge lens copy");
-            cuda_check(cudaStreamSynchronize(p.s),
-                       "leiden: giant merge meta sync");
+            sync_stream(p, "leiden: giant merge meta sync");
             meta_blk.release();
             merge_giants_chunked_pass(p, P, slab_len, s0, n1, p_base,
                                       giant_list, out.h_rows, out.h_lens,
@@ -3335,8 +3368,7 @@ class PartitionedDriver {
             cudaMemcpyAsync(static_cast<char*>(p.pinned) + kScratchOffset, b.nu,
                             sizeof(int), cudaMemcpyDeviceToHost, p.s),
             "leiden: giant merge count");
-        cuda_check(cudaStreamSynchronize(p.s),
-                   "leiden: giant merge count sync");
+        sync_stream(p, "leiden: giant merge count sync");
         std::memcpy(&n_unique, static_cast<char*>(p.pinned) + kScratchOffset,
                     sizeof(int));
 

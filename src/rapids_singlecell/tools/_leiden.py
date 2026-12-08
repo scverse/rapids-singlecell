@@ -272,12 +272,14 @@ def leiden(
         :func:`scanpy.metrics.modularity` for the score with gamma = 1 (it
         counts self-loops).
     """
+    if directed and multi_gpu is not None and multi_gpu is not False:
+        msg = f"Cannot use multi_gpu={multi_gpu!r} with a directed graph."
+        raise ValueError(msg)
     flavor = _validate_flavor(
         flavor,
         directed=directed,
         use_dask=use_dask,
         theta=theta,
-        multi_gpu=multi_gpu,
         clustering_args=clustering_args,
     )
     if flavor == "cugraph" and multi_gpu is not None and multi_gpu is not False:
@@ -352,6 +354,7 @@ def leiden(
                 rng=rng,
                 n_iterations=n_iterations,
                 use_weights=use_weights,
+                directed=bool(directed),
                 multi_gpu=multi_gpu,
                 **clustering_args,
             )
@@ -405,7 +408,6 @@ def _validate_flavor(
     directed: bool | None,
     use_dask: bool,
     theta: float | None,
-    multi_gpu: bool | int | list[int] | str | None = None,
     clustering_args: dict,
 ) -> Literal["rsc", "cugraph"]:
     deprecate_cugraph = _DEFAULT_FLAVOR == "rsc"
@@ -427,10 +429,7 @@ def _validate_flavor(
             msg = f"flavor must be either 'rsc' or 'cugraph', but {flavor!r} was passed."
             raise ValueError(msg)
     if directed:
-        if multi_gpu is not None and multi_gpu is not False:
-            msg = f"Cannot use flavor={flavor!r} with a directed graph (multi_gpu={multi_gpu!r} requires an undirected graph)."
-        else:
-            msg = f"Cannot use flavor={flavor!r} with a directed graph."
+        msg = f"Cannot use flavor={flavor!r} with a directed graph."
         raise ValueError(msg)
     if clustering_args.pop("partition_type", None) is not None:
         msg = f"Do not pass in partition_type argument when using flavor={flavor!r}."
@@ -530,12 +529,16 @@ def _leiden_rsc(
     rng: np.random.Generator,
     n_iterations: int,
     use_weights: bool,
+    directed: bool = False,
     multi_gpu: bool | int | list[int] | str | None = None,
     beta: float = 0.0,
     initial_membership=None,
     objective_function: str = "modularity",
 ) -> list[SimpleNamespace]:
     """Run every resolution in one native call (`_leiden_cuda.leiden`, or `leiden_mg` split over GPUs)."""
+    if directed and multi_gpu is not None and multi_gpu is not False:
+        msg = f"Cannot use multi_gpu={multi_gpu!r} with a directed graph."
+        raise ValueError(msg)
     if objective_function.lower() != "modularity":
         msg = "flavor='rsc' supports objective_function='modularity' (CPM: planned)."
         raise NotImplementedError(msg)
@@ -556,7 +559,7 @@ def _leiden_rsc(
     n_parts = _N_PARTITIONS if _N_PARTITIONS is not None else (len(devices) if explicit else 1)
     max_replicas = 4 if _MAX_REPLICAS is None else _MAX_REPLICAS
     proactive_mg = False
-    if n_parts == 1 and multi_gpu is True and len(devices) > 1:
+    if n_parts == 1 and not directed and multi_gpu is True and len(devices) > 1:
         est = _estimate_graph_size(adjacency)
         if (
             est is not None
@@ -709,7 +712,7 @@ def _leiden_rsc(
             try:
                 return run(n_parts, devices)
             except MemoryError as err:
-                if multi_gpu is not True or len(devices) == 1:
+                if directed or multi_gpu is not True or len(devices) == 1:
                     raise
                 # Keep the error message without retaining the failed workspace.
                 oom = MemoryError(str(err))
@@ -1035,6 +1038,7 @@ def _ingest_host_parts(graph, n, n_parts, devices, *, use_weights):
             bounds=parts.bounds,
             use_weights=use_weights,
             peer=_peer_copies_work(sorted(set(parts.devices))),
+            validated=True,
         )
     ):
         info["symmetric"] = False
@@ -1100,6 +1104,7 @@ def _leiden_partitioned(
         "seeds": seeds,
         "n_iterations": int(n_iterations),
         "initial_membership": membership,
+        "validated": True,
     }
 
     sizes = _ld.leiden_mg(parts.indptrs, **args, workspaces=[])["required_bytes"]
@@ -1590,9 +1595,7 @@ def _copy_to_device(src: np.ndarray, dst: cp.ndarray, *, narrow_n=None) -> None:
         stream.synchronize()
 
 
-def _canonicalize_host_parts(
-    graph, parts, n, *, units, drop_ignored: bool = False, max_weight: float = 0.0
-):
+def _canonicalize_host_parts(graph, parts, n, *, units, drop_ignored: bool = False, max_weight: float = 0.0):
     """Sort each owner's rows on its GPU and join them on the host for the next global check."""
     scale = None
     if (
@@ -1617,7 +1620,11 @@ def _canonicalize_host_parts(
                     if drop_ignored and local.nnz:
                         local = _drop_ignored_entries(local, parts.counted[p], row_offset=r0)
                         local.nnz = int(local.indices.shape[0])
-                    result = _canonicalize(local, scale=scale)[0] if local.nnz else local
+                    if scale is not None and local.data.dtype == np.float64 and local.nnz:
+                        min_pos = float(np.nextafter(0.0, 1.0))
+                        nz = _nonzero_mask(local.data)
+                        local.data = cp.where(nz, cp.maximum(local.data * scale, min_pos), local.data)
+                    result = _canonicalize(local)[0] if local.nnz else local
             except MemoryError:
                 # A long row can require more sort scratch than the owner's free memory.
                 local = SimpleNamespace(
@@ -1674,7 +1681,6 @@ def _canonicalize(
     graph: SimpleNamespace,
     max_weight: float = 0.0,
     *,
-    scale: float | None = None,
     pinned_ptr: int = 0,
 ) -> tuple[SimpleNamespace, bool]:
     """Sort rows and sum duplicates (fp64, stored order) on the device."""
@@ -1684,14 +1690,7 @@ def _canonicalize(
     raw_data = cp.asarray(graph.data)
     eff_scale = 1.0
     lossy_threshold = 0.0
-    if scale is not None and raw_data.dtype == np.float64:
-        eff_scale = scale
-    elif (
-        scale is None
-        and raw_data.dtype == np.float64
-        and graph.nnz > 1
-        and max_weight >= np.finfo(np.float64).max / (4.0 * graph.nnz)
-    ):
+    if raw_data.dtype == np.float64 and graph.nnz > 1 and max_weight >= np.finfo(np.float64).max / (4.0 * graph.nnz):
         # Power-of-two scaling with conservative headroom keeps counted FP64
         # duplicate sums finite under sequential rounding without altering
         # modularity or fixed-point quantization.
@@ -1885,12 +1884,51 @@ def _pop_cached_arena(device: int, kind: int | None) -> list[cp.ndarray]:
     return [b for b in blocks if kind in (None, _memory_kind(b))]
 
 
+def _make_cache_room(
+    device: int,
+    needed: int,
+    limit: int,
+    *,
+    replacing_bytes: int = 0,
+    keep_single_ws: bool = False,
+    keep_single_arena: bool = False,
+    keep_mg_ws: tuple[int, ...] | None = None,
+    keep_mg_arena: tuple[int, ...] | None = None,
+) -> int:
+    """Evict other-key cache entries touching ``device`` (arenas first) until ``used + needed <= limit``."""
+    used = _cached_bytes_on(device) - replacing_bytes
+    if needed > limit or used + needed <= limit:
+        return used
+    if not keep_single_arena and device in _ARENA_CACHE:
+        used -= sum(b.nbytes for b in _ARENA_CACHE.pop(device))
+        if used + needed <= limit:
+            return used
+    for k in [k for k in _MG_ARENA_CACHE if device in k and k != keep_mg_arena]:
+        used -= sum(b.nbytes for b in _MG_ARENA_CACHE.pop(k) if b.device.id == device)
+        if used + needed <= limit:
+            return used
+    if not keep_single_ws and device in _WORKSPACE_CACHE:
+        used -= _WORKSPACE_CACHE.pop(device).nbytes
+        if used + needed <= limit:
+            return used
+    for k in [k for k in _MG_WORKSPACE_CACHE if device in k and k != keep_mg_ws]:
+        used -= sum(b.nbytes for b in _MG_WORKSPACE_CACHE.pop(k) if b.device.id == device)
+        if used + needed <= limit:
+            return used
+    return used
+
+
 def _cache_workspace(buffer: cp.ndarray) -> None:
+    if not _workspace_cache_applies():
+        return
     device = cp.cuda.Device().id
     limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(device) // 16)
+    if buffer.nbytes > limit:
+        return
     existing = _WORKSPACE_CACHE.get(device)
-    used = _cached_bytes_on(device) - (existing.nbytes if existing is not None else 0)
-    if _workspace_cache_applies() and used + buffer.nbytes <= limit:
+    replacing = existing.nbytes if existing is not None else 0
+    used = _make_cache_room(device, buffer.nbytes, limit, replacing_bytes=replacing, keep_single_ws=True)
+    if used + buffer.nbytes <= limit:
         _WORKSPACE_CACHE[device] = buffer
 
 
@@ -1898,16 +1936,29 @@ def _cache_arena(device: int, blocks: list[cp.ndarray]) -> None:
     if not blocks or not _workspace_cache_applies():
         return
     limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(device) // 16)
-    existing = sum(blk.nbytes for blk in _ARENA_CACHE.get(device, ()))
-    used = _cached_bytes_on(device) - existing
-    if used >= limit:
-        return
+    ws_bytes = _WORKSPACE_CACHE[device].nbytes if device in _WORKSPACE_CACHE else 0
     kept: list[cp.ndarray] = []
+    kept_bytes = 0
     for blk in sorted(blocks, key=lambda b: b.nbytes, reverse=True):
-        if blk.device.id == device and used + blk.nbytes <= limit and len(kept) < _MAX_ARENA_CACHE_BLOCKS:
+        if (
+            blk.device.id == device
+            and ws_bytes + kept_bytes + blk.nbytes <= limit
+            and len(kept) < _MAX_ARENA_CACHE_BLOCKS
+        ):
             kept.append(blk)
-            used += blk.nbytes
-    if kept:
+            kept_bytes += blk.nbytes
+    if not kept:
+        return
+    existing = sum(blk.nbytes for blk in _ARENA_CACHE.get(device, ()))
+    used = _make_cache_room(
+        device,
+        kept_bytes,
+        limit,
+        replacing_bytes=existing,
+        keep_single_ws=True,
+        keep_single_arena=True,
+    )
+    if used + kept_bytes <= limit:
         _ARENA_CACHE[device] = kept
 
 
@@ -1952,42 +2003,63 @@ def _pop_cached_mg_arena(key: tuple[int, ...], kind: int) -> list[cp.ndarray]:
 
 
 def _cache_mg_workspaces(key: tuple[int, ...], workspaces: list[cp.ndarray]) -> None:
-    """Cache multi-GPU workspaces if every device stays within its cache budget."""
+    """Cache multi-GPU workspaces, evicting other-key entries on each device if needed."""
     if not workspaces or not _workspace_cache_applies():
         return
     per_dev: dict[int, int] = {}
     for ws in workspaces:
         dev = ws.device.id
         per_dev[dev] = per_dev.get(dev, 0) + ws.nbytes
+    limits = {dev: min(_WORKSPACE_CACHE_BYTES, _device_total_mem(dev) // 16) for dev in per_dev}
+    if any(nbytes > limits[dev] for dev, nbytes in per_dev.items()):
+        return
     old_dev: dict[int, int] = {}
     for ws in _MG_WORKSPACE_CACHE.get(key, ()):
         dev = ws.device.id
         old_dev[dev] = old_dev.get(dev, 0) + ws.nbytes
-    if all(
-        _cached_bytes_on(dev) - old_dev.get(dev, 0) + nbytes
-        <= min(_WORKSPACE_CACHE_BYTES, _device_total_mem(dev) // 16)
-        for dev, nbytes in per_dev.items()
-    ):
+    for dev, nbytes in per_dev.items():
+        _make_cache_room(dev, nbytes, limits[dev], replacing_bytes=old_dev.get(dev, 0), keep_mg_ws=key)
+    if all(_cached_bytes_on(dev) - old_dev.get(dev, 0) + nbytes <= limits[dev] for dev, nbytes in per_dev.items()):
         _MG_WORKSPACE_CACHE[key] = workspaces
 
 
 def _cache_mg_arena(key: tuple[int, ...], blocks: list[cp.ndarray]) -> None:
     if not blocks or not _workspace_cache_applies():
         return
+    ws_dev: dict[int, int] = {}
+    for ws in _MG_WORKSPACE_CACHE.get(key, ()):
+        dev = ws.device.id
+        ws_dev[dev] = ws_dev.get(dev, 0) + ws.nbytes
+    kept: list[cp.ndarray] = []
+    kept_dev: dict[int, int] = {}
+    max_blocks = _MAX_ARENA_CACHE_BLOCKS * len(set(key))
+    for blk in sorted(blocks, key=lambda b: b.nbytes, reverse=True):
+        dev = blk.device.id
+        limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(dev) // 16)
+        if ws_dev.get(dev, 0) + kept_dev.get(dev, 0) + blk.nbytes <= limit and len(kept) < max_blocks:
+            kept.append(blk)
+            kept_dev[dev] = kept_dev.get(dev, 0) + blk.nbytes
+    if not kept:
+        return
     old_dev: dict[int, int] = {}
     for blk in _MG_ARENA_CACHE.get(key, ()):
         dev = blk.device.id
         old_dev[dev] = old_dev.get(dev, 0) + blk.nbytes
-    used: dict[int, int] = {dev: _cached_bytes_on(dev) - old_dev.get(dev, 0) for dev in set(key)}
-    kept: list[cp.ndarray] = []
-    for blk in sorted(blocks, key=lambda b: b.nbytes, reverse=True):
-        dev = blk.device.id
+    for dev, nbytes in kept_dev.items():
         limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(dev) // 16)
-        cur = used.get(dev, _cached_bytes_on(dev) - old_dev.get(dev, 0))
-        if cur + blk.nbytes <= limit and len(kept) < _MAX_ARENA_CACHE_BLOCKS * len(set(key)):
-            kept.append(blk)
-            used[dev] = cur + blk.nbytes
-    if kept:
+        _make_cache_room(
+            dev,
+            nbytes,
+            limit,
+            replacing_bytes=old_dev.get(dev, 0),
+            keep_mg_ws=key,
+            keep_mg_arena=key,
+        )
+    if all(
+        _cached_bytes_on(dev) - old_dev.get(dev, 0) + nbytes
+        <= min(_WORKSPACE_CACHE_BYTES, _device_total_mem(dev) // 16)
+        for dev, nbytes in kept_dev.items()
+    ):
         _MG_ARENA_CACHE[key] = kept
 
 
