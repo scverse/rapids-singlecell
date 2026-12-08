@@ -42,6 +42,7 @@ struct ScanPartial {
     u64 h_fwd = 0;
     u64 h_rev = 0;
     i64 counted = 0;
+    i64 upper = 0;
 };
 
 __device__ __forceinline__ void flush_scan_partial(ScanPartial p,
@@ -49,12 +50,13 @@ __device__ __forceinline__ void flush_scan_partial(ScanPartial p,
     __shared__ u32 s_flags[kWarpsPerBlock];
     __shared__ u64 s_wmax[kWarpsPerBlock], s_hf[kWarpsPerBlock],
         s_hr[kWarpsPerBlock];
-    __shared__ i64 s_cnt[kWarpsPerBlock];
+    __shared__ i64 s_cnt[kWarpsPerBlock], s_up[kWarpsPerBlock];
     p.flags = warp_or(p.flags);
     p.wmax = warp_max(p.wmax);
     p.h_fwd = warp_sum(p.h_fwd);
     p.h_rev = warp_sum(p.h_rev);
     p.counted = warp_sum(p.counted);
+    p.upper = warp_sum(p.upper);
     const int lane = threadIdx.x & (kWarp - 1), w = threadIdx.x / kWarp;
     if (lane == 0) {
         s_flags[w] = p.flags;
@@ -62,6 +64,7 @@ __device__ __forceinline__ void flush_scan_partial(ScanPartial p,
         s_hf[w] = p.h_fwd;
         s_hr[w] = p.h_rev;
         s_cnt[w] = p.counted;
+        s_up[w] = p.upper;
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -72,6 +75,7 @@ __device__ __forceinline__ void flush_scan_partial(ScanPartial p,
             b.h_fwd += s_hf[i];
             b.h_rev += s_hr[i];
             b.counted += s_cnt[i];
+            b.upper += s_up[i];
         }
         if (b.flags) atomicOr(&ctl->flags, b.flags);
         if (b.wmax) atomicMax(&ctl->wmax_bits, b.wmax);
@@ -79,6 +83,8 @@ __device__ __forceinline__ void flush_scan_partial(ScanPartial p,
         atomicAdd(&ctl->h_rev, b.h_rev);
         atomicAdd(reinterpret_cast<u64*>(&ctl->n_counted),
                   static_cast<u64>(b.counted));
+        atomicAdd(reinterpret_cast<u64*>(&ctl->n_upper),
+                  static_cast<u64>(b.upper));
     }
 }
 
@@ -109,6 +115,7 @@ __device__ __forceinline__ void ingest_scan_entry(IdxPtr indices,
     if (bits > p.wmax) p.wmax = bits;
     fingerprint_terms(v, u, bits, p.h_fwd, p.h_rev);
     ++p.counted;
+    if (v < u) ++p.upper;
 }
 
 template <typename WI>
@@ -191,6 +198,170 @@ inline void throw_structure_errors(u32 flags) {
         throw std::invalid_argument("leiden: column index out of range [0, n)");
 }
 
+__device__ __forceinline__ i64 find_col_in_row(IdxPtr indices, i64 u_beg,
+                                               i64 u_end, i64 target) {
+    if (!indices.is64 && u_end < (1ll << 31)) {
+        const int* ix = static_cast<const int*>(indices.p);
+        const int t32 = static_cast<int>(target);
+        int lo = static_cast<int>(u_beg), hi = static_cast<int>(u_end);
+        while (lo < hi) {
+            const int mid = lo + ((hi - lo) >> 1);
+            if (ix[mid] < t32)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return lo;
+    }
+    i64 lo = u_beg, hi = u_end;
+    while (lo < hi) {
+        const i64 mid = lo + ((hi - lo) >> 1);
+        if (indices[mid] < target)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+template <typename WI>
+__device__ __forceinline__ bool verify_reciprocal_entry(IdxPtr indptr,
+                                                        IdxPtr indices,
+                                                        EntryValue<WI> val,
+                                                        i64 v, i64 u, i64 j) {
+    const WI w = val.data[j];
+    if (val.weighted ? !(w > WI(0)) : (w == WI(0))) return true;
+    const i64 u_beg = indptr[u];
+    const i64 u_end = indptr[u + 1];
+    const i64 lo = find_col_in_row(indices, u_beg, u_end, v);
+    if (lo == u_end || indices[lo] != v) return false;
+    const WI rw = val.data[lo];
+    return val.weighted ? (rw == w) : (rw != WI(0));
+}
+
+constexpr i64 kSymTile = 4096;
+constexpr int kSymRowCache = 1024;
+
+// Exact reciprocal symmetry check on canonical rows for upper-triangle entries
+// (v < u). Combined with 2 * n_upper == n_counted, verifying every counted
+// (v, u, bits) with v < u appears in row u proves exact symmetry (bijection).
+// Grid-strided edge tiles balance upper-triangle density (which decreases from
+// row 0 to row n - 1) evenly across all SMs and handle light and heavy rows in
+// one kernel.
+template <typename WI>
+__global__ void __launch_bounds__(kBlock)
+    ingest_verify_sym_kernel(IdxPtr indptr, IdxPtr indices, EntryValue<WI> val,
+                             i64 n, i64 nnz, Control* ctl) {
+    __shared__ i64 s_r0;
+    __shared__ i64 s_r1;
+    __shared__ int s_ip32[kSymRowCache + 2];
+    const int tid = threadIdx.x;
+    const int lane = tid & (kWarp - 1);
+    const i64 ntiles = (nnz + kSymTile - 1) / kSymTile;
+    const bool fast32 = !indptr.is64 && !indices.is64 && nnz < (1ll << 31);
+    u32 asym = 0;
+    for (i64 t = blockIdx.x; t < ntiles; t += gridDim.x) {
+        const i64 e0 = t * kSymTile;
+        const i64 e1 = e0 + kSymTile < nnz ? e0 + kSymTile : nnz;
+        if (tid == 0) s_r0 = csr_find_row(indptr, n, e0);
+        if (tid == 1) s_r1 = csr_find_row(indptr, n, e1 - 1);
+        __syncthreads();
+        const i64 r0 = s_r0;
+        const i64 r1 = s_r1;
+        const i64 span = r1 - r0;
+        if (fast32) {
+            const int* ip32 = static_cast<const int*>(indptr.p);
+            const int* ix32 = static_cast<const int*>(indices.p);
+            const int r0_32 = static_cast<int>(r0);
+            const int r1_32 = static_cast<int>(r1);
+            const bool cached = span > 0 && span <= kSymRowCache;
+            if (cached) {
+                const int nr = static_cast<int>(span);
+                for (int k = tid; k <= nr + 1; k += kBlock)
+                    s_ip32[k] = ip32[r0_32 + k];
+                __syncthreads();
+            }
+            int cur_off = 0;
+            const int e1_32 = static_cast<int>(e1);
+            for (int j = static_cast<int>(e0) + tid; j < e1_32; j += kBlock) {
+                const int u = __ldcs(&ix32[j]);
+                if (u <= r0_32) continue;
+                int v = r0_32;
+                if (r0_32 != r1_32) {
+                    if (cached) {
+                        int lo = cur_off, hi = static_cast<int>(span) + 1;
+                        while (lo + 1 < hi) {
+                            const int mid = lo + ((hi - lo) >> 1);
+                            if (s_ip32[mid] <= j)
+                                lo = mid;
+                            else
+                                hi = mid;
+                        }
+                        cur_off = lo;
+                        v = r0_32 + lo;
+                    } else {
+                        int lo = r0_32 + cur_off, hi = r1_32 + 1;
+                        while (lo + 1 < hi) {
+                            const int mid = lo + ((hi - lo) >> 1);
+                            if (ip32[mid] <= j)
+                                lo = mid;
+                            else
+                                hi = mid;
+                        }
+                        cur_off = lo - r0_32;
+                        v = lo;
+                    }
+                }
+                if (u <= v) continue;
+                const WI w = __ldcs(&val.data[j]);
+                if (val.weighted ? !(w > WI(0)) : (w == WI(0))) continue;
+                const int u_beg = ip32[u];
+                const int u_end = ip32[u + 1];
+                int lo = u_beg, hi = u_end;
+                while (lo < hi) {
+                    const int mid = lo + ((hi - lo) >> 1);
+                    if (ix32[mid] < v)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                if (lo == u_end || ix32[lo] != v ||
+                    !(val.weighted ? (val.data[lo] == w)
+                                   : (val.data[lo] != WI(0)))) {
+                    asym = 1;
+                    break;
+                }
+            }
+        } else {
+            i64 cur_v = r0;
+            for (i64 j = e0 + tid; j < e1; j += kBlock) {
+                const i64 u = indices[j];
+                if (u <= r0) continue;
+                i64 v = r0;
+                if (r0 != r1) {
+                    i64 lo = cur_v, hi = r1 + 1;
+                    while (lo + 1 < hi) {
+                        const i64 mid = lo + ((hi - lo) >> 1);
+                        if (indptr[mid] <= j)
+                            lo = mid;
+                        else
+                            hi = mid;
+                    }
+                    cur_v = lo;
+                    v = lo;
+                }
+                if (u <= v) continue;
+                if (!verify_reciprocal_entry(indptr, indices, val, v, u, j)) {
+                    asym = 1;
+                    break;
+                }
+            }
+        }
+        if (__syncthreads_or(asym != 0)) break;
+    }
+    if (warp_or(asym) && lane == 0) atomicOr(&ctl->flags, kFlagAsymmetric);
+}
+
 // I1 (one sync): structural errors raise; weight errors and the fix-up
 // conditions come back as flags.
 template <typename WI>
@@ -199,16 +370,32 @@ IngestInfo run_ingest_check(IdxPtr indptr, IdxPtr indices, const WI* data,
                             void* pinned, cudaStream_t s) {
     if (n < 0 || n >= kMaxVertices - 1)  // and its CUB scans fit
         throw std::invalid_argument("leiden: n must be in [0, 2^30 - 1)");
-    if (n == 0 && nnz != 0)
-        throw std::invalid_argument("leiden: indptr must end at nnz");
+    if (n == 0) {
+        if (nnz != 0)
+            throw std::invalid_argument("leiden: indptr must end at nnz");
+        i64 first = 0;
+        if (indptr.is64) {
+            cuda_check(cudaMemcpyAsync(&first, indptr.p, sizeof(i64),
+                                       cudaMemcpyDefault, s),
+                       "leiden: empty indptr check");
+            cuda_check(cudaStreamSynchronize(s), "leiden: empty indptr sync");
+        } else {
+            int first32 = 0;
+            cuda_check(cudaMemcpyAsync(&first32, indptr.p, sizeof(int),
+                                       cudaMemcpyDefault, s),
+                       "leiden: empty indptr check");
+            cuda_check(cudaStreamSynchronize(s), "leiden: empty indptr sync");
+            first = first32;
+        }
+        if (first != 0) throw_structure_errors(kFlagBadIndptr);
+        return IngestInfo{};
+    }
     const EntryValue<WI> val{data, use_weights};
     clear_control(ctl, s);
-    if (n > 0) {
-        ingest_scan_kernel<WI>
-            <<<grid_occ(ingest_scan_kernel<WI>, n, kWarpsPerBlock), kBlock, 0,
-               s>>>(indptr, indices, val, n, nnz, ctl);
-        CUDA_CHECK_LAST_ERROR(ingest_scan_kernel);
-    }
+    ingest_scan_kernel<WI>
+        <<<grid_occ(ingest_scan_kernel<WI>, n, kWarpsPerBlock), kBlock, 0, s>>>(
+            indptr, indices, val, n, nnz, ctl);
+    CUDA_CHECK_LAST_ERROR(ingest_scan_kernel);
     Control h = read_control(ctl, s, pinned);
     const bool has_heavy = (h.flags & kFlagHasHeavy) != 0;
     if (has_heavy && !(h.flags & kFlagBadIndptr) && nnz > 0) {
@@ -230,7 +417,19 @@ IngestInfo run_ingest_check(IdxPtr indptr, IdxPtr indices, const WI* data,
     if (info.n_counted >= kMaxCountedEntries)
         throw std::invalid_argument(
             "leiden: graphs with >= 2^40 counted entries are not supported");
-    if (info.h_fwd != info.h_rev) info.flags |= kFlagAsymmetric;
+    if (info.h_fwd != info.h_rev || 2 * h.n_upper != info.n_counted) {
+        info.flags |= kFlagAsymmetric;
+    } else if (info.n_counted > 0 &&
+               !(info.flags &
+                 (kFlagNonCanonical | kFlagNegative | kFlagNonFinite))) {
+        const i64 ntiles = (nnz + kSymTile - 1) / kSymTile;
+        ingest_verify_sym_kernel<WI>
+            <<<grid_occ(ingest_verify_sym_kernel<WI>, ntiles, 1), kBlock, 0,
+               s>>>(indptr, indices, val, n, nnz, ctl);
+        CUDA_CHECK_LAST_ERROR(ingest_verify_sym_kernel);
+        h = read_control(ctl, s, pinned);
+        info.flags = h.flags & ~kFlagHasHeavy;
+    }
     info.wmax = value_from_bits(info.wmax_bits,
                                 !val.weighted || std::is_same_v<WI, float>);
     return info;

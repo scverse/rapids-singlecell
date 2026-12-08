@@ -678,10 +678,16 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
             if not use_weights:
                 # Duplicates and A + A.T must add up unit weights (multiplicities),
                 # so the fix-ups and the driver read the unit values as weights.
-                graph.data = (graph.data != 0).astype(np.float32)
+                graph.data = _nonzero_mask(graph.data).astype(np.float32)
                 use_weights = True
             if problem == "canonical":
-                graph = _canonicalize(graph)
+                # Strip ignored diagonal/zero entries after validation so
+                # duplicate large self-loops cannot overflow fp64 sums.
+                if info["nnz_counted"] < graph.nnz:
+                    graph = _drop_ignored_entries(graph)
+                    graph.nnz = int(graph.indices.shape[0])
+                if graph.nnz:
+                    graph = _canonicalize(graph)
             else:
                 msg = "adjacency is not symmetric; clustering A + A.T instead."
                 warnings.warn(msg, UserWarning, skip_file_prefixes=_SKIP)
@@ -693,14 +699,32 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                 graph = _symmetrize(graph, n, info["wmax"])
 
 
+def _nonzero_mask(data: np.ndarray | cp.ndarray) -> np.ndarray | cp.ndarray:
+    """True for every IEEE-754 nonzero float, preserving FP32 subnormals on GPU."""
+    xp = np if isinstance(data, np.ndarray) else cp
+    if data.dtype == np.float32:
+        return (data.view(xp.uint32) & np.uint32(0x7FFFFFFF)) != 0
+    if data.dtype == np.float64:
+        return (data.view(xp.uint64) & np.uint64(0x7FFFFFFFFFFFFFFF)) != 0
+    return data != 0
+
+
 def _drop_ignored_entries(graph: SimpleNamespace) -> SimpleNamespace:
-    """Keep replica selection independent of padding without copying the padding into each replica."""
+    """Strip ignored diagonal and zero entries in bounded chunks."""
     xp = np if graph.host else cp
-    # The graph is canonical, so at most nnz_counted + n entries are nonzero.
-    # Bound the temporary scan of the original (possibly much larger) data.
+    # Filter inside <= 2**20-element chunks so CuPy's int32 boolean-mask count
+    # cannot overflow at nnz >= 2**31 and temporary memory stays bounded.
     step = 1 << 20
-    keep = xp.concatenate([xp.flatnonzero(graph.data[i : i + step]) + i for i in range(0, graph.nnz, step)])
-    keep = keep[graph.indices[keep] != xp.searchsorted(graph.indptr, keep, side="right") - 1]
+    chunks = []
+    for i in range(0, graph.nnz, step):
+        nz = xp.flatnonzero(_nonzero_mask(graph.data[i : i + step]))
+        if nz.size:
+            idx = nz + i
+            rows = xp.searchsorted(graph.indptr, idx, side="right") - 1
+            idx = idx[graph.indices[idx] != rows]
+            if idx.size:
+                chunks.append(idx)
+    keep = xp.concatenate(chunks) if chunks else xp.empty(0, dtype=xp.int64)
     return SimpleNamespace(
         indptr=xp.searchsorted(keep, graph.indptr).astype(graph.indptr.dtype, copy=False),
         indices=graph.indices[keep],

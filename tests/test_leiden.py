@@ -860,6 +860,104 @@ def test_asymmetric_input_warns(adata_neighbors, unpatched_warn):
 
 
 @needs_native
+def test_asymmetric_hash_collision_rejected():
+    """Exact symmetry verification rejects directed graphs whose order-free hashes collide."""
+    indptr = cp.array([0, 1, 1, 2, 2], dtype=cp.int32)
+    indices = cp.array([1, 3], dtype=cp.int32)
+    data = cp.array([158.0, 16097.704445220581], dtype=cp.float64)
+    info = _leiden._ld.ingest_check(
+        indptr, indices=indices, data=data, use_weights=True, stream=cp.cuda.get_current_stream().ptr
+    )
+    assert info["h_fwd"] == info["h_rev"]
+    assert not info["symmetric"]
+    a = sparse.csr_matrix((data.get(), indices.get(), indptr.get()), shape=(4, 4))
+    with pytest.warns(UserWarning, match="not symmetric"):
+        parts = native(a)
+    assert_same(parts, native((a + a.T).tocsr()))
+
+
+@needs_native
+@pytest.mark.parametrize("device", [False, True])
+def test_duplicate_large_fp64_self_loops(device):
+    """Duplicate 1e308 self-loops are validated then stripped before canonical duplicate summation."""
+    a = sparse.csr_matrix(
+        (
+            np.array([1e308, 1e308, 1.0, 1.0], dtype=np.float64),
+            np.array([0, 0, 1, 0], dtype=np.int32),
+            np.array([0, 3, 4], dtype=np.int32),
+        ),
+        shape=(2, 2),
+    )
+    assert not a.has_canonical_format
+    clean = sparse.csr_matrix(
+        (np.array([1.0, 1.0], dtype=np.float64), np.array([1, 0], dtype=np.int32), np.array([0, 1, 2], dtype=np.int32)),
+        shape=(2, 2),
+    )
+    parts = native(cpx_sparse.csr_matrix(a) if device else a)
+    for part in parts:
+        assert np.isfinite(part.modularity)
+    assert_same(parts, native(clean))
+
+
+@needs_native
+@pytest.mark.parametrize("use_weights", [True, False])
+def test_gpu_fp32_subnormal_edges_preserved(use_weights):
+    """Positive FP32 subnormal edges are not flushed to zero on GPU."""
+    sub = np.float32(1e-42)
+    assert sub > np.float32(0.0)
+    # Asymmetric graph with a self-loop exercises both _drop_ignored_entries
+    # and use_weights=False binarization on GPU; symmetric exercises native ingest.
+    sym = sparse.csr_matrix(
+        (
+            np.array([sub, sub, 1.0, 1.0], dtype=np.float32),
+            np.array([1, 0, 2, 1], dtype=np.int32),
+            np.array([0, 1, 3, 4], dtype=np.int32),
+        ),
+        shape=(3, 3),
+    )
+    assert_same(native(cpx_sparse.csr_matrix(sym), use_weights=use_weights), native(sym, use_weights=use_weights))
+    asym = sparse.csr_matrix(
+        (
+            np.array([1.0, sub, 1.0], dtype=np.float32),
+            np.array([0, 1, 2], dtype=np.int32),
+            np.array([0, 2, 3, 3], dtype=np.int32),
+        ),
+        shape=(3, 3),
+    )
+    with pytest.warns(UserWarning, match="not symmetric"):
+        gpu_parts = native(cpx_sparse.csr_matrix(asym), use_weights=use_weights)
+    with pytest.warns(UserWarning, match="not symmetric"):
+        cpu_parts = native(asym, use_weights=use_weights)
+    assert_same(gpu_parts, cpu_parts)
+
+
+@needs_native
+@pytest.mark.parametrize("dtype", [cp.int32, cp.int64])
+def test_ingest_check_empty_bad_indptr(dtype):
+    """Direct ingest_check rejects n=0 empty CSR with indptr=[1]."""
+    empty_idx = cp.empty(0, dtype=dtype)
+    empty_data = cp.empty(0, dtype=cp.float32)
+    with pytest.raises(ValueError, match="indptr"):
+        _leiden._ld.ingest_check(
+            cp.array([1], dtype=dtype),
+            indices=empty_idx,
+            data=empty_data,
+            use_weights=True,
+            stream=cp.cuda.get_current_stream().ptr,
+        )
+    ok = _leiden._ld.ingest_check(
+        cp.array([0], dtype=dtype),
+        indices=empty_idx,
+        data=empty_data,
+        use_weights=True,
+        stream=cp.cuda.get_current_stream().ptr,
+    )
+    assert ok["nnz_counted"] == 0
+    assert ok["canonical"]
+    assert ok["symmetric"]
+
+
+@needs_native
 def test_explicit_zeros_self_loops_and_unweighted():
     """Stored zeros and the diagonal change nothing; use_weights=False equals
     weight 1 on every stored nonzero (explicit zeros stay uncounted)."""

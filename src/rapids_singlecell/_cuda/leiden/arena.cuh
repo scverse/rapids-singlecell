@@ -52,6 +52,7 @@ struct alignas(16) Control {
     u64 h_fwd;      // order-free symmetry fingerprints (wrapping sums)
     u64 h_rev;
     i64 n_counted;  // nnz_c
+    i64 n_upper;    // counted entries with v < u
     i64 two_m_hat;
     i64 class_count[kNumClasses];
     i64 hub_ints;      // level 0: scratch of its hub rows (hub_ints, I2)

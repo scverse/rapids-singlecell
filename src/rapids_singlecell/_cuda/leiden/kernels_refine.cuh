@@ -431,7 +431,7 @@ __global__ void forest_chase1_kernel(const int* __restrict__ hn, i64 n,
         }
         if (now != v) {
             root[v] = now;
-            root[now] = now;
+            global_store_relaxed(&root[now], now);
         }
     }
 }
@@ -764,8 +764,9 @@ __global__ void giant_tree_meta_kernel(const int* __restrict__ large_list,
                                        i64 n, int n_giant,
                                        const int* __restrict__ tree_offset,
                                        int* __restrict__ meta_out) {
-    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (i < n_giant) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n_giant; i += stride) {
         const int t = large_list[n - 1 - i];
         const int o = tree_offset[t];
         meta_out[3 * i + 0] = t;

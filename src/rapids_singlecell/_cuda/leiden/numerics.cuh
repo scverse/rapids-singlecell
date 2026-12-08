@@ -458,21 +458,41 @@ __device__ __forceinline__ int warp_group_scatter(int key, int* counters) {
     return key >= 0 ? end - 1 - __popc(gm & ((1u << lane) - 1u)) : -1;
 }
 
+// Native state-space relaxed atomic helpers: unlike libcu++ cuda::atomic_ref,
+// these preserve the shared/global state space so ptxas emits LDS/LDG/STG
+// instead of generic-address LD.E.STRONG instructions.
+__device__ __forceinline__ int shared_load_relaxed(const int* p) {
+    int v;
+    asm volatile("ld.relaxed.cta.shared::cta.b32 %0, [%1];"
+                 : "=r"(v)
+                 : "r"(static_cast<unsigned>(__cvta_generic_to_shared(p))));
+    return v;
+}
+
+__device__ __forceinline__ u32 global_load_relaxed(const u32* p) {
+    u32 v;
+    asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void global_store_relaxed(int* p, int v) {
+    asm volatile("st.relaxed.gpu.global.b32 [%0], %1;" ::"l"(p), "r"(v));
+}
+
 // Shared-memory hash tables: int keys (-1 = free) probed linearly from
 // fmix32(key), int64 values, emptied by their reader after each row. Warp
 // table: one pre-aggregated sum per key and 32-entry chunk (plain adds).
 __device__ __forceinline__ void warp_table_add(int* keys, i64* vals, u32 mask,
                                                int key, i64 sum) {
-    volatile int* vk = keys;
     u32 h = fmix32(static_cast<u32>(key)) & mask;
     while (true) {
-        const int cur = vk[h];
+        const int cur = shared_load_relaxed(&keys[h]);
         if (cur == key) {
             vals[h] += sum;
             return;
         }
         if (cur == -1) {
-            if (atomicCAS(&keys[h], -1, key) == -1) {
+            if (atomicCAS_block(&keys[h], -1, key) == -1) {
                 vals[h] = sum;
                 return;
             }

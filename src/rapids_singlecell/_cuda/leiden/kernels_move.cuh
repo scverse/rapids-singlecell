@@ -355,18 +355,18 @@ __device__ __forceinline__ void move_activate_entry(
     if (u >= 0) {
         const int su = move_sub_round(t.ctx_move(k), u, t.S);
         const MoveFlags F = t.flags(k);
-        u32* rw = F.R + (u >> 5);
         const u32 bit = 1u << (u & 31);
         if (su < t.r) {
-            if (t.do_low(k) && move_activates(c, cv) && !(*rw & bit))
-                atomicOr(rw, bit);
+            if (t.do_low(k) && move_activates(c, cv) &&
+                !(global_load_relaxed(&F.R[u >> 5]) & bit))
+                atomicOr(&F.R[u >> 5], bit);
         } else if (su > t.r) {
             if (t.do_high(k) && move_activates(c, cv) &&
-                !((F.A[u >> 5] | F.Ap[u >> 5]) & bit) &&
+                !((F.A[u >> 5] | global_load_relaxed(&F.Ap[u >> 5])) & bit) &&
                 !(atomicOr(&F.Ap[u >> 5], bit) & bit))
                 key = su * kNumClasses +
                       degree_class(indptr[u + 1] - indptr[u], t.th);
-        } else if (t.do_low(k) && !(*rw & bit)) {
+        } else if (t.do_low(k) && !(global_load_relaxed(&F.R[u >> 5]) & bit)) {
             const int old = atomicCAS(&t.slot[u], kDeferIdle, cv);
             if (old != kDeferIdle && old != cv && old != kDeferMulti)
                 atomicExch(&t.slot[u], kDeferMulti);
@@ -753,20 +753,19 @@ __global__ void __launch_bounds__(kMoveMidBlock, 7)
 __device__ __forceinline__ bool move_block_table_add(int* keys, i64* vals,
                                                      u32 mask, int c, i64 sum,
                                                      int* claimed, int cap) {
-    volatile int* vk = keys;
     u32 h = fmix32(static_cast<u32>(c)) & mask;
     for (u32 probes = 0; probes <= mask;) {
-        const int cur = vk[h];
+        const int cur = shared_load_relaxed(&keys[h]);
         if (cur == c) {
-            atomicAdd(reinterpret_cast<u64*>(&vals[h]), static_cast<u64>(sum));
+            atomicAdd_block(reinterpret_cast<u64*>(&vals[h]),
+                            static_cast<u64>(sum));
             return true;
         }
         if (cur == kEmptySlot) {
-            const int prev = atomicCAS(&keys[h], kEmptySlot, c);
-            if (prev == kEmptySlot) {
-                atomicAdd(reinterpret_cast<u64*>(&vals[h]),
-                          static_cast<u64>(sum));
-                return atomicAdd(claimed, 1) < cap;
+            if (atomicCAS_block(&keys[h], kEmptySlot, c) == kEmptySlot) {
+                atomicAdd_block(reinterpret_cast<u64*>(&vals[h]),
+                                static_cast<u64>(sum));
+                return atomicAdd_block(claimed, 1) < cap;
             }
             continue;  // claimed by another inserter: re-read slot h
         }
@@ -870,8 +869,7 @@ __global__ void __launch_bounds__(kBlock, 3)
                  j0 += blockDim.x) {
                 // Any overflowing pass is split and redone: stop early instead
                 // of saturating the 2048-slot table.
-                if (__any_sync(kFullMask, *static_cast<volatile int*>(&s_ovf)))
-                    break;
+                if (__any_sync(kFullMask, shared_load_relaxed(&s_ovf))) break;
                 const i64 j = j0 + lane;
                 int c = -1;
                 i64 x = 0;
@@ -897,7 +895,7 @@ __global__ void __launch_bounds__(kBlock, 3)
                         sum += s_w[wib][__ffs(mm) - 1];
                     if (!move_block_table_add(s_key, s_val, mask, c, sum,
                                               &s_claimed, pass_cap))
-                        atomicOr(&s_ovf, 1);  // read after the barrier
+                        atomicOr_block(&s_ovf, 1);
                 }
                 __syncwarp();
             }
@@ -1217,8 +1215,8 @@ __global__ void __launch_bounds__(kBlock)
     const int k = t.sweep();
     for (int i = static_cast<int>(blockIdx.x); i < H;
          i += static_cast<int>(gridDim.x)) {
-        const MoveHubMeta m = meta[i];
         if (tid == 0) {
+            const MoveHubMeta m = meta[i];
             int skip = m.skip;
             if (prune && !skip) {
                 const i64 kv = a.khat[m.v];
@@ -1237,6 +1235,7 @@ __global__ void __launch_bounds__(kBlock)
             __syncthreads();
             continue;
         }
+        const MoveHubMeta m = meta[i];
         int* off = hs.base + m.off_at;
         int* cnt = hs.base + m.cnt_at;
         const int nb = m.nb;
@@ -1384,8 +1383,7 @@ __global__ void __launch_bounds__(kBlock, 3)
             const u64 target = static_cast<u64>(bk) * sub + sp;
             for (i64 j0 = lo + static_cast<i64>(wib) * kWarp; j0 < hi;
                  j0 += kBlock) {
-                if (__any_sync(kFullMask, *static_cast<volatile int*>(&s_ovf)))
-                    break;
+                if (__any_sync(kFullMask, shared_load_relaxed(&s_ovf))) break;
                 const i64 j = j0 + lane;
                 int c = -1;
                 i64 x = 0;
@@ -1405,7 +1403,7 @@ __global__ void __launch_bounds__(kBlock, 3)
                         sum += s_w[wib][__ffs(mm) - 1];
                     if (!move_block_table_add(s_key, s_val, mask, c, sum,
                                               &s_claimed, pass_cap))
-                        atomicOr(&s_ovf, 1);
+                        atomicOr_block(&s_ovf, 1);
                 }
                 __syncwarp();
             }

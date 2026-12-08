@@ -183,7 +183,6 @@ __global__ void __launch_bounds__(kWarps* kWarp) agg_gather_warp_kernel(
     __shared__ i64 tval[kWarps][kSlots];
     __shared__ i64 wsum[kWarps][kWarp];
     const int wib = threadIdx.x / kWarp, lane = threadIdx.x & (kWarp - 1);
-    volatile int* vkey = tkey[wib];
     for (int s = lane; s < kSlots; s += kWarp) tkey[wib][s] = -1;
     __syncwarp();
     const i64 warp0 = static_cast<i64>(blockIdx.x) * kWarps + wib;
@@ -259,14 +258,14 @@ __global__ void __launch_bounds__(kWarps* kWarp) agg_gather_warp_kernel(
         int out = 0;
         for (int s0 = 0; s0 < tsize; s0 += kWarp) {
             const int s = s0 + lane;
-            const int kk = vkey[s];
+            const int kk = tkey[wib][s];
             const bool f = kk != -1;
             const unsigned bm = __ballot_sync(kFullMask, f);
             if (f) {
                 const i64 o = ob + out + __popc(bm & ((1u << lane) - 1u));
                 out_idx[o] = kk;
                 out_w[o] = __ll2float_rn(tval[wib][s]);
-                vkey[s] = -1;  // the next coarse vertex starts empty
+                tkey[wib][s] = -1;  // the next coarse vertex starts empty
             }
             out += __popc(bm);
         }
@@ -286,27 +285,26 @@ __device__ __forceinline__ void agg_block_insert(int* tk, u64* tv,
                                                  unsigned tmask, int key,
                                                  i64 val, int* cnt, int* ovf,
                                                  int cap) {
-    volatile int* vk = tk;
     const bool capped = cap < INT_MAX;
     unsigned h = fmix32(static_cast<u32>(key)) & tmask;
     while (true) {
-        const int cur = vk[h];
+        const int cur = shared_load_relaxed(&tk[h]);
         if (cur == key) break;
         if (cur == -1) {
-            if (capped && atomicAdd(cnt, 0) >= cap) {
-                atomicOr(ovf, 1);
+            if (capped && shared_load_relaxed(cnt) >= cap) {
+                atomicOr_block(ovf, 1);
                 return;
             }
-            const int prev = atomicCAS(&tk[h], -1, key);
-            if (prev == -1) {
-                if (capped) atomicAdd(cnt, 1);
+            const int old = atomicCAS_block(&tk[h], -1, key);
+            if (old == -1) {
+                if (capped) atomicAdd_block(cnt, 1);
                 break;
             }
-            if (prev == key) break;
+            if (old == key) break;
         }
         h = (h + 1) & tmask;
     }
-    atomicAdd(&tv[h], static_cast<u64>(val));
+    atomicAdd_block(&tv[h], static_cast<u64>(val));
 }
 
 using AggScan = cub::BlockScan<i64, kBlock>;
@@ -320,10 +318,11 @@ __device__ __forceinline__ void agg_window(
     const i64* __restrict__ indptr, const int* __restrict__ indices, EdgeW<K> w,
     const int* __restrict__ cmap, const int* __restrict__ members, i64 m0,
     i64 m1, int c, i64* s_excl, i64* s_eb, int* s_v, AggScan::TempStorage& scan,
-    Fn&& fn, volatile int* ovf = nullptr) {
+    Fn&& fn, int* ovf = nullptr) {
     const int tid = threadIdx.x;
     for (i64 mb = m0; mb < m1; mb += kBlock) {
-        if (ovf && *ovf) return;  // block-uniform (checked after __syncthreads)
+        if (ovf && shared_load_relaxed(ovf))
+            return;  // block-uniform (checked after __syncthreads)
         const int nm = static_cast<int>(m1 - mb < kBlock ? m1 - mb : kBlock);
         int v = -1;
         i64 eb = 0, dg = 0;
@@ -339,7 +338,8 @@ __device__ __forceinline__ void agg_window(
         s_v[tid] = v;
         __syncthreads();
         for (i64 t0 = 0; t0 < total; t0 += kBlock) {
-            if (ovf && __any_sync(kFullMask, *ovf != 0)) break;
+            if (ovf && __any_sync(kFullMask, shared_load_relaxed(ovf) != 0))
+                break;
             const i64 t = t0 + tid;
             int cu = -1;
             i64 x = 0, j = 0;
@@ -366,7 +366,7 @@ __device__ __forceinline__ void agg_window(
             fn(j, cu, x);
         }
         __syncthreads();  // s_excl / s_eb / s_v are rewritten
-        if (ovf && *ovf) return;
+        if (ovf && shared_load_relaxed(ovf)) return;
     }
 }
 
@@ -492,12 +492,12 @@ __global__ void __launch_bounds__(kBlock, 4) agg_gather_block_kernel(
                 s_ovf = 0;
             }
             __syncthreads();
-            volatile int* v_ovf = &s_ovf;
             if (nb) {  // the pass's bucket
                 const u64 bk = p / (npass / nb);
                 const i64 lo = off[bk], hi = off[bk + 1];
                 for (i64 t0 = lo; t0 < hi; t0 += kBlock) {
-                    if (__any_sync(kFullMask, *v_ovf != 0)) break;
+                    if (__any_sync(kFullMask, shared_load_relaxed(&s_ovf) != 0))
+                        break;
                     const i64 t = t0 + tid;
                     int cu = -1;
                     i64 x = 0;
@@ -525,7 +525,7 @@ __global__ void __launch_bounds__(kBlock, 4) agg_gather_block_kernel(
                         }
                         insert(cu, x);
                     },
-                    single ? nullptr : v_ovf);
+                    single ? nullptr : &s_ovf);
             }
             if (s_ovf) {  // block-uniform (read after the barrier)
                 if (npass == 1) {
@@ -697,22 +697,22 @@ __global__ void agg_compact_heavy_kernel(
     }
 }
 
-// A6: P_{l+1}[cmap_v] = P_l[v] (members share a move community, so racing
-// stores agree); indptr_{l+1} and k_hat_{l+1} into exact-size arena slots.
-__global__ void agg_finish_kernel(i64 n, i64 nn, const int* __restrict__ cmap,
-                                  const int* __restrict__ P,
-                                  int* __restrict__ P_next,
-                                  const i64* __restrict__ indptr_scr,
-                                  const i64* __restrict__ khat_scr,
-                                  i64* __restrict__ indptr_dst,
-                                  i64* __restrict__ khat_dst) {
+// A6: P_{l+1}[c] = P_l[rep(c)] (one writer per coarse vertex c); indptr_{l+1}
+// and k_hat_{l+1} into exact-size arena slots.
+__global__ void agg_finish_kernel(
+    i64 nn, const int* __restrict__ mstart, const int* __restrict__ members,
+    const int* __restrict__ P, int* __restrict__ P_next,
+    const i64* __restrict__ indptr_scr, const i64* __restrict__ khat_scr,
+    i64* __restrict__ indptr_dst, i64* __restrict__ khat_dst) {
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
-    const i64 end = n > nn + 1 ? n : nn + 1;
-    for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < end; i += stride) {
-        if (P && i < n) P_next[cmap[i]] = P[i];
-        if (i <= nn) indptr_dst[i] = indptr_scr[i];
-        if (i < nn) khat_dst[i] = khat_scr[i];
+    for (i64 c = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         c <= nn; c += stride) {
+        indptr_dst[c] = indptr_scr[c];
+        if (c < nn) {
+            khat_dst[c] = khat_scr[c];
+            if (P && mstart[c] < mstart[c + 1])
+                P_next[c] = P[members[mstart[c]]];
+        }
     }
 }
 
@@ -824,8 +824,9 @@ __global__ void agg_giant_meta_kernel(const int* __restrict__ giant_list,
                                       const int* __restrict__ mstart,
                                       const i64* __restrict__ woff,
                                       i64* __restrict__ meta_out) {
-    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (i < n_giant) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n_giant; i += stride) {
         const int c = giant_list[i];
         const i64 m0 = mstart[c], m1 = mstart[c + 1];
         const i64 w0 = woff[c], w1 = woff[c + 1];
@@ -1415,9 +1416,11 @@ inline CoarseLevel aggregate_finish(i64 n, const int* cmap,
         }
     }
     arena.release_top();
-    agg_finish_kernel<<<grid_items((n > n_next ? n : n_next) + 1), kBlock, 0,
-                        s>>>(n, n_next, cmap, P, P_next, ab.indptr_next,
-                             ab.khat_next, lv.indptr, lv.khat);
+    (void)n;
+    (void)cmap;
+    agg_finish_kernel<<<grid_items(n_next + 1), kBlock, 0, s>>>(
+        n_next, ab.member_start, ab.members, P, P_next, ab.indptr_next,
+        ab.khat_next, lv.indptr, lv.khat);
     CUDA_CHECK_LAST_ERROR(agg_finish_kernel);
     return lv;
 }

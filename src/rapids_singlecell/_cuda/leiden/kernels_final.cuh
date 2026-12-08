@@ -149,15 +149,9 @@ __global__ void cc_flatten_kernel(i64 n, int* parent, int* __restrict__ flags) {
     for (i64 v = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; v < n;
          v += stride) {
         const int vi = static_cast<int>(v);
-        int curr = cc_load(parent, vi);
-        const int old = curr;
-        int next = cc_load(parent, curr);
-        while (curr > next) {
-            curr = next;
-            next = cc_load(parent, curr);
-        }
-        if (curr != old) cc_store(parent, vi, curr);
-        flags[v] = curr == vi ? 1 : 0;
+        const int r = cc_find(vi, parent);
+        if (r != cc_load(parent, vi)) cc_store(parent, vi, r);
+        flags[v] = r == vi ? 1 : 0;
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) flags[n] = 0;
 }
