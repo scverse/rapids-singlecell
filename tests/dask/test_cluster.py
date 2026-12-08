@@ -282,6 +282,31 @@ def test_pool_size_vs_max_pool_size(monkeypatch):
         rsc.dask.start_cluster(gpus=[0], protocol="tcp", gpu_reads=False, rmm_async=False, max_pool_size=0.1)
 
 
+def test_pool_size_vs_max_pool_size_heterogeneous_gpus(monkeypatch):
+    seen: dict[str, object] = {}
+    cluster = Mock(worker_spec={0: {}, 1: {}})
+    client = Mock()
+    mem_by_gpu = {0: 80 * 2**30, 1: 24 * 2**30}
+
+    def fake_cluster(**cluster_kw):
+        seen.update(cluster_kw)
+        return cluster
+
+    monkeypatch.setattr("rapids_singlecell.dask._cluster._warn_if_busy", lambda _: None)
+    monkeypatch.setattr("dask_cuda.utils.has_device_memory_resource", lambda: True)
+    monkeypatch.setattr("dask_cuda.utils.get_device_total_memory", lambda idx=0: mem_by_gpu[idx])
+    monkeypatch.setattr("dask_cuda.LocalCUDACluster", fake_cluster)
+    monkeypatch.setattr("distributed.Client", lambda _: client)
+
+    result = rsc.dask.start_cluster(gpus=[0, 1], protocol="tcp", gpu_reads=False, pool_size="20GiB")
+    assert result is client
+    assert seen["rmm_pool_size"] == "20GiB"
+    assert seen["rmm_maximum_pool_size"] is None
+
+    with pytest.raises(ValueError, match=r"cannot exceed.*GPU 1"):
+        rsc.dask.start_cluster(gpus=[0, 1], protocol="tcp", gpu_reads=False, pool_size="20GiB", max_pool_size=0.75)
+
+
 @pytest.mark.parametrize("protocol", ["ucx", "ucxx"])
 @pytest.mark.parametrize(
     ("kwargs", "match"),

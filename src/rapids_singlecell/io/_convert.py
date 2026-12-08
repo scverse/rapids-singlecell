@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import math
 from os import PathLike
 from pathlib import Path, PurePath, PurePosixPath
@@ -118,6 +119,34 @@ def _freeze(value: Any) -> object:
     return value
 
 
+_FSSPEC_NAMESPACE_OPTS = frozenset(
+    {"endpoint_url", "host", "port", "account_name", "project", "bucket", "root", "base_url"}
+)
+
+
+def _fsspec_namespace_key(fs: Any) -> object:
+    sources = []
+    sync_fs = getattr(fs, "sync_fs", None)
+    if sync_fs is not None:
+        sources.append(getattr(sync_fs, "storage_options", None))
+    sources.append(getattr(fs, "storage_options", None))
+    if not any(isinstance(raw, dict) for raw in sources):
+        return id(fs)
+    ns: dict[str, Any] = {}
+    for raw in sources:
+        if not isinstance(raw, dict):
+            continue
+        client_kwargs = raw.get("client_kwargs")
+        if isinstance(client_kwargs, dict):
+            for k, v in client_kwargs.items():
+                if k in _FSSPEC_NAMESPACE_OPTS and v is not None:
+                    ns[k] = v
+        for k, v in raw.items():
+            if k in _FSSPEC_NAMESPACE_OPTS and v is not None:
+                ns[k] = v
+    return _freeze(ns) if ns else ()
+
+
 def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
     if isinstance(store, Store):
         store = StorePath(store)
@@ -132,12 +161,12 @@ def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
         elif isinstance(inner, FsspecStore):
             proto = inner.fs.protocol
             protocols = (proto,) if isinstance(proto, str) else tuple(proto)
-            raw_opts = getattr(inner.fs, "storage_options", None)
-            opts = {k: v for k, v in raw_opts.items() if k != "asynchronous"} if isinstance(raw_opts, dict) else None
-            if "file" in protocols and opts == {}:
+            if "file" in protocols:
                 return None, (Path(inner.path) / store.path.lstrip("/")).resolve()
-            opts_key = id(inner.fs) if opts is None else _freeze(opts)
-            key = ("fsspec", protocols[0] if protocols else proto, opts_key)
+            if "memory" in protocols:
+                key: tuple[object, ...] = ("fsspec", "memory", ())
+            else:
+                key = ("fsspec", protocols[0] if protocols else proto, _fsspec_namespace_key(inner.fs))
             return key, PurePosixPath("/", inner.path.lstrip("/"), store.path.lstrip("/"))
         else:
             return id(inner), PurePosixPath("/", store.path.lstrip("/"))
@@ -156,7 +185,7 @@ def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
 _SPARSE = {"csr_matrix", "csc_matrix"}
 # elements whose children are copied one by one, so no matrix is read into memory at once
 _MAPPINGS = {"dict", "raw"}
-_ARRAY_COPY_BYTES = 64 << 20
+_MAX_ND_COPY_BYTES = 64 << 20
 
 
 def _copy(zk: Any, src_g: zarr.Group, dst_g: zarr.Group, key: str, opts: dict) -> None:
@@ -176,26 +205,44 @@ def _copy(zk: Any, src_g: zarr.Group, dst_g: zarr.Group, key: str, opts: dict) -
     elif (
         enc == "array" and isinstance(elem, zarr.Array) and elem.ndim >= 1 and elem.dtype.kind in "biufc" and elem.size
     ):
-        _copy_array_chunked(elem, dst_g, key)
+        _copy_array_chunked(elem, dst_g, key, verify=bool(opts.get("verify", True)))
     else:
         ad.io.write_elem(dst_g, key, ad.io.read_elem(elem))
 
 
-def _copy_array_chunked(elem: zarr.Array, dst_g: zarr.Group, key: str) -> None:
+def _copy_array_chunked(src: zarr.Array, dst_g: zarr.Group, key: str, *, verify: bool = True) -> None:
     dst_arr = dst_g.create_array(
         key,
-        shape=elem.shape,
-        chunks=elem.chunks,
-        shards=elem.shards,
-        dtype=elem.dtype,
+        shape=src.shape,
+        chunks=src.chunks,
+        shards=src.shards,
+        dtype=src.dtype,
     )
-    dst_arr.attrs.update(dict(elem.attrs))
-    slab_bytes = math.prod(elem.shape[1:]) * elem.dtype.itemsize
-    max_rows = max(1, _ARRAY_COPY_BYTES // max(1, slab_bytes))
-    step = max(1, min(elem.chunks[0], max_rows))
-    for start in range(0, elem.shape[0], step):
-        stop = min(start + step, elem.shape[0])
-        dst_arr[start:stop] = elem[start:stop]
+    dst_arr.attrs.update(dict(src.attrs))
+    max_elems = max(1, _MAX_ND_COPY_BYTES // max(1, src.dtype.itemsize))
+    tile = [min(c, s) for c, s in zip(src.chunks, src.shape, strict=True)]
+    if math.prod(tile) > max_elems:
+        for i in range(src.ndim):
+            if math.prod(tile) <= max_elems:
+                break
+            other = math.prod(tile) // tile[i]
+            tile[i] = max(1, min(tile[i], max_elems // other))
+    else:
+        for i in range(src.ndim - 1, 0, -1):
+            cur = math.prod(tile)
+            mult = max_elems // cur
+            if mult > 1 and tile[i] < src.shape[i]:
+                tile[i] = min(src.shape[i], tile[i] * mult)
+    equal_nan = src.dtype.kind in "fc"
+    for starts in itertools.product(*(range(0, s, t) for s, t in zip(src.shape, tile, strict=True))):
+        slc = tuple(slice(start, min(start + t, s)) for start, t, s in zip(starts, tile, src.shape, strict=True))
+        buf = np.asarray(src[slc])
+        dst_arr[slc] = buf
+        if verify:
+            actual = np.asarray(dst_arr[slc])
+            if not np.array_equal(buf, actual, equal_nan=equal_nan):
+                msg = f"Verification failed for `{key}` at slice {slc}"
+                raise ValueError(msg)
 
 
 def _convert_sparse(zk: Any, sx: zarr.Group, dx: zarr.Group, opts: dict) -> None:

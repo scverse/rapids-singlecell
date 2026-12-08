@@ -15,13 +15,16 @@ import pytest
 import zarr
 from anndata.experimental import read_elem_lazy
 from dask.array import Array as DaskArray
+from fsspec.implementations.asyn_wrapper import AsyncFileSystemWrapper
+from fsspec.implementations.local import LocalFileSystem
+from fsspec.implementations.memory import MemoryFileSystem
 from scipy import sparse
 from zarr.codecs import BloscCodec
 from zarr.storage import FsspecStore, LocalStore, MemoryStore, StorePath, WrapperStore
 
 import rapids_singlecell.io as rio
 from rapids_singlecell.get import X_to_GPU
-from rapids_singlecell.io import _read
+from rapids_singlecell.io import _convert, _read
 from rapids_singlecell.io._config import PIPELINE_PATH, zarr_kvikio_or_none
 from rapids_singlecell.io._read import _chunk_size
 
@@ -147,6 +150,65 @@ def test_convert_3d_array_chunked(tmp_path, monkeypatch):
 
 
 @needs_zarr_kvikio
+def test_convert_3d_array_bounded_trailing_axes(tmp_path, monkeypatch):
+    img = np.arange(16 * 16, dtype=np.uint8).reshape(1, 16, 16)
+    src, dst = tmp_path / "src.zarr", tmp_path / "dst.zarr"
+    root = zarr.open_group(src, mode="w")
+    ad.io.write_elem(root, "X", np.eye(2, dtype=np.float32))
+    uns = root.create_group("uns")
+    uns.attrs.update({"encoding-type": "dict", "encoding-version": "0.1.0"})
+    arr = uns.create_array("img", data=img, chunks=(1, 4, 4))
+    arr.attrs.update({"encoding-type": "array", "encoding-version": "0.2.0", "custom": "meta"})
+
+    read_bytes = []
+    getitem = zarr.Array.__getitem__
+
+    def record_read(array, key):
+        block = getitem(array, key)
+        if array.store.root == src and array.path == "uns/img":
+            read_bytes.append(block.nbytes)
+        return block
+
+    monkeypatch.setattr(_convert, "_MAX_ND_COPY_BYTES", 64)
+    monkeypatch.setattr(zarr.Array, "__getitem__", record_read)
+    rio.convert_zarr(src, dst)
+    assert read_bytes
+    assert max(read_bytes) <= 64
+    converted = zarr.open_group(dst, mode="r")["uns"]["img"]
+    np.testing.assert_array_equal(converted[:], img)
+    assert dict(converted.attrs) == dict(arr.attrs)
+
+
+@needs_zarr_kvikio
+def test_convert_3d_array_verify(tmp_path, monkeypatch):
+    img = np.arange(2 * 4 * 3, dtype=np.float32).reshape(2, 4, 3)
+    img[0, 1, 2] = np.nan
+    src, dst_ok, dst_bad = tmp_path / "src.zarr", tmp_path / "dst_ok.zarr", tmp_path / "dst_bad.zarr"
+    root = zarr.open_group(src, mode="w")
+    ad.io.write_elem(root, "X", np.eye(2, dtype=np.float32))
+    uns = root.create_group("uns")
+    uns.attrs.update({"encoding-type": "dict", "encoding-version": "0.1.0"})
+    arr = uns.create_array("img", data=img, chunks=(1, 4, 3))
+    arr.attrs.update({"encoding-type": "array", "encoding-version": "0.2.0"})
+
+    rio.convert_zarr(src, dst_ok, verify=True)
+    np.testing.assert_array_equal(zarr.open_group(dst_ok, mode="r")["uns"]["img"][:], img)
+
+    setitem = zarr.Array.__setitem__
+
+    def corrupt_write(array, key, value):
+        if array.store.root == dst_bad and array.path == "uns/img":
+            corrupted = np.array(value, copy=True)
+            corrupted.flat[0] = -999.0
+            return setitem(array, key, corrupted)
+        return setitem(array, key, value)
+
+    monkeypatch.setattr(zarr.Array, "__setitem__", corrupt_write)
+    with pytest.raises(ValueError, match="Verification failed"):
+        rio.convert_zarr(src, dst_bad, verify=True)
+
+
+@needs_zarr_kvikio
 @pytest.mark.parametrize("dtype", [np.float64, np.bool_])
 def test_convert_large_sparse_indices(tmp_path, dtype):
     col = 2**31
@@ -245,6 +307,30 @@ def test_convert_overlapping_store_handles(tmp_path):
     ):
         with pytest.raises(ValueError, match="must not contain one another"):
             rio.convert_zarr(fs_src, overlapping)
+
+    mem_src_opts = FsspecStore(
+        AsyncFileSystemWrapper(MemoryFileSystem(batch_size=4), asynchronous=True, batch_size=4),
+        path=f"/{tmp_path.name}_opts/src",
+    )
+    mem_dst_opts = FsspecStore(
+        AsyncFileSystemWrapper(MemoryFileSystem(batch_size=8), asynchronous=True, batch_size=8),
+        path=f"/{tmp_path.name}_opts/src/child",
+    )
+    ad.io.write_elem(zarr.open_group(mem_src_opts, mode="w"), "X", np.eye(2))
+    with pytest.raises(ValueError, match="must not contain one another"):
+        rio.convert_zarr(mem_src_opts, mem_dst_opts)
+    assert list(zarr.open_group(mem_src_opts, mode="r", use_consolidated=False)) == ["X"]
+
+    local_src = tmp_path / "local_src.zarr"
+    ad.io.write_elem(zarr.open_group(local_src, mode="w"), "X", np.eye(2))
+    local_child = local_src / "child"
+    local_fs_dst = FsspecStore(
+        AsyncFileSystemWrapper(LocalFileSystem(batch_size=4), asynchronous=True, batch_size=4),
+        path=str(local_child),
+    )
+    with pytest.raises(ValueError, match="must not contain one another"):
+        rio.convert_zarr(local_src, local_fs_dst)
+    assert not local_child.exists()
 
 
 @needs_zarr_kvikio

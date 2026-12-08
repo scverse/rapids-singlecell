@@ -124,9 +124,9 @@ def start_cluster(
         raise TypeError(msg)
 
     _warn_if_busy(devices)
-    device_index = _first_device_index(devices, cluster_kwargs)
+    device_indices = _selected_device_indices(devices, cluster_kwargs)
     managed = cluster_kwargs.get("rmm_managed_memory", False)
-    if isinstance(pool_size, str) and parse_device_bytes(pool_size, device_index=device_index) is None:
+    if isinstance(pool_size, str) and parse_device_bytes(pool_size, device_index=device_indices[0]) is None:
         pool_size = 0
     # RMM's pool allocator fragments with large chunks; managed memory needs it
     use_async = cluster_kwargs.setdefault("rmm_async", not (managed or pool_size))
@@ -138,13 +138,17 @@ def start_cluster(
     if auto_max:
         max_pool_size = None if managed else 0.75
     if initial_pool is not None and max_pool_size is not None:
-        initial_bytes = parse_device_bytes(initial_pool, device_index=device_index)
-        max_bytes = parse_device_bytes(max_pool_size, device_index=device_index)
-        if initial_bytes is not None and max_bytes is not None and initial_bytes > max_bytes:
-            if auto_max:
-                max_pool_size = None
-            else:
-                msg = f"`pool_size` ({initial_pool!r}) cannot exceed `max_pool_size` ({max_pool_size!r})."
+        for device_index in device_indices:
+            initial_bytes = parse_device_bytes(initial_pool, device_index=device_index)
+            max_bytes = parse_device_bytes(max_pool_size, device_index=device_index)
+            if initial_bytes is not None and max_bytes is not None and initial_bytes > max_bytes:
+                if auto_max:
+                    max_pool_size = None
+                    break
+                msg = (
+                    f"`pool_size` ({initial_pool!r}) cannot exceed `max_pool_size` ({max_pool_size!r}) "
+                    f"on GPU {device_index}."
+                )
                 raise ValueError(msg)
     if protocol == "auto":
         # UCX CUDA IPC does not work with CUDA managed memory or cudaMallocAsync (rmm_async)
@@ -247,21 +251,36 @@ def _devices(gpus: Sequence[int] | str | None) -> list[int] | None:
     return devices
 
 
-def _first_device_index(devices: list[int] | None, cluster_kwargs: dict[str, Any]) -> int | str:
+def _selected_device_indices(
+    devices: list[int] | None,
+    cluster_kwargs: dict[str, Any],
+) -> tuple[int | str, ...]:
     if devices is not None:
-        return devices[0]
+        return tuple(devices)
     visible = cluster_kwargs.get("CUDA_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES"))
     if isinstance(visible, str):
-        first = next((g.strip() for g in visible.split(",") if g.strip()), None)
-        if first is not None:
-            return int(first) if first.isdigit() else first
+        parsed: list[int | str] = [
+            int(item) if item.isdigit() else item for g in visible.split(",") if (item := g.strip())
+        ]
+        if parsed:
+            return tuple(parsed)
     elif isinstance(visible, Sequence) and visible:
-        first = visible[0]
-        if isinstance(first, str):
-            first = first.strip()
-            return int(first) if first.isdigit() else first
-        return int(first)
-    return 0
+        parsed = []
+        for item in visible:
+            if isinstance(item, str):
+                if stripped := item.strip():
+                    parsed.append(int(stripped) if stripped.isdigit() else stripped)
+            else:
+                parsed.append(int(item))
+        if parsed:
+            return tuple(parsed)
+    try:
+        import cupy as cp
+
+        count = cp.cuda.runtime.getDeviceCount()  # type: ignore[attr-defined]  # cupy-stubs lacks cuda.runtime
+    except (ImportError, RuntimeError, OSError):
+        return (0,)
+    return tuple(range(count)) if count > 0 else (0,)
 
 
 def _warn_if_busy(devices: list[int] | None) -> None:
