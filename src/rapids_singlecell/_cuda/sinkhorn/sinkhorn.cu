@@ -255,10 +255,11 @@ struct Bindings {
                     sinkhorn::auto_eps_finalize_kernel<T>
                         <<<ceil_div_u32(B, AUTO_EPS_FINALIZE_BLOCK),
                            AUTO_EPS_FINALIZE_BLOCK, 0, stream>>>(
-                            partials->data(), n.data(), m.data(),
-                            blocks_per_pair, static_cast<T>(scale),
-                            static_cast<T>(floor), eps.data(), log_a.data(),
-                            log_b.data(), conv.data(), B);
+                            cost.data(), cost_off.data(), partials->data(),
+                            n.data(), m.data(), blocks_per_pair,
+                            static_cast<T>(scale), static_cast<T>(floor),
+                            eps.data(), log_a.data(), log_b.data(), conv.data(),
+                            B);
                     CUDA_CHECK_LAST_ERROR(auto_eps_finalize_kernel);
                 } else {
                     sinkhorn::auto_eps_kernel<T, BLOCK>

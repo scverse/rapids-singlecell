@@ -1012,9 +1012,9 @@ def test_pairwise_cost64_mixed_input_and_cost_dtypes(dtype, precision: str) -> N
 
 
 def test_auto_eps_multiblock_deterministic_and_overflow_safe() -> None:
-    """Multi-block auto_eps is bit-deterministic, cancellation-free, and float32-overflow-safe."""
+    """Multi-block auto_eps is bit-deterministic, cancellation-free, and overflow-safe."""
     rng = np.random.default_rng(42)
-    # 1. Seeded bootstrap on 500-cell groups hits multi-block auto_eps (cost.size >= 2e6).
+    # 1. Seeded bootstrap on 500-cell groups hits multi-block auto_eps (cost.size >= 2e6, float32).
     X = rng.normal(size=(500, 4)).astype(np.float32)
     Y = (rng.normal(size=(500, 4)) + 1.0).astype(np.float32)
     dist = Distance(metric="wasserstein")
@@ -1022,12 +1022,15 @@ def test_auto_eps_multiblock_deterministic_and_overflow_safe() -> None:
     for r in runs[1:]:
         assert r == runs[0]
 
-    # 2. Nearly-constant float64 costs avoid E[X^2]-E[X]^2 catastrophic cancellation.
-    X64 = rng.normal(scale=1e-4, size=(40, 4)).astype(np.float64)
-    Y64 = (rng.normal(scale=1e-4, size=(40, 4)) + 1e4).astype(np.float64)
+    # 2. Multi-block float64 auto_eps (cost.size >= 2e6, B < 64) avoids cancellation and is deterministic.
+    X64 = rng.normal(scale=1e-4, size=(1000, 4)).astype(np.float64)
+    Y64 = (rng.normal(scale=1e-4, size=(2000, 4)) + 1e4).astype(np.float64)
     C64 = ((X64[:, None, :] - Y64[None, :, :]) ** 2).sum(-1)
-    _, st64 = _ragged_solve([(X64, Y64)], max_iter=1)
-    np.testing.assert_allclose(float(st64["eps"][0]), 0.05 * float(np.std(C64)), rtol=1e-6)
+    expected_eps64 = 0.05 * float(np.std(C64))
+    _, st64_a = _ragged_solve([(X64, Y64)], max_iter=1)
+    _, st64_b = _ragged_solve([(X64, Y64)], max_iter=1)
+    assert float(st64_a["eps"][0]) == float(st64_b["eps"][0])
+    np.testing.assert_allclose(float(st64_a["eps"][0]), expected_eps64, rtol=1e-6)
 
     # 3. Float32 large-magnitude costs promote to double before squaring (no Inf/NaN).
     X32 = np.zeros((1024, 1), dtype=np.float32)
@@ -1035,6 +1038,58 @@ def test_auto_eps_multiblock_deterministic_and_overflow_safe() -> None:
     val, st32 = _ragged_solve([(X32, Y32)], max_iter=200, tol=1e-4)
     np.testing.assert_allclose(float(st32["eps"][0]), 7.5e18, rtol=1e-5)
     assert np.isfinite(float(val[0])) and float(val[0]) > 0.0
+
+    # 4. Per-pair reference subtraction gives exact std on 1e16 / 1e16 + 2 in both orders,
+    #    and normalized Chan merge avoids d^2 overflow at 1.5e154 (single-block & multi-block).
+    cost_off = cp.asarray([0], dtype=cp.int64)
+    n_d = cp.asarray([1], dtype=cp.int32)
+    eps_d = cp.empty(1, dtype=cp.float64)
+    la_d = cp.empty(1, dtype=cp.float64)
+    lb_d = cp.empty(1, dtype=cp.float64)
+    conv_d = cp.empty(1, dtype=cp.int32)
+    for blocks_per_pair in (1, 4):
+        partials = cp.empty(3 * blocks_per_pair, dtype=cp.float64) if blocks_per_pair > 1 else None
+        for reversed_order in (False, True):
+            vals = np.concatenate([np.full(256, 1e16, dtype=np.float64), np.full(256, 1e16 + 2.0, dtype=np.float64)])
+            if reversed_order:
+                vals = vals[::-1].copy()
+            _sk.auto_eps(
+                cp.asarray(vals),
+                cost_off,
+                n_d,
+                cp.asarray([512], dtype=cp.int32),
+                0.05,
+                1e-12,
+                eps_d,
+                la_d,
+                lb_d,
+                conv_d,
+                partials=partials,
+                blocks_per_pair=blocks_per_pair,
+            )
+            np.testing.assert_allclose(float(eps_d[0]), 0.05, rtol=1e-14, atol=0.0)
+
+        _sk.auto_eps(
+            cp.asarray([0.0, 1.5e154], dtype=cp.float64),
+            cost_off,
+            n_d,
+            cp.asarray([2], dtype=cp.int32),
+            0.05,
+            1e-12,
+            eps_d,
+            la_d,
+            lb_d,
+            conv_d,
+            partials=partials,
+            blocks_per_pair=blocks_per_pair,
+        )
+        np.testing.assert_allclose(float(eps_d[0]), 3.75e152, rtol=1e-12)
+
+    chan_dist = dist(
+        np.array([[0.0]], dtype=np.float64),
+        np.array([[0.0], [np.sqrt(1.5) * 1e77]], dtype=np.float64),
+    )
+    assert np.isfinite(chan_dist) and chan_dist > 0.0
 
 
 def test_lse_no_finite_cutoff_and_infinite_input_nonfinite() -> None:
@@ -1134,3 +1189,98 @@ def test_non_native_byte_order_float64() -> None:
     assert cd["wasserstein"].dtype == np.float64
     assert np.isfinite(cd["wasserstein"].iloc[0])
     np.testing.assert_allclose(cd["wasserstein"].iloc[0], 1e80, rtol=1e-6)
+
+
+@pytest.mark.two_gpus
+def test_remote_gpu_obsm_multi_gpu_malloc_async() -> None:
+    """Remote GPU .obsm slices on its owner device and works under malloc_async."""
+    code = """
+import cupy as cp
+import numpy as np
+import pandas as pd
+from anndata import AnnData
+from rapids_singlecell.pertpy_gpu import Distance
+
+cp.cuda.set_allocator(cp.cuda.malloc_async)
+rng = np.random.default_rng(0)
+X_host = rng.normal(size=(60, 8)).astype(np.float32)
+with cp.cuda.Device(1):
+    X_gpu1 = cp.asarray(X_host)
+obs = pd.DataFrame({"group": pd.Categorical(["g0"] * 20 + ["g1"] * 20 + ["g2"] * 20)}).rename(str)
+adata = AnnData(np.zeros((60, 1), dtype=np.float32), obs=obs)
+adata.obsm["X_pca"] = X_gpu1
+
+with cp.cuda.Device(0):
+    dist = Distance(metric="wasserstein")
+    pw = dist.pairwise(adata, "group", multi_gpu=[1])
+    os_filt = dist.onesided_distances(adata, "group", "g0", groups=["g1"], multi_gpu=[1])
+assert np.all(np.isfinite(pw.values))
+assert np.all(np.isfinite(os_filt.values))
+np.testing.assert_allclose(os_filt.loc["g1"], pw.loc["g0", "g1"], rtol=1e-5)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_contrast_distances_reuses_full_gpu_embedding(cupy_pool) -> None:
+    """Full-selection GPU contrasts reuse the embedding without duplicating it."""
+    cupy_pool.set_limit(size=24 << 20)
+    emb = cp.zeros((8192, 512), dtype=cp.float32)
+    emb[0, 0] = 4.0
+    obs = pd.DataFrame({"group": pd.Categorical(["g0"] + ["g1"] * 8191)}).rename(str)
+    adata = AnnData(np.zeros((8192, 1), dtype=np.float32), obs=obs)
+    adata.obsm["X_pca"] = emb
+    contrasts = pd.DataFrame({"group": ["g1"], "reference": ["g0"]})
+
+    dist = Distance(metric="wasserstein")
+    res = dist.contrast_distances(adata, contrasts, multi_gpu=False)
+    pw = dist.pairwise(adata, "group", multi_gpu=False)
+    np.testing.assert_allclose(res["wasserstein"].iloc[0], 16.0, rtol=1e-5)
+    np.testing.assert_allclose(res["wasserstein"].iloc[0], pw.loc["g0", "g1"], rtol=1e-5)
+
+
+def test_two_array_mixed_dtype_local_gpu_memory_limit() -> None:
+    """Mixed-dtype local GPU arrays cast directly into the concatenated buffer."""
+    X = cp.zeros((2, 200_000), dtype=cp.float32)
+    Y = cp.ones((2, 200_000), dtype=cp.float64)
+    old_alloc = cp.cuda.get_allocator()
+    pool = cp.cuda.MemoryPool()
+    cp.cuda.set_allocator(pool.malloc)
+    pool.set_limit(size=8 << 20)
+    try:
+        val = Distance(metric="wasserstein")(X, Y)
+    finally:
+        cp.cuda.set_allocator(old_alloc)
+        pool.free_all_blocks()
+    np.testing.assert_allclose(val, 200_000.0, rtol=1e-5)
+
+
+def test_solve_pairs_releases_layout_between_rounds(monkeypatch, cupy_pool) -> None:
+    """Each round releases its ragged layout before the next round allocates."""
+    monkeypatch.setattr(_wasserstein, "COST_BUDGET_BYTES", 94 * 4096 * 4)
+    cupy_pool.set_limit(size=5_100_000)
+    n_sing, n_big = 188, 4096
+    rng = np.random.default_rng(0)
+    emb = cp.asarray(rng.normal(size=(n_sing + n_big, 4)).astype(np.float32))
+    offs = cp.asarray([*range(n_sing), n_sing, n_sing + n_big], dtype=cp.int32)
+    cidx = cp.arange(n_sing + n_big, dtype=cp.int32)
+    out = WassersteinMetric()._solve_pairs(emb, offs, cidx, list(range(n_sing)), [n_sing] * n_sing, device_ids=[0])
+    res = out.get()
+    assert res.shape == (n_sing,)
+    assert np.all(np.isfinite(res)) and np.all(res > 0.0)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "coord", "expected", "rtol"),
+    [
+        (np.float32, 1e14, 1e28, 1e-5),
+        (np.float64, 1e150, 1e300, 1e-12),
+    ],
+)
+@pytest.mark.parametrize("n_cells", [1, 2])
+def test_constant_large_costs_converge(dtype, coord: float, expected: float, rtol: float, n_cells: int) -> None:
+    """Large constant finite costs scale the auto-eps floor so LSE stays finite."""
+    X = np.zeros((n_cells, 1), dtype=dtype)
+    Y = np.full((n_cells, 1), coord, dtype=dtype)
+    val = Distance(metric="wasserstein")(X, Y)
+    assert np.isfinite(val)
+    np.testing.assert_allclose(val, expected, rtol=rtol)

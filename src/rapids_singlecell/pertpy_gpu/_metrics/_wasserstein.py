@@ -113,11 +113,15 @@ def _two_array_embedding(X, Y):
     y_arr = Y if isinstance(Y, (cp.ndarray, np.ndarray)) else np.asarray(Y)
     if len(x_arr) == 0 or len(y_arr) == 0:
         raise ValueError("Neither X nor Y can be empty.")
+    if x_arr.shape[1:] != y_arr.shape[1:]:
+        raise ValueError(f"X and Y must have matching feature dimensions, got {x_arr.shape} and {y_arr.shape}.")
     dtype = np.promote_types(_result_dtype(x_arr.dtype), _result_dtype(y_arr.dtype))
     dev = cp.cuda.runtime.getDevice()
-    x = X_to_GPU(x_arr, device=dev, dtype=dtype)
-    y = X_to_GPU(y_arr, device=dev, dtype=dtype)
-    return cp.ascontiguousarray(cp.concatenate((x, y), dtype=dtype)), len(x), len(y)
+    n_x, n_y = len(x_arr), len(y_arr)
+    out = cp.empty((n_x + n_y, *x_arr.shape[1:]), dtype=dtype)
+    out[:n_x] = X_to_GPU(x_arr, device=dev)
+    out[n_x:] = X_to_GPU(y_arr, device=dev)
+    return out, n_x, n_y
 
 
 def _build_ragged_layout(
@@ -550,8 +554,8 @@ class WassersteinMetric(BaseMetric):
             for u in units:
                 with cp.cuda.Device(u["dev"]):
                     converged = converged and bool(u["state"]["conv"].all().get())
-            del u, reg
             units = []
+            del u, reg, regs, layout, cost
 
         if not converged:
             self._warn_not_converged()
@@ -726,7 +730,9 @@ class WassersteinMetric(BaseMetric):
         device_ids = parse_device_ids(multi_gpu=multi_gpu)
 
         _assert_categorical_obs(adata, key=groupby)
-        embedding, cat_offsets, cell_indices, groups_list = self._subset_to_groups(adata, groupby, groups)
+        embedding, cat_offsets, cell_indices, groups_list = self._subset_to_groups(
+            adata, groupby, groups, device=device_ids[0]
+        )
         k = len(groups_list)
 
         # Upper-triangle pairs (i < j); diagonal is 0
@@ -793,7 +799,9 @@ class WassersteinMetric(BaseMetric):
         device_ids = parse_device_ids(multi_gpu=multi_gpu)
 
         selected_groups, single_control, needed = self._resolve_onesided_inputs(adata, groupby, selected_group, groups)
-        embedding, cat_offsets, cell_indices, groups_list = self._subset_to_groups(adata, groupby, needed)
+        embedding, cat_offsets, cell_indices, groups_list = self._subset_to_groups(
+            adata, groupby, needed, device=device_ids[0]
+        )
         k = len(groups_list)
         group_map = {v: i for i, v in enumerate(groups_list)}
         selected_indices = [group_map[sg] for sg in selected_groups]
@@ -808,7 +816,8 @@ class WassersteinMetric(BaseMetric):
                 pair_right.append(j)
 
         def _to_df(flat: cp.ndarray) -> pd.DataFrame:
-            flat_cpu = flat.get()
+            with flat.device:
+                flat_cpu = flat.get()
             ed_cols: dict[str, np.ndarray] = {}
             cursor = 0
             for ii, si in enumerate(selected_indices):
@@ -918,13 +927,17 @@ class WassersteinMetric(BaseMetric):
 
         flat_cell_idx = np.concatenate(all_cells) if all_cells else np.array([], dtype=np.int64)
         cat_offsets = cp.asarray(offsets_host, dtype=cp.int32)
-        if isinstance(embedding_raw, cp.ndarray):
-            with embedding_raw.device:
-                selected = embedding_raw[cp.asarray(flat_cell_idx)]
+        if isinstance(embedding_raw, cp.ndarray) and len(flat_cell_idx) == len(embedding_raw):
+            embedding = X_to_GPU(embedding_raw, device=device_ids[0])
+            cell_indices = cp.asarray(flat_cell_idx, dtype=cp.int32)
         else:
-            selected = np.asarray(embedding_raw)[flat_cell_idx]
-        embedding = X_to_GPU(selected, device=cp.cuda.Device().id)
-        cell_indices = cp.arange(len(embedding), dtype=cp.int32)
+            if isinstance(embedding_raw, cp.ndarray):
+                with embedding_raw.device:
+                    selected = embedding_raw[cp.asarray(flat_cell_idx)]
+            else:
+                selected = np.asarray(embedding_raw)[flat_cell_idx]
+            embedding = X_to_GPU(selected, device=device_ids[0])
+            cell_indices = cp.arange(len(embedding), dtype=cp.int32)
 
         # Deduplicate canonical pairs (i, j) with i < j
         canon_to_flat: dict[tuple[int, int], int] = {}

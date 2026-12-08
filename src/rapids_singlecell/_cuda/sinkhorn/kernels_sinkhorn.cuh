@@ -105,35 +105,45 @@ __device__ __forceinline__ bool block_reduce_sum2(Acc& v1, Acc& v2) {
 struct Welford {
     double count;
     double mean;
-    double m2;
+    double var;
 };
 
 __device__ __forceinline__ void welford_add(Welford& s, double x) {
-    s.count += 1.0;
     if (!isfinite(x)) {
+        s.count += 1.0;
         s.mean = NAN;
-        s.m2 = NAN;
+        s.var = NAN;
         return;
     }
-    const double delta = x - s.mean;
-    s.mean += delta / s.count;
-    const double delta2 = x - s.mean;
-    s.m2 += delta * delta2;
+    if (s.count == 0.0) {
+        s.count = 1.0;
+        s.mean = x;
+        s.var = 0.0;
+        return;
+    }
+    const double n = s.count + 1.0;
+    const double d = x - s.mean;
+    const double mean_new = s.mean + d / n;
+    const double d2 = x - mean_new;
+    s.var = s.var * (s.count / n) + (d / n) * d2;
+    s.mean = mean_new;
+    s.count = n;
 }
 
 __device__ __forceinline__ Welford welford_merge(Welford a, Welford b) {
     if (b.count == 0.0) return a;
     if (a.count == 0.0) return b;
-    const double total = a.count + b.count;
-    if (!isfinite(a.mean) || !isfinite(a.m2) || !isfinite(b.mean) ||
-        !isfinite(b.m2)) {
-        return {total, NAN, NAN};
+    const double n = a.count + b.count;
+    if (!isfinite(a.mean) || !isfinite(a.var) || !isfinite(b.mean) ||
+        !isfinite(b.var)) {
+        return {n, NAN, NAN};
     }
-    const double delta = b.mean - a.mean;
-    const double frac = b.count / total;
-    const double mean = a.mean + delta * frac;
-    const double m2 = a.m2 + b.m2 + delta * delta * (a.count * frac);
-    return {total, mean, m2};
+    const double wa = a.count / n;
+    const double wb = b.count / n;
+    const double d = b.mean - a.mean;
+    const double mean = a.mean + d * wb;
+    const double var = wa * a.var + wb * b.var + (d * wa) * (d * wb);
+    return {n, mean, var};
 }
 
 __device__ __forceinline__ Welford warp_reduce_welford(Welford s) {
@@ -142,7 +152,7 @@ __device__ __forceinline__ Welford warp_reduce_welford(Welford s) {
         Welford other;
         other.count = __shfl_down_sync(0xffffffff, s.count, offset);
         other.mean = __shfl_down_sync(0xffffffff, s.mean, offset);
-        other.m2 = __shfl_down_sync(0xffffffff, s.m2, offset);
+        other.var = __shfl_down_sync(0xffffffff, s.var, offset);
         s = welford_merge(s, other);
     }
     return s;
@@ -154,17 +164,17 @@ __device__ __forceinline__ bool block_reduce_welford(Welford& s) {
     s = warp_reduce_welford(s);
     __shared__ double sc[nwarps];
     __shared__ double sm[nwarps];
-    __shared__ double sm2[nwarps];
+    __shared__ double sv[nwarps];
     if ((threadIdx.x & 31) == 0) {
         const int w = threadIdx.x >> 5;
         sc[w] = s.count;
         sm[w] = s.mean;
-        sm2[w] = s.m2;
+        sv[w] = s.var;
     }
     __syncthreads();
     if (threadIdx.x < 32) {
         if (threadIdx.x < nwarps) {
-            s = {sc[threadIdx.x], sm[threadIdx.x], sm2[threadIdx.x]};
+            s = {sc[threadIdx.x], sm[threadIdx.x], sv[threadIdx.x]};
         } else {
             s = {0.0, 0.0, 0.0};
         }
@@ -174,19 +184,34 @@ __device__ __forceinline__ bool block_reduce_welford(Welford& s) {
 }
 
 template <typename T>
-__device__ __forceinline__ void sk_write_auto_eps(Welford s, int n_b, int m_b,
-                                                  T scale, T floor, T* eps,
-                                                  T* log_a, T* log_b, int* conv,
-                                                  int b) {
+__device__ __forceinline__ void sk_write_auto_eps(Welford s, double ref,
+                                                  int n_b, int m_b, T scale,
+                                                  T floor, T* eps, T* log_a,
+                                                  T* log_b, int* conv, int b) {
     // A non-finite ground cost makes only this pair's objective undefined.
     // Guard non-finite explicitly because CUDA fmax(NAN, floor) returns floor.
     T e;
-    if (!isfinite(s.mean) || !isfinite(s.m2)) {
+    if (!isfinite(s.mean) || !isfinite(s.var)) {
         e = static_cast<T>(NAN);
     } else {
-        const double var = (s.count > 0.0) ? fmax(s.m2 / s.count, 0.0) : 0.0;
+        const double var = (s.count > 0.0) ? fmax(s.var, 0.0) : 0.0;
         const T raw = static_cast<T>(static_cast<double>(scale) * sqrt(var));
-        e = isfinite(raw) ? fmax(raw, floor) : static_cast<T>(NAN);
+        if (!isfinite(raw)) {
+            e = static_cast<T>(NAN);
+        } else if (var == 0.0) {
+            // For a constant finite cost matrix C == c, the Sinkhorn solution
+            // is independent of eps > 0. Scale the floor only when |c| / floor
+            // would overflow before the LSE shift.
+            const double c = ref + s.mean;
+            constexpr double c_thresh = std::is_same_v<T, float> ? 1e18 : 1e150;
+            const T eff_floor =
+                (isfinite(c) && fabs(c) > c_thresh)
+                    ? fmax(floor, static_cast<T>(fabs(c) * 1e-6))
+                    : floor;
+            e = fmax(raw, eff_floor);
+        } else {
+            e = fmax(raw, floor);
+        }
     }
     eps[b] = e;
     log_a[b] = -log(static_cast<T>(n_b > 0 ? n_b : 1));
@@ -415,8 +440,8 @@ __device__ __forceinline__ void sk_lse_col_strided(const T* __restrict__ Cb,
                                                    T scale, T& rmax, T& rsum) {
     rmax = sk_neg<T>();
     rsum = T(0);
-    auto term = [&](int row) -> T {
-        const T c = Cb[(int64_t)row * m_b + col];
+    auto term = [&](int64_t row) -> T {
+        const T c = Cb[row * m_b + col];
         if constexpr (PRE_SCALED) {
             return fma(c, scale, f_vec[row]);
         } else {
@@ -424,12 +449,13 @@ __device__ __forceinline__ void sk_lse_col_strided(const T* __restrict__ Cb,
         }
     };
     auto run = [&](auto step) {
-        int i = start;
-        for (; i + 3 * step < n_b; i += 4 * step) {
-            lse_acc4<T>(term(i), term(i + step), term(i + 2 * step),
-                        term(i + 3 * step), rmax, rsum);
+        const int64_t s = static_cast<int64_t>(step);
+        int64_t i = start;
+        for (; i + 3 * s < n_b; i += 4 * s) {
+            lse_acc4<T>(term(i), term(i + s), term(i + 2 * s), term(i + 3 * s),
+                        rmax, rsum);
         }
-        for (; i < n_b; i += step) {
+        for (; i < n_b; i += s) {
             lse_acc<T>(term(i), rmax, rsum);
         }
     };
@@ -524,13 +550,15 @@ __global__ void auto_eps_kernel(const T* __restrict__ cost,
     const T* Cb = cost + cost_off[b];
     const int n_b = n[b], m_b = m[b];
     const int64_t size = (int64_t)n_b * m_b;
+    double ref = (size > 0) ? static_cast<double>(Cb[0]) : 0.0;
+    if (!isfinite(ref)) ref = 0.0;
     Welford s = {0.0, 0.0, 0.0};
     for (int64_t k = threadIdx.x; k < size; k += BLOCK) {
-        welford_add(s, static_cast<double>(Cb[k]));
+        welford_add(s, static_cast<double>(Cb[k]) - ref);
     }
     if (block_reduce_welford<BLOCK>(s)) {
-        sk_write_auto_eps<T>(s, n_b, m_b, scale, floor, eps, log_a, log_b, conv,
-                             b);
+        sk_write_auto_eps<T>(s, ref, n_b, m_b, scale, floor, eps, log_a, log_b,
+                             conv, b);
     }
 }
 
@@ -547,28 +575,35 @@ __global__ void auto_eps_partial_kernel(const T* __restrict__ cost,
     const int sub = blockIdx.y;
     const T* Cb = cost + cost_off[b];
     const int64_t size = (int64_t)n[b] * m[b];
+    double ref = (size > 0) ? static_cast<double>(Cb[0]) : 0.0;
+    if (!isfinite(ref)) ref = 0.0;
     const int64_t stride = (int64_t)blocks_per_pair * BLOCK;
     Welford s = {0.0, 0.0, 0.0};
     for (int64_t k = (int64_t)sub * BLOCK + threadIdx.x; k < size;
          k += stride) {
-        welford_add(s, static_cast<double>(Cb[k]));
+        welford_add(s, static_cast<double>(Cb[k]) - ref);
     }
     if (block_reduce_welford<BLOCK>(s)) {
         const int64_t slot = ((int64_t)b * blocks_per_pair + sub) * 3;
         partials[slot] = s.count;
         partials[slot + 1] = s.mean;
-        partials[slot + 2] = s.m2;
+        partials[slot + 2] = s.var;
     }
 }
 
 template <typename T>
 __global__ void auto_eps_finalize_kernel(
+    const T* __restrict__ cost, const int64_t* __restrict__ cost_off,
     const double* __restrict__ partials, const int* __restrict__ n,
     const int* __restrict__ m, int blocks_per_pair, T scale, T floor,
     T* __restrict__ eps, T* __restrict__ log_a, T* __restrict__ log_b,
     int* __restrict__ conv, int B) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= B) return;
+    const int n_b = n[b], m_b = m[b];
+    const int64_t size = (int64_t)n_b * m_b;
+    double ref = (size > 0) ? static_cast<double>(cost[cost_off[b]]) : 0.0;
+    if (!isfinite(ref)) ref = 0.0;
     const double* base = partials + (int64_t)b * blocks_per_pair * 3;
     Welford acc = {0.0, 0.0, 0.0};
     for (int sub = 0; sub < blocks_per_pair; ++sub) {
@@ -576,8 +611,8 @@ __global__ void auto_eps_finalize_kernel(
                               base[3 * sub + 2]};
         acc = welford_merge(acc, part);
     }
-    sk_write_auto_eps<T>(acc, n[b], m[b], scale, floor, eps, log_a, log_b, conv,
-                         b);
+    sk_write_auto_eps<T>(acc, ref, n_b, m_b, scale, floor, eps, log_a, log_b,
+                         conv, b);
 }
 
 // Tier 1: Persistent L2-resident block-per-pair solver (f & g in SMEM).
@@ -602,6 +637,7 @@ __global__ void sinkhorn_block_fg_kernel(
     __shared__ T s_scl[nwarps];
     __shared__ int s_done;
     __shared__ int s_idx;
+    __shared__ int s_skip;
 
     while (true) {
         if (tid == 0) s_idx = atomicAdd(counter, 1);
@@ -610,25 +646,15 @@ __global__ void sinkhorn_block_fg_kernel(
         if (idx >= num_pairs) break;
 
         const int b = pair_ids[idx];
-        if (conv[b]) {
-            __syncthreads();
-            continue;
-        }
-        const T eps_b = eps[b];
-        // Defensive guard for direct kernel launches with
-        // non-positive/non-finite eps.
-        if (!isfinite(eps_b) || eps_b <= T(0)) {
-            if (tid == 0) conv[b] = 1;
-            __syncthreads();
-            continue;
-        }
-
         const int n_b = n[b], m_b = m[b];
-        // Defensive guard for direct kernel launches with empty pairs.
-        if (n_b <= 0 || m_b <= 0) {
-            __syncthreads();
-            continue;
+        const T eps_b = eps[b];
+        if (tid == 0) {
+            const bool bad_eps = !isfinite(eps_b) || eps_b <= T(0);
+            if (bad_eps) conv[b] = 1;
+            s_skip = (conv[b] != 0 || n_b <= 0 || m_b <= 0 || bad_eps) ? 1 : 0;
         }
+        __syncthreads();
+        if (s_skip) continue;
 
         const T inv_s = sk_inv_scale<T>(eps_b);
         const T neg_inv_s = -inv_s;
@@ -877,17 +903,18 @@ __global__ void update_f_compacted_kernel(
     }
 
     T rmax = sk_neg<T>(), rsum = T(0);
-    int j = lane;
-    constexpr int step4 = 4 * ROW_THREADS;
-    for (; j + 3 * ROW_THREADS < m_b; j += step4) {
-        const int j1 = j + ROW_THREADS;
-        const int j2 = j + 2 * ROW_THREADS;
-        const int j3 = j + 3 * ROW_THREADS;
+    int64_t j = lane;
+    constexpr int64_t row_stride = ROW_THREADS;
+    constexpr int64_t step4 = 4 * row_stride;
+    for (; j + 3 * row_stride < m_b; j += step4) {
+        const int64_t j1 = j + row_stride;
+        const int64_t j2 = j + 2 * row_stride;
+        const int64_t j3 = j + 3 * row_stride;
         lse_acc4<T>((gb[j] - Cbi[j]) * inv_s, (gb[j1] - Cbi[j1]) * inv_s,
                     (gb[j2] - Cbi[j2]) * inv_s, (gb[j3] - Cbi[j3]) * inv_s,
                     rmax, rsum);
     }
-    for (; j < m_b; j += ROW_THREADS) {
+    for (; j < m_b; j += row_stride) {
         lse_acc<T>((gb[j] - Cbi[j]) * inv_s, rmax, rsum);
     }
 
