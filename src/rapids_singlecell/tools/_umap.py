@@ -66,7 +66,7 @@ def umap(
     maxiter: int | None = None,
     alpha: float = 1.0,
     negative_sample_rate: int = 5,
-    init_pos: _InitPos | np.ndarray | cp.ndarray | str | None = "auto",
+    init_pos: _InitPos | np.ndarray | cp.ndarray | str | None = "spectral",
     rng: SeedLike | RNGLike | None = None,
     a: float | None = None,
     b: float | None = None,
@@ -116,8 +116,8 @@ def umap(
         How to initialize the low dimensional embedding. Called `init` in the
         original UMAP. Options are:
 
-            * 'auto': chooses 'spectral' for `'n_samples' < 1000000`, 'random' otherwise.
-            * 'spectral': use a spectral embedding of the graph.
+            * 'spectral': use a spectral embedding of the graph (default).
+            * 'auto': alias for 'spectral' (kept for backwards compatibility).
             * 'random': assign initial embedding positions at random.
             * 'paga': use the :func:`~scanpy.tl.paga` layout as initial embedding positions.
             * Array of shape (n_obs, 2)
@@ -152,10 +152,17 @@ def umap(
         If `True`, the embedding is returned instead.
         If `False`, it is written to `.obsm['X_umap']` and `.uns['umap']`
         (`'umap'` for both if ``rapids_singlecell.settings.preset`` is `scanpy-v2-preview`).
+    key_added
+        Key for the embedding in `.obsm` and its parameters in `.uns`, e.g. `out=A.obsm['embedding']`.
+    neighbors_key
+        Key of the neighbors metadata in `.uns` that identifies the connectivities matrix in `.obsp`.
+    copy
+        If `True`, return a modified copy of `adata`.
 
     Returns
     -------
-    The embedding if `out=True`, else `None`. By default sets (see `out` for other keys):
+    Returns the embedding with `out=True`, a modified copy of `adata` with `copy=True`, or `None`.
+    By default sets (see `out` for other keys):
 
         `adata.obsm['X_umap']` : :class:`~numpy.ndarray` (dtype `float`)
             UMAP coordinates of data.
@@ -189,7 +196,7 @@ def umap(
                 adjacency=neighbors["connectivities"],
             )
         case str() if init_pos == "auto":
-            init_coords = "spectral" if n_obs < 1000000 else "random"
+            init_coords = "spectral"
         case _:
             init_coords = init_pos
 

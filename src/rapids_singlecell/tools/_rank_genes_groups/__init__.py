@@ -111,8 +111,9 @@ def rank_genes_groups(
 
     .. note::
         **Dask support:** `'t-test'`, `'t-test_overestim_var'`,
-        `'wilcoxon_binned'`, and `'logreg'` support Dask arrays. The
-        `'wilcoxon'` method does not support Dask arrays.
+        `'wilcoxon_binned'`, and `'logreg'` accept dense or CSR chunks along cells.
+        The t-tests and binned Wilcoxon also accept CSC chunks along genes.
+        Exact `'wilcoxon'` requires in-memory input.
 
     .. note::
         **Wilcoxon ranking precision:** `'wilcoxon'` and `'wilcoxon_binned'`
@@ -220,6 +221,12 @@ def rank_genes_groups(
     out
         If `True`, the results are returned as a :class:`dict` instead of written to
         `adata.uns['rank_genes_groups' | key_added]`.
+    layer
+        Name of the expression layer to read. For example, `layer='log1p'` selects `use=A.layers['log1p']`.
+    mask_var
+        Boolean mask or name of a boolean column in `.var`, e.g. `mask=A.var['highly_variable']`.
+    copy
+        If `True`, return a modified copy of `adata`.
     **kwds
         Additional arguments passed to the method. For `'logreg'`, these are
         passed to :class:`cuml.linear_model.LogisticRegression`.

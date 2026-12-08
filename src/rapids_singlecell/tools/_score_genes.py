@@ -3,7 +3,6 @@ from __future__ import annotations
 import warnings
 from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
-import cupy as cp
 import dask
 import numpy as np
 import pandas as pd
@@ -96,13 +95,20 @@ def score_genes(
     rng
         Random seed or :class:`~numpy.random.Generator` for sampling.
         The superseded `random_state` argument is still accepted.
+    score_name
+        Column for the scores in `.obs`, e.g. `out=A.obs['signature']`.
+    copy
+        If `True`, return a modified copy of `adata`.
+    layer
+        Name of the expression layer to read. For example, `layer='counts'` selects `use=A.layers['counts']`.
     use_raw
         Whether to use `raw` attribute of `adata`. Defaults to `True` if `.raw` is present
         and neither `use` nor `layer` is given.
 
     Returns
     -------
-    The scores as a :class:`~pandas.Series` if `out=True`, else `None`.
+    Returns the scores as a :class:`~pandas.Series` with `out=True`, a modified copy of `adata` with `copy=True`,
+    or `None`.
     By default sets `adata.obs['score']` (see `out`).
     """
     if score_name is not None:
@@ -137,11 +143,8 @@ def score_genes(
         if ctrl_as_ref:
             msg += " Try setting `ctrl_as_ref=False`."
         raise RuntimeError(msg)
-    gene_array = cp.array(var_names.isin(gene_list), dtype=cp.bool_)
-    control_array = cp.array(var_names.isin(control_genes), dtype=cp.bool_)
-    # count masked columns, not names: duplicated var_names select several columns
-    means_list = _nan_mean(X, axis=1, mask=gene_array, n_features=int(gene_array.sum()))
-    means_control = _nan_mean(X, axis=1, mask=control_array, n_features=int(control_array.sum()))
+    means_list = _nan_mean(X, axis=1, mask=var_names.isin(gene_list))
+    means_control = _nan_mean(X, axis=1, mask=var_names.isin(control_genes))
     if isinstance(X, DaskArray):
         means_list, means_control = dask.compute(means_list, means_control)
 
@@ -190,12 +193,14 @@ def _score_genes_bins(
     rng: np.random.Generator,
 ) -> Generator[pd.Index[str]]:
     # average expression of genes
-    idx = cp.array(var_names.isin(gene_pool), dtype=cp.bool_)
-    nanmeans = _nan_mean(X, axis=0, mask=idx, n_features=len(gene_pool))
+    idx = var_names.isin(gene_pool)
+    nanmeans = _nan_mean(X, axis=0, mask=None if idx.all() else idx)
     if isinstance(X, DaskArray):
         nanmeans = nanmeans.compute()
     nanmeans = nanmeans.get()
-    obs_avg = pd.Series(nanmeans, index=gene_pool)
+    obs_avg = pd.Series(nanmeans, index=var_names[idx].astype("string"))
+    if not obs_avg.index.equals(gene_pool):
+        obs_avg = obs_avg.loc[gene_pool]
     # Sometimes (and I don’t know how) missing data may be there, with NaNs for missing entries
     obs_avg = obs_avg[np.isfinite(obs_avg)]
 
@@ -271,13 +276,16 @@ def score_genes_cell_cycle(
         e.g. `{'phase': A.obs['cc_phase']}` (see :class:`~rapids_singlecell.tl.CellCycleOut`).
         If `True`, the outputs are returned as a :class:`~rapids_singlecell.tl.CellCycleResult`.
         If `False`, they are written to `.obs['S_score']`, `.obs['G2M_score']` and `.obs['phase']`.
+    copy
+        If `True`, return a modified copy of `adata`.
     **kwargs
         Are passed to :func:`~rapids_singlecell.tl.score_genes`. `ctrl_size` is not
         possible, as it's set as `min(len(s_genes), len(g2m_genes))`.
 
     Returns
     -------
-    The outputs as a :class:`~rapids_singlecell.tl.CellCycleResult` if `out=True`, else `None`.
+    Returns a :class:`~rapids_singlecell.tl.CellCycleResult` with `out=True`, a modified copy of `adata` with
+    `copy=True`, or `None`.
     By default sets the following fields:
 
     `adata.obs['S_score']` : :class:`pandas.Series` (dtype `object`)

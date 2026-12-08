@@ -7,6 +7,7 @@ To get the datasets for the notebooks, run the [data download notebook](https://
 ```{toctree}
 :maxdepth: 1
 
+notebooks/01_basic_workflow
 notebooks/02_pearson_residuals
 notebooks/03_decoupler
 notebooks/04_squidpy

@@ -9,7 +9,7 @@ import numpy as np
 from anndata import AnnData
 from cupyx.scipy.sparse import issparse as cpissparse
 from cupyx.scipy.sparse import issparse as issparse_cupy
-from cupyx.scipy.sparse import isspmatrix_csr
+from cupyx.scipy.sparse import isspmatrix_csc, isspmatrix_csr
 from scipy.sparse import issparse
 from scverse_misc import Deprecation, deprecated_arg
 
@@ -131,6 +131,9 @@ def pca(
         Which matrix to run PCA on, e.g. `A.X`, `A.layers['counts']` or `A.obsm['x']`.
         Strings are resolved by :meth:`anndata.acc.AdAcc.resolve`, e.g. `'layers.counts'`.
 
+    layer
+        Input layer name. For example, `layer='counts'` is equivalent to `use=A.layers['counts']`.
+
     zero_center
         If `True`, compute standard PCA from covariance matrix.
         If `False`, omit zero-centering variables (truncated SVD).
@@ -166,6 +169,9 @@ def pca(
         `A.var['selected']`. Strings are resolved by :meth:`anndata.acc.AdAcc.resolve`, e.g. `'var.selected'`.
         By default, uses `.var['highly_variable']` if available, else everything.
 
+    mask_var
+        Boolean gene mask or name of a column in `.var`, e.g. `mask_var='selected'` is `mask=A.var['selected']`.
+
     dtype
         Numpy data type string to which to convert the result.
 
@@ -192,6 +198,12 @@ def pca(
         `.varm['PCs']` (`'pca'` under the v2 preset). If `use` points to `.obsm`, the loadings
         are stored in the `.uns` entry instead.
 
+    key_added
+        Key for the PCA results, e.g. `key_added='p'` is equivalent to `out=A.obsm['p']`.
+
+    copy
+        Whether to return a modified copy of the input :class:`~anndata.AnnData`.
+
     **kwargs
         Additional arguments for specific SVD solvers.
         For `svd_solver='randomized'`:
@@ -205,8 +217,8 @@ def pca(
     -------
         If a matrix is passed and `return_info=False`, the PCA representation is returned. If a matrix is passed and `return_info=True`, a tuple of ``(X_pca, components, variance_ratio, variance)`` is returned.
 
-        If an AnnData object is passed, returns a :class:`~rapids_singlecell.pp.PcaResult` if `out=True`,
-        else `None`. By default sets (see `out` for others):
+        For AnnData input, `out=True` returns a :class:`~rapids_singlecell.pp.PcaResult` and `copy=True`
+        returns a modified copy. By default, returns `None` and sets the following fields (see `out` for others):
 
             `.obsm['X_pca']`
                 PCA representation of data.
@@ -228,10 +240,10 @@ def pca(
         X = data
         mask = _mask_arg(mask, mask_var, dim="var")
         mask = None if isinstance(mask, Default) else _check_mask(X, mask, "var")
-        X = X[:, mask] if mask is not None else X
         pca_func, X_pca, _ = _pca_compute(
             X,
             n_comps,
+            mask=mask,
             zero_center=zero_center,
             svd_solver=svd_solver,
             rng=rng,
@@ -270,11 +282,11 @@ def pca(
         hvg = not multi and "highly_variable" in adata.var.columns
         mask = _mask_arg(None, "highly_variable", dim="var") if hvg else None
     mask_param, mask_var = _ref_to_json(mask), _check_mask(adata, mask, "var")
-    X = X[:, mask_var] if mask_var is not None else X
 
     pca_func, X_pca, n_comps = _pca_compute(
         X,
         n_comps,
+        mask=mask_var,
         zero_center=zero_center,
         svd_solver=svd_solver,
         rng=rng,
@@ -311,6 +323,7 @@ def _pca_compute(
     X,
     n_comps,
     *,
+    mask: np.ndarray | None,
     zero_center: bool,
     svd_solver: str | None,
     rng: np.random.Generator,
@@ -319,6 +332,17 @@ def _pca_compute(
     dtype: str,
     kwargs: dict,
 ):
+    if isinstance(X, DaskArray):
+        if chunked:
+            raise ValueError("Dask arrays are not supported for chunked PCA computation.")
+        if isspmatrix_csc(X._meta) or X.numblocks[1] != 1:
+            raise ValueError(
+                "PCA requires Dask arrays with CSR or dense chunks along cells and all genes in each chunk."
+            )
+        _check_gpu_X(X, allow_dask=True)
+    if mask is not None:
+        X = X[:, mask]
+
     if n_comps is None:
         min_dim = min(X.shape[0], X.shape[1])
         if settings.N_PCS >= min_dim:
@@ -337,9 +361,6 @@ def _pca_compute(
             svd_solver = "covariance_eigh"
 
     if isinstance(X, DaskArray):
-        if chunked:
-            raise ValueError("Dask arrays are not supported for chunked PCA computation.")
-        _check_gpu_X(X, allow_dask=True)
         if svd_solver in ("lanczos", "randomized"):
             raise NotImplementedError(
                 f"'{svd_solver}' SVD solver does not support Dask arrays. Use svd_solver='covariance_eigh' instead."

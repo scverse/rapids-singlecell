@@ -13,7 +13,7 @@ from rapids_singlecell.get import _get_arr
 from rapids_singlecell.get._out import DEPR_USE, _out_dests, _use_args, _write_dests
 from rapids_singlecell.get._utils import LayerAcc
 
-from ._utils import _check_gpu_X
+from ._utils import _as_float_counts, _check_gpu_X, _sum_dask_partials
 
 if TYPE_CHECKING:
     from anndata import AnnData
@@ -81,6 +81,8 @@ def calculate_qc_metrics(
             e.g. `{'obs': A.obsm['qc']}`.
             If `True`, they are returned as a :class:`~rapids_singlecell.pp.QcMetricsResult`.
             Defaults to `True` if :attr:`rapids_singlecell.settings.preset` is `ScanpyV1`, else `False`.
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
 
     Returns
     -------
@@ -162,6 +164,7 @@ def calculate_qc_metrics(
 def _basic_qc(
     X: ArrayTypesDask,
 ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray]:
+    X = _as_float_counts(X)
     if isinstance(X, DaskArray):
         return _basic_qc_dask(X)
 
@@ -169,6 +172,8 @@ def _basic_qc(
     sums_genes = cp.zeros(X.shape[1], dtype=X.dtype)
     genes_per_cell = cp.zeros(X.shape[0], dtype=cp.int32)
     cells_per_gene = cp.zeros(X.shape[1], dtype=cp.int32)
+    if 0 in X.shape:
+        return sums_cells, sums_genes, genes_per_cell, cells_per_gene
     if sparse.issparse(X):
         from rapids_singlecell._cuda import _qc_cuda as _qc
 
@@ -210,110 +215,104 @@ def _basic_qc(
     return sums_cells, sums_genes, genes_per_cell, cells_per_gene
 
 
+def _qc_block(X, axis, *, positive_only=False):
+    """Compute total counts and detection counts along one axis of a block."""
+    from rapids_singlecell._cuda import _qc_dask_cuda as _qcd
+
+    length = X.shape[1 - axis]
+    sums = cp.zeros(length, dtype=X.dtype)
+    detected = cp.zeros(length, dtype=cp.int32)
+    if 0 in X.shape:
+        return sums, detected
+    stream = cp.cuda.get_current_stream().ptr
+    if sparse.issparse(X):
+        # The CSR kernels reduce compressed segments or scatter by index.
+        # The same buffers in CSC describe the opposite axis.
+        segment_axis = 0 if sparse.isspmatrix_csc(X) else 1
+        if axis == segment_axis:
+            _qcd.sparse_qc_csr_cells(
+                X.indptr,
+                X.indices,
+                X.data,
+                sums_cells=sums,
+                cell_ex=detected,
+                n_cells=length,
+                positive_only=positive_only,
+                stream=stream,
+            )
+        else:
+            _qcd.sparse_qc_csr_genes(
+                X.indices,
+                X.data,
+                sums_genes=sums,
+                gene_ex=detected,
+                nnz=X.nnz,
+                positive_only=positive_only,
+                stream=stream,
+            )
+    else:
+        X = cp.asarray(X, order="C")
+        if axis == 0:
+            _qcd.sparse_qc_dense_genes(
+                X,
+                sums_genes=sums,
+                gene_ex=detected,
+                n_cells=X.shape[0],
+                n_genes=X.shape[1],
+                positive_only=positive_only,
+                stream=stream,
+            )
+        else:
+            _qcd.sparse_qc_dense_cells(
+                X,
+                sums_cells=sums,
+                cell_ex=detected,
+                n_cells=X.shape[0],
+                n_genes=X.shape[1],
+                positive_only=positive_only,
+                stream=stream,
+            )
+    return sums, detected
+
+
+def _filter_counts(X, axis, *, detected):
+    X = _as_float_counts(X)
+    dtype = cp.int32 if detected else X.dtype
+    # Match the wide accumulation of full QC for totals split across chunks.
+    accumulation = cp.float64 if isinstance(X, DaskArray) and X.numblocks[axis] > 1 and not detected else dtype
+
+    def filter_block(block):
+        values = _qc_block(block, axis, positive_only=detected)[int(detected)]
+        return values[None, :].astype(accumulation, copy=False)
+
+    if isinstance(X, DaskArray):
+        counts = _sum_dask_partials(X, axis, filter_block, n_sums=1, dtype=accumulation)
+        return counts[0].compute().astype(dtype, copy=False)
+    return filter_block(X)[0]
+
+
 def _basic_qc_dask(
     X: DaskArray,
 ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray]:
     import dask
 
-    if isinstance(X._meta, sparse.csr_matrix):
-        from rapids_singlecell._cuda import _qc_dask_cuda as _qcd
+    def block_sums(block, axis):
+        return cp.stack(_qc_block(block, axis), dtype=cp.float64)
 
-        def __qc_calc_1(X_part):
-            sums_cells = cp.zeros(X_part.shape[0], dtype=X_part.dtype)
-            genes_per_cell = cp.zeros(X_part.shape[0], dtype=cp.int32)
-            _qcd.sparse_qc_csr_cells(
-                X_part.indptr,
-                X_part.indices,
-                X_part.data,
-                sums_cells=sums_cells,
-                cell_ex=genes_per_cell,
-                n_cells=X_part.shape[0],
-                stream=cp.cuda.get_current_stream().ptr,
-            )
-            return cp.stack([sums_cells, genes_per_cell.astype(X_part.dtype)], axis=1)
-
-        def __qc_calc_2(X_part):
-            sums_genes = cp.zeros(X_part.shape[1], dtype=X_part.dtype)
-            cells_per_gene = cp.zeros(X_part.shape[1], dtype=cp.int32)
-            _qcd.sparse_qc_csr_genes(
-                X_part.indices,
-                X_part.data,
-                sums_genes=sums_genes,
-                gene_ex=cells_per_gene,
-                nnz=X_part.nnz,
-                stream=cp.cuda.get_current_stream().ptr,
-            )
-            return cp.vstack([sums_genes, cells_per_gene.astype(X_part.dtype)])[None, ...]
-
-    elif isinstance(X._meta, cp.ndarray):
-        from rapids_singlecell._cuda import _qc_dask_cuda as _qcd
-
-        def __qc_calc_1(X_part):
-            sums_cells = cp.zeros(X_part.shape[0], dtype=X_part.dtype)
-            genes_per_cell = cp.zeros(X_part.shape[0], dtype=cp.int32)
-            if not X_part.flags.c_contiguous:
-                X_part = cp.asarray(X_part, order="C")
-            _qcd.sparse_qc_dense_cells(
-                X_part,
-                sums_cells=sums_cells,
-                cell_ex=genes_per_cell,
-                n_cells=X_part.shape[0],
-                n_genes=X_part.shape[1],
-                stream=cp.cuda.get_current_stream().ptr,
-            )
-            return cp.stack([sums_cells, genes_per_cell.astype(X_part.dtype)], axis=1)
-
-        def __qc_calc_2(X_part):
-            sums_genes = cp.zeros((X_part.shape[1]), dtype=X_part.dtype)
-            cells_per_gene = cp.zeros((X_part.shape[1]), dtype=cp.int32)
-            if not X_part.flags.c_contiguous:
-                X_part = cp.asarray(X_part, order="C")
-            _qcd.sparse_qc_dense_genes(
-                X_part,
-                sums_genes=sums_genes,
-                gene_ex=cells_per_gene,
-                n_cells=X_part.shape[0],
-                n_genes=X_part.shape[1],
-                stream=cp.cuda.get_current_stream().ptr,
-            )
-            return cp.vstack([sums_genes, cells_per_gene.astype(X_part.dtype)])[None, ...]
-    else:
-        raise ValueError("Please use a cupy csr_matrix or cp.ndarray. csc_matrix are not supported with dask.")
-
-    cell_results = X.map_blocks(
-        __qc_calc_1,
-        chunks=(X.chunks[0], (2,)),
-        dtype=X.dtype,
-        meta=cp.empty((0, 2), dtype=X.dtype),
+    cells, genes = dask.compute(
+        _sum_dask_partials(X, 1, block_sums, 1),
+        _sum_dask_partials(X, 0, block_sums, 0),
     )
-    sums_cells = cell_results[:, 0]
-    genes_per_cell = cell_results[:, 1]
-
-    n_blocks = X.blocks.size
-    sums_genes, cells_per_gene = X.map_blocks(
-        __qc_calc_2,
-        new_axis=(1,),
-        chunks=((1,) * n_blocks, (2,), (X.shape[1],)),
-        dtype=X.dtype,
-        meta=cp.array([]),
-    ).sum(axis=0)
-
-    sums_cells, genes_per_cell, sums_genes, cells_per_gene = dask.compute(
-        sums_cells, genes_per_cell, sums_genes, cells_per_gene
-    )
-
-    return (
-        sums_cells.ravel(),
-        sums_genes.ravel(),
-        genes_per_cell.ravel().astype(cp.int32),
-        cells_per_gene.ravel().astype(cp.int32),
-    )
+    return cells[0].astype(X.dtype), genes[0].astype(X.dtype), cells[1].astype(cp.int32), genes[1].astype(cp.int32)
 
 
 def _geneset_qc(X: ArrayTypesDask, mask: cp.ndarray) -> cp.ndarray:
+    X = _as_float_counts(X)
     if isinstance(X, DaskArray):
         return _geneset_qc_dask(X, mask)
     sums_cells_sub = cp.zeros(X.shape[0], dtype=X.dtype)
+    if 0 in X.shape:
+        return sums_cells_sub
     from rapids_singlecell._cuda import _qc_cuda as _qc
 
     if sparse.issparse(X):
@@ -354,38 +353,10 @@ def _geneset_qc(X: ArrayTypesDask, mask: cp.ndarray) -> cp.ndarray:
 
 
 def _geneset_qc_dask(X: DaskArray, mask: cp.ndarray) -> cp.ndarray:
-    if isinstance(X._meta, sparse.csr_matrix):
-        from rapids_singlecell._cuda import _qc_cuda as _qc
+    import dask.array as da
 
-        def __qc_calc(X_part):
-            sums_cells_sub = cp.zeros(X_part.shape[0], dtype=X_part.dtype)
-            _qc.sparse_qc_csr_sub(
-                X_part.indptr,
-                X_part.indices,
-                X_part.data,
-                sums_cells=sums_cells_sub,
-                mask=mask,
-                n_cells=X_part.shape[0],
-                stream=cp.cuda.get_current_stream().ptr,
-            )
-            return sums_cells_sub
+    def block_sums(block, block_mask):
+        return _geneset_qc(block, block_mask)[None, :]
 
-    elif isinstance(X._meta, cp.ndarray):
-        from rapids_singlecell._cuda import _qc_cuda as _qc
-
-        def __qc_calc(X_part):
-            sums_cells_sub = cp.zeros(X_part.shape[0], dtype=X_part.dtype)
-            if not X_part.flags.c_contiguous:
-                X_part = cp.asarray(X_part, order="C")
-            _qc.sparse_qc_dense_sub(
-                X_part,
-                sums_cells=sums_cells_sub,
-                mask=mask,
-                n_cells=X_part.shape[0],
-                n_genes=X_part.shape[1],
-                stream=cp.cuda.get_current_stream().ptr,
-            )
-            return sums_cells_sub
-
-    sums_cells_sub = X.map_blocks(__qc_calc, dtype=X.dtype, meta=cp.array([]), drop_axis=1).compute()
-    return sums_cells_sub.ravel()
+    mask_blocks = da.from_array(mask, chunks=X.chunks[1])
+    return _sum_dask_partials(X, 1, block_sums, mask_blocks, n_sums=1, dtype=X.dtype)[0].compute()
