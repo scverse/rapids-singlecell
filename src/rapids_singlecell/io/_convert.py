@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import itertools
 import math
 from os import PathLike
 from pathlib import Path, PurePath, PurePosixPath
@@ -130,8 +129,39 @@ def _fsspec_namespace_key(fs: Any) -> object:
     return ns
 
 
+_SCHEME_ALIASES = {"s3a": "s3", "gcs": "gs", "local": "file"}
+
+
+def _as_fsmap_store(store: object) -> FsspecStore | None:
+    try:
+        from fsspec.mapping import FSMap  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    if isinstance(store, FSMap):
+        return FsspecStore.from_mapper(store)
+    return None
+
+
+def _canonical_scheme(scheme: str) -> str:
+    if scheme in {"", "file"}:
+        return scheme
+    try:
+        from fsspec.registry import get_filesystem_class  # type: ignore[import-untyped]
+
+        proto = get_filesystem_class(scheme).protocol
+    except (ImportError, ValueError):
+        return _SCHEME_ALIASES.get(scheme, scheme)
+    if isinstance(proto, str):
+        return proto or scheme
+    if isinstance(proto, tuple) and proto:
+        return str(proto[0])
+    return _SCHEME_ALIASES.get(scheme, scheme)
+
+
 def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
-    if isinstance(store, Store):
+    if (fs_store := _as_fsmap_store(store)) is not None:
+        store = StorePath(fs_store)
+    elif isinstance(store, Store):
         store = StorePath(store)
     if isinstance(store, StorePath):
         inner = store.store
@@ -155,8 +185,9 @@ def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
             return id(inner), PurePosixPath("/", store.path.lstrip("/"))
     if isinstance(store, str):
         url = urlparse(store)
-        if url.scheme not in {"", "file"}:
-            return ("fsspec", url.scheme, {}), PurePosixPath("/", url.netloc, url.path.lstrip("/"))
+        scheme = _canonical_scheme(url.scheme)
+        if scheme not in {"", "file"}:
+            return ("fsspec", scheme, {}), PurePosixPath("/", url.netloc, url.path.lstrip("/"))
         store = Path(url.path.lstrip("/") if url.scheme and url.netloc else url.path)
     if isinstance(store, PathLike) and getattr(store, "protocol", "") in {"", "file"}:
         return None, Path(store).resolve()
@@ -216,16 +247,21 @@ def _copy_array_chunked(src: zarr.Array, dst_g: zarr.Group, key: str, *, verify:
                 other = prod // tile[i]
                 tile[i] = min(src.shape[i], tile[i] * mult)
                 prod = other * tile[i]
-    equal_nan = src.dtype.kind in "fc"
-    axis_slices = [
-        [slice(start, min(start + t, s)) for start in range(0, s, t)] for s, t in zip(src.shape, tile, strict=True)
-    ]
-    for slc in itertools.product(*axis_slices):
+    equal_nan = src.dtype.kind == "f"
+    grid = tuple((s + t - 1) // t for s, t in zip(src.shape, tile, strict=True))
+    for idx in np.ndindex(*grid):
+        slc = tuple(slice(i * t, min((i + 1) * t, s)) for i, t, s in zip(idx, tile, src.shape, strict=True))
         buf = np.asarray(src[slc])
         dst_arr[slc] = buf
         if verify:
             actual = np.asarray(dst_arr[slc])
-            if not np.array_equal(buf, actual, equal_nan=equal_nan):
+            if src.dtype.kind == "c":
+                ok = np.array_equal(buf.real, actual.real, equal_nan=True) and np.array_equal(
+                    buf.imag, actual.imag, equal_nan=True
+                )
+            else:
+                ok = np.array_equal(buf, actual, equal_nan=equal_nan)
+            if not ok:
                 msg = f"Verification failed for `{key}` at slice {slc}"
                 raise ValueError(msg)
 

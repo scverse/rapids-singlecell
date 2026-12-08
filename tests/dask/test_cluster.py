@@ -306,6 +306,16 @@ def test_pool_size_vs_max_pool_size_heterogeneous_gpus(monkeypatch):
     with pytest.raises(ValueError, match=r"cannot exceed.*GPU 1"):
         rsc.dask.start_cluster(gpus=[0, 1], protocol="tcp", gpu_reads=False, pool_size="20GiB", max_pool_size=0.75)
 
+    result = rsc.dask.start_cluster(
+        gpus=[0, 1], n_workers=1, protocol="tcp", gpu_reads=False, pool_size="20GiB", max_pool_size=0.75
+    )
+    assert result is client
+    assert seen["rmm_maximum_pool_size"] == 0.75
+
+    result = rsc.dask.start_cluster(gpus=[0, 1], n_workers=1, protocol="tcp", gpu_reads=False, pool_size="20GiB")
+    assert result is client
+    assert seen["rmm_maximum_pool_size"] == 0.75
+
 
 @pytest.mark.parametrize("protocol", ["ucx", "ucxx"])
 @pytest.mark.parametrize(

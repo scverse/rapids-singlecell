@@ -180,9 +180,17 @@ def test_convert_3d_array_bounded_trailing_axes(tmp_path, monkeypatch):
 
 
 @needs_zarr_kvikio
-def test_convert_3d_array_verify(tmp_path, monkeypatch):
-    img = np.arange(2 * 4 * 3, dtype=np.float32).reshape(2, 4, 3)
-    img[0, 1, 2] = np.nan
+@pytest.mark.parametrize(
+    ("dtype", "sentinel", "corrupted_value"),
+    [
+        (np.float32, np.nan, -999.0),
+        (np.complex64, complex(1.0, np.nan), complex(2.0, np.nan)),
+        (np.complex128, complex(1.0, np.nan), complex(2.0, np.nan)),
+    ],
+)
+def test_convert_3d_array_verify(tmp_path, monkeypatch, dtype, sentinel, corrupted_value):
+    img = np.arange(2 * 4 * 3, dtype=dtype).reshape(2, 4, 3)
+    img[0, 0, 0] = sentinel
     src, dst_ok, dst_bad = tmp_path / "src.zarr", tmp_path / "dst_ok.zarr", tmp_path / "dst_bad.zarr"
     root = zarr.open_group(src, mode="w")
     ad.io.write_elem(root, "X", np.eye(2, dtype=np.float32))
@@ -192,14 +200,19 @@ def test_convert_3d_array_verify(tmp_path, monkeypatch):
     arr.attrs.update({"encoding-type": "array", "encoding-version": "0.2.0"})
 
     rio.convert_zarr(src, dst_ok, verify=True)
-    np.testing.assert_array_equal(zarr.open_group(dst_ok, mode="r")["uns"]["img"][:], img)
+    actual_ok = zarr.open_group(dst_ok, mode="r")["uns"]["img"][:]
+    if np.iscomplexobj(img):
+        np.testing.assert_array_equal(actual_ok.real, img.real)
+        np.testing.assert_array_equal(actual_ok.imag, img.imag)
+    else:
+        np.testing.assert_array_equal(actual_ok, img)
 
     setitem = zarr.Array.__setitem__
 
     def corrupt_write(array, key, value):
         if array.store.root == dst_bad and array.path == "uns/img":
             corrupted = np.array(value, copy=True)
-            corrupted.flat[0] = -999.0
+            corrupted.flat[0] = corrupted_value
             return setitem(array, key, corrupted)
         return setitem(array, key, value)
 
@@ -331,6 +344,20 @@ def test_convert_overlapping_store_handles(tmp_path):
     with pytest.raises(ValueError, match="must not contain one another"):
         rio.convert_zarr(local_src, local_fs_dst)
     assert not local_child.exists()
+
+    fs = MemoryFileSystem()
+    mapper_src = fs.get_mapper(f"/{tmp_path.name}_mapper/src")
+    mapper_child = fs.get_mapper(f"/{tmp_path.name}_mapper/src/child")
+    ad.io.write_elem(zarr.open_group(mapper_src, mode="w"), "X", np.eye(2))
+    with pytest.raises(ValueError, match="must not contain one another"):
+        rio.convert_zarr(mapper_src, mapper_child)
+    assert list(zarr.open_group(mapper_src, mode="r", use_consolidated=False)) == ["X"]
+
+    s3_src = _convert._store_location("s3://bucket/src")
+    s3a_child = _convert._store_location("s3a://bucket/src/child")
+    assert s3_src is not None and s3a_child is not None
+    assert s3_src[0] == s3a_child[0] == ("fsspec", "s3", {})
+    assert s3a_child[1].is_relative_to(s3_src[1])
 
 
 @needs_zarr_kvikio

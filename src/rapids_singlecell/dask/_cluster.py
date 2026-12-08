@@ -127,7 +127,10 @@ def start_cluster(
     _warn_if_busy(devices)
     device_indices = _selected_device_indices(devices, cluster_kwargs)
     managed = cluster_kwargs.get("rmm_managed_memory", False)
-    if isinstance(pool_size, str) and parse_device_bytes(pool_size, device_index=device_indices[0]) is None:
+    if (
+        isinstance(pool_size, str)
+        and parse_device_bytes(pool_size, device_index=device_indices[0] if device_indices else 0) is None
+    ):
         pool_size = 0
     # RMM's pool allocator fragments with large chunks; managed memory needs it
     use_async = cluster_kwargs.setdefault("rmm_async", not (managed or pool_size))
@@ -265,17 +268,23 @@ def _selected_device_indices(
     cluster_kwargs: dict[str, Any],
 ) -> tuple[int | str, ...]:
     if devices is not None:
-        return tuple(devices)
-    visible = cluster_kwargs.get("CUDA_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES"))
-    if parsed := _parse_visible_devices(visible):
-        return tuple(parsed)
-    try:
-        import cupy as cp
+        selected: tuple[int | str, ...] = tuple(devices)
+    elif parsed := _parse_visible_devices(
+        cluster_kwargs.get("CUDA_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES"))
+    ):
+        selected = tuple(parsed)
+    else:
+        try:
+            import cupy as cp
 
-        count = cp.cuda.runtime.getDeviceCount()  # type: ignore[attr-defined]  # cupy-stubs lacks cuda.runtime
-    except (ImportError, RuntimeError, OSError):
-        return (0,)
-    return tuple(range(count)) if count > 0 else (0,)
+            count = cp.cuda.runtime.getDeviceCount()  # type: ignore[attr-defined]  # cupy-stubs lacks cuda.runtime
+        except (ImportError, RuntimeError, OSError):
+            selected = (0,)
+        else:
+            selected = tuple(range(count)) if count > 0 else (0,)
+    if (n_workers := cluster_kwargs.get("n_workers")) is not None:
+        return selected[: max(0, int(n_workers))]
+    return selected
 
 
 def _warn_if_busy(devices: list[int] | None) -> None:
