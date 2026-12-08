@@ -60,9 +60,27 @@ def peer(request, monkeypatch):
 
     if not request.param:
         monkeypatch.setattr(_multi_gpu, "_peer_copy_works", lambda *_: False)
+        monkeypatch.setenv("RSC_LEIDEN_MG_BACKEND", "host")
     elif not _multi_gpu._peer_copies_work([0, 1]):
         pytest.skip("no validated peer copies")
+    else:
+        monkeypatch.setenv("RSC_LEIDEN_MG_BACKEND", "peer")
     return request.param
+
+
+@pytest.fixture(params=["host", "peer", "nccl"])
+def mg_backend(request, monkeypatch):
+    """Force each multi-GPU Leiden exchange backend individually via RSC_LEIDEN_MG_BACKEND."""
+    from rapids_singlecell._utils import _multi_gpu
+    from rapids_singlecell.tools import _leiden
+
+    backend = request.param
+    if backend == "peer" and not _multi_gpu._peer_copies_work([0, 1]):
+        pytest.skip("no validated peer copies")
+    if backend == "nccl" and not (_leiden._ld is not None and _leiden._ld.nccl_available()):
+        pytest.skip("libnccl.so.2 not available")
+    monkeypatch.setenv("RSC_LEIDEN_MG_BACKEND", backend)
+    return backend
 
 
 def _memoize_loader(loader):

@@ -500,6 +500,14 @@ def _cached_bytes_on(device: int) -> int:
         total += ws.nbytes
     for blk in _ARENA_CACHE.get(device, ()):
         total += blk.nbytes
+    for blocks in _MG_WORKSPACE_CACHE.values():
+        for blk in blocks:
+            if blk.device.id == device:
+                total += blk.nbytes
+    for blocks in _MG_ARENA_CACHE.values():
+        for blk in blocks:
+            if blk.device.id == device:
+                total += blk.nbytes
     return total
 
 
@@ -728,6 +736,11 @@ def _cuda_memory_errors():
         if err.status != 2:  # cudaErrorMemoryAllocation
             raise
         raise MemoryError(str(err)) from err
+    except RuntimeError as err:
+        low = str(err).lower()
+        if "out of memory" in low or "memory allocation" in low:
+            raise MemoryError(str(err)) from err
+        raise
 
 
 def _is_oom_error(exc: BaseException) -> bool:
@@ -1034,14 +1047,17 @@ def _leiden_partitioned(
     membership: cp.ndarray | None,
 ) -> list[SimpleNamespace]:
     """Every resolution in one `_leiden_cuda.leiden_mg` call over the partitions of `_split_rows`."""
-    kinds = {_memory_kind(a) for a in (*parts.indptrs, *parts.indices, *parts.data)}
+    root = parts.devices[0]
+    if membership is not None and membership.device.id != root:
+        membership = _copy_to_gpu(membership, root)
+    input_arrays = (*parts.indptrs, *parts.indices, *parts.data)
+    if membership is not None:
+        input_arrays = (*input_arrays, membership)
+    kinds = {_memory_kind(a) for a in input_arrays}
     if len(kinds) > 1:
         msg = "multi_gpu needs one kind of memory on all its GPUs, e.g. RMM managed memory on each: rmm.reinitialize(managed_memory=True, devices=[0, 1])."
         raise ValueError(msg)
     kind = next(iter(kinds))
-    root = parts.devices[0]
-    if membership is not None and membership.device.id != root:
-        membership = _copy_to_gpu(membership, root)
     peer = _peer_copies_work(sorted(set(parts.devices)))
     args = {
         "indices": parts.indices,
@@ -1060,6 +1076,9 @@ def _leiden_partitioned(
     sizes = _ld.leiden_mg(parts.indptrs, **args, workspaces=[])["required_bytes"]
     key = tuple(parts.devices)
     workspaces = _allocate_mg_workspaces(key, parts.devices, sizes, kind)
+    if any(_memory_kind(w) != kind for w in workspaces):
+        msg = "multi_gpu needs one kind of memory on all its GPUs, e.g. RMM managed memory on each: rmm.reinitialize(managed_memory=True, devices=[0, 1])."
+        raise ValueError(msg)
     cached_arena = _pop_cached_mg_arena(key, kind)
     codes = _host_labels((len(resolutions), n))
     # leiden_mg runs on its own streams: the inputs and buffers must be ready
@@ -1714,6 +1733,7 @@ def _has_cached_device_mem(device: int) -> bool:
         or device in _ARENA_CACHE
         or any(device in key for key in _MG_WORKSPACE_CACHE)
         or any(device in key for key in _MG_ARENA_CACHE)
+        or (_ld is not None and hasattr(_ld, "has_mg_cache") and _ld.has_mg_cache(device))
     )
 
 
@@ -1726,6 +1746,10 @@ def _evict_device_caches(device: int) -> bool:
     for key in [k for k in _MG_ARENA_CACHE if device in k]:
         if _MG_ARENA_CACHE.pop(key, None):
             evicted = True
+    if _ld is not None and hasattr(_ld, "clear_mg_cache"):
+        if hasattr(_ld, "has_mg_cache") and _ld.has_mg_cache(device):
+            evicted = True
+        _ld.clear_mg_cache(device)
     return evicted
 
 

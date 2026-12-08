@@ -36,7 +36,6 @@ constexpr i64 kSpeedHandoffEdges = 16'000'000;
 constexpr i64 kMinSlabBytes = 4ll << 20;      // 4 MiB
 constexpr i64 kLowMemSlabBytes = 16ll << 20;  // 16 MiB (low_memory tight cap)
 constexpr i64 kFastSlabBytes = 256ll << 20;   // 256 MiB (fast single-slab path)
-constexpr int kMaxSlabs = 64;
 
 // Cacheline-aligned host-mapped slot for zero-sync GPU->host mover count poll.
 struct PollSlot {
@@ -63,6 +62,9 @@ class Exchange {
     virtual int parts() const = 0;
     virtual int n_local() const = 0;
     virtual int global(int i) const = 0;  // partition of local partition i
+    virtual const char* backend_name() const {
+        return "custom";
+    }
     // Parallel host dispatch across the local partitions (persistent threads
     // bound to each partition's GPU). Default falls back to serial loop.
     virtual void parallel_for(const std::function<void(int)>& fn) {
@@ -302,7 +304,8 @@ __global__ void part_slab_ranges_kernel(const i64* __restrict__ edge_prefix,
     o[0] = indptr_next[c0];
     for (int k = 1; k < n_slabs; ++k) {
         const i64 target =
-            e0 + (static_cast<i64>(k) * tot + n_slabs - 1) / n_slabs;
+            e0 + (tot / n_slabs) * k +
+            ((tot % n_slabs) * static_cast<i64>(k) + n_slabs - 1) / n_slabs;
         i64 lo = r[k - 1], hi = c1;
         while (lo < hi) {
             const i64 mid = (lo + hi) / 2;
@@ -906,7 +909,13 @@ class PartitionedDriver {
         }
     }
 
+    int max_slabs() const {
+        return max_slabs_;
+    }
+
    private:
+    int max_slabs_ = 0;
+
     struct PhaseResult {
         MoveStats st;
         i64 C = 0;
@@ -2407,16 +2416,22 @@ class PartitionedDriver {
             target_bytes = cap;
         }
         const i64 slab_entries = std::max<i64>(65536, target_bytes / 12);
-        int n_slabs = 1;
+        i64 max_coarse_rows = 1;
+        for (int q = 0; q < P; ++q) {
+            const i64 rows_q = C_next[q + 1] - C_next[q];
+            if (rows_q > max_coarse_rows) max_coarse_rows = rows_q;
+        }
+        i64 n_slabs_64 = 1;
         for (int q = 0; q < P; ++q) {
             const i64 gq = got_q[static_cast<std::size_t>(q)];
             if (gq > slab_entries) {
-                const int ns =
-                    static_cast<int>((gq + slab_entries - 1) / slab_entries);
-                if (ns > n_slabs) n_slabs = ns;
+                const i64 ns = (gq + slab_entries - 1) / slab_entries;
+                if (ns > n_slabs_64) n_slabs_64 = ns;
             }
         }
-        if (n_slabs > kMaxSlabs) n_slabs = kMaxSlabs;
+        if (n_slabs_64 > max_coarse_rows) n_slabs_64 = max_coarse_rows;
+        const int n_slabs = static_cast<int>(n_slabs_64);
+        if (n_slabs > max_slabs_) max_slabs_ = n_slabs;
         prof_.total_slabs += n_slabs;
 
         // Precompute slab boundaries S[q][0..n_slabs] and per-partition offsets

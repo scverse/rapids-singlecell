@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include "numerics.cuh"
@@ -459,6 +461,13 @@ struct FinalBufs {
     int* label_of = nullptr;
 
     void carve(Carver& c, i64 n_u) {
+        static_assert(
+            std::is_same_v<decltype(parent), decltype(size)> &&
+                std::is_same_v<decltype(flags), decltype(minv)> &&
+                std::is_same_v<decltype(rank), decltype(label_of)>,
+            "FinalBufs Stage 1 (parent, flags, rank) and Stage 3 (size, minv, "
+            "label_of) must have identical types so keys_in lands at the same "
+            "offset");
         const std::size_t start = c.used();
         std::size_t best = start;
         // Stage 1: cc_split (parent, flags, rank, plus keys_in as merge
@@ -487,7 +496,10 @@ struct FinalBufs {
             minv = g.take<int>(n_u + 2);
             label_of = g.take<int>(n_u + 2);
             // keys_in already placed right after 3*int arrays in Stage 1
-            (void)g.take<u64>(n_u);
+            u64* keys_in_stage3 = g.take<u64>(n_u);
+            if (keys_in_stage3 != keys_in)
+                throw std::logic_error(
+                    "FinalBufs::carve: Stage 3 keys_in offset mismatch");
             keys_out = g.take<u64>(n_u);
             vals_in = g.take<int>(n_u);
             vals_out = g.take<int>(n_u);

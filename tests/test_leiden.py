@@ -13,9 +13,11 @@ import cupy as cp
 import numpy as np
 import pandas as pd
 import pytest
+import rmm
 from anndata import AnnData
 from cupyx.scipy import sparse as cpx_sparse
 from natsort import natsorted
+from rmm.allocators.cupy import rmm_cupy_allocator
 from scanpy.datasets import pbmc3k_processed, pbmc68k_reduced
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
@@ -2669,10 +2671,10 @@ def partitions(monkeypatch):
 
 
 class _SpyLd:
-    """The native module, recording the status and root GPU of every `leiden_mg` run."""
+    """The native module, recording the status, root GPU, backend and max_slabs of every `leiden_mg` run."""
 
     def __init__(self, module):
-        self.module, self.runs, self.roots = module, [], []
+        self.module, self.runs, self.roots, self.backends, self.max_slabs = module, [], [], [], []
 
     def __getattr__(self, name):
         return getattr(self.module, name)
@@ -2682,6 +2684,8 @@ class _SpyLd:
         if kwargs["workspaces"]:  # a run, not a sizing call
             self.runs.append(out["status"])
             self.roots.append(kwargs["devices"][0])
+            self.backends.append(out["backend"])
+            self.max_slabs.append(out["max_slabs"])
         return out
 
 
@@ -2739,6 +2743,7 @@ def test_partitions_options(partitions, monkeypatch):
             partitions(n_parts)
             assert_same(native(adjacency, [0.5, 20.0], **kwargs), expected)
     monkeypatch.setattr(_leiden, "_peer_copies_work", lambda devices: False)
+    monkeypatch.setenv("RSC_LEIDEN_MG_BACKEND", "host")
     assert_same(native(a, [0.5, 20.0]), expected)
 
 
@@ -3018,21 +3023,153 @@ def test_partition_sizing_devices(partitions, monkeypatch):
 
 @needs_native
 @pytest.mark.two_gpus
-def test_multi_gpu_devices(partitions, peer, monkeypatch):
-    """Partitions on two GPUs (peer copies or through the host; host and device input) give the bits of one;
+def test_multi_gpu_devices(partitions, mg_backend, monkeypatch):
+    """Partitions on two GPUs (forced host, peer, or nccl; host and device input) give the bits of one;
     the coarser levels avoid the first GPU when it holds the CuPy adjacency."""
     a = _graph("pbmc3k")
     partitions(None)
     expected = native(a, [0.5, 1.0, 2.0])
-    assert_same(native(a, [0.5, 1.0, 2.0], multi_gpu=[0, 1]), expected)
     spy = _SpyLd(_leiden._ld)
     monkeypatch.setattr(_leiden, "_ld", spy)
+    got = native(a, [0.5, 1.0, 2.0], multi_gpu=[0, 1])
+    assert_same(got, expected)
+    assert all(_disconnected(a, p.membership) == 0 for p in got)
+    assert spy.backends == [mg_backend]
+    spy.runs.clear()
+    spy.roots.clear()
+    spy.backends.clear()
     with cp.cuda.Device(0):
-        coo = cpx_sparse.coo_matrix(a)
-    assert_same(native(coo, [0.5, 1.0, 2.0], multi_gpu=[0, 1]), expected)
+        dev_csr = cpx_sparse.csr_matrix(a)
+    got = native(dev_csr, [0.5, 1.0, 2.0], multi_gpu=[0, 1])
+    assert_same(got, expected)
     assert spy.roots == [1]
+    assert spy.backends == [mg_backend]
     partitions(3)
     assert_same(native(cpx_sparse.csr_matrix(a), [0.5, 1.0, 2.0], multi_gpu=[1, 0]), expected)
+
+
+@needs_native
+@pytest.mark.two_gpus
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("managed", [False, True])
+def test_multi_gpu_forced_backends_parity(partitions, mg_backend, monkeypatch, low_memory, managed):
+    """Forced host, peer, and nccl backends crossed with low_memory and managed memory
+    on distinct GPUs match 1-GPU bitwise (labels, |dQ| == 0.0, 0 disconnected)."""
+    a = _graph("pbmc68k")
+    partitions(None)
+    expected = native(a, [0.5, 1.0, 2.0], seed=0, n_iterations=-1)
+
+    class ForceOptions(_SpyLd):
+        def leiden_mg(self, *args, **kwargs):
+            if kwargs["workspaces"]:
+                kwargs["low_memory"] = low_memory
+                kwargs["handoff_edges"] = 0
+            return super().leiden_mg(*args, **kwargs)
+
+    spy = ForceOptions(_leiden._ld)
+    monkeypatch.setattr(_leiden, "_ld", spy)
+    old_allocator = cp.cuda.get_allocator()
+    if managed:
+        rmm.reinitialize(managed_memory=True, pool_allocator=False, devices=[0, 1])
+        cp.cuda.set_allocator(rmm_cupy_allocator)
+    try:
+        got = native(a, [0.5, 1.0, 2.0], seed=0, n_iterations=-1, multi_gpu=[0, 1])
+    finally:
+        if managed:
+            _leiden._clear_device_caches()
+            rmm.reinitialize(managed_memory=False, pool_allocator=False, devices=[0, 1])
+            cp.cuda.set_allocator(old_allocator)
+    assert spy.backends == [mg_backend]
+    assert_same(got, expected)
+    assert all(_disconnected(a, p.membership) == 0 for p in got)
+
+
+@needs_native
+def test_mg_backend_env_invalid(partitions, monkeypatch):
+    """Invalid RSC_LEIDEN_MG_BACKEND raises ValueError instead of silently falling back."""
+    monkeypatch.setenv("RSC_LEIDEN_MG_BACKEND", "invalid_backend")
+    partitions(2)
+    with pytest.raises(ValueError, match="RSC_LEIDEN_MG_BACKEND"):
+        native(_graph("pbmc3k"), 1.0)
+
+
+@needs_native
+def test_partitions_hub_rows_across_boundary(partitions, monkeypatch):
+    """Hub rows (deg > 8192) on both sides of a partition boundary match 1-GPU bitwise."""
+    h, leaves = 64, 8200
+    n = h + leaves
+    hub_idx = np.tile(np.arange(h, n, dtype=np.int32), h)
+    leaf_idx = np.tile(np.arange(h, dtype=np.int32), leaves)
+    indptr = np.concatenate(
+        [
+            np.arange(h, dtype=np.int64) * leaves,
+            h * leaves + np.arange(leaves + 1, dtype=np.int64) * h,
+        ]
+    )
+    indices = np.concatenate([hub_idx, leaf_idx])
+    half_h, half_l = h // 2, leaves // 2
+    w_hl = np.full((h, leaves), 0.1, dtype=np.float32)
+    w_hl[:half_h, :half_l] = 2.0
+    w_hl[half_h:, half_l:] = 2.0
+    data = np.concatenate([w_hl.ravel(), w_hl.T.ravel()])
+    a = sparse.csr_matrix((data, indices, indptr), shape=(n, n))
+    a.has_sorted_indices = True
+    # Permute so 32 hubs sit at the start and 32 hubs sit at the end -> natural 2-part split puts hubs on both partitions.
+    perm = np.concatenate([np.arange(half_h), np.arange(h, n), np.arange(half_h, h)])
+    a_split = a[perm][:, perm].tocsr()
+    a_split.sort_indices()
+    bounds_nat = _leiden._row_bounds(a_split.indptr.astype(np.int64), 2)
+    assert half_h <= bounds_nat[1] <= n - half_h
+    partitions(None)
+    expected_nat = native(a_split, 1.0, n_iterations=2)
+    partitions(2)
+    got_nat = native(a_split, 1.0, n_iterations=2)
+    assert_same(got_nat, expected_nat)
+    assert _disconnected(a_split, got_nat[0].membership) == 0
+
+    # Also split a contiguous 64-hub block right across the partition boundary [0, 32, n].
+    partitions(None)
+    expected = native(a, 1.0, n_iterations=2)
+    monkeypatch.setattr(_leiden, "_row_bounds", lambda indptr, n_parts: [0, half_h, n])
+    partitions(2)
+    got = native(a, 1.0, n_iterations=2)
+    assert_same(got, expected)
+    assert _disconnected(a, got[0].membership) == 0
+
+
+@needs_native
+def test_partitions_multi_slab_low_memory(partitions, monkeypatch):
+    """low_memory=True exercises n_slabs > 1 during distributed coarsening and matches 1-GPU bitwise."""
+    rng = np.random.default_rng(42)
+    n, deg = 24_000, 40
+    src = np.repeat(np.arange(n, dtype=np.int32), deg)
+    # Local ring + random long-range edges keep coarse level 1 edge-dense (> 350k partial edges/part).
+    offsets = rng.integers(1, n, size=src.size, dtype=np.int32)
+    dst = (src + offsets) % n
+    rows = np.concatenate([src, dst])
+    cols = np.concatenate([dst, src])
+    a = sparse.csr_matrix((np.ones(rows.size, dtype=np.float32), (rows, cols)), shape=(n, n))
+    a.sum_duplicates()
+    a.setdiag(0)
+    a.eliminate_zeros()
+    a.sort_indices()
+    partitions(None)
+    expected = native(a, 20.0, seed=0, n_iterations=2)
+
+    class ForceLowMemSlabs(_SpyLd):
+        def leiden_mg(self, *args, **kwargs):
+            if kwargs["workspaces"]:
+                kwargs["low_memory"] = True
+                kwargs["handoff_edges"] = 0
+            return super().leiden_mg(*args, **kwargs)
+
+    spy = ForceLowMemSlabs(_leiden._ld)
+    monkeypatch.setattr(_leiden, "_ld", spy)
+    partitions(2)
+    got = native(a, 20.0, seed=0, n_iterations=2)
+    assert max(spy.max_slabs) > 1
+    assert_same(got, expected)
+    assert _disconnected(a, got[0].membership) == 0
 
 
 @needs_native
