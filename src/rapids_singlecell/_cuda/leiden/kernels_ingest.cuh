@@ -1932,7 +1932,7 @@ inline void register_ingest_api(nb::module_& m) {
     m.def(
         "symmetrize_directed",
         [](any_ro_array indptr, any_ro_array indices, any_ro_array data,
-           bool use_weights, std::uintptr_t stream) {
+           bool use_weights, std::uintptr_t stream, bool validated) {
             if (indptr.ndim() != 1 || indptr.size() < 1)
                 throw std::invalid_argument(
                     "indptr must be 1-D with n + 1 entries");
@@ -1945,13 +1945,13 @@ inline void register_ingest_api(nb::module_& m) {
                 static_cast<i64>(data.size()) != nnz)
                 throw std::invalid_argument(
                     "data and indices must be 1-D with equal length");
-            check_csr_devices(indptr, indices, data, /*allow_host=*/false);
+            check_csr_devices(indptr, indices, data, /*allow_host=*/true);
             const IdxPtr ip = check_idx_array(indptr, "indptr");
             const IdxPtr ix = check_idx_array(indices, "indices");
             const bool f32 = check_data_is_f32(data);
             const void* wdata = data.data();
             const auto s = (cudaStream_t)stream;
-            {
+            if (!validated) {
                 nb::gil_scoped_release release;
                 std::lock_guard<std::mutex> lock(ingest_check_mutex());
                 void* ctl = nullptr;
@@ -1989,7 +1989,8 @@ inline void register_ingest_api(nb::module_& m) {
                 ip, ix, static_cast<const double*>(wdata), n, nnz, true, s);
         },
         "indptr"_a.noconvert(), nb::kw_only(), "indices"_a.noconvert(),
-        "data"_a.noconvert(), "use_weights"_a = true, "stream"_a = 0);
+        "data"_a.noconvert(), "use_weights"_a = true, "stream"_a = 0,
+        "validated"_a = false);
     m.def(
         "ingest_check",
         [](any_ro_array indptr, any_ro_array indices, any_ro_array data,

@@ -57,7 +57,6 @@ if TYPE_CHECKING:
 # copied to the device in chunks through pinned buffers.
 _HOST_ZERO_COPY = True
 _H2D_CHUNK_BYTES = 1 << 23
-_MAX_MASK_SIZE = np.iinfo(np.int32).max  # CuPy's boolean indexing counts positions in int32
 _DIRECTED_PACK_THRESHOLD = 2**31  # above this: fall back to complex-packed symmetrization
 _WORKSPACE_CACHE_BYTES = 1 << 31  # see `_WORKSPACE_CACHE`; 0 disables it
 _N_ITER_WARN = 20  # above this: warn and run the -1 rule
@@ -1124,11 +1123,12 @@ def _symmetrize_directed(graph: SimpleNamespace, info: dict, *, use_weights: boo
     row order is unspecified.
     """
     indptr, indices, data, incoming, sym_wmax, exact_f32, has_heavy = _ld.symmetrize_directed(
-        cp.asarray(graph.indptr),
-        indices=cp.asarray(graph.indices),
-        data=cp.asarray(graph.data),
+        graph.indptr,
+        indices=graph.indices,
+        data=graph.data,
         use_weights=use_weights,
         stream=cp.cuda.get_current_stream().ptr,
+        validated=True,
     )
     info["sym_wmax"] = float(sym_wmax)
     info["has_heavy"] = bool(has_heavy)

@@ -803,6 +803,8 @@ def test_native_rejects_wrong_cuda_device():
         with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
             _leiden._ld.canonicalize(a1.indptr, indices=a1.indices, data=a1.data)
         with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
+            _leiden._ld.symmetrize_directed(a1.indptr, indices=a1.indices, data=a1.data, use_weights=True)
+        with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
             _leiden._ld.narrow_indices(src1, dst=dst0, n=n)
         with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
             _leiden._ld.narrow_indices(src0, dst=dst1, n=n)
@@ -838,6 +840,18 @@ def test_native_rejects_wrong_cuda_device():
                 use_weights=True,
                 check=info0,
                 initial_membership=init1,
+                resolutions=[1.0],
+                seeds=[0],
+                n_iterations=2,
+            )
+        with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
+            _leiden._ld.leiden(
+                a0.indptr,
+                indices=a0.indices,
+                data=a0.data,
+                use_weights=True,
+                check=info0,
+                incoming=a1.data,
                 resolutions=[1.0],
                 seeds=[0],
                 n_iterations=2,
@@ -1979,20 +1993,11 @@ def test_native_leiden_rejects_bad_weights_when_zero_counted(bad_val, dtype):
 
 @needs_native
 @pytest.mark.parametrize("reverse", [False, True])
-def test_directed_orientation(reverse, monkeypatch):
+def test_directed_orientation(reverse):
     # Reversing two of these arcs leaves an identical undirected cycle.
     rows, cols = ([0, 0, 3, 2], [1, 2, 1, 3]) if reverse else ([0, 0, 1, 3], [1, 2, 3, 2])
     a = sparse.csr_matrix((np.ones(4), (rows, cols)), shape=(4, 4))
     a.setdiag(2)
-    monkeypatch.setattr(_leiden, "_MAX_MASK_SIZE", 3)
-    searchsorted = cp.searchsorted
-
-    def bounded_row_lookup(indptr, positions, side="left"):
-        if side == "right":  # the following boolean gather uses a 32-bit count on CuPy
-            assert positions.size <= _leiden._MAX_MASK_SIZE
-        return searchsorted(indptr, positions, side=side)
-
-    monkeypatch.setattr(cp, "searchsorted", bounded_row_lookup)
     adata = AnnData(shape=(4, 0))
     adata.obsp["connectivities"] = cpx_sparse.csr_matrix(a)
     adata.uns["neighbors"] = {"connectivities_key": "connectivities", "params": {}}
@@ -2041,17 +2046,26 @@ def test_directed_symmetric_graph():
 
 
 @needs_native
-def test_directed_asymmetric_hash_collision():
-    """Exact symmetry check catches hash-colliding asymmetric graphs under directed=True."""
-    indptr = cp.array([0, 1, 1, 2, 2], dtype=cp.int32)
-    indices = cp.array([1, 3], dtype=cp.int32)
-    data = cp.array([158.0, 16097.704445220581], dtype=cp.float64)
+@pytest.mark.parametrize("idx_dtype", [cp.int32, cp.int64])
+def test_directed_asymmetric_hash_collision(idx_dtype):
+    """Exact symmetry check catches hash-colliding asymmetric graphs under directed=True.
+
+    One upper-triangle entry (0, 1) and one lower-triangle entry (3, 2) satisfy
+    2 * n_upper == n_counted and h_fwd == h_rev, so only ingest_verify_sym_kernel
+    can detect the asymmetry (tested for both int32 fast32 and int64 paths).
+    """
+    indptr = cp.array([0, 1, 1, 1, 2], dtype=idx_dtype)
+    indices = cp.array([1, 2], dtype=idx_dtype)
+    data = cp.array([111.0, 0.03318995589630412], dtype=cp.float64)
     info = _leiden._ld.ingest_check(
         indptr, indices=indices, data=data, use_weights=True, stream=cp.cuda.get_current_stream().ptr
     )
     assert info["h_fwd"] == info["h_rev"]
+    assert info["nnz_counted"] == 2
     assert not info["symmetric"]
-    a = sparse.csr_matrix((data.get(), indices.get(), indptr.get()), shape=(4, 4))
+    a = _with_index_dtypes(
+        sparse.csr_matrix((data.get(), indices.get(), indptr.get()), shape=(4, 4)), idx_dtype, idx_dtype
+    )
     host_parts = native(a, [1.0], directed=True)
     gpu_parts = native(cpx_sparse.csr_matrix(a), [1.0], directed=True)
     assert_same(host_parts, gpu_parts)
@@ -2101,8 +2115,9 @@ def test_symmetrize_directed_rejects_malformed_csr():
             cp.array([1, 1], dtype=cp.int32),
             cp.array([1.0, 1.0], dtype=cp.float32),
         ),
-        # Host NumPy arrays
-        (np.array([0, 1, 1], dtype=np.int32), np.array([1], dtype=np.int32), np.array([1.0], dtype=np.float32)),
+        # Mixed host/device arrays and malformed host NumPy CSR
+        (np.array([0, 1, 1], dtype=np.int32), cp.array([1], dtype=cp.int32), cp.array([1.0], dtype=cp.float32)),
+        (np.array([0, 1, 1], dtype=np.int32), np.array([2], dtype=np.int32), np.array([1.0], dtype=np.float32)),
         # Negative and non-finite weights (float32 and float64)
         (cp.array([0, 1, 1], dtype=cp.int32), cp.array([1], dtype=cp.int32), cp.array([-1.0], dtype=cp.float32)),
         (cp.array([0, 1, 1], dtype=cp.int32), cp.array([1], dtype=cp.int32), cp.array([-2.0], dtype=cp.float64)),
@@ -2112,6 +2127,24 @@ def test_symmetrize_directed_rejects_malformed_csr():
     for indptr, indices, data in cases:
         with pytest.raises(ValueError):
             _leiden._ld.symmetrize_directed(indptr, indices=indices, data=data, use_weights=True, stream=stream)
+    # Valid host NumPy arrays are accepted in place when the GPU supports pageable access, else rejected.
+    h_ip = np.array([0, 1, 1], dtype=np.int32)
+    h_ix = np.array([1], dtype=np.int32)
+    h_w = np.array([1.0], dtype=np.float32)
+    pageable = bool(
+        cp.cuda.runtime.deviceGetAttribute(cp.cuda.runtime.cudaDevAttrPageableMemoryAccess, cp.cuda.Device().id)
+    )
+    if pageable:
+        got = _leiden._ld.symmetrize_directed(h_ip, indices=h_ix, data=h_w, use_weights=True, stream=stream)
+        ref = _leiden._ld.symmetrize_directed(
+            cp.asarray(h_ip), indices=cp.asarray(h_ix), data=cp.asarray(h_w), use_weights=True, stream=stream
+        )
+        for g, r in zip(got[:4], ref[:4], strict=True):
+            np.testing.assert_array_equal(cp.asnumpy(g), cp.asnumpy(r))
+        assert got[4:] == ref[4:]
+    else:
+        with pytest.raises(ValueError):
+            _leiden._ld.symmetrize_directed(h_ip, indices=h_ix, data=h_w, use_weights=True, stream=stream)
 
 
 @needs_native
@@ -2153,6 +2186,15 @@ def test_directed_complex_pack_fallback(dtype, device, monkeypatch):
     assert_same(native(mat, resolutions, directed=True), expected)
     assert host_pack_calls >= 2
     if not device:
+        # Cover host-return branch directly (even on non-ATS GPUs).
+        host_sym = _leiden._symmetrize(
+            SimpleNamespace(indptr=arcs.indptr, indices=arcs.indices, data=arcs.data, nnz=arcs.nnz, host=True),
+            arcs.shape[0],
+            float(arcs.data.max()),
+            directed=True,
+        )
+        assert host_sym.host is True
+        assert isinstance(host_sym.incoming, np.ndarray)
         # Also verify end-to-end through the public rsc.tl.leiden API with host scipy.sparse input.
         adata = AnnData(shape=(arcs.shape[0], 0))
         adata.obsp["connectivities"] = arcs
