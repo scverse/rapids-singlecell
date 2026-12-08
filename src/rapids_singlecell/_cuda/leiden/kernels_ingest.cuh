@@ -1508,6 +1508,437 @@ void register_narrow_indices(nb::module_& m) {
         "stream"_a = 0);
 }
 
+constexpr int kMaxInlineSymParts = 32;
+constexpr i64 kCrossSymChunk = 1ll << 21;  // 2M entries (~32 MiB max)
+
+template <typename WI>
+struct PartSymView {
+    int P = 0;
+    const i64* indptrs[kMaxInlineSymParts] = {};
+    const int* indices[kMaxInlineSymParts] = {};
+    const WI* data[kMaxInlineSymParts] = {};
+    i64 bounds[kMaxInlineSymParts + 1] = {};
+    bool weighted = true;
+};
+
+template <typename WI>
+__global__ void __launch_bounds__(kBlock)
+    ingest_verify_sym_parts_kernel(PartSymView<WI> view, int p, i64 nnz_p,
+                                   bool intra_only, u32* asym_flag) {
+    __shared__ i64 s_r0;
+    __shared__ i64 s_r1;
+    const int tid = threadIdx.x;
+    const int lane = tid & (kWarp - 1);
+    const i64 v0 = view.bounds[p];
+    const i64 v1 = view.bounds[p + 1];
+    const i64 n_local = v1 - v0;
+    if (n_local <= 0 || nnz_p <= 0) return;
+    const i64* ip = view.indptrs[p];
+    const int* ix = view.indices[p];
+    const WI* wd = view.data[p];
+    const i64 ntiles = (nnz_p + kSymTile - 1) / kSymTile;
+    u32 asym = 0;
+    for (i64 t = blockIdx.x; t < ntiles; t += gridDim.x) {
+        const i64 e0 = t * kSymTile;
+        const i64 e1 = e0 + kSymTile < nnz_p ? e0 + kSymTile : nnz_p;
+        if (tid == 0) s_r0 = csr_find_row(IdxPtr{ip, true}, n_local, e0);
+        if (tid == 1) s_r1 = csr_find_row(IdxPtr{ip, true}, n_local, e1 - 1);
+        __syncthreads();
+        const i64 r0 = s_r0;
+        const i64 r1 = s_r1;
+        i64 cur_lv = r0;
+        for (i64 j = e0 + tid; j < e1; j += kBlock) {
+            const i64 u = static_cast<i64>(__ldcs(&ix[j]));
+            if (u <= v0 + r0) continue;
+            i64 lv = r0;
+            if (r0 != r1) {
+                i64 lo = cur_lv, hi = r1 + 1;
+                while (lo + 1 < hi) {
+                    const i64 mid = lo + ((hi - lo) >> 1);
+                    if (ip[mid] <= j)
+                        lo = mid;
+                    else
+                        hi = mid;
+                }
+                cur_lv = lo;
+                lv = lo;
+            }
+            const i64 v = v0 + lv;
+            if (u <= v) continue;
+            if (intra_only && u >= v1) continue;
+            const WI w = __ldcs(&wd[j]);
+            if (view.weighted ? !(w > WI(0)) : (w == WI(0))) continue;
+            int q = p;
+            while (q + 1 < view.P && u >= view.bounds[q + 1]) ++q;
+            const i64 lu = u - view.bounds[q];
+            const i64 u_beg = view.indptrs[q][lu];
+            const i64 u_end = view.indptrs[q][lu + 1];
+            const int* q_ix = view.indices[q];
+            i64 lo = u_beg, hi = u_end;
+            while (lo < hi) {
+                const i64 mid = lo + ((hi - lo) >> 1);
+                if (static_cast<i64>(q_ix[mid]) < v)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            if (lo == u_end || static_cast<i64>(q_ix[lo]) != v) {
+                asym = 1;
+                break;
+            }
+            const WI rw = view.data[q][lo];
+            if (!(view.weighted ? (rw == w) : (rw != WI(0)))) {
+                asym = 1;
+                break;
+            }
+        }
+        if (__syncthreads_or(asym != 0)) break;
+    }
+    if (warp_or(asym) && lane == 0) atomicOr(asym_flag, 1u);
+}
+
+template <typename WI>
+__global__ void __launch_bounds__(kBlock) ingest_extract_cross_sym_kernel(
+    const i64* __restrict__ ip, const int* __restrict__ ix,
+    const WI* __restrict__ wd, bool weighted, i64 v0, i64 n_local, i64 e0,
+    i64 e1, i64 q_lo, i64 q_hi, int* __restrict__ out_u,
+    int* __restrict__ out_v, WI* __restrict__ out_w, int* __restrict__ count) {
+    __shared__ i64 s_r0;
+    __shared__ i64 s_r1;
+    const int tid = threadIdx.x;
+    const i64 ntiles = (e1 - e0 + kSymTile - 1) / kSymTile;
+    for (i64 t = blockIdx.x; t < ntiles; t += gridDim.x) {
+        const i64 te0 = e0 + t * kSymTile;
+        const i64 te1 = te0 + kSymTile < e1 ? te0 + kSymTile : e1;
+        if (tid == 0) s_r0 = csr_find_row(IdxPtr{ip, true}, n_local, te0);
+        if (tid == 1) s_r1 = csr_find_row(IdxPtr{ip, true}, n_local, te1 - 1);
+        __syncthreads();
+        const i64 r0 = s_r0;
+        const i64 r1 = s_r1;
+        i64 cur_lv = r0;
+        for (i64 j = te0 + tid; j < te1; j += kBlock) {
+            const i64 u = static_cast<i64>(__ldcs(&ix[j]));
+            if (u < q_lo || u >= q_hi) continue;
+            i64 lv = r0;
+            if (r0 != r1) {
+                i64 lo = cur_lv, hi = r1 + 1;
+                while (lo + 1 < hi) {
+                    const i64 mid = lo + ((hi - lo) >> 1);
+                    if (ip[mid] <= j)
+                        lo = mid;
+                    else
+                        hi = mid;
+                }
+                cur_lv = lo;
+                lv = lo;
+            }
+            const WI w = __ldcs(&wd[j]);
+            if (weighted ? !(w > WI(0)) : (w == WI(0))) continue;
+            const int o = atomicAdd(count, 1);
+            out_u[o] = static_cast<int>(u);
+            out_v[o] = static_cast<int>(v0 + lv);
+            out_w[o] = w;
+        }
+        __syncthreads();
+    }
+}
+
+template <typename WI>
+__global__ void __launch_bounds__(kBlock)
+    ingest_verify_cross_batch_kernel(const i64* __restrict__ q_ip,
+                                     const int* __restrict__ q_ix,
+                                     const WI* __restrict__ q_wd, bool weighted,
+                                     i64 q_v0, const int* __restrict__ in_u,
+                                     const int* __restrict__ in_v,
+                                     const WI* __restrict__ in_w, int m,
+                                     u32* asym_flag) {
+    const int lane = threadIdx.x & (kWarp - 1);
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    u32 asym = 0;
+    for (i64 idx = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < m; idx += stride) {
+        const i64 u = static_cast<i64>(in_u[idx]);
+        const i64 v = static_cast<i64>(in_v[idx]);
+        const WI w = in_w[idx];
+        const i64 lu = u - q_v0;
+        const i64 u_beg = q_ip[lu];
+        const i64 u_end = q_ip[lu + 1];
+        i64 lo = u_beg, hi = u_end;
+        while (lo < hi) {
+            const i64 mid = lo + ((hi - lo) >> 1);
+            if (static_cast<i64>(q_ix[mid]) < v)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        if (lo == u_end || static_cast<i64>(q_ix[lo]) != v) {
+            asym = 1;
+            break;
+        }
+        const WI rw = q_wd[lo];
+        if (!(weighted ? (rw == w) : (rw != WI(0)))) {
+            asym = 1;
+            break;
+        }
+    }
+    if (warp_or(asym) && lane == 0) atomicOr(asym_flag, 1u);
+}
+
+template <typename WI>
+bool run_verify_sym_parts(const std::vector<const i64*>& ip,
+                          const std::vector<const int*>& ix,
+                          const std::vector<const WI*>& wd,
+                          const std::vector<i64>& nnz,
+                          const std::vector<int>& devices,
+                          const std::vector<i64>& bounds, bool use_weights,
+                          bool peer) {
+    const int P = static_cast<int>(ip.size());
+    if (P <= 0) return true;
+    RestoreDevice restore;
+    bool all_same_dev = true;
+    for (int p = 1; p < P; ++p)
+        if (devices[p] != devices[0]) all_same_dev = false;
+    // Only access other partitions directly inside the kernel when they live on
+    // the same GPU; cross-GPU random binary searches over PCIe P2P are ~20x
+    // slower than bulk contiguous DMA + local VRAM binary search.
+    const bool direct_local = all_same_dev && P <= kMaxInlineSymParts;
+
+    // Step 1: verify intra-partition (or all upper-triangle if direct_p2p).
+    std::vector<u32*> d_flags(P, nullptr);
+    std::vector<cudaStream_t> streams(P, nullptr);
+    auto cleanup_flags = [&]() noexcept {
+        RestoreDevice r(/*strict=*/false);
+        for (int p = 0; p < P; ++p) {
+            if (cudaSetDevice(devices[p]) == cudaSuccess) {
+                if (streams[p]) {
+                    cudaStreamSynchronize(streams[p]);
+                    cudaStreamDestroy(streams[p]);
+                }
+                if (d_flags[p]) cudaFree(d_flags[p]);
+            }
+        }
+        cudaGetLastError();
+    };
+    try {
+        for (int p = 0; p < P; ++p) {
+            cuda_check(cudaSetDevice(devices[p]), "leiden: verify_sym dev");
+            cuda_check(
+                cudaStreamCreateWithFlags(&streams[p], cudaStreamNonBlocking),
+                "leiden: verify_sym stream");
+            cuda_check(cudaMalloc(&d_flags[p], sizeof(u32)),
+                       "leiden: verify_sym flag");
+            cuda_check(cudaMemsetAsync(d_flags[p], 0, sizeof(u32), streams[p]),
+                       "leiden: verify_sym clear");
+        }
+        if (direct_local) {
+            PartSymView<WI> view;
+            view.P = P;
+            view.weighted = use_weights;
+            for (int p = 0; p < P; ++p) {
+                view.indptrs[p] = ip[p];
+                view.indices[p] = ix[p];
+                view.data[p] = wd[p];
+                view.bounds[p] = bounds[p];
+            }
+            view.bounds[P] = bounds[P];
+            for (int p = 0; p < P; ++p) {
+                if (nnz[p] <= 0) continue;
+                cuda_check(cudaSetDevice(devices[p]), "leiden: verify_sym dev");
+                const i64 ntiles = (nnz[p] + kSymTile - 1) / kSymTile;
+                ingest_verify_sym_parts_kernel<WI>
+                    <<<grid_occ(ingest_verify_sym_parts_kernel<WI>, ntiles, 1),
+                       kBlock, 0, streams[p]>>>(view, p, nnz[p],
+                                                /*intra_only=*/false,
+                                                d_flags[p]);
+                CUDA_CHECK_LAST_ERROR(ingest_verify_sym_parts_kernel);
+            }
+        } else {
+            // Check intra-partition upper-triangle entries locally on each GPU.
+            for (int p = 0; p < P; ++p) {
+                if (nnz[p] <= 0) continue;
+                cuda_check(cudaSetDevice(devices[p]), "leiden: verify_sym dev");
+                PartSymView<WI> view;
+                view.P = 1;
+                view.weighted = use_weights;
+                view.indptrs[0] = ip[p];
+                view.indices[0] = ix[p];
+                view.data[0] = wd[p];
+                view.bounds[0] = bounds[p];
+                view.bounds[1] = bounds[p + 1];
+                const i64 ntiles = (nnz[p] + kSymTile - 1) / kSymTile;
+                ingest_verify_sym_parts_kernel<WI>
+                    <<<grid_occ(ingest_verify_sym_parts_kernel<WI>, ntiles, 1),
+                       kBlock, 0, streams[p]>>>(view, 0, nnz[p],
+                                                /*intra_only=*/true,
+                                                d_flags[p]);
+                CUDA_CHECK_LAST_ERROR(ingest_verify_sym_parts_kernel);
+            }
+        }
+        bool symmetric = true;
+        for (int p = 0; p < P; ++p) {
+            cuda_check(cudaSetDevice(devices[p]), "leiden: verify_sym dev");
+            u32 f = 0;
+            cuda_check(cudaMemcpyAsync(&f, d_flags[p], sizeof(u32),
+                                       cudaMemcpyDeviceToHost, streams[p]),
+                       "leiden: verify_sym read");
+            cuda_check(cudaStreamSynchronize(streams[p]),
+                       "leiden: verify_sym sync");
+            if (f != 0) symmetric = false;
+        }
+        if (direct_local || !symmetric) {
+            cleanup_flags();
+            return symmetric;
+        }
+
+        // Step 2 (!direct_local): verify cross-partition upper-triangle edges
+        // (p < q) in bounded kCrossSymChunk batches using bulk DMA + local
+        // VRAM binary search on partition q.
+        for (int p = 0; p < P && symmetric; ++p) {
+            if (nnz[p] <= 0) continue;
+            const i64 n_local = bounds[p + 1] - bounds[p];
+            if (n_local <= 0) continue;
+            const i64 chunk = std::min<i64>(nnz[p], kCrossSymChunk);
+            int *pu = nullptr, *pv = nullptr, *pcnt = nullptr;
+            WI* pw = nullptr;
+            cuda_check(cudaSetDevice(devices[p]), "leiden: verify_sym dev");
+            auto free_p = [&]() noexcept {
+                RestoreDevice r(/*strict=*/false);
+                if (cudaSetDevice(devices[p]) == cudaSuccess) {
+                    if (pu) cudaFree(pu);
+                    if (pv) cudaFree(pv);
+                    if (pw) cudaFree(pw);
+                    if (pcnt) cudaFree(pcnt);
+                }
+            };
+            try {
+                cuda_check(cudaMalloc(&pu, static_cast<std::size_t>(chunk) *
+                                               sizeof(int)),
+                           "leiden: cross sym pu");
+                cuda_check(cudaMalloc(&pv, static_cast<std::size_t>(chunk) *
+                                               sizeof(int)),
+                           "leiden: cross sym pv");
+                cuda_check(cudaMalloc(&pw, static_cast<std::size_t>(chunk) *
+                                               sizeof(WI)),
+                           "leiden: cross sym pw");
+                cuda_check(cudaMalloc(&pcnt, sizeof(int)),
+                           "leiden: cross sym pcnt");
+                for (int q = p + 1; q < P && symmetric; ++q) {
+                    if (bounds[q + 1] <= bounds[q]) continue;
+                    int *qu = nullptr, *qv = nullptr;
+                    WI* qw = nullptr;
+                    auto free_q = [&]() noexcept {
+                        RestoreDevice r(/*strict=*/false);
+                        if (cudaSetDevice(devices[q]) == cudaSuccess) {
+                            if (qu) cudaFree(qu);
+                            if (qv) cudaFree(qv);
+                            if (qw) cudaFree(qw);
+                        }
+                    };
+                    try {
+                        cuda_check(cudaSetDevice(devices[q]),
+                                   "leiden: verify_sym dev");
+                        cuda_check(
+                            cudaMalloc(&qu, static_cast<std::size_t>(chunk) *
+                                                sizeof(int)),
+                            "leiden: cross sym qu");
+                        cuda_check(
+                            cudaMalloc(&qv, static_cast<std::size_t>(chunk) *
+                                                sizeof(int)),
+                            "leiden: cross sym qv");
+                        cuda_check(
+                            cudaMalloc(&qw, static_cast<std::size_t>(chunk) *
+                                                sizeof(WI)),
+                            "leiden: cross sym qw");
+                        for (i64 e0 = 0; e0 < nnz[p] && symmetric;
+                             e0 += chunk) {
+                            const i64 e1 = std::min(nnz[p], e0 + chunk);
+                            cuda_check(cudaSetDevice(devices[p]),
+                                       "leiden: verify_sym dev");
+                            cuda_check(cudaMemsetAsync(pcnt, 0, sizeof(int),
+                                                       streams[p]),
+                                       "leiden: cross sym zero");
+                            const i64 ntiles =
+                                (e1 - e0 + kSymTile - 1) / kSymTile;
+                            ingest_extract_cross_sym_kernel<WI>
+                                <<<grid_occ(ingest_extract_cross_sym_kernel<WI>,
+                                            ntiles, 1),
+                                   kBlock, 0, streams[p]>>>(
+                                    ip[p], ix[p], wd[p], use_weights, bounds[p],
+                                    n_local, e0, e1, bounds[q], bounds[q + 1],
+                                    pu, pv, pw, pcnt);
+                            CUDA_CHECK_LAST_ERROR(
+                                ingest_extract_cross_sym_kernel);
+                            int m = 0;
+                            cuda_check(cudaMemcpyAsync(&m, pcnt, sizeof(int),
+                                                       cudaMemcpyDeviceToHost,
+                                                       streams[p]),
+                                       "leiden: cross sym cnt");
+                            cuda_check(cudaStreamSynchronize(streams[p]),
+                                       "leiden: cross sym sync");
+                            if (m <= 0) continue;
+                            const std::size_t mc = static_cast<std::size_t>(m);
+                            auto copy_pq = [&](void* dst, const void* src,
+                                               std::size_t bytes,
+                                               const char* msg) {
+                                if (peer && devices[p] != devices[q]) {
+                                    cuda_check(
+                                        cudaMemcpyPeerAsync(dst, devices[q],
+                                                            src, devices[p],
+                                                            bytes, streams[p]),
+                                        msg);
+                                } else {
+                                    cuda_check(
+                                        cudaMemcpyAsync(dst, src, bytes,
+                                                        cudaMemcpyDefault,
+                                                        streams[p]),
+                                        msg);
+                                }
+                            };
+                            copy_pq(qu, pu, mc * sizeof(int),
+                                    "leiden: cross sym copy u");
+                            copy_pq(qv, pv, mc * sizeof(int),
+                                    "leiden: cross sym copy v");
+                            copy_pq(qw, pw, mc * sizeof(WI),
+                                    "leiden: cross sym copy w");
+                            cuda_check(cudaStreamSynchronize(streams[p]),
+                                       "leiden: cross sym copy sync");
+                            cuda_check(cudaSetDevice(devices[q]),
+                                       "leiden: verify_sym dev");
+                            ingest_verify_cross_batch_kernel<WI>
+                                <<<grid_items(m), kBlock, 0, streams[q]>>>(
+                                    ip[q], ix[q], wd[q], use_weights, bounds[q],
+                                    qu, qv, qw, m, d_flags[q]);
+                            CUDA_CHECK_LAST_ERROR(
+                                ingest_verify_cross_batch_kernel);
+                            u32 f = 0;
+                            cuda_check(cudaMemcpyAsync(
+                                           &f, d_flags[q], sizeof(u32),
+                                           cudaMemcpyDeviceToHost, streams[q]),
+                                       "leiden: cross sym read");
+                            cuda_check(cudaStreamSynchronize(streams[q]),
+                                       "leiden: cross sym q sync");
+                            if (f != 0) symmetric = false;
+                        }
+                    } catch (...) {
+                        free_q();
+                        throw;
+                    }
+                    free_q();
+                }
+            } catch (...) {
+                free_p();
+                throw;
+            }
+            free_p();
+        }
+        cleanup_flags();
+        return symmetric;
+    } catch (...) {
+        cleanup_flags();
+        throw;
+    }
+}
+
 inline void register_ingest(nb::module_& m) {
     register_ingest_api(m);
     REGISTER_GPU_BINDINGS(register_narrow_indices, m);
@@ -1546,6 +1977,50 @@ inline void register_ingest(nb::module_& m) {
             return info_dict(r, idx64);
         },
         "parts"_a);
+    m.def(
+        "verify_sym_parts",
+        [](std::vector<nb::ndarray<const i64, nb::c_contig>> indptrs,
+           std::vector<nb::ndarray<const int, nb::c_contig>> indices,
+           std::vector<any_ro_array> data, std::vector<int> devices,
+           std::vector<long long> bounds, bool use_weights, bool peer) {
+            const std::size_t P = indptrs.size();
+            if (P == 0 || indices.size() != P || data.size() != P ||
+                devices.size() != P || bounds.size() != P + 1)
+                throw std::invalid_argument(
+                    "leiden: verify_sym_parts mismatched partition lists");
+            const bool f32 = check_data_is_f32(data[0]);
+            for (std::size_t p = 1; p < P; ++p) {
+                if (check_data_is_f32(data[p]) != f32)
+                    throw std::invalid_argument(
+                        "leiden: verify_sym_parts mixed data dtypes");
+            }
+            std::vector<const i64*> ip(P);
+            std::vector<const int*> ix(P);
+            std::vector<i64> nnz(P);
+            std::vector<i64> b(bounds.begin(), bounds.end());
+            for (std::size_t p = 0; p < P; ++p) {
+                ip[p] = indptrs[p].data();
+                ix[p] = indices[p].data();
+                nnz[p] = static_cast<i64>(indices[p].shape(0));
+            }
+            if (f32) {
+                std::vector<const float*> wd(P);
+                for (std::size_t p = 0; p < P; ++p)
+                    wd[p] = static_cast<const float*>(data[p].data());
+                nb::gil_scoped_release rel;
+                return run_verify_sym_parts<float>(ip, ix, wd, nnz, devices, b,
+                                                   use_weights, peer);
+            }
+            std::vector<const double*> wd(P);
+            for (std::size_t p = 0; p < P; ++p)
+                wd[p] = static_cast<const double*>(data[p].data());
+            nb::gil_scoped_release rel;
+            return run_verify_sym_parts<double>(ip, ix, wd, nnz, devices, b,
+                                                use_weights, peer);
+        },
+        "indptrs"_a.noconvert(), nb::kw_only(), "indices"_a.noconvert(),
+        "data"_a.noconvert(), "devices"_a, "bounds"_a, "use_weights"_a,
+        "peer"_a);
 }
 
 }  // namespace leiden

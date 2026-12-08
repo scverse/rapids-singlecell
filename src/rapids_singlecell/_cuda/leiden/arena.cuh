@@ -532,7 +532,8 @@ struct Level0Bufs {
 
     void carve(Carver& c, const LayoutParams& p) {
         const bool need_idx = p.idx64_input || p.host_input;
-        indptr = p.borrow_indptr ? nullptr : c.take<i64>(p.n_owned() + 1);
+        const i64 n_ip = p.partitioned ? p.n_owned() : p.n;
+        indptr = p.borrow_indptr ? nullptr : c.take<i64>(n_ip + 1);
         indices = need_idx ? c.take<int>(p.nnz) : nullptr;
         wf32 = (p.host_input && p.wkind == WKind::F32) ? c.take<float>(p.nnz)
                                                        : nullptr;

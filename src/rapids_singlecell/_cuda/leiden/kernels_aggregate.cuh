@@ -441,7 +441,7 @@ __global__ void __launch_bounds__(kBlock, 4) agg_gather_block_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices, EdgeW<K> w,
     const i64* __restrict__ khat, const int* __restrict__ cmap, i64 v0,
     const int* __restrict__ mstart, const int* __restrict__ members,
-    const i64* __restrict__ woff, const int* __restrict__ clist, i64 n_list,
+    const i64* __restrict__ woff, int* __restrict__ clist, i64 n_list,
     int* __restrict__ giant_list, GatherClasses gc,
     const i64* __restrict__ out_off, int* __restrict__ out_idx,
     OW* __restrict__ out_w, i64* __restrict__ cdeg, i64* __restrict__ khat_next,
@@ -465,6 +465,7 @@ __global__ void __launch_bounds__(kBlock, 4) agg_gather_block_kernel(
     const i64 count = ctl->gather_list_count[kGatherBlock];
     for (i64 i = blockIdx.x; i < count; i += gridDim.x) {
         const int c = clist[n_list - 1 - i];
+        if (c < 0) continue;  // deferred to giant_list in pass 1
         const i64 win = woff[c + 1] - woff[c];
         if (win < win_lo || win > win_hi) continue;  // block-uniform
         const i64 m0 = mstart[c], m1 = mstart[c + 1];
@@ -553,6 +554,7 @@ __global__ void __launch_bounds__(kBlock, 4) agg_gather_block_kernel(
                             const int ig =
                                 atomicAdd(&ctl->gather_giant_count, 1);
                             giant_list[ig] = c;
+                            clist[n_list - 1 - i] = -1;
                             atomicAdd(
                                 reinterpret_cast<u64*>(&ctl->gather_giant_win),
                                 static_cast<u64>(win));
@@ -851,12 +853,9 @@ void gather_calls(KernelCall* c, bool on, const i64* indptr, const int* indices,
                   const i64* out_off, int* out_idx, OW* out_w, Control* ctl,
                   const HubScratch& hs, i64 v0 = 0,
                   const int* members = nullptr, i64* cdeg_out = nullptr,
-                  i64* khat_out = nullptr) {
+                  i64* khat_out = nullptr, int* giant_list = nullptr) {
     const int* mem = members ? members : ab.members;
-    i64* cdeg = cdeg_out ? cdeg_out : ab.cdeg;
-    // ab.member_count is free after agg_scatter_kernel and never overlaps
-    // ab.clist_wide (which kGatherWide reads in both pass 1 and pass 2).
-    int* giant_list = ab.member_count;
+    i64* cdeg = cdeg_out;
     c[0].set(on, agg_gather_warp_kernel<K, kAggWarpSlots, kWarpsPerBlock, OW>,
              dim3(grid_occ(
                  agg_gather_warp_kernel<K, kAggWarpSlots, kWarpsPerBlock, OW>,
@@ -1443,7 +1442,7 @@ AggregatePlan<OW> aggregate_begin(
     gather_calls<K, OW>(&c[k], on, indptr, indices, w, khat, n, nnz, cmap, ab,
                         opt.gather, opt.low_memory ? nullptr : ab.window_offset,
                         plan.h_idx, plan.h_w, ctl, hs, v0, mem, ab.cdeg,
-                        khat_out);
+                        khat_out, ab.member_count);
     k += 4;
     scan_calls(&c[k], ScanArray<i64, i64>{ab.cdeg}, ab.indptr_next, n + 1, cub,
                cub_bytes);
@@ -1460,7 +1459,7 @@ AggregatePlan<OW> aggregate_begin(
             rc[0].set(true, agg_reset_replay_kernel, dim3(1), dim3(1), 0, ctl);
             gather_calls<K, OW>(&rc[1], on, indptr, indices, w, khat, n, nnz,
                                 cmap, ab, gc, out_off, out_idx, out_w, ctl, hs,
-                                v0, mem, nullptr, nullptr);
+                                v0, mem, nullptr, nullptr, nullptr);
             launch_chain(rc, nullptr, st);
         };
     }

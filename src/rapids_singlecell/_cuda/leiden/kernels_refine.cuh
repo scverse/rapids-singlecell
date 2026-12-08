@@ -464,7 +464,7 @@ __global__ void forest_chase1_kernel(const int* __restrict__ hn, i64 n,
             fnxt = order_f(ctx_order, nxt);
         }
         if (now != v) {
-            root[v] = now;
+            global_store_relaxed(&root[v], now);
             global_store_relaxed(&root[now], now);
         }
     }
@@ -649,7 +649,7 @@ __global__ void forest_chase2_part_kernel(
             } else {
                 rv = root[v];
             }
-            if (rv != v) multi_flag[rv] = 1;
+            if (rv != v) global_store_relaxed_u8(&multi_flag[rv], 1);
             if (rv >= v0 && rv < v1) owned_rv = rv;
         }
         const unsigned gm = __match_any_sync(kFullMask, owned_rv);

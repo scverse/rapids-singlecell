@@ -277,6 +277,7 @@ def leiden(
         directed=directed,
         use_dask=use_dask,
         theta=theta,
+        multi_gpu=multi_gpu,
         clustering_args=clustering_args,
     )
     if flavor == "cugraph" and multi_gpu is not None and multi_gpu is not False:
@@ -404,6 +405,7 @@ def _validate_flavor(
     directed: bool | None,
     use_dask: bool,
     theta: float | None,
+    multi_gpu: bool | int | list[int] | str | None = None,
     clustering_args: dict,
 ) -> Literal["rsc", "cugraph"]:
     deprecate_cugraph = _DEFAULT_FLAVOR == "rsc"
@@ -425,7 +427,10 @@ def _validate_flavor(
             msg = f"flavor must be either 'rsc' or 'cugraph', but {flavor!r} was passed."
             raise ValueError(msg)
     if directed:
-        msg = f"Cannot use flavor={flavor!r} with a directed graph."
+        if multi_gpu is not None and multi_gpu is not False:
+            msg = f"Cannot use flavor={flavor!r} with a directed graph (multi_gpu={multi_gpu!r} requires an undirected graph)."
+        else:
+            msg = f"Cannot use flavor={flavor!r} with a directed graph."
         raise ValueError(msg)
     if clustering_args.pop("partition_type", None) is not None:
         msg = f"Do not pass in partition_type argument when using flavor={flavor!r}."
@@ -766,7 +771,11 @@ class _ArenaBlocks:
         tight: bool = False,
     ) -> None:
         self.live: dict[int, cp.ndarray] = {}
-        self.free_list: list[cp.ndarray] = list(cached) if cached is not None else []
+        if cached is not None:
+            self.free_list: list[cp.ndarray] = list(cached)
+            cached.clear()
+        else:
+            self.free_list = []
         self.ready = ready
         self.tight = tight
         self._lock = Lock()
@@ -896,8 +905,8 @@ def _leiden_single(graph: SimpleNamespace, args: dict, n: int) -> list[SimpleNam
                 arena_free=blocks.free,
             )
         free_arena = blocks.take_free()
-    ws_bytes = _cache_workspace(workspace)
-    _cache_arena(device, free_arena, ws_bytes)
+    _cache_workspace(workspace)
+    _cache_arena(device, free_arena)
     return _results(codes, out)
 
 
@@ -1010,7 +1019,27 @@ def _ingest_host_parts(graph, n, n_parts, devices, *, use_weights):
         msg = "data and indices must have equal length"
         raise ValueError(msg)
     parts, checks = _split_rows(graph, n_parts, devices, owned=False, check_weights=use_weights)
-    return parts, _ld.merge_ingest_checks(checks)
+    parts.counted = [int(c["nnz_counted"]) for c in checks]
+    info = _ld.merge_ingest_checks(checks)
+    if (
+        info["symmetric"]
+        and info["canonical"]
+        and not info["neg"]
+        and not info["nonfinite"]
+        and info["nnz_counted"] > 0
+        and not _ld.verify_sym_parts(
+            parts.indptrs,
+            indices=parts.indices,
+            data=parts.data,
+            devices=parts.devices,
+            bounds=parts.bounds,
+            use_weights=use_weights,
+            peer=_peer_copies_work(sorted(set(parts.devices))),
+        )
+    ):
+        info["symmetric"] = False
+        info["flags"] = int(info["flags"]) | (1 << 3)
+    return parts, info
 
 
 def _rows_on(array, device: int, *, view: bool, narrow_n=None) -> cp.ndarray:
@@ -1106,8 +1135,8 @@ def _leiden_partitioned(
             # The driver synchronizes on failure. Drop the failed arena and
             # reuse the fixed workspaces and seeds for the two-pass contraction.
             traceback.clear_frames(err.__traceback__)
-    ws_bytes = _cache_mg_workspaces(key, workspaces)
-    _cache_mg_arena(key, free_arena, ws_bytes)
+    _cache_mg_workspaces(key, workspaces)
+    _cache_mg_arena(key, free_arena)
     return _results(codes, out)
 
 
@@ -1431,7 +1460,14 @@ def _ingest(csr, *, use_weights: bool, host_input: bool, split=None, read_only: 
                     if graph.nnz:
                         graph, asymmetric_underflow = _canonicalize(graph, info["wmax"], pinned_ptr=pinned.ptr)
                 else:
-                    graph = _canonicalize_host_parts(graph, parts, n, units=units, max_weight=info["wmax"])
+                    graph = _canonicalize_host_parts(
+                        graph,
+                        parts,
+                        n,
+                        units=units,
+                        drop_ignored=info["nnz_counted"] < graph.nnz,
+                        max_weight=info["wmax"],
+                    )
             else:
                 asymmetric_underflow = False
                 msg = "adjacency is not symmetric; clustering A + A.T instead."
@@ -1455,7 +1491,7 @@ def _nonzero_mask(data: np.ndarray | cp.ndarray) -> np.ndarray | cp.ndarray:
     return data != 0
 
 
-def _drop_ignored_entries(graph: SimpleNamespace, counted: int) -> SimpleNamespace:
+def _drop_ignored_entries(graph: SimpleNamespace, counted: int, *, row_offset: int = 0) -> SimpleNamespace:
     """Strip ignored diagonal and zero entries in bounded chunks."""
     xp = np if graph.host else cp
     n = graph.indptr.shape[0] - 1
@@ -1475,7 +1511,7 @@ def _drop_ignored_entries(graph: SimpleNamespace, counted: int) -> SimpleNamespa
             if nz.size:
                 rows = xp.searchsorted(graph.indptr, nz + i, side="right") - 1
                 cols = graph.indices[i:end][nz]
-                mask = cols != rows
+                mask = cols != rows + row_offset
                 kept_cols = cols[mask]
                 if kept_cols.size:
                     kept_rows = rows[mask]
@@ -1554,7 +1590,9 @@ def _copy_to_device(src: np.ndarray, dst: cp.ndarray, *, narrow_n=None) -> None:
         stream.synchronize()
 
 
-def _canonicalize_host_parts(graph, parts, n, *, units, max_weight: float = 0.0):
+def _canonicalize_host_parts(
+    graph, parts, n, *, units, drop_ignored: bool = False, max_weight: float = 0.0
+):
     """Sort each owner's rows on its GPU and join them on the host for the next global check."""
     scale = None
     if (
@@ -1571,20 +1609,28 @@ def _canonicalize_host_parts(graph, parts, n, *, units, max_weight: float = 0.0)
     for p, device in enumerate(parts.devices):
         r0, r1 = parts.bounds[p : p + 2]
         e0, e1 = graph.indptr[[r0, r1]]
-        local = SimpleNamespace(indptr=parts.indptrs[p], indices=parts.indices[p], nnz=e1 - e0)
+        local = SimpleNamespace(indptr=parts.indptrs[p], indices=parts.indices[p], nnz=e1 - e0, host=False)
         with cp.cuda.Device(device):
             try:
                 with _cuda_memory_errors():
-                    local.data = (parts.data[p] != 0).astype(cp.float32) if units else parts.data[p]
+                    local.data = _nonzero_mask(parts.data[p]).astype(cp.float32) if units else parts.data[p]
+                    if drop_ignored and local.nnz:
+                        local = _drop_ignored_entries(local, parts.counted[p], row_offset=r0)
+                        local.nnz = int(local.indices.shape[0])
                     result = _canonicalize(local, scale=scale)[0] if local.nnz else local
             except MemoryError:
                 # A long row can require more sort scratch than the owner's free memory.
-                local.indptr, local.indices, local.data = (
-                    graph.indptr[r0 : r1 + 1] - e0,
-                    graph.indices[e0:e1],
-                    graph.data[e0:e1],
+                local = SimpleNamespace(
+                    indptr=graph.indptr[r0 : r1 + 1] - e0,
+                    indices=graph.indices[e0:e1],
+                    data=graph.data[e0:e1],
+                    nnz=e1 - e0,
+                    host=True,
                 )
-                result = _canonicalize_host(local, n, scale=scale)
+                if drop_ignored and local.nnz:
+                    local = _drop_ignored_entries(local, parts.counted[p], row_offset=r0)
+                    local.nnz = int(local.indices.shape[0])
+                result = _canonicalize_host(local, n, scale=scale) if local.nnz else local
             end = total + result.indices.size
             np.add(cp.asnumpy(result.indptr), total, dtype=np.int64, out=ip[r0 : r1 + 1])
             indices[total:end] = cp.asnumpy(result.indices)
@@ -1839,26 +1885,26 @@ def _pop_cached_arena(device: int, kind: int | None) -> list[cp.ndarray]:
     return [b for b in blocks if kind in (None, _memory_kind(b))]
 
 
-def _cache_workspace(buffer: cp.ndarray) -> int:
+def _cache_workspace(buffer: cp.ndarray) -> None:
     device = cp.cuda.Device().id
     limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(device) // 16)
-    if buffer.nbytes <= limit and _workspace_cache_applies():
+    existing = _WORKSPACE_CACHE.get(device)
+    used = _cached_bytes_on(device) - (existing.nbytes if existing is not None else 0)
+    if _workspace_cache_applies() and used + buffer.nbytes <= limit:
         _WORKSPACE_CACHE[device] = buffer
-        return buffer.nbytes
-    return 0
 
 
-def _cache_arena(device: int, blocks: list[cp.ndarray], ws_bytes: int) -> None:
+def _cache_arena(device: int, blocks: list[cp.ndarray]) -> None:
     if not blocks or not _workspace_cache_applies():
         return
     limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(device) // 16)
-    budget = limit - ws_bytes
-    if budget <= 0:
+    existing = sum(blk.nbytes for blk in _ARENA_CACHE.get(device, ()))
+    used = _cached_bytes_on(device) - existing
+    if used >= limit:
         return
     kept: list[cp.ndarray] = []
-    used = 0
     for blk in sorted(blocks, key=lambda b: b.nbytes, reverse=True):
-        if blk.device.id == device and used + blk.nbytes <= budget and len(kept) < _MAX_ARENA_CACHE_BLOCKS:
+        if blk.device.id == device and used + blk.nbytes <= limit and len(kept) < _MAX_ARENA_CACHE_BLOCKS:
             kept.append(blk)
             used += blk.nbytes
     if kept:
@@ -1905,31 +1951,40 @@ def _pop_cached_mg_arena(key: tuple[int, ...], kind: int) -> list[cp.ndarray]:
     return [b for b in blocks if _memory_kind(b) == kind]
 
 
-def _cache_mg_workspaces(key: tuple[int, ...], workspaces: list[cp.ndarray]) -> dict[int, int]:
+def _cache_mg_workspaces(key: tuple[int, ...], workspaces: list[cp.ndarray]) -> None:
     """Cache multi-GPU workspaces if every device stays within its cache budget."""
     if not workspaces or not _workspace_cache_applies():
-        return {}
+        return
     per_dev: dict[int, int] = {}
     for ws in workspaces:
         dev = ws.device.id
         per_dev[dev] = per_dev.get(dev, 0) + ws.nbytes
-    if all(nbytes <= min(_WORKSPACE_CACHE_BYTES, _device_total_mem(dev) // 16) for dev, nbytes in per_dev.items()):
+    old_dev: dict[int, int] = {}
+    for ws in _MG_WORKSPACE_CACHE.get(key, ()):
+        dev = ws.device.id
+        old_dev[dev] = old_dev.get(dev, 0) + ws.nbytes
+    if all(
+        _cached_bytes_on(dev) - old_dev.get(dev, 0) + nbytes
+        <= min(_WORKSPACE_CACHE_BYTES, _device_total_mem(dev) // 16)
+        for dev, nbytes in per_dev.items()
+    ):
         _MG_WORKSPACE_CACHE[key] = workspaces
-        return per_dev
-    return {}
 
 
-def _cache_mg_arena(key: tuple[int, ...], blocks: list[cp.ndarray], ws_bytes: dict[int, int]) -> None:
+def _cache_mg_arena(key: tuple[int, ...], blocks: list[cp.ndarray]) -> None:
     if not blocks or not _workspace_cache_applies():
         return
-    used: dict[int, int] = {}
+    old_dev: dict[int, int] = {}
+    for blk in _MG_ARENA_CACHE.get(key, ()):
+        dev = blk.device.id
+        old_dev[dev] = old_dev.get(dev, 0) + blk.nbytes
+    used: dict[int, int] = {dev: _cached_bytes_on(dev) - old_dev.get(dev, 0) for dev in set(key)}
     kept: list[cp.ndarray] = []
     for blk in sorted(blocks, key=lambda b: b.nbytes, reverse=True):
         dev = blk.device.id
         limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(dev) // 16)
-        budget = limit - ws_bytes.get(dev, 0)
-        cur = used.get(dev, 0)
-        if cur + blk.nbytes <= budget and len(kept) < _MAX_ARENA_CACHE_BLOCKS * len(set(key)):
+        cur = used.get(dev, _cached_bytes_on(dev) - old_dev.get(dev, 0))
+        if cur + blk.nbytes <= limit and len(kept) < _MAX_ARENA_CACHE_BLOCKS * len(set(key)):
             kept.append(blk)
             used[dev] = cur + blk.nbytes
     if kept:

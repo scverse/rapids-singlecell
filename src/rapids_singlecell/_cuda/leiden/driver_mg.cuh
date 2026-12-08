@@ -188,6 +188,7 @@ struct NcclApi {
     static constexpr int kSuccess = 0;
     static constexpr int kUnhandledCudaError = 1;
     static constexpr int kSystemError = 2;
+    static constexpr int kInProgress = 7;
     static constexpr int kSum = 0;
     static constexpr int kUint8 = 1;
     static constexpr int kUint32 = 3;
@@ -196,6 +197,7 @@ struct NcclApi {
     using FnCommInitAll = int (*)(Comm*, int, const int*);
     using FnCommDestroy = int (*)(Comm);
     using FnCommAbort = int (*)(Comm);
+    using FnCommGetAsyncError = int (*)(Comm, int*);
     using FnGetErrorString = const char* (*)(int);
     using FnGroupStart = int (*)();
     using FnGroupEnd = int (*)();
@@ -214,6 +216,7 @@ struct NcclApi {
     FnCommInitAll comm_init_all = nullptr;
     FnCommDestroy comm_destroy = nullptr;
     FnCommAbort comm_abort = nullptr;
+    FnCommGetAsyncError comm_get_async_error = nullptr;
     FnGetErrorString get_error_string = nullptr;
     FnGroupStart group_start = nullptr;
     FnGroupEnd group_end = nullptr;
@@ -223,9 +226,14 @@ struct NcclApi {
     FnSend send = nullptr;
     FnRecv recv = nullptr;
 
-    static std::string& hint_path() {
-        static std::string path;
-        return path;
+    static void set_hint_path(const std::string& path) {
+        std::lock_guard<std::mutex> lk(hint_mutex());
+        hint_path_storage() = path;
+    }
+
+    static std::string get_hint_path() {
+        std::lock_guard<std::mutex> lk(hint_mutex());
+        return hint_path_storage();
     }
 
     static NcclApi& instance() {
@@ -238,7 +246,7 @@ struct NcclApi {
         if (loaded.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lk(mu_);
         if (loaded.load(std::memory_order_relaxed)) return;
-        const std::string& hint = hint_path();
+        const std::string hint = get_hint_path();
         const char* candidates[2] = {
             "libnccl.so.2",
             hint.empty() ? nullptr : hint.c_str(),
@@ -255,6 +263,8 @@ struct NcclApi {
             auto c_dest =
                 reinterpret_cast<FnCommDestroy>(sym("ncclCommDestroy"));
             auto c_abort = reinterpret_cast<FnCommAbort>(sym("ncclCommAbort"));
+            auto c_async = reinterpret_cast<FnCommGetAsyncError>(
+                sym("ncclCommGetAsyncError"));
             auto c_err =
                 reinterpret_cast<FnGetErrorString>(sym("ncclGetErrorString"));
             auto c_gs = reinterpret_cast<FnGroupStart>(sym("ncclGroupStart"));
@@ -270,6 +280,7 @@ struct NcclApi {
                 comm_init_all = c_init;
                 comm_destroy = c_dest;
                 comm_abort = c_abort;
+                comm_get_async_error = c_async;
                 get_error_string = c_err;
                 group_start = c_gs;
                 group_end = c_ge;
@@ -285,33 +296,56 @@ struct NcclApi {
         }
     }
 
+    bool detect_oom(const std::vector<int>* devs = nullptr) const noexcept {
+        bool oom = false;
+        const cudaError_t cur_err = cudaGetLastError();
+        if (cur_err == cudaErrorMemoryAllocation) oom = true;
+        if (devs && !devs->empty()) {
+            RestoreDevice restore(/*strict=*/false);
+            for (int d : *devs) {
+                if (cudaSetDevice(d) == cudaSuccess &&
+                    cudaGetLastError() == cudaErrorMemoryAllocation) {
+                    oom = true;
+                }
+            }
+        }
+        return oom;
+    }
+
+    [[noreturn]] void throw_error(int res, const char* what, bool oom) const {
+        const char* msg =
+            get_error_string ? get_error_string(res) : "unknown NCCL error";
+        if (!oom && (res == kSystemError || res == kUnhandledCudaError)) {
+            if (msg && (std::strstr(msg, "out of memory") != nullptr ||
+                        std::strstr(msg, "Out of memory") != nullptr ||
+                        std::strstr(msg, "allocation") != nullptr ||
+                        std::strstr(msg, "ENOMEM") != nullptr)) {
+                oom = true;
+            }
+        }
+        std::string full = std::string(what) + ": " + msg;
+        if (oom && full.find("out of memory") == std::string::npos)
+            full += " (out of memory)";
+        throw std::runtime_error(full);
+    }
+
     void check(int res, const char* what,
                const std::vector<int>* devs = nullptr) const {
         if (res != kSuccess) {
-            bool oom = false;
-            const cudaError_t cur_err = cudaGetLastError();
-            if (cur_err == cudaErrorMemoryAllocation) oom = true;
-            if (devs && !devs->empty()) {
-                int prev_dev = -1;
-                const bool have_prev =
-                    (cudaGetDevice(&prev_dev) == cudaSuccess);
-                for (int d : *devs) {
-                    if (cudaSetDevice(d) == cudaSuccess &&
-                        cudaGetLastError() == cudaErrorMemoryAllocation) {
-                        oom = true;
-                    }
-                }
-                if (have_prev) (void)cudaSetDevice(prev_dev);
-            }
-            const char* msg =
-                get_error_string ? get_error_string(res) : "unknown NCCL error";
-            std::string full = std::string(what) + ": " + msg;
-            if (oom) full += " (out of memory)";
-            throw std::runtime_error(full);
+            const bool oom = detect_oom(devs);
+            throw_error(res, what, oom);
         }
     }
 
    private:
+    static std::mutex& hint_mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static std::string& hint_path_storage() {
+        static std::string path;
+        return path;
+    }
     std::mutex mu_;
 };
 
@@ -429,7 +463,7 @@ struct PartResources {
                               cudaHostAllocMapped | cudaHostAllocPortable) ==
                     cudaSuccess) {
                 for (std::size_t i = 0; i < n; ++i) {
-                    h_poll[i].value = 0;
+                    __atomic_store_n(&h_poll[i].value, 0ull, __ATOMIC_RELAXED);
                     cuda_check(cudaSetDevice(dev[i]), "leiden: cudaSetDevice");
                     u64* dp = nullptr;
                     if (cudaHostGetDevicePointer(
@@ -501,11 +535,31 @@ struct PartResources {
             return false;
         }
         std::vector<NcclApi::Comm> comms(dev.size(), nullptr);
-        const int res = api.comm_init_all(
-            comms.data(), static_cast<int>(dev.size()), dev.data());
+        int res = NcclApi::kSuccess;
+        {
+            RestoreDevice restore(/*strict=*/false);
+            res = api.comm_init_all(comms.data(), static_cast<int>(dev.size()),
+                                    dev.data());
+        }
         if (res != NcclApi::kSuccess) {
+            const bool oom = api.detect_oom(&dev);
+            {
+                RestoreDevice restore(/*strict=*/false);
+                for (std::size_t i = 0; i < comms.size(); ++i) {
+                    if (comms[i]) {
+                        cudaSetDevice(dev[i]);
+                        if (api.comm_abort) {
+                            api.comm_abort(comms[i]);
+                        } else if (api.comm_destroy) {
+                            api.comm_destroy(comms[i]);
+                        }
+                        comms[i] = nullptr;
+                    }
+                }
+            }
+            comms.clear();
             if (required) {
-                api.check(res, "leiden_mg: ncclCommInitAll", &dev);
+                api.throw_error(res, "leiden_mg: ncclCommInitAll", oom);
             }
             cudaGetLastError();
             return false;
@@ -514,9 +568,31 @@ struct PartResources {
         return true;
     }
 
+    int poll_nccl_async_error() noexcept {
+        if (nccl_comms.empty()) return NcclApi::kSuccess;
+        NcclApi& api = NcclApi::instance();
+        if (!api.loaded.load(std::memory_order_acquire) ||
+            !api.comm_get_async_error) {
+            return NcclApi::kSuccess;
+        }
+        for (std::size_t i = 0; i < nccl_comms.size(); ++i) {
+            if (!nccl_comms[i]) continue;
+            int async_err = NcclApi::kSuccess;
+            const int qres =
+                api.comm_get_async_error(nccl_comms[i], &async_err);
+            if (qres != NcclApi::kSuccess) return qres;
+            if (async_err != NcclApi::kSuccess &&
+                async_err != NcclApi::kInProgress) {
+                return async_err;
+            }
+        }
+        return NcclApi::kSuccess;
+    }
+
     bool abort_nccl() noexcept {
         bool all_aborted = true;
         if (!nccl_comms.empty()) {
+            RestoreDevice restore(/*strict=*/false);
             NcclApi& api = NcclApi::instance();
             if (api.loaded.load(std::memory_order_acquire)) {
                 for (std::size_t i = 0; i < nccl_comms.size(); ++i) {
@@ -542,11 +618,58 @@ struct PartResources {
         return all_aborted;
     }
 
-    cudaError_t synchronize() noexcept {
+    cudaError_t synchronize(int* nccl_err_out = nullptr) noexcept {
+        if (nccl_err_out) *nccl_err_out = NcclApi::kSuccess;
+        RestoreDevice restore(/*strict=*/false);
         cudaError_t first_err = cudaSuccess;
         auto record = [&](cudaError_t err) {
             if (first_err == cudaSuccess && err != cudaSuccess) first_err = err;
         };
+        if (!nccl_comms.empty()) {
+            NcclApi& api = NcclApi::instance();
+            const bool can_poll = api.loaded.load(std::memory_order_acquire) &&
+                                  api.comm_get_async_error != nullptr;
+            if (can_poll) {
+                for (int spin = 0;; ++spin) {
+                    bool pending = false;
+                    for (std::size_t i = 0; i < dev.size(); ++i) {
+                        const cudaError_t dev_err = cudaSetDevice(dev[i]);
+                        if (dev_err != cudaSuccess) {
+                            record(dev_err);
+                            continue;
+                        }
+                        auto query_st = [&](cudaStream_t st) {
+                            if (!st) return;
+                            const cudaError_t q = cudaStreamQuery(st);
+                            if (q == cudaErrorNotReady) {
+                                pending = true;
+                            } else if (q != cudaSuccess) {
+                                record(q);
+                            }
+                        };
+                        query_st(s[i]);
+                        query_st(copy_s[i]);
+                        query_st(aux_s[i]);
+                    }
+                    const int async_err = poll_nccl_async_error();
+                    if (async_err != NcclApi::kSuccess) {
+                        if (nccl_err_out) *nccl_err_out = async_err;
+                        (void)abort_nccl();
+                        break;
+                    }
+                    if (!pending || first_err != cudaSuccess) break;
+                    if (spin < 64) {
+                        cpu_relax();
+                    } else {
+                        std::this_thread::yield();
+                    }
+                }
+                if (first_err == cudaSuccess &&
+                    (!nccl_err_out || *nccl_err_out == NcclApi::kSuccess)) {
+                    return cudaSuccess;
+                }
+            }
+        }
         for (std::size_t i = 0; i < dev.size(); ++i) {
             const cudaError_t dev_err = cudaSetDevice(dev[i]);
             record(dev_err);
@@ -558,36 +681,41 @@ struct PartResources {
         return first_err;
     }
 
+    void abort_and_sync() noexcept {
+        if (!nccl_comms.empty()) (void)abort_nccl();
+        (void)synchronize();
+    }
+
     ~PartResources() noexcept {
         release(/*aborted=*/false);
     }
 
     void release(bool aborted = false) noexcept {
+        RestoreDevice restore(/*strict=*/false);
         if (pool) {
             pool->stop();
             pool.reset();
         }
         const bool had_nccl = !nccl_comms.empty();
         if (aborted && had_nccl) {
-            // Abort NCCL communicators immediately instead of blocking in
-            // cudaStreamSynchronize on an incomplete collective.
+            // Abort NCCL communicators first so pending collectives unblock,
+            // then drain all non-NCCL work on every stream before teardown.
             (void)abort_nccl();
-        } else {
-            (void)synchronize();
-            if (had_nccl) {
-                NcclApi& api = NcclApi::instance();
-                if (api.loaded.load(std::memory_order_acquire) &&
-                    api.comm_destroy) {
-                    for (std::size_t i = 0; i < nccl_comms.size(); ++i) {
-                        if (nccl_comms[i]) {
-                            cudaSetDevice(dev[i]);
-                            api.comm_destroy(nccl_comms[i]);
-                            nccl_comms[i] = nullptr;
-                        }
+        }
+        (void)synchronize();
+        if (!aborted && had_nccl) {
+            NcclApi& api = NcclApi::instance();
+            if (api.loaded.load(std::memory_order_acquire) &&
+                api.comm_destroy) {
+                for (std::size_t i = 0; i < nccl_comms.size(); ++i) {
+                    if (nccl_comms[i]) {
+                        cudaSetDevice(dev[i]);
+                        api.comm_destroy(nccl_comms[i]);
+                        nccl_comms[i] = nullptr;
                     }
                 }
-                nccl_comms.clear();
             }
+            nccl_comms.clear();
         }
         for (std::size_t i = 0; i < dev.size(); ++i) {
             cudaSetDevice(dev[i]);
@@ -638,23 +766,58 @@ struct PartResources {
 class MgResourcePool {
    public:
     std::unique_ptr<PartResources> acquire(const std::vector<int>& devices) {
+        std::vector<int> uniq = devices;
+        std::sort(uniq.begin(), uniq.end());
+        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+        std::unique_ptr<PartResources> r;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::unique_lock<std::mutex> lock(mu_);
+            cv_.wait(lock, [&] {
+                for (int d : uniq) {
+                    if (active_devices_.count(d) != 0) return false;
+                }
+                return true;
+            });
+            for (int d : uniq) active_devices_.insert(d);
             auto it = pool_.find(devices);
             if (it != pool_.end() && !it->second.empty()) {
-                auto r = std::move(it->second.back());
+                r = std::move(it->second.back());
                 it->second.pop_back();
-                return r;
             }
         }
-        return std::make_unique<PartResources>(devices);
+        if (!r) {
+            try {
+                r = std::make_unique<PartResources>(devices);
+            } catch (...) {
+                finish_active(devices);
+                throw;
+            }
+        }
+        return r;
     }
 
     void release(std::unique_ptr<PartResources> r) {
         if (!r) return;
-        std::lock_guard<std::mutex> lock(mu_);
-        auto& vec = pool_[r->dev];
-        if (vec.size() < 4) vec.push_back(std::move(r));
+        std::unique_ptr<PartResources> overflow;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (int d : r->dev) active_devices_.erase(d);
+            auto& vec = pool_[r->dev];
+            if (vec.size() < 4) {
+                vec.push_back(std::move(r));
+            } else {
+                overflow = std::move(r);
+            }
+        }
+        cv_.notify_all();
+    }
+
+    void finish_active(const std::vector<int>& devices) noexcept {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (int d : devices) active_devices_.erase(d);
+        }
+        cv_.notify_all();
     }
 
     bool has_device(int device) {
@@ -695,6 +858,8 @@ class MgResourcePool {
 
    private:
     std::mutex mu_;
+    std::condition_variable cv_;
+    std::set<int> active_devices_;
     std::map<std::vector<int>, std::vector<std::unique_ptr<PartResources>>>
         pool_;
 };
@@ -705,10 +870,12 @@ inline MgResourcePool& mg_resource_pool() {
 }
 
 struct PartResourcesLease {
+    std::vector<int> devices;
     std::unique_ptr<PartResources> ptr;
     bool healthy = false;
-    explicit PartResourcesLease(const std::vector<int>& devices)
-        : ptr(mg_resource_pool().acquire(devices)) {
+    bool active = true;
+    explicit PartResourcesLease(const std::vector<int>& devs)
+        : devices(devs), ptr(mg_resource_pool().acquire(devs)) {
     }
     void mark_healthy() noexcept {
         healthy = true;
@@ -719,17 +886,31 @@ struct PartResourcesLease {
             ptr->release(/*aborted=*/true);
             ptr.reset();
         }
+        if (active) {
+            active = false;
+            mg_resource_pool().finish_active(devices);
+        }
     }
     ~PartResourcesLease() noexcept {
-        if (!ptr) return;
-        if (healthy) {
-            try {
-                mg_resource_pool().release(std::move(ptr));
-            } catch (...) {
-                if (ptr) ptr->release(/*aborted=*/false);
+        if (ptr) {
+            if (healthy) {
+                try {
+                    mg_resource_pool().release(std::move(ptr));
+                    active = false;
+                } catch (...) {
+                    if (ptr) {
+                        ptr->release(/*aborted=*/false);
+                        ptr.reset();
+                    }
+                }
+            } else {
+                ptr->release(/*aborted=*/true);
+                ptr.reset();
             }
-        } else {
-            ptr->release(/*aborted=*/true);
+        }
+        if (active) {
+            active = false;
+            mg_resource_pool().finish_active(devices);
         }
     }
     PartResources& operator*() const {
@@ -1408,12 +1589,19 @@ class NcclExchange final : public Exchange {
     bool supports_aux_overlap() const override {
         return false;
     }
+    void check_async_error() override {
+        const int err = res_.poll_nccl_async_error();
+        if (err != NcclApi::kSuccess) {
+            const bool oom = api_.detect_oom(&dev_);
+            (void)res_.abort_nccl();
+            api_.throw_error(err, "leiden_mg: ncclCommGetAsyncError", oom);
+        }
+    }
 
     void allgather_slices(void* const* bufs, int elem,
                           const i64* bounds) override {
         const int P = parts();
         if (P <= 1) return;
-        assert(bounds[0] == 0);
         // Fast path: uniform slice length starting at offset 0 -> native
         // ncclAllGather.
         const i64 len0 = bounds[1] - bounds[0];
@@ -1876,24 +2064,6 @@ inline std::unique_ptr<Exchange> make_mg_exchange(PartResources& res,
     return std::make_unique<PeerRingExchange>(res, peer);
 }
 
-struct RestoreDevice {
-    int previous = -1;
-    bool valid = false;
-    explicit RestoreDevice(bool strict = true) {
-        const cudaError_t err = cudaGetDevice(&previous);
-        if (err == cudaSuccess) {
-            valid = true;
-        } else if (strict) {
-            cuda_check(err, "leiden: cudaGetDevice");
-        } else {
-            cudaGetLastError();
-        }
-    }
-    ~RestoreDevice() {
-        if (valid) cudaSetDevice(previous);
-    }
-};
-
 // Partition p stores local offsets indptr_local[0..n_local] starting at 0 and
 // ending at nnz[p].
 inline void check_partition_rows(const std::vector<const i64*>& ip,
@@ -2086,17 +2256,31 @@ inline nb::dict call_leiden_mg(
                                     gamma, in.info, part.L, ClassThresholds{},
                                     part.s, part.v0, part.v1);
             };
-            PartitionedDriver drv(parts, *ex, dp, n, bounds);
-            drv.run(in, quantize, out);
-            max_slabs = drv.max_slabs();
-            sync_err = res->synchronize();
+            {
+                PartitionedDriver drv(parts, *ex, dp, n, bounds);
+                drv.run(in, quantize, out);
+                max_slabs = drv.max_slabs();
+            }
+            int nccl_err = NcclApi::kSuccess;
+            sync_err = res->synchronize(&nccl_err);
+            for (Part& p : parts) p.L.arena.reset();
+            if (nccl_err != NcclApi::kSuccess) {
+                const bool oom = NcclApi::instance().detect_oom(&devices);
+                res.discard();
+                NcclApi::instance().throw_error(
+                    nccl_err, "leiden_mg: ncclCommGetAsyncError", oom);
+            }
             if (sync_err != cudaSuccess) {
                 res.discard();
                 cuda_check(sync_err, "leiden_mg: stream sync");
             }
             res.mark_healthy();
         } catch (...) {
-            res.discard();
+            if (res.ptr) {
+                res->abort_and_sync();
+                for (Part& p : parts) p.L.arena.reset();
+                res.discard();
+            }
             cudaGetLastError();
             throw;
         }
@@ -2159,7 +2343,7 @@ inline void register_mg(nb::module_& m) {
         [](int device) { return mg_resource_pool().has_device(device); },
         "device"_a = -1);
     m.def("set_nccl_lib_path",
-          [](const std::string& path) { NcclApi::hint_path() = path; });
+          [](const std::string& path) { NcclApi::set_hint_path(path); });
     m.def("nccl_available", []() {
         return NcclApi::instance().loaded.load(std::memory_order_acquire);
     });

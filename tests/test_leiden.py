@@ -3172,6 +3172,164 @@ def test_partitions_multi_slab_low_memory(partitions, monkeypatch):
     assert _disconnected(a, got[0].membership) == 0
 
 
+def _hub_cliques_graph(n_cliques: int, *, hub_p0: int, hub_p1: int, p1_cliques: int):
+    """Symmetric graph with one hub community spanning both halves of the vertex range
+    and ``n_cliques`` tightly-coupled 4-cliques so aggregation builds a giant coarse row."""
+    clique_size = 4
+    n_c = n_cliques * clique_size
+    n = hub_p0 + n_c + hub_p1
+    hub0 = np.arange(hub_p0, dtype=np.int32)
+    hub1 = np.arange(hub_p0 + n_c, n, dtype=np.int32)
+    hubs = np.concatenate([hub0, hub1])
+
+    rows_l, cols_l, vals_l = [], [], []
+    # Strong hub clique (spans [0..hub_p0) and [n-hub_p1..n)).
+    hi, hj = np.meshgrid(hubs, hubs, indexing="ij")
+    mask = hi != hj
+    rows_l.append(hi[mask])
+    cols_l.append(hj[mask])
+    vals_l.append(np.full(int(mask.sum()), 10000.0, dtype=np.float32))
+
+    # Strong 4-cliques in the middle.
+    base = hub_p0 + np.arange(n_cliques, dtype=np.int32) * clique_size
+    ci, cj = np.nonzero(1 - np.eye(clique_size, dtype=np.int32))
+    c_rows = (base[:, None] + ci[None, :]).ravel()
+    c_cols = (base[:, None] + cj[None, :]).ravel()
+    rows_l.append(c_rows)
+    cols_l.append(c_cols)
+    vals_l.append(np.full(c_rows.size, 100.0, dtype=np.float32))
+
+    # Weak edges from hub_p0 vertices to every 4-clique -> > n_cliques distinct neighbor communities in part 0.
+    t0 = base
+    r0 = np.repeat(hub0, t0.size)
+    c0 = np.tile(t0, hub0.size)
+    rows_l.extend([r0, c0])
+    cols_l.extend([c0, r0])
+    w0 = np.full(r0.size, 0.01, dtype=np.float32)
+    vals_l.extend([w0, w0])
+
+    # Weak edges from hub_p1 vertices to p1_cliques -> nonempty second sender for the same hub community.
+    t1 = base[:p1_cliques] + 1
+    r1 = np.repeat(hub1, t1.size)
+    c1 = np.tile(t1, hub1.size)
+    rows_l.extend([r1, c1])
+    cols_l.extend([c1, r1])
+    w1 = np.full(r1.size, 0.01, dtype=np.float32)
+    vals_l.extend([w1, w1])
+
+    a = sparse.csr_matrix(
+        (np.concatenate(vals_l), (np.concatenate(rows_l), np.concatenate(cols_l))),
+        shape=(n, n),
+    )
+    a.sum_duplicates()
+    a.sort_indices()
+    return a
+
+
+@needs_native
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_partitions_multisender_block_overflow_and_lowmem_giants(partitions, monkeypatch, low_memory):
+    """Multi-sender hub row overflowing part_merge_block_kernel (>1024 slots on first sender
+    with a second nonempty sender) and agg_gather_block_kernel (>2048 slots, >16384 edges in
+    part 0) matches 1-GPU bitwise under both normal and low_memory replay."""
+    a = _hub_cliques_graph(2600, hub_p0=8, hub_p1=4, p1_cliques=400)
+    n = a.shape[0]
+    partitions(None)
+    expected = native(a, 10.0, seed=0, n_iterations=2)
+
+    class ForceLowMem(_SpyLd):
+        def leiden_mg(self, *args, **kwargs):
+            if kwargs["workspaces"]:
+                kwargs["low_memory"] = low_memory
+                kwargs["handoff_edges"] = 0
+            return super().leiden_mg(*args, **kwargs)
+
+    monkeypatch.setattr(_leiden, "_ld", ForceLowMem(_leiden._ld))
+    mid = (n // 2) & ~31
+    monkeypatch.setattr(_leiden, "_row_bounds", lambda indptr, n_parts: [0, mid, n])
+    partitions(2)
+    got = native(a, 10.0, seed=0, n_iterations=2)
+    assert_same(got, expected)
+    assert _disconnected(a, got[0].membership) == 0
+
+
+@needs_native
+@pytest.mark.parametrize("peer", [True, False])
+def test_partitioned_host_ingest_asymmetric_hash_collision(partitions, monkeypatch, peer):
+    """Partitioned host ingest catches hash-colliding asymmetric graphs via verify_sym_parts."""
+    # Directed edges (0->1, w=158.0) and (2->3, w=16097.704445220581) have h_fwd == h_rev;
+    # symmetric cross-partition edge (0<->32) keeps both partitions non-empty while preserving h_fwd == h_rev.
+    n = 64
+    rows = np.array([0, 0, 2, 32], dtype=np.int32)
+    cols = np.array([1, 32, 3, 0], dtype=np.int32)
+    data = np.array([158.0, 1.0, 16097.704445220581, 1.0], dtype=np.float64)
+    a = sparse.csr_matrix((data, (rows, cols)), shape=(n, n))
+    a.sort_indices()
+    partitions(None)
+    expected = native((a + a.T).tocsr(), 1.0, seed=0)
+
+    monkeypatch.setattr(_leiden, "_row_bounds", lambda ip, n_parts: [0, 32, n])
+    monkeypatch.setattr(_leiden, "_peer_copies_work", lambda devices: peer)
+    partitions(2)
+    with pytest.warns(UserWarning, match="not symmetric"):
+        got = native(a, 1.0, seed=0)
+    assert_same(got, expected)
+
+
+@needs_native
+@pytest.mark.parametrize("multi_gpu", [True, 2, [0]])
+def test_directed_multi_gpu_rejected(adata_neighbors, multi_gpu):
+    """directed=True is explicitly rejected when multi_gpu is enabled."""
+    with pytest.raises(ValueError, match=r"directed.*multi_gpu|multi_gpu.*directed"):
+        rsc.tl.leiden(adata_neighbors, directed=True, multi_gpu=multi_gpu)
+
+
+@needs_native
+@pytest.mark.two_gpus
+def test_multi_gpu_cache_recovery_and_concurrent_overlapping_devices(partitions, mg_backend):
+    """clear_mg_cache, boundary error recovery, and concurrent overlapping-device calls
+    serialize cleanly and match 1-GPU bitwise."""
+    a = _graph("pbmc3k")
+    partitions(None)
+    expected = native(a, 1.0, seed=0, n_iterations=2)
+
+    _leiden._ld.clear_mg_cache()
+    # Boundary error: invalid bounds must fail cleanly without poisoning subsequent calls.
+    with pytest.raises((ValueError, RuntimeError)):
+        _leiden._ld.leiden_mg(
+            [],
+            indices=[],
+            data=[],
+            devices=[0, 1],
+            bounds=[0, 1],
+            use_weights=True,
+            check={},
+            workspaces=[],
+            peer=True,
+            resolutions=[1.0],
+            seeds=[0],
+            n_iterations=2,
+        )
+    got1 = native(a, 1.0, seed=0, n_iterations=2, multi_gpu=[0, 1])
+    assert_same(got1, expected)
+
+    # Two concurrent threads using overlapping devices [0, 1] must serialize without deadlock.
+    barrier = Barrier(2)
+
+    def _run():
+        barrier.wait()
+        return native(a, 1.0, seed=0, n_iterations=2, multi_gpu=[0, 1])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_run), pool.submit(_run)]
+        results = [f.result(timeout=30) for f in futs]
+    for res in results:
+        assert_same(res, expected)
+    _leiden._ld.clear_mg_cache()
+    got2 = native(a, 1.0, seed=0, n_iterations=2, multi_gpu=[0, 1])
+    assert_same(got2, expected)
+
+
 @needs_native
 @pytest.mark.two_gpus
 @pytest.mark.parametrize("first_root_full", [False, True])
