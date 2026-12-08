@@ -11,10 +11,15 @@ dependencies:
   - cudnn
   - cutensor
   - cusparselt
+  - kvikio
+  - nvcomp>=5.2
   - jupyterlab
   - pip
   - pip:
       - gdown
       - wget
       - scikit-misc
+      - anndata[lazy]>=0.13
+      - zarr>=3.3
+      - zarr-kvikio>=0.1.1
       - rapids-singlecell-cu13

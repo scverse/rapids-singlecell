@@ -25,7 +25,7 @@ classifiers = [
 ]
 dynamic = [ "version" ]
 dependencies = [
-  "anndata>=0.12.14",
+  "anndata[lazy]>=0.12.14",
   "docrep",
   "natsort",
   "numpy>=1.26",
@@ -40,20 +40,37 @@ dependencies = [
   "session-info2",
   "statsmodels>=0.12",
   "tqdm",
+  # `rapids_singlecell.io` reads and writes zarr v3 (sharded arrays, codec pipelines)
+  "zarr>=3.3",
 ]
-optional-dependencies.cugraph-cu12 = [ "cugraph-cu12>=25.12" ]
-optional-dependencies.cugraph-cu13 = [ "cugraph-cu13>=25.12" ]
+optional-dependencies.cugraph-cu12 = [ "cugraph-cu12>=26.6" ]
+optional-dependencies.cugraph-cu13 = [ "cugraph-cu13>=26.6" ]
+# reading zarr straight into GPU memory (`rapids_singlecell.io`)
+optional-dependencies.io-cu12 = [
+  "anndata>=0.13",
+  "cupy-cuda12x[ctk]>=14.1.1",
+  "zarr-kvikio[cuda12]>=0.1.1",
+]
+optional-dependencies.io-cu13 = [
+  "anndata>=0.13",
+  "cupy-cuda13x[ctk]>=14.1.1",
+  "zarr-kvikio[cuda13]>=0.1.1",
+]
 optional-dependencies.rapids-cu12 = [
-  "cudf-cu12>=25.12",
-  "cuml-cu12[dask]>=25.12",
-  "cupy-cuda12x[ctk]>=14",
-  "cuvs-cu12>=25.12",
+  "anndata>=0.13",
+  "cudf-cu12>=26.6",
+  "cuml-cu12[dask]>=26.6",
+  "cupy-cuda12x[ctk]>=14.1.1",
+  "cuvs-cu12>=26.6",
+  "zarr-kvikio[cuda12]>=0.1.1",
 ]
 optional-dependencies.rapids-cu13 = [
-  "cudf-cu13>=25.12",
-  "cuml-cu13[dask]>=25.12",
-  "cupy-cuda13x[ctk]>=14",
-  "cuvs-cu13>=25.12",
+  "anndata>=0.13",
+  "cudf-cu13>=26.6",
+  "cuml-cu13[dask]>=26.6",
+  "cupy-cuda13x[ctk]>=14.1.1",
+  "cuvs-cu13>=26.6",
+  "zarr-kvikio[cuda13]>=0.1.1",
 ]
 urls.Documentation = "https://rapids-singlecell.scverse.org/"
 urls.Homepage = "https://github.com/scverse/rapids-singlecell"
@@ -211,7 +228,19 @@ warn_unused_configs = true
 
 # RAPIDS and friends ship without type information
 [[tool.mypy.overrides]]
-module = [ "cudf.*", "cuml.*", "cuvs.*", "mudata.*", "numba.*", "pylibraft.*" ]
+module = [
+  "cudf.*",
+  "cuml.*",
+  "cuvs.*",
+  "dask.*",
+  "dask_cuda.*",
+  "distributed.*",
+  "mudata.*",
+  "numba.*",
+  "pylibraft.*",
+  "pynvml",
+  "zarr_kvikio.*",
+]
 ignore_missing_imports = true
 
 # scanpy has inline annotations but no py.typed marker
