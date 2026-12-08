@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
 
 import zarr
@@ -12,6 +11,7 @@ if TYPE_CHECKING:
     from zarr.storage import StoreLike
 
 _CUPY_SPARSE_DTYPES = ("bool", "float32", "float64", "complex64", "complex128")
+_SPARSE_ENCODINGS = frozenset({"csr_matrix", "csc_matrix"})
 
 
 def check(path: StoreLike, *, verbose: bool = True) -> dict[str, Any]:
@@ -56,10 +56,11 @@ def check(path: StoreLike, *, verbose: bool = True) -> dict[str, Any]:
 
 
 def _open_X(group: zarr.Group) -> zarr.Array | zarr.Group:
-    if "X" not in group:
+    try:
+        return group["X"]
+    except KeyError:
         msg = "The AnnData store has no `X` matrix."
-        raise ValueError(msg)
-    return group["X"]
+        raise ValueError(msg) from None
 
 
 def _read_lazy_problem(x: zarr.Array | zarr.Group) -> str | None:
@@ -98,7 +99,7 @@ def _describe_X(x: zarr.Array | zarr.Group) -> dict[str, Any]:
         elems: dict[str, zarr.Array | zarr.Group]
         if isinstance(x, zarr.Array):
             elems = {"X": x}
-        elif encoding in {"csr_matrix", "csc_matrix"}:
+        elif encoding in _SPARSE_ENCODINGS:
             elems = {k: x[k] for k in ("data", "indices", "indptr")}
         else:
             elems = {}
@@ -117,12 +118,3 @@ def _describe_X(x: zarr.Array | zarr.Group) -> dict[str, Any]:
         "arrays": arrays,
         "problems": problems,
     }
-
-
-def _zarr_kvikio() -> Any:
-    if find_spec("zarr_kvikio") is None:
-        msg = "This needs zarr-kvikio: `pip install zarr-kvikio` (with its `cuda13` or `cuda12` extra for GPU reads)."
-        raise ImportError(msg)
-    import zarr_kvikio
-
-    return zarr_kvikio

@@ -14,8 +14,8 @@ from zarr.abc.store import Store
 from zarr.codecs import ZstdCodec
 from zarr.storage import FsspecStore, LocalStore, MemoryStore, StorePath, WrapperStore
 
-from ._check import _open_X, _zarr_kvikio
-from ._config import _ZARR_CONFIG_LOCK
+from ._check import _SPARSE_ENCODINGS, _open_X
+from ._config import _ZARR_CONFIG_LOCK, _zarr_kvikio
 
 if TYPE_CHECKING:
     from zarr.storage import StoreLike
@@ -80,7 +80,7 @@ def convert_zarr(
         x = _open_X(src_g)
         fmt = x.attrs.get("encoding-type")
         if not (
-            (isinstance(x, zarr.Group) and fmt in _SPARSE)
+            (isinstance(x, zarr.Group) and fmt in _SPARSE_ENCODINGS)
             or (isinstance(x, zarr.Array) and x.ndim == 2 and fmt == "array")
         ):
             msg = f"`X` must be a CSR or CSC matrix or a two-dimensional dense array, got {fmt!r}."
@@ -93,8 +93,8 @@ def convert_zarr(
                 raise ValueError(msg)
         dst_g = zarr.open_group(dst, mode="w-", zarr_format=3)
         dst_g.attrs.update({"encoding-type": "anndata", "encoding-version": "0.1.0"})
-        for key in src_g:
-            _copy(zk, src_g, dst_g, key, opts)
+        for key, elem in src_g.members():
+            _copy(zk, elem, dst_g, key, opts)
         zarr.consolidate_metadata(dst_g.store_path)
 
 
@@ -103,20 +103,6 @@ def _positive_int(name: str, value: int) -> int:
         msg = f"`{name}` must be a positive integer."
         raise ValueError(msg)
     return int(value)
-
-
-def _freeze(value: Any) -> object:
-    if isinstance(value, dict):
-        return tuple(sorted(((k, _freeze(v)) for k, v in value.items()), key=lambda item: repr(item[0])))
-    if isinstance(value, list | tuple):
-        return tuple(_freeze(v) for v in value)
-    if isinstance(value, set | frozenset):
-        return frozenset(_freeze(v) for v in value)
-    try:
-        hash(value)
-    except TypeError:
-        return id(value)
-    return value
 
 
 _FSSPEC_NAMESPACE_OPTS = frozenset(
@@ -136,15 +122,12 @@ def _fsspec_namespace_key(fs: Any) -> object:
     for raw in sources:
         if not isinstance(raw, dict):
             continue
-        client_kwargs = raw.get("client_kwargs")
-        if isinstance(client_kwargs, dict):
-            for k, v in client_kwargs.items():
-                if k in _FSSPEC_NAMESPACE_OPTS and v is not None:
-                    ns[k] = v
-        for k, v in raw.items():
-            if k in _FSSPEC_NAMESPACE_OPTS and v is not None:
-                ns[k] = v
-    return _freeze(ns) if ns else ()
+        for mapping in (raw.get("client_kwargs"), raw):
+            if isinstance(mapping, dict):
+                for k, v in mapping.items():
+                    if k in _FSSPEC_NAMESPACE_OPTS and v is not None:
+                        ns[k] = v
+    return ns
 
 
 def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
@@ -164,7 +147,7 @@ def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
             if "file" in protocols:
                 return None, (Path(inner.path) / store.path.lstrip("/")).resolve()
             if "memory" in protocols:
-                key: tuple[object, ...] = ("fsspec", "memory", ())
+                key: tuple[object, ...] = ("fsspec", "memory", {})
             else:
                 key = ("fsspec", protocols[0] if protocols else proto, _fsspec_namespace_key(inner.fs))
             return key, PurePosixPath("/", inner.path.lstrip("/"), store.path.lstrip("/"))
@@ -173,7 +156,7 @@ def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
     if isinstance(store, str):
         url = urlparse(store)
         if url.scheme not in {"", "file"}:
-            return ("fsspec", url.scheme, ()), PurePosixPath("/", url.netloc, url.path.lstrip("/"))
+            return ("fsspec", url.scheme, {}), PurePosixPath("/", url.netloc, url.path.lstrip("/"))
         store = Path(url.path.lstrip("/") if url.scheme and url.netloc else url.path)
     if isinstance(store, PathLike) and getattr(store, "protocol", "") in {"", "file"}:
         return None, Path(store).resolve()
@@ -182,30 +165,27 @@ def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
     return None
 
 
-_SPARSE = {"csr_matrix", "csc_matrix"}
 # elements whose children are copied one by one, so no matrix is read into memory at once
 _MAPPINGS = {"dict", "raw"}
 _MAX_ND_COPY_BYTES = 64 << 20
 
 
-def _copy(zk: Any, src_g: zarr.Group, dst_g: zarr.Group, key: str, opts: dict) -> None:
-    elem = src_g[key]
+def _copy(zk: Any, elem: zarr.Array | zarr.Group, dst_g: zarr.Group, key: str, opts: dict[str, Any]) -> None:
     enc = elem.attrs.get("encoding-type")
-    if enc in _SPARSE and isinstance(elem, zarr.Group):
+    if enc in _SPARSE_ENCODINGS and isinstance(elem, zarr.Group):
         _convert_sparse(zk, elem, dst_g.create_group(key), opts)
-    elif (
-        enc == "array" and isinstance(elem, zarr.Array) and elem.ndim == 2 and elem.dtype.kind in "biufc" and elem.size
-    ):
-        zk.convert_array(elem, dst_g, key, **opts)
     elif enc in _MAPPINGS and isinstance(elem, zarr.Group):
         sub = dst_g.create_group(key)
         sub.attrs.update(dict(elem.attrs))
-        for k in elem:
-            _copy(zk, elem, sub, k, opts)
+        for k, child in elem.members():
+            _copy(zk, child, sub, k, opts)
     elif (
         enc == "array" and isinstance(elem, zarr.Array) and elem.ndim >= 1 and elem.dtype.kind in "biufc" and elem.size
     ):
-        _copy_array_chunked(elem, dst_g, key, verify=bool(opts.get("verify", True)))
+        if elem.ndim == 2:
+            zk.convert_array(elem, dst_g, key, **opts)
+        else:
+            _copy_array_chunked(elem, dst_g, key, verify=opts["verify"])
     else:
         ad.io.write_elem(dst_g, key, ad.io.read_elem(elem))
 
@@ -221,21 +201,26 @@ def _copy_array_chunked(src: zarr.Array, dst_g: zarr.Group, key: str, *, verify:
     dst_arr.attrs.update(dict(src.attrs))
     max_elems = max(1, _MAX_ND_COPY_BYTES // max(1, src.dtype.itemsize))
     tile = [min(c, s) for c, s in zip(src.chunks, src.shape, strict=True)]
-    if math.prod(tile) > max_elems:
+    prod = math.prod(tile)
+    if prod > max_elems:
         for i in range(src.ndim):
-            if math.prod(tile) <= max_elems:
+            if prod <= max_elems:
                 break
-            other = math.prod(tile) // tile[i]
-            tile[i] = max(1, min(tile[i], max_elems // other))
+            other = prod // tile[i]
+            tile[i] = max(1, max_elems // other)
+            prod = other * tile[i]
     else:
-        for i in range(src.ndim - 1, 0, -1):
-            cur = math.prod(tile)
-            mult = max_elems // cur
+        for i in range(src.ndim - 1, -1 if src.ndim == 1 else 0, -1):
+            mult = max_elems // prod
             if mult > 1 and tile[i] < src.shape[i]:
+                other = prod // tile[i]
                 tile[i] = min(src.shape[i], tile[i] * mult)
+                prod = other * tile[i]
     equal_nan = src.dtype.kind in "fc"
-    for starts in itertools.product(*(range(0, s, t) for s, t in zip(src.shape, tile, strict=True))):
-        slc = tuple(slice(start, min(start + t, s)) for start, t, s in zip(starts, tile, src.shape, strict=True))
+    axis_slices = [
+        [slice(start, min(start + t, s)) for start in range(0, s, t)] for s, t in zip(src.shape, tile, strict=True)
+    ]
+    for slc in itertools.product(*axis_slices):
         buf = np.asarray(src[slc])
         dst_arr[slc] = buf
         if verify:
@@ -245,7 +230,7 @@ def _copy_array_chunked(src: zarr.Array, dst_g: zarr.Group, key: str, *, verify:
                 raise ValueError(msg)
 
 
-def _convert_sparse(zk: Any, sx: zarr.Group, dx: zarr.Group, opts: dict) -> None:
+def _convert_sparse(zk: Any, sx: zarr.Group, dx: zarr.Group, opts: dict[str, Any]) -> None:
     """Stream a sparse matrix into `dx`, shard by shard, in the layout for GPU reads."""
     fmt = sx.attrs["encoding-type"]
     shape = tuple(cast("list[int]", sx.attrs["shape"]))

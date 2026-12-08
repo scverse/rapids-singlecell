@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import multiprocessing
 import os
 import warnings
@@ -207,25 +208,16 @@ def _restore_on_close(client: Client, cluster: Any, config_set: AbstractContextM
         with suppress(Exception):
             config_set.__exit__(None, None, None)
 
-    client_close = client.close
-    client_shutdown = client.shutdown
-    cluster_close = cluster.close
+    def wrap(fn: Any) -> Any:
+        @functools.wraps(fn)
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            undo()
+            return fn(*args, **kwargs)
 
-    def close_client(*args: Any, **kwargs: Any) -> Any:
-        undo()
-        return client_close(*args, **kwargs)
+        return wrapped
 
-    def shutdown_client(*args: Any, **kwargs: Any) -> Any:
-        undo()
-        return client_shutdown(*args, **kwargs)
-
-    def close_cluster(*args: Any, **kwargs: Any) -> Any:
-        undo()
-        return cluster_close(*args, **kwargs)
-
-    client.close = close_client
-    client.shutdown = shutdown_client
-    cluster.close = close_cluster
+    for obj, attr in ((client, "close"), (client, "shutdown"), (cluster, "close")):
+        setattr(obj, attr, wrap(getattr(obj, attr)))
 
 
 def _wait_for_workers(client: Client, n: int, timeout: float = 60) -> None:
@@ -251,6 +243,23 @@ def _devices(gpus: Sequence[int] | str | None) -> list[int] | None:
     return devices
 
 
+def _parse_visible_devices(visible: Any) -> list[int | str]:
+    if isinstance(visible, str):
+        raw: Sequence[Any] = visible.split(",")
+    elif isinstance(visible, Sequence):
+        raw = visible
+    else:
+        return []
+    parsed: list[int | str] = []
+    for item in raw:
+        if isinstance(item, str):
+            if stripped := item.strip():
+                parsed.append(int(stripped) if stripped.isdigit() else stripped)
+        else:
+            parsed.append(int(item))
+    return parsed
+
+
 def _selected_device_indices(
     devices: list[int] | None,
     cluster_kwargs: dict[str, Any],
@@ -258,22 +267,8 @@ def _selected_device_indices(
     if devices is not None:
         return tuple(devices)
     visible = cluster_kwargs.get("CUDA_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES"))
-    if isinstance(visible, str):
-        parsed: list[int | str] = [
-            int(item) if item.isdigit() else item for g in visible.split(",") if (item := g.strip())
-        ]
-        if parsed:
-            return tuple(parsed)
-    elif isinstance(visible, Sequence) and visible:
-        parsed = []
-        for item in visible:
-            if isinstance(item, str):
-                if stripped := item.strip():
-                    parsed.append(int(stripped) if stripped.isdigit() else stripped)
-            else:
-                parsed.append(int(item))
-        if parsed:
-            return tuple(parsed)
+    if parsed := _parse_visible_devices(visible):
+        return tuple(parsed)
     try:
         import cupy as cp
 
@@ -299,7 +294,7 @@ def _warn_if_busy(devices: list[int] | None) -> None:
                 list(range(pynvml.nvmlDeviceGetCount()))
                 if visible is None
                 # GPUs given by UUID are not checked
-                else [int(g) for g in visible.split(",") if g.strip().isdigit()]
+                else [d for d in _parse_visible_devices(visible) if isinstance(d, int)]
             )
         for i in devices:
             mem = pynvml.nvmlDeviceGetMemoryInfo(pynvml.nvmlDeviceGetHandleByIndex(i))

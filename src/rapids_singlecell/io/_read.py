@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import warnings
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 import anndata as ad
 import dask
@@ -11,13 +11,16 @@ import zarr
 from anndata.experimental import read_elem_lazy
 from dask.array import Array as DaskArray
 from dask.utils import parse_bytes
+from scipy import sparse
 from zarr.buffer import gpu
 from zarr.registry import get_ndbuffer_class
+from zarr.storage import LocalStore
 
 from ._check import _CUPY_SPARSE_DTYPES, _describe_X, _open_X, _read_lazy_problem
 from ._config import _SKIP, _ZARR_CONFIG_LOCK, PIPELINE_PATH
 
 if TYPE_CHECKING:
+    from distributed import Client
     from zarr.storage import StoreLike
 
 # Chunk sizes (in observations) measured best for reading an 11.4M-cell atlas on 2 GPUs:
@@ -80,11 +83,12 @@ def read_lazy(path: StoreLike, *, chunks: int | Literal["auto"] = "auto") -> ad.
             assert isinstance(obs, pd.DataFrame) and isinstance(var, pd.DataFrame)
             adata.obs, adata.var = obs, var
 
-        _warn_unsupported_sparse_slots(g)
+        kvikio_pipeline = zarr.config.get("codec_pipeline.path") == PIPELINE_PATH
+        gpu_reads_active = kvikio_pipeline or issubclass(get_ndbuffer_class(), gpu.NDBuffer)
 
         if chunks == "auto":
             n_gpus = None
-            if zarr.config.get("codec_pipeline.path") == PIPELINE_PATH:
+            if type(x.store) is LocalStore and kvikio_pipeline:
                 client = _client()
                 gpu_buffers = (
                     _worker_gpu_reads(client) if client is not None else issubclass(get_ndbuffer_class(), gpu.NDBuffer)
@@ -99,12 +103,14 @@ def read_lazy(path: StoreLike, *, chunks: int | Literal["auto"] = "auto") -> ad.
         else:
             rows = chunks
         matrix = read_elem_lazy(x, chunks=(rows, -1))
+    if gpu_reads_active:
+        _warn_unsupported_sparse_slots(adata)
     assert isinstance(matrix, DaskArray)
     adata.X = X_to_GPU(matrix)
     return adata
 
 
-def _client() -> Any:
+def _client() -> Client | None:
     """The current Dask client, if any."""
     try:
         from distributed import get_client
@@ -114,34 +120,20 @@ def _client() -> Any:
         return None
 
 
-def _gpu_reads_active() -> bool:
-    return zarr.config.get("codec_pipeline.path") == PIPELINE_PATH or issubclass(get_ndbuffer_class(), gpu.NDBuffer)
-
-
-def _warn_unsupported_sparse_slots(group: zarr.Group) -> None:
-    if not _gpu_reads_active():
-        return
-    unsupported: list[str] = []
-    for slot in ("layers", "obsp", "varp", "obsm", "varm"):
-        if slot in group and isinstance(mapping := group[slot], zarr.Group):
-            for name in mapping:
-                elem = mapping[name]
-                if (
-                    isinstance(elem, zarr.Group)
-                    and elem.attrs.get("encoding-type") in {"csr_matrix", "csc_matrix"}
-                    and isinstance(data := elem.get("data"), zarr.Array)
-                    and data.dtype.name not in _CUPY_SPARSE_DTYPES
-                ):
-                    unsupported.append(f"{slot}[{name!r}] ({data.dtype})")
-    if "raw" in group and isinstance(raw := group["raw"], zarr.Group) and "X" in raw:
-        raw_x = raw["X"]
-        if (
-            isinstance(raw_x, zarr.Group)
-            and raw_x.attrs.get("encoding-type") in {"csr_matrix", "csc_matrix"}
-            and isinstance(data := raw_x.get("data"), zarr.Array)
-            and data.dtype.name not in _CUPY_SPARSE_DTYPES
-        ):
-            unsupported.append(f"raw.X ({data.dtype})")
+def _warn_unsupported_sparse_slots(adata: ad.AnnData) -> None:
+    items = [
+        (f"{slot}[{name!r}]", elem)
+        for slot in ("layers", "obsp", "varp", "obsm", "varm")
+        for name, elem in getattr(adata, slot).items()
+        if name is not None
+    ]
+    if adata.raw is not None:
+        items.append(("raw.X", adata.raw.X))
+    unsupported = [
+        f"{label} ({elem.dtype})"
+        for label, elem in items
+        if isinstance(elem, DaskArray) and sparse.issparse(elem._meta) and elem.dtype.name not in _CUPY_SPARSE_DTYPES
+    ]
     if unsupported:
         slots = ", ".join(unsupported)
         warnings.warn(
@@ -153,19 +145,19 @@ def _warn_unsupported_sparse_slots(group: zarr.Group) -> None:
         )
 
 
-def _worker_gpu_reads(client: Any) -> bool:
+def _worker_gpu_reads(client: Client) -> bool:
     """Whether ``client``'s workers have the zarr-kvikio GPU read plugin registered."""
     plugins = client.run_on_scheduler(lambda dask_scheduler: tuple(dask_scheduler.worker_plugins))
     return any(name == "zarr-kvikio" or name.startswith("zarr-kvikio-") for name in plugins)
 
 
-def _n_gpus(client: Any) -> int:
+def _n_gpus(client: Client | None) -> int:
     """GPUs computing the chunks: the workers of the current Dask cluster, else the visible GPUs."""
-    import cupy as cp
+    if client is None:
+        import cupy as cp
 
-    if client is not None:
-        return max(1, len(client.nthreads()))
-    return max(1, cp.cuda.runtime.getDeviceCount())  # type: ignore[attr-defined]  # cupy-stubs lacks cuda.runtime
+        return max(1, cp.cuda.runtime.getDeviceCount())  # type: ignore[attr-defined]  # cupy-stubs lacks cuda.runtime
+    return max(1, len(client.nthreads()))
 
 
 def _chunk_size(n_obs: int, *, n_gpus: int | None, row_bytes: int | None = None) -> int:

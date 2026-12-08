@@ -22,6 +22,15 @@ _MIN_ANNDATA_FOR_GPU_READS = Version("0.13")
 _ZARR_CONFIG_LOCK = Lock()
 
 
+def _zarr_kvikio() -> Any:
+    if find_spec("zarr_kvikio") is None:
+        msg = "This needs zarr-kvikio: `pip install zarr-kvikio` (with its `cuda13` or `cuda12` extra for GPU reads)."
+        raise ImportError(msg)
+    import zarr_kvikio
+
+    return zarr_kvikio
+
+
 def zarr_kvikio_or_none() -> Any:
     """zarr-kvikio, or None if it isn't installed or fails to import (e.g. with an untested zarr)."""
     if find_spec("zarr_kvikio") is None:
@@ -47,17 +56,15 @@ def enable_worker_gpu_reads(client: Client, *, required: bool) -> AbstractContex
             raise ImportError(msg)
         warnings.warn(f"{msg} The workers will decode chunks on the CPU.", skip_file_prefixes=_SKIP)
         return None
-    if required:
-        if find_spec("zarr_kvikio") is None:
-            msg = "GPU reads require zarr-kvikio on the client. Install it with `pip install zarr-kvikio`."
-            raise ImportError(msg)
-        from zarr_kvikio.dask import enable
-
-        return enable(client)
+    if required and find_spec("zarr_kvikio") is None:
+        msg = "GPU reads require zarr-kvikio on the client. Install it with `pip install zarr-kvikio`."
+        raise ImportError(msg)
     try:
         from zarr_kvikio.dask import enable
 
         return enable(client)
     except ImportError as exc:
+        if required:
+            raise
         warnings.warn(f"{exc} The workers will decode chunks on the CPU.", skip_file_prefixes=_SKIP)
         return None
