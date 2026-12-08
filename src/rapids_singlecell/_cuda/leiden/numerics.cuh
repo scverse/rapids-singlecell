@@ -227,7 +227,7 @@ __host__ __device__ __forceinline__ Mult make_mult(i64 a, double lam) {
     u64 bits = 0;
     std::memcpy(&bits, &c, sizeof(bits));
 #endif
-    if (bits == 0ull) return m;
+    if ((bits & 0x7fffffffffffffffull) == 0ull) return m;
     const int exp_bits = static_cast<int>(bits >> 52);
     const u64 mant = bits & ((1ull << 52) - 1ull);
     if (exp_bits > 0) {
