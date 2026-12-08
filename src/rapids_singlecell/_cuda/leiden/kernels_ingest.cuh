@@ -1061,6 +1061,25 @@ inline void require_pageable_access() {
             "pageable host memory; copy the arrays to the device instead");
 }
 
+inline int current_cuda_device() {
+    int cur_dev = 0;
+    cuda_check(cudaGetDevice(&cur_dev), "leiden: cudaGetDevice");
+    return cur_dev;
+}
+
+template <typename Arr>
+inline void check_gpu_array_device(const Arr& arr, int cur_dev,
+                                   const char* name) {
+    if (!is_gpu_device_type(arr.device_type()))
+        throw std::invalid_argument(std::string(name) + " must be a GPU array");
+    if (arr.device_type() == nb::device::cuda::value &&
+        arr.device_id() != cur_dev)
+        throw std::invalid_argument(
+            std::string("leiden: ") + name + " is on CUDA device " +
+            std::to_string(arr.device_id()) + ", expected current device " +
+            std::to_string(cur_dev));
+}
+
 inline bool check_csr_devices(const any_ro_array& indptr,
                               const any_ro_array& indices,
                               const any_ro_array& data,
@@ -1076,8 +1095,13 @@ inline bool check_csr_devices(const any_ro_array& indptr,
     }
     if (is_gpu_device_type(indptr.device_type()) &&
         is_gpu_device_type(indices.device_type()) &&
-        is_gpu_device_type(data.device_type()))
+        is_gpu_device_type(data.device_type())) {
+        const int cur_dev = current_cuda_device();
+        check_gpu_array_device(indptr, cur_dev, "indptr");
+        check_gpu_array_device(indices, cur_dev, "indices");
+        check_gpu_array_device(data, cur_dev, "data");
         return false;
+    }
     throw std::invalid_argument(
         "leiden: indptr, indices, and data must all live on the host or all on "
         "the GPU");
@@ -1274,6 +1298,11 @@ void register_narrow_indices(nb::module_& m) {
         "narrow_indices",
         [](gpu_array_c<const i64, Device> src, gpu_array_c<int, Device> dst,
            long long n, std::uintptr_t stream) {
+            if constexpr (std::is_same_v<Device, nb::device::cuda>) {
+                const int cur_dev = current_cuda_device();
+                check_gpu_array_device(src, cur_dev, "src");
+                check_gpu_array_device(dst, cur_dev, "dst");
+            }
             const i64 count = static_cast<i64>(src.size());
             if (static_cast<i64>(dst.size()) != count)
                 throw std::invalid_argument("src and dst must match");

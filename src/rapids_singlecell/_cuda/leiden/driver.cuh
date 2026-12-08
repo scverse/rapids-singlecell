@@ -821,13 +821,12 @@ inline DriverResult call_leiden(
     if (n >= kMaxVertices - 1)
         throw std::invalid_argument("leiden: n must be < 2^30 - 1");
     const bool host = check_csr_devices(indptr, indices, data);
+    const int device = current_cuda_device();
     const IdxPtr ip = check_idx_array(indptr, "indptr");
     const IdxPtr ix = check_idx_array(indices, "indices");
     const bool data_f32 = check_data_is_f32(data);
-    if (workspace && !is_gpu_device_type(workspace->device_type()))
-        throw std::invalid_argument("workspace must be a GPU array");
-    if (init && !is_gpu_device_type(init->device_type()))
-        throw std::invalid_argument("initial_membership must be a GPU array");
+    if (workspace) check_gpu_array_device(*workspace, device, "workspace");
+    if (init) check_gpu_array_device(*init, device, "initial_membership");
     const std::size_t n_res = resolutions.size();
     if (n_res == 0 || seeds.size() != n_res)
         throw std::invalid_argument(
@@ -866,8 +865,6 @@ inline DriverResult call_leiden(
     in.pinned = reinterpret_cast<void*>(pinned);
     if (workspace && (arena_alloc.is_none() || arena_free.is_none()))
         throw std::invalid_argument("a run needs arena_alloc and arena_free");
-    int device = 0;
-    cuda_check(cudaGetDevice(&device), "leiden: cudaGetDevice");
     const ArenaGrower grower = python_grower(arena_alloc, arena_free, device);
     in.grow = &grower;
     nb::gil_scoped_release release;

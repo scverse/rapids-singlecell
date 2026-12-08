@@ -175,8 +175,17 @@ class GraphChain {
     void launch(const KernelCall* calls, int count, const GraphDeps& deps,
                 cudaStream_t s, bool loop = false) {
         in_.assign(calls, calls + count);
-        if (!exec_ || static_cast<int>(nodes_.size()) != count ||
-            deps_ != deps || loop_ != loop) {
+        const bool rebuild = !exec_ ||
+                             static_cast<int>(nodes_.size()) != count ||
+                             deps_ != deps || loop_ != loop;
+        // Updating or (re)building a WHILE conditional graph mutates
+        // device-launchable child-graph state; drain `s` first so no prior
+        // launch or preceding kernel overlaps the host-side mutation.
+        if (loop || loop_) {
+            cuda_check(cudaStreamSynchronize(s),
+                       "leiden: graph pre-update sync");
+        }
+        if (rebuild) {
             build(count, deps, loop);
         } else {
             if (loop_) patch_handle();

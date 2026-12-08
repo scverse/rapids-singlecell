@@ -659,7 +659,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
             if problem is None:
                 counted = info["nnz_counted"]
                 if 0 < counted < graph.nnz and _ld.n_replicas(graph.nnz, n) < _ld.n_replicas(counted, n):
-                    graph = _drop_ignored_entries(graph)
+                    graph = _drop_ignored_entries(graph, counted)
                     continue
                 return graph, info, use_weights
             if problem in fixed:  # each fix-up runs at most once
@@ -675,7 +675,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                 # Strip ignored diagonal/zero entries after validation so
                 # duplicate large self-loops cannot overflow fp64 sums.
                 if info["nnz_counted"] < graph.nnz:
-                    graph = _drop_ignored_entries(graph)
+                    graph = _drop_ignored_entries(graph, info["nnz_counted"])
                     graph.nnz = int(graph.indices.shape[0])
                 if graph.nnz:
                     graph = _canonicalize(graph, info["wmax"])
@@ -685,7 +685,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                 # Strip ignored diagonal/zero entries after validation so large
                 # self-loops cannot overflow A + A.T.
                 if info["nnz_counted"] < graph.nnz:
-                    graph = _drop_ignored_entries(graph)
+                    graph = _drop_ignored_entries(graph, info["nnz_counted"])
                     graph.nnz = int(graph.indices.shape[0])
                 graph = _symmetrize(graph, n, info["wmax"])
 
@@ -700,26 +700,43 @@ def _nonzero_mask(data: np.ndarray | cp.ndarray) -> np.ndarray | cp.ndarray:
     return data != 0
 
 
-def _drop_ignored_entries(graph: SimpleNamespace) -> SimpleNamespace:
+def _drop_ignored_entries(graph: SimpleNamespace, counted: int) -> SimpleNamespace:
     """Strip ignored diagonal and zero entries in bounded chunks."""
     xp = np if graph.host else cp
-    # Filter inside <= 2**20-element chunks so CuPy's int32 boolean-mask count
-    # cannot overflow at nnz >= 2**31 and temporary memory stays bounded.
-    step = 1 << 20
-    chunks = []
-    for i in range(0, graph.nnz, step):
-        nz = xp.flatnonzero(_nonzero_mask(graph.data[i : i + step]))
-        if nz.size:
-            idx = nz + i
-            rows = xp.searchsorted(graph.indptr, idx, side="right") - 1
-            idx = idx[graph.indices[idx] != rows]
-            if idx.size:
-                chunks.append(idx)
-    keep = xp.concatenate(chunks) if chunks else xp.empty(0, dtype=xp.int64)
+    n = graph.indptr.shape[0] - 1
+    indptr = xp.zeros(n + 1, dtype=graph.indptr.dtype)
+    indices = xp.empty(counted, dtype=graph.indices.dtype)
+    data = xp.empty(counted, dtype=graph.data.dtype)
+    if counted:
+        # Filter inside <= 2**20-element chunks so CuPy's int32 boolean-mask
+        # count cannot overflow at nnz >= 2**31 and no full-length index vector
+        # is retained.
+        step = 1 << 20
+        pos = 0
+        for i in range(0, graph.nnz, step):
+            end = min(i + step, graph.nnz)
+            data_chunk = graph.data[i:end]
+            nz = xp.flatnonzero(_nonzero_mask(data_chunk))
+            if nz.size:
+                rows = xp.searchsorted(graph.indptr, nz + i, side="right") - 1
+                cols = graph.indices[i:end][nz]
+                mask = cols != rows
+                kept_cols = cols[mask]
+                if kept_cols.size:
+                    kept_rows = rows[mask]
+                    k = int(kept_cols.size)
+                    indices[pos : pos + k] = kept_cols
+                    data[pos : pos + k] = data_chunk[nz[mask]]
+                    r0 = int(kept_rows[0])
+                    r1 = int(kept_rows[-1]) + 1
+                    counts = xp.bincount(kept_rows - r0, minlength=r1 - r0)
+                    indptr[r0 + 1 : r1 + 1] += counts.astype(indptr.dtype, copy=False)
+                    pos += k
+        xp.cumsum(indptr, out=indptr)
     return SimpleNamespace(
-        indptr=xp.searchsorted(keep, graph.indptr).astype(graph.indptr.dtype, copy=False),
-        indices=graph.indices[keep],
-        data=graph.data[keep],
+        indptr=indptr,
+        indices=indices,
+        data=data,
         host=graph.host,
     )
 

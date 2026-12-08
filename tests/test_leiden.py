@@ -258,6 +258,69 @@ def test_device_input_on_another_gpu(peer):
 
 
 @needs_native
+@pytest.mark.two_gpus
+def test_native_rejects_wrong_cuda_device():
+    a = _graph("rings")
+    n = a.shape[0]
+    with cp.cuda.Device(1):
+        a1 = cpx_sparse.csr_matrix(a)
+        ws1 = cp.empty(64, dtype=cp.uint8)
+        init1 = cp.zeros(n, dtype=cp.int32)
+        src1 = cp.arange(4, dtype=cp.int64)
+        dst1 = cp.empty(4, dtype=cp.int32)
+    with cp.cuda.Device(0):
+        a0 = cpx_sparse.csr_matrix(a)
+        src0 = cp.arange(4, dtype=cp.int64)
+        dst0 = cp.empty(4, dtype=cp.int32)
+        info0 = _leiden._ld.ingest_check(a0.indptr, indices=a0.indices, data=a0.data, use_weights=True)
+        labels = np.empty((1, n), dtype=np.int32)
+        with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
+            _leiden._ld.ingest_check(a1.indptr, indices=a1.indices, data=a1.data, use_weights=True)
+        with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
+            _leiden._ld.canonicalize(a1.indptr, indices=a1.indices, data=a1.data)
+        with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
+            _leiden._ld.narrow_indices(src1, dst=dst0, n=n)
+        with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
+            _leiden._ld.narrow_indices(src0, dst=dst1, n=n)
+        with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
+            _leiden._ld.leiden(
+                a1.indptr,
+                indices=a1.indices,
+                data=a1.data,
+                use_weights=True,
+                check=info0,
+                resolutions=[1.0],
+                seeds=[0],
+                n_iterations=2,
+            )
+        with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
+            _leiden._ld.leiden(
+                a0.indptr,
+                indices=a0.indices,
+                data=a0.data,
+                use_weights=True,
+                check=info0,
+                workspace=ws1,
+                labels_out=labels,
+                resolutions=[1.0],
+                seeds=[0],
+                n_iterations=2,
+            )
+        with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
+            _leiden._ld.leiden(
+                a0.indptr,
+                indices=a0.indices,
+                data=a0.data,
+                use_weights=True,
+                check=info0,
+                initial_membership=init1,
+                resolutions=[1.0],
+                seeds=[0],
+                n_iterations=2,
+            )
+
+
+@needs_native
 @pytest.mark.parametrize("device", [False, True])
 @pytest.mark.parametrize("loop", [False, True])
 def test_symmetrize_large_weights(device, loop):
