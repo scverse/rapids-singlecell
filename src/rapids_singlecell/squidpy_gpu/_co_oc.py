@@ -144,6 +144,25 @@ def _to_device_array(array, device: int, *, dtype, order: str = "K") -> cp.ndarr
         return cp.asarray(array, dtype=dtype, order=order)
 
 
+def _fmaf_sq_dist(dx: np.float32, dy: np.float32) -> np.float32:
+    """Compute ``fmaf(dx, dx, dy * dy)`` in IEEE-754 float32 without double rounding."""
+    if np.isnan(dx) or np.isnan(dy):
+        return np.float32(np.nan)
+    with np.errstate(over="ignore"):
+        dy2 = np.float32(dy * dy)
+    if not (np.isfinite(dx) and np.isfinite(dy2)):
+        return np.float32(np.inf)
+    a = float(dx) * float(dx)
+    b = float(dy2)
+    hi, lo = (a, b) if a >= b else (b, a)
+    s = np.float64(hi + lo)
+    e = lo - (float(s) - hi)
+    if e != 0.0 and (int(s.view(np.uint64)) & 1) == 0:
+        s = np.nextafter(s, np.float64(np.inf if e > 0.0 else -np.inf))
+    with np.errstate(over="ignore"):
+        return np.float32(s)
+
+
 def _find_min_max(spatial: cp.ndarray) -> tuple[float, float]:
     finite = cp.all(cp.isfinite(spatial), axis=1)
     if not bool(cp.all(finite)):
@@ -161,9 +180,19 @@ def _find_min_max(spatial: cp.ndarray) -> tuple[float, float]:
     low = np.float32(min(thres_min, thres_max))
     high = np.float32(max(thres_min, thres_max))
     if thres_min >= thres_max and np.isfinite(high):
-        d2_def = float(cp.sum(cp.square(p_min - p_min2)))
-        if float(high) * float(high) < d2_def:
-            high = np.nextafter(high, np.float32(np.inf))
+        diff_f32 = (
+            spatial[min_idx].astype(cp.float32, copy=False) - spatial[min_idx2].astype(cp.float32, copy=False)
+        ).get()
+        with np.errstate(over="ignore"):
+            if len(diff_f32) == 2:
+                d2_def = _fmaf_sq_dist(diff_f32[0], diff_f32[1])
+            else:
+                d2_def = np.float32(np.sum(np.square(diff_f32, dtype=np.float32), dtype=np.float32))
+            if np.float32(high * high) < d2_def:
+                if np.isfinite(d2_def):
+                    high = max(high, np.float32(np.sqrt(float(d2_def))))
+                while np.isfinite(high) and np.float32(high * high) < d2_def:
+                    high = np.nextafter(high, np.float32(np.inf))
     return low, high
 
 

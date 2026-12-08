@@ -586,11 +586,12 @@ def test_co_occurrence_auto_interval_precision():
     assert np.all(np.isfinite(interval_large))
     np.testing.assert_array_equal(interval_large, np.array([1e19, 1e19, 1e19], dtype=np.float32))
 
-    adata_diag = AnnData(shape=(2, 0))
-    adata_diag.obsm["spatial"] = np.array([[0.0, 0.0], [1.0, 1.0]], dtype=np.float32)
-    adata_diag.obs["cluster"] = pd.Categorical([0, 0])
-    occ_diag, _ = co_occurrence(adata_diag, "cluster", interval=3, multi_gpu=False, copy=True)
-    np.testing.assert_array_equal(occ_diag[0, 0], np.array([0.0, 1.0], dtype=np.float32))
+    for second_pt in ([1.0, 1.0], [0.1, 0.4]):
+        adata_pair = AnnData(shape=(2, 0))
+        adata_pair.obsm["spatial"] = np.array([[0.0, 0.0], second_pt], dtype=np.float32)
+        adata_pair.obs["cluster"] = pd.Categorical([0, 0])
+        occ_pair, _ = co_occurrence(adata_pair, "cluster", interval=3, multi_gpu=False, copy=True)
+        np.testing.assert_array_equal(occ_pair[0, 0], np.array([0.0, 1.0], dtype=np.float32))
 
 
 def test_co_occurrence_managed_memory_allocator():
