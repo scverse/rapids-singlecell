@@ -41,7 +41,8 @@ MAX_BATCH = 4096
 # Max per-device work excess over ideal before round-robin batch assignment is
 # rejected for the work-balanced split (see _plan_device_batches).
 DEVICE_WORK_IMBALANCE_TOL = 0.2
-COST_TILE = 16  # must match constexpr int TILE in sinkhorn.cu
+COST_TILE_SMALL = 16
+COST_TILE_LARGE = 64
 # Over-relaxation: omega 1 = plain Sinkhorn; (1, 2) is the convergent SOR range.
 MIN_RELAXATION = 1.0
 MAX_RELAXATION = 2.0
@@ -56,37 +57,49 @@ def _result_dtype(dtype):
 def _cost_embedding(embedding, precision):
     dtype = _result_dtype(embedding.dtype)
     if precision != "float16":
-        return cp.ascontiguousarray(embedding, dtype=dtype if precision == "auto" else precision), 0
+        return cp.ascontiguousarray(embedding, dtype=dtype if precision == "auto" else precision), 0, None, None
 
     # Estimate a typical coordinate range from a bounded sample; one outlier
     # must not set the half-precision scale for all the other cells.
-    _, features = embedding.shape
+    n_rows, features = embedding.shape
     if not features:
-        return cp.ascontiguousarray(embedding, dtype=cp.float32), 0
+        return (
+            cp.ascontiguousarray(embedding, dtype=cp.float32),
+            0,
+            cp.empty((n_rows, 0), dtype=cp.uint16),
+            cp.zeros(n_rows, dtype=cp.float32),
+        )
     input_dtype = embedding.dtype
     if input_dtype.kind != "f" or input_dtype == cp.float16:
         input_dtype = cp.float64 if input_dtype.itemsize >= 4 else cp.float32
     embedding = cp.ascontiguousarray(embedding, dtype=input_dtype)
+    stream_ptr = cp.cuda.get_current_stream().ptr
     # A cell with a missing coordinate has no defined Euclidean ground cost.
     # Exclude it from the shared scaling statistics and range check.
-    valid = ~cp.isnan(embedding).any(axis=1)
+    valid = cp.empty(n_rows, dtype=cp.bool_)
+    _sk.row_valid(embedding, valid, stream_ptr)
     valid_rows = cp.flatnonzero(valid)
     if not valid_rows.size:
-        return cp.full(embedding.shape, cp.nan, dtype=cp.float32), 0
+        return (
+            cp.full(embedding.shape, cp.nan, dtype=cp.float32),
+            0,
+            cp.full(embedding.shape, cp.nan, dtype=cp.float16).view(cp.uint16),
+            cp.full(n_rows, cp.nan, dtype=cp.float32),
+        )
     sample_rows = min(256, max(1, 2**18 // features))
     stride = -(-valid_rows.size // sample_rows)
     sample = embedding[valid_rows[::stride]]
-    center = cp.sort(sample, axis=0)[len(sample) // 2]
+    # Transpose so the segmented sort along the short sample axis is contiguous.
+    center = cp.ascontiguousarray(cp.sort(cp.ascontiguousarray(sample.T), axis=1)[:, len(sample) // 2])
     radius = float(cp.nanmedian(cp.max(cp.abs(sample - center), axis=1)))
     exponent = 11 - int(np.frexp(radius)[1]) if np.isfinite(radius) and radius > 0 else 0
-    scaled = cp.empty(embedding.shape, dtype=cp.float32)
+    emb_half = cp.empty(embedding.shape, dtype=cp.uint16)
+    row_norms = cp.empty(n_rows, dtype=cp.float32)
     overflow = cp.zeros(1, dtype=cp.int32)
-    _sk.scale_half_inputs(
-        embedding, cp.ascontiguousarray(center), valid, exponent, scaled, overflow, cp.cuda.get_current_stream().ptr
-    )
+    _sk.scale_half_inputs(embedding, center, valid, exponent, emb_half, row_norms, overflow, stream_ptr)
     if bool(overflow[0]):
         raise ValueError("Cells exceed the float16 range after centering and scaling; use precision='float32'.")
-    return scaled, exponent
+    return embedding, exponent, emb_half, row_norms
 
 
 def _two_array_embedding(X, Y):
@@ -105,7 +118,6 @@ def _build_ragged_layout(
     *,
     n_h: np.ndarray,
     m_h: np.ndarray,
-    dtype,
     rng: cp.random.Generator | None = None,
 ) -> dict:
     """Build the flat ragged index layout for one batch on the current device.
@@ -130,56 +142,74 @@ def _build_ragged_layout(
     f_off_h, total_rows = _excl_cumsum(n64)
     g_off_h, total_cols = _excl_cumsum(m64)
 
-    n = cp.asarray(n_h.astype(np.int32))
-    m = cp.asarray(m_h.astype(np.int32))
-    cost_off = cp.asarray(cost_off_h)
-    f_off = cp.asarray(f_off_h)
-    g_off = cp.asarray(g_off_h)
-
-    # Flat row/column -> pair via searchsorted on the internal start offsets.
-    row2pair = cp.searchsorted(f_off[1:], cp.arange(total_rows, dtype=cp.int64), side="right").astype(cp.int32)
-    col2pair = cp.searchsorted(g_off[1:], cp.arange(total_cols, dtype=cp.int64), side="right").astype(cp.int32)
-
-    # Flat tile schedule (one TILE x TILE tile per block in build_cost).
-    ntn_h = (n_h.astype(np.int64) + COST_TILE - 1) // COST_TILE
-    ntm_h = (m_h.astype(np.int64) + COST_TILE - 1) // COST_TILE
-    tpp_h = ntn_h * ntm_h
+    cost_tile = (
+        COST_TILE_LARGE
+        if (B > 0 and int(n64.max()) >= 32 and int(m64.max()) >= 32 and total_cost >= B * 1024)
+        else COST_TILE_SMALL
+    )
+    ntn_h = ((n64 + cost_tile - 1) // cost_tile).astype(np.int32)
+    ntm_h = ((m64 + cost_tile - 1) // cost_tile).astype(np.int32)
+    tpp_h = ntn_h.astype(np.int64) * ntm_h.astype(np.int64)
     tile_off_h, total_tiles = _excl_cumsum(tpp_h)
-    tile_off = cp.asarray(tile_off_h)
-    ntm = cp.asarray(ntm_h)
-    tile_pair = cp.searchsorted(tile_off[1:], cp.arange(total_tiles, dtype=cp.int64), side="right").astype(cp.int32)
-    t_local = cp.arange(total_tiles, dtype=cp.int64) - tile_off[tile_pair]
-    ntm_p = ntm[tile_pair]
-    tile_i0 = ((t_local // ntm_p) * COST_TILE).astype(cp.int32)
-    tile_j0 = ((t_local % ntm_p) * COST_TILE).astype(cp.int32)
 
-    # Flat gather indices into cell_indices (per-pair group offset + local pos).
-    offs_row = cat_offsets[cp.asarray(rows_h)].astype(cp.int64)
-    offs_col = cat_offsets[cp.asarray(cols_h)].astype(cp.int64)
+    n_i32 = n_h.astype(np.int32)
+    m_i32 = m_h.astype(np.int32)
+    i32_d = cp.asarray(np.vstack((rows_h, cols_h, n_i32, m_i32, ntn_h, ntm_h), dtype=np.int32))
+    rows_d, cols_d, n, m, ntn, ntm = i32_d
+
+    i64_d = cp.asarray(np.vstack((cost_off_h, f_off_h, g_off_h, tile_off_h)))
+    cost_off, f_off, g_off, tile_off = i64_d
+
+    cidx_l = cp.empty(total_rows, dtype=cp.int32)
+    cidx_r = cp.empty(total_cols, dtype=cp.int32)
+    tile_pair = cp.empty(total_tiles, dtype=cp.int32)
+    tile_i0 = cp.empty(total_tiles, dtype=cp.int32)
+    tile_j0 = cp.empty(total_tiles, dtype=cp.int32)
+
     if rng is None:
-        loc_r = cp.arange(total_rows, dtype=cp.int64) - f_off[row2pair]
-        loc_c = cp.arange(total_cols, dtype=cp.int64) - g_off[col2pair]
+        loc_r = cp.empty(0, dtype=cp.int64)
+        loc_c = cp.empty(0, dtype=cp.int64)
     else:
         # Resample with replacement to each group's own size (bootstrap).
         int_max = cp.iinfo(cp.int64).max
         loc_r = rng.integers(0, int_max, size=total_rows, dtype=cp.int64)
         loc_c = rng.integers(0, int_max, size=total_cols, dtype=cp.int64)
-        loc_r %= n[row2pair].astype(cp.int64)
-        loc_c %= m[col2pair].astype(cp.int64)
-    gather_f = offs_row[row2pair] + loc_r
-    gather_g = offs_col[col2pair] + loc_c
-    cidx_l = cp.ascontiguousarray(cell_indices[gather_f].astype(cp.int32))
-    cidx_r = cp.ascontiguousarray(cell_indices[gather_g].astype(cp.int32))
+
+    co_i32 = cp.ascontiguousarray(cat_offsets, dtype=cp.int32)
+    ci_i32 = cp.ascontiguousarray(cell_indices, dtype=cp.int32)
+    sp = cp.cuda.get_current_stream().ptr
+    _sk.build_layout(
+        co_i32,
+        ci_i32,
+        rows_d,
+        cols_d,
+        n,
+        m,
+        f_off,
+        g_off,
+        tile_off,
+        ntn,
+        ntm,
+        cidx_l,
+        cidx_r,
+        tile_pair,
+        tile_i0,
+        tile_j0,
+        cost_tile,
+        loc_r,
+        loc_c,
+        sp,
+    )
 
     return {
         "B": B,
         "n": n,
         "m": m,
+        "n_h": n_i32,
+        "m_h": m_i32,
         "cost_off": cost_off,
         "f_off": f_off,
         "g_off": g_off,
-        "row2pair": row2pair,
-        "col2pair": col2pair,
         "tile_pair": tile_pair,
         "tile_i0": tile_i0,
         "tile_j0": tile_j0,
@@ -188,8 +218,29 @@ def _build_ragged_layout(
         "total_cost": total_cost,
         "total_rows": total_rows,
         "total_cols": total_cols,
-        "total_tiles": total_tiles,
+        "cost_tile": cost_tile,
     }
+
+
+_COST_LAYOUT_KEYS = ("cidx_l", "f_off", "cidx_r", "g_off", "n", "m", "cost_off", "tile_pair", "tile_i0", "tile_j0")
+
+
+def _copy_inputs_to_device(
+    dev: int,
+    embedding: cp.ndarray,
+    cat_offsets: cp.ndarray,
+    cell_indices: cp.ndarray,
+    *,
+    emb_half: cp.ndarray | None,
+    row_norms: cp.ndarray | None,
+) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray | None, cp.ndarray | None]:
+    return (
+        _copy_to_device(embedding, dev),
+        _copy_to_device(cat_offsets, dev),
+        _copy_to_device(cell_indices, dev),
+        None if emb_half is None else _copy_to_device(emb_half, dev),
+        None if row_norms is None else _copy_to_device(row_norms, dev),
+    )
 
 
 def _launch_build_cost(
@@ -200,25 +251,21 @@ def _launch_build_cost(
     *,
     tensor_cores: bool = False,
     scale_exponent: int = 0,
+    emb_half: cp.ndarray | None = None,
+    row_norms: cp.ndarray | None = None,
 ) -> None:
     """Fill the flat ``cost`` array for a ragged ``layout`` (one kernel launch)."""
-    _sk.build_cost(
-        emb,
-        layout["cidx_l"],
-        layout["f_off"],
-        layout["cidx_r"],
-        layout["g_off"],
-        layout["n"],
-        layout["m"],
-        layout["cost_off"],
-        layout["tile_pair"],
-        layout["tile_i0"],
-        layout["tile_j0"],
-        cost,
-        stream_ptr,
-        tensor_cores,
-        scale_exponent,
-    )
+    common = (*(layout[k] for k in _COST_LAYOUT_KEYS), cost, int(layout["cost_tile"]))
+    if tensor_cores:
+        if emb_half is None or row_norms is None:
+            emb_f = cp.ascontiguousarray(emb, dtype=cp.float32)
+            emb_h_f16 = emb_f.astype(cp.float16)
+            emb_half = emb_h_f16.view(cp.uint16)
+            row_norms = cp.sum(cp.square(emb_h_f16, dtype=cp.float32), axis=1)
+            emb = emb_f
+        _sk.build_cost_tc(emb_half, row_norms, emb, *common, scale_exponent, stream_ptr)
+    else:
+        _sk.build_cost(emb, *common, stream_ptr)
 
 
 def _split_positions_by_work(
@@ -386,11 +433,11 @@ class WassersteinMetric(BaseMetric):
         pl_host = np.asarray(pair_left, dtype=np.int32)
         pr_host = np.asarray(pair_right, dtype=np.int32)
         # Contiguous once on the source; the per-device copies then aren't temporaries.
-        embedding, exponent = _cost_embedding(embedding, self.precision)
-        group_sizes = (cat_offsets[1:] - cat_offsets[:-1]).astype(cp.int32)
+        embedding, exponent, emb_half, row_norms = _cost_embedding(embedding, self.precision)
         # Group sizes to host (one sync) -> all batch planning is host-only.
-        n_left = group_sizes[cp.asarray(pl_host)].get()
-        n_right = group_sizes[cp.asarray(pr_host)].get()
+        sizes_h = np.diff(cat_offsets.get()).astype(np.int32, copy=False)
+        n_left = sizes_h[pl_host]
+        n_right = sizes_h[pr_host]
         # Orient larger group as columns.
         swap = n_left > n_right
         rows = np.where(swap, pr_host, pl_host)
@@ -413,10 +460,8 @@ class WassersteinMetric(BaseMetric):
             with cp.cuda.Device(dev):
                 streams[dev] = cp.cuda.Stream(non_blocking=True)
                 with streams[dev]:
-                    inputs[dev] = (
-                        _copy_to_device(embedding, dev),
-                        _copy_to_device(cat_offsets, dev),
-                        _copy_to_device(cell_indices, dev),
+                    inputs[dev] = _copy_inputs_to_device(
+                        dev, embedding, cat_offsets, cell_indices, emb_half=emb_half, row_norms=row_norms
                     )
 
         # Grow-only per-device cost buffers, reused across rounds (avoids a fresh
@@ -431,23 +476,17 @@ class WassersteinMetric(BaseMetric):
             # Phase 1: per-device ragged layout.
             preps = []
             for dev, start, stop in batch:
-                _, off, idx = inputs[dev]
+                _, off, idx, _, _ = inputs[dev]
                 with cp.cuda.Device(dev), streams[dev]:
                     layout = _build_ragged_layout(
-                        off,
-                        idx,
-                        rows[start:stop],
-                        cols[start:stop],
-                        n_h=n_row[start:stop],
-                        m_h=n_col[start:stop],
-                        dtype=dtype,
+                        off, idx, rows[start:stop], cols[start:stop], n_h=n_row[start:stop], m_h=n_col[start:stop]
                     )
                 preps.append((dev, start, stop, layout))
 
             # Phase 2: build cost into the reusable buffers.
             units: list[dict] = []
             for dev, start, stop, layout in preps:
-                emb = inputs[dev][0]
+                emb, _, _, emb_h, norms = inputs[dev]
                 with cp.cuda.Device(dev), streams[dev]:
                     need = layout["total_cost"]
                     buf = cost_bufs.get(dev)
@@ -462,6 +501,8 @@ class WassersteinMetric(BaseMetric):
                         streams[dev].ptr,
                         tensor_cores=self.precision == "float16",
                         scale_exponent=exponent,
+                        emb_half=emb_h,
+                        row_norms=norms,
                     )
                 units.append(
                     {
@@ -536,11 +577,11 @@ class WassersteinMetric(BaseMetric):
         if n_pairs == 0:
             empty = cp.zeros(0, dtype=dtype)
             return empty, empty
-        embedding, exponent = _cost_embedding(embedding, precision)
+        embedding, exponent, emb_half, row_norms = _cost_embedding(embedding, precision)
         with cp.cuda.Device(device):
-            emb = _copy_to_device(embedding, device)
-            offs = _copy_to_device(cat_offsets, device)
-            cidx = _copy_to_device(cell_indices, device)
+            emb, offs, cidx, emb_h, norms = _copy_inputs_to_device(
+                device, embedding, cat_offsets, cell_indices, emb_half=emb_half, row_norms=row_norms
+            )
             # Sizes/orientation on the host so the per-chunk build never syncs.
             co_h = cp.asnumpy(offs)
             sizes_h = np.diff(co_h)
@@ -565,21 +606,26 @@ class WassersteinMetric(BaseMetric):
             plans = _plan_batches(0, n_units, nrow_u, ncol_u, itemsize)
             rng = cp.random.default_rng(random_state)
             stream = cp.cuda.get_current_stream()
+            cost_buf: cp.ndarray | None = None
             converged = True
             for u0, u1 in plans:
                 layout = _build_ragged_layout(
-                    offs,
-                    cidx,
-                    rows_u[u0:u1],
-                    cols_u[u0:u1],
-                    n_h=nrow_u[u0:u1],
-                    m_h=ncol_u[u0:u1],
-                    dtype=dtype,
-                    rng=rng,
+                    offs, cidx, rows_u[u0:u1], cols_u[u0:u1], n_h=nrow_u[u0:u1], m_h=ncol_u[u0:u1], rng=rng
                 )
-                cost = cp.empty(layout["total_cost"], dtype=dtype)
+                need = layout["total_cost"]
+                if cost_buf is None or cost_buf.size < need:
+                    cost_buf = None
+                    cost_buf = cp.empty(need, dtype=dtype)
+                cost = cost_buf[:need]
                 _launch_build_cost(
-                    emb, layout, cost, stream.ptr, tensor_cores=precision == "float16", scale_exponent=exponent
+                    emb,
+                    layout,
+                    cost,
+                    stream.ptr,
+                    tensor_cores=precision == "float16",
+                    scale_exponent=exponent,
+                    emb_half=emb_h,
+                    row_norms=norms,
                 )
                 st = make_state(layout, cost, epsilon_scale=self.epsilon_scale)
                 run_async(
@@ -591,6 +637,7 @@ class WassersteinMetric(BaseMetric):
                 )
                 reg[u0:u1] = finalize(st)
                 converged = converged and bool(st["conv"].all().get())
+                del st, cost
             if not converged:
                 self._warn_not_converged()
             reg = reg.reshape(n_pairs, n_bootstrap)
@@ -924,7 +971,6 @@ class WassersteinMetric(BaseMetric):
             np.array([cols_h], dtype=np.int64),
             n_h=np.array([n_h], dtype=np.int64),
             m_h=np.array([m_h], dtype=np.int64),
-            dtype=emb.dtype,
         )
         cost = cp.empty(layout["total_cost"], dtype=emb.dtype)
         stream = cp.cuda.get_current_stream()

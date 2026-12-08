@@ -118,7 +118,6 @@ def _ragged_solve(pairs, *, eps=None, max_iter=5000, tol=1e-10, omega=1.0, tenso
         np.asarray(cols_h, dtype=np.int64),
         n_h=np.asarray(n_h, dtype=np.int64),
         m_h=np.asarray(m_h, dtype=np.int64),
-        dtype=dtype,
     )
     cost = cp.empty(layout["total_cost"], dtype=dtype)
     stream = cp.cuda.get_current_stream()
@@ -217,7 +216,6 @@ def test_ragged_sinkhorn_rejects_non_float_cost() -> None:
         np.array([1], dtype=np.int64),
         n_h=np.array([8], dtype=np.int64),
         m_h=np.array([10], dtype=np.int64),
-        dtype=cp.float64,
     )
     int_cost = cp.ones(layout["total_cost"], dtype=cp.int32)
     with pytest.raises(TypeError):
