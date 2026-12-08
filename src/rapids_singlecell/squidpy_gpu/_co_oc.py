@@ -7,7 +7,12 @@ import cupy as cp
 import numpy as np
 
 from rapids_singlecell._cuda import _cooc_cuda as _co
-from rapids_singlecell._utils import _copies_on_device, _sum_on_device, parse_device_ids
+from rapids_singlecell._utils import (
+    _copies_on_device,
+    _copy_to_device,
+    _sum_on_device,
+    parse_device_ids,
+)
 
 from ._spatial_data import _extract_adata
 from ._utils import _assert_categorical_obs, _assert_spatial_basis
@@ -43,7 +48,7 @@ def co_occurrence(
     cluster_key
         Key for the cluster labels.
     spatial_key
-        Key for the spatial coordinate matrix. Distances use all coordinate columns.
+        Key for the 2D spatial coordinate matrix.
     interval
         Distances interval at which co-occurrence is computed. If :class:`int`, uniformly spaced interval
         of the given size will be used.
@@ -72,36 +77,43 @@ def co_occurrence(
 
     _assert_categorical_obs(adata, key=cluster_key)
     _assert_spatial_basis(adata, key=spatial_key)
-    spatial = cp.asarray(adata.obsm[spatial_key], dtype=cp.float32, order="C")
-    if spatial.ndim != 2 or 0 in spatial.shape:
-        raise ValueError("Expected a spatial coordinate matrix with at least one cell and one coordinate.")
-    clusters = adata.obs[cluster_key]
-    if clusters.hasnans:
-        raise KeyError(f"Missing cluster label in adata.obs[{cluster_key!r}]")
-    if isinstance(interval, (int, np.integer)):
-        thresh_min, thresh_max = _find_min_max(spatial)
-        interval = cp.linspace(thresh_min, thresh_max, num=int(interval), dtype=np.float32)
-    else:
-        interval = cp.asarray(interval, dtype=cp.float32)
-        if interval.ndim != 1:
-            raise ValueError("Expected a one-dimensional array of distance thresholds.")
-        interval = cp.sort(interval)
-    if len(interval) <= 1:
-        raise ValueError(f"Expected interval to be of length `>= 2`, found `{len(interval)}`.")
-
-    codes = clusters.cat.codes.to_numpy()
-    k = int(codes.max()) + 1
-    labs = cp.asarray(codes, dtype=cp.int32)
     device_ids = parse_device_ids(multi_gpu=multi_gpu)
-    thresholds = cp.square(interval[1:])
-    # Squaring can reverse the radius order. NaN radii match no distances.
-    thresholds = cp.where(cp.isnan(thresholds), cp.float32(-1), thresholds)
-    order = cp.argsort(thresholds)
-    counts = _count_spatial_tiles(spatial, labs, thresholds[order], k, device_ids)
-    out = cp.empty(counts.shape, dtype=cp.float32)
-    marginals = cp.empty((len(order), k), dtype=cp.float32)
-    _co.normalize(counts, order, marginals, out, cp.cuda.get_current_stream().ptr)
-    out, interval = out.get(), interval.get()
+    raw_spatial = adata.obsm[spatial_key]
+    if isinstance(raw_spatial, cp.ndarray) and raw_spatial.device.id in device_ids:
+        prep_device = raw_spatial.device.id
+    else:
+        prep_device = device_ids[0]
+
+    with cp.cuda.Device(prep_device):
+        spatial = _to_device_array(raw_spatial, prep_device, dtype=cp.float32, order="C")
+        if spatial.ndim != 2 or spatial.shape[0] == 0 or spatial.shape[1] != 2:
+            raise ValueError(f"Expected nonempty 2D spatial coordinates of shape (n_cells, 2), found {spatial.shape}.")
+        clusters = adata.obs[cluster_key]
+        if clusters.hasnans:
+            raise KeyError(f"Missing cluster label in adata.obs[{cluster_key!r}]")
+        if isinstance(interval, (int, np.integer)):
+            thresh_min, thresh_max = _find_min_max(spatial)
+            interval = cp.linspace(thresh_min, thresh_max, num=int(interval), dtype=np.float32)
+        else:
+            interval = _to_device_array(interval, prep_device, dtype=cp.float32)
+            if interval.ndim != 1:
+                raise ValueError("Expected a one-dimensional array of distance thresholds.")
+            interval = cp.sort(interval)
+        if len(interval) <= 1:
+            raise ValueError(f"Expected interval to be of length `>= 2`, found `{len(interval)}`.")
+
+        codes = clusters.cat.codes.to_numpy()
+        k = int(codes.max()) + 1
+        labs = cp.asarray(codes, dtype=cp.int32)
+        thresholds = cp.square(interval[1:])
+        # Squaring can reverse the radius order. NaN radii match no distances.
+        thresholds = cp.where(cp.isnan(thresholds), cp.float32(-1), thresholds)
+        order = cp.argsort(thresholds)
+        counts = _count_spatial_tiles(spatial, labs, thresholds[order], k, device_ids)
+        out = cp.empty(counts.shape, dtype=cp.float32)
+        marginals = cp.empty((len(order), k), dtype=cp.float32)
+        _co.normalize(counts, order, marginals, out, cp.cuda.get_current_stream().ptr)
+        out, interval = out.get(), interval.get()
     if copy:
         return out, interval
 
@@ -109,8 +121,20 @@ def co_occurrence(
     return None
 
 
+def _to_device_array(array, device: int, *, dtype, order: str = "K") -> cp.ndarray:
+    if isinstance(array, cp.ndarray) and array.device.id != device:
+        with cp.cuda.Device(array.device.id):
+            array = cp.asarray(array, dtype=dtype, order=order)
+        return _copy_to_device(array, device)
+    with cp.cuda.Device(device):
+        return cp.asarray(array, dtype=dtype, order=order)
+
+
 def _find_min_max(spatial: cp.ndarray) -> tuple[float, float]:
-    if len(spatial) == 1:
+    finite = cp.all(cp.isfinite(spatial), axis=1)
+    if not bool(cp.all(finite)):
+        spatial = spatial[finite]
+    if len(spatial) < 2:
         return 0.0, 0.0
     coord_sum = cp.sum(spatial, axis=1)
     min_idx, min_idx2 = cp.argpartition(coord_sum, min(2, len(spatial) - 1))[:2]
@@ -118,7 +142,9 @@ def _find_min_max(spatial: cp.ndarray) -> tuple[float, float]:
     p_min = spatial[min_idx]
     thres_max = cp.linalg.norm(p_min - spatial[max_idx]) / 2.0
     thres_min = cp.linalg.norm(p_min - spatial[min_idx2])
-    return thres_min.astype(np.float32), thres_max.astype(np.float32)
+    low = cp.minimum(thres_min, thres_max).astype(np.float32)
+    high = cp.maximum(thres_min, thres_max).astype(np.float32)
+    return low, high
 
 
 def _count_spatial_tiles(
@@ -133,17 +159,24 @@ def _count_spatial_tiles(
     """Count all unordered cell pairs by processing one triangle of spatially sorted tiles."""
     source_device = spatial.device.id
     with cp.cuda.Device(source_device):
+        if spatial.ndim != 2 or spatial.shape[1] != 2:
+            raise ValueError(f"Expected 2D spatial coordinates of shape (n_cells, 2), found {spatial.shape}.")
         shape = (k, len(thresholds)) if within_categories else (k, k, len(thresholds))
         if not len(labs) or not len(thresholds):
             return cp.zeros(shape, dtype=cp.uint64)
         n = len(labs)
+        max_int32 = np.iinfo(np.int32).max
+        if n > max_int32:
+            raise ValueError(f"Expected at most {max_int32} cells, found {n}.")
         dims = spatial.shape[1]
         cat_counts_cpu = cp.bincount(labs, minlength=k).get()
         tile_counts_cpu = (cat_counts_cpu.astype(np.int64) + (_co.TILE_WIDTH - 1)) // _co.TILE_WIDTH
+        n_tiles = int(tile_counts_cpu.sum())
+        if n_tiles > max_int32:
+            raise ValueError(f"Expected at most {max_int32} spatial tiles, found {n_tiles}.")
         both_cpu = np.zeros((2, k + 1), dtype=np.int32)
         np.cumsum(cat_counts_cpu, out=both_cpu[0, 1:])
         np.cumsum(tile_counts_cpu, out=both_cpu[1, 1:])
-        n_tiles = int(both_cpu[1, -1])
         max_cat_tiles = int(tile_counts_cpu.max()) if within_categories else 0
         both = cp.asarray(both_cpu)
         offsets, tile_offsets = both[0], both[1]
@@ -156,6 +189,7 @@ def _count_spatial_tiles(
         _co.spatial_keys(spatial, labs, lower, upper, keys, stream)
         order = cp.argsort(keys)
         points = spatial[order]
+        del keys, order
         tiles = cp.empty((n_tiles, _co.TILE_BYTES), dtype=cp.uint8)
         bounds = cp.empty((n_tiles, dims, 2), dtype=cp.float32)
         _co.build_tiles(points, offsets, tile_offsets, tiles, bounds, stream)
@@ -170,18 +204,13 @@ def _count_spatial_tiles(
         replicas = [stack.enter_context(_copies_on_device(inputs, dev)) for dev in device_ids]
         for rank, (device, replica) in enumerate(zip(device_ids, replicas, strict=True)):
             with cp.cuda.Device(device):
-                dev_points, dev_tiles, dev_bounds, dev_super, dev_thresh = replica
                 counts = cp.zeros(shape, dtype=cp.uint64)
                 _co.count_tiles(
-                    dev_points,
-                    dev_tiles,
-                    dev_bounds,
-                    dev_thresh,
+                    *replica,
                     counts,
                     rank,
                     len(device_ids),
                     cp.cuda.get_current_stream().ptr,
-                    dev_super,
                     max_cat_tiles,
                 )
                 parts.append(counts)

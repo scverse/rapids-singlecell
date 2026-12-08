@@ -7,6 +7,7 @@
 // CUDA's 64-bit integer atomicAdd overload is for unsigned long long.
 using cooc_count_t = unsigned long long;
 
+constexpr int COOC_DIMS = 2;
 constexpr int COOC_TILE_WIDTH = 32;
 constexpr int COOC_WARP_SIZE = 32;
 constexpr int COOC_KEY_THREADS = 256;
@@ -28,19 +29,20 @@ __global__ void cooc_normalize(const cooc_count_t* counts, const int64_t* order,
     float* y = out + order[r];
     marginals += static_cast<size_t>(r) * k;
 
-    float total = 0;
+    cooc_count_t total_u64 = 0;
     for (size_t idx = lane; idx < cells; idx += COOC_WARP_SIZE) {
         int i = idx / k, j = idx % k;
         size_t pair = static_cast<size_t>(min(i, j)) * k + max(i, j);
-        float count = static_cast<float>(counts[pair * bins + r]);
-        if (i == j) count += count;  // Both directions of a same-category pair.
-        y[idx * bins] = count;
-        total += count;
+        cooc_count_t c = counts[pair * bins + r];
+        if (i == j) c += c;  // Both directions of a same-category pair.
+        y[idx * bins] = static_cast<float>(c);
+        total_u64 += c;
     }
     for (int offset = 16; offset; offset >>= 1)
-        total += __shfl_down_sync(0xffffffff, total, offset);
-    total = __shfl_sync(0xffffffff, total, 0);
-    if (total == 0) return;
+        total_u64 += __shfl_down_sync(0xffffffff, total_u64, offset);
+    total_u64 = __shfl_sync(0xffffffff, total_u64, 0);
+    if (total_u64 == 0) return;
+    float total = static_cast<float>(total_u64);
     __syncwarp();
 
     for (int i = lane; i < k; i += COOC_WARP_SIZE) {
@@ -96,14 +98,14 @@ __device__ __forceinline__ float2 cooc_load_float2(const float* p, size_t idx) {
 
 // One block per dimension computes finite coordinate bounds in a single pass.
 __global__ void cooc_spatial_bounds(const float* __restrict__ points, int n,
-                                    int dims, float* __restrict__ lower,
+                                    float* __restrict__ lower,
                                     float* __restrict__ upper) {
     int d = blockIdx.x;
-    if (d >= dims) return;
+    if (d >= COOC_DIMS) return;
     float lo = FLT_MAX;
     float hi = -FLT_MAX;
     for (size_t i = threadIdx.x; i < static_cast<size_t>(n); i += blockDim.x) {
-        float v = points[i * dims + d];
+        float v = points[i * COOC_DIMS + d];
         if (isfinite(v)) {
             lo = fminf(lo, v);
             hi = fmaxf(hi, v);
@@ -157,35 +159,21 @@ __device__ __forceinline__ unsigned int cooc_hilbert_2d(unsigned int x,
     return d;
 }
 
-// Spread 10 bits across 30 bits (positions 0, 3, 6, ..., 27) for 3D Morton
-// keys.
-__device__ __forceinline__ unsigned int cooc_spread_bits_3d(unsigned int x) {
-    x = (x | (x << 16)) & 0x030000ffu;
-    x = (x | (x << 8)) & 0x0300f00fu;
-    x = (x | (x << 4)) & 0x030c30c3u;
-    return (x | (x << 2)) & 0x09249249u;
-}
-
 __global__ void cooc_spatial_keys(const float* points, const int* labels,
                                   const float* lower, const float* upper,
-                                  unsigned long long* keys, int n, int dims) {
+                                  unsigned long long* keys, int n) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<size_t>(n)) return;
-    const float* p = points + i * dims;
-    auto quant = [&](int d, float scale) __attribute__((always_inline)) {
-        return __float2uint_rz(
-            __saturatef((p[d] - lower[d]) / (upper[d] - lower[d])) * scale);
+    float2 p = cooc_load_float2(points, i);
+    auto quant = [&](float coord, int d) __attribute__((always_inline)) {
+        double span =
+            static_cast<double>(upper[d]) - static_cast<double>(lower[d]);
+        double norm =
+            (static_cast<double>(coord) - static_cast<double>(lower[d])) / span;
+        return __float2uint_rz(__saturatef(static_cast<float>(norm)) *
+                               65535.0f);
     };
-    unsigned int spatial_code;
-    if (dims == 1) {
-        spatial_code = quant(0, 65535.0f);
-    } else if (dims == 2) {
-        spatial_code = cooc_hilbert_2d(quant(0, 65535.0f), quant(1, 65535.0f));
-    } else {
-        spatial_code = cooc_spread_bits_3d(quant(0, 1023.0f)) |
-                       (cooc_spread_bits_3d(quant(1, 1023.0f)) << 1) |
-                       (cooc_spread_bits_3d(quant(2, 1023.0f)) << 2);
-    }
+    unsigned int spatial_code = cooc_hilbert_2d(quant(p.x, 0), quant(p.y, 1));
     keys[i] = (static_cast<unsigned long long>(labels[i]) << 32) | spatial_code;
 }
 
@@ -199,10 +187,9 @@ static_assert(sizeof(CoocSpatialTile) == 16,
 
 // Each warp describes up to 32 consecutive, spatially sorted cells of one
 // category. Bounds hold a (minimum, maximum) pair per coordinate.
-__global__ void cooc_build_tiles(const float* points, int dims,
-                                 const int* offsets, const int* tile_offsets,
-                                 int k, CoocSpatialTile* tiles,
-                                 float2* bounds) {
+__global__ void cooc_build_tiles(const float* points, const int* offsets,
+                                 const int* tile_offsets, int k,
+                                 CoocSpatialTile* tiles, float2* bounds) {
     int tile = blockIdx.x, lane = threadIdx.x;
     int lo = 0, hi = k;
     while (lo + 1 < hi) {
@@ -215,15 +202,17 @@ __global__ void cooc_build_tiles(const float* points, int dims,
     int begin = offsets[lo] + (tile - tile_offsets[lo]) * COOC_TILE_WIDTH;
     int size = min(COOC_TILE_WIDTH, offsets[lo + 1] - begin);
     size_t cell = begin + min(lane, size - 1);
-    bool finite = true;
-    for (int d = 0; d < dims; ++d) {
-        float p = points[cell * dims + d];
-        finite = finite && isfinite(p);
-        float lower = p, upper = p;
-        cooc_warp_minmax(lower, upper);
-        if (lane == 0)
-            bounds[static_cast<size_t>(tile) * dims + d] =
-                make_float2(lower, upper);
+    float2 p = cooc_load_float2(points, cell);
+    bool finite = isfinite(p.x) && isfinite(p.y);
+    float lo_x = p.x, hi_x = p.x;
+    float lo_y = p.y, hi_y = p.y;
+    cooc_warp_minmax(lo_x, hi_x);
+    cooc_warp_minmax(lo_y, hi_y);
+    if (lane == 0) {
+        bounds[static_cast<size_t>(tile) * COOC_DIMS + 0] =
+            make_float2(lo_x, hi_x);
+        bounds[static_cast<size_t>(tile) * COOC_DIMS + 1] =
+            make_float2(lo_y, hi_y);
     }
     bool all_finite = __all_sync(0xffffffff, finite);
     if (lane == 0)
@@ -236,22 +225,25 @@ __global__ void cooc_build_tiles(const float* points, int dims,
 // 0].x is stored as NaN so the super-tile is never pruned.
 __global__ void cooc_build_super_bounds(
     const CoocSpatialTile* __restrict__ tiles,
-    const float2* __restrict__ bounds, int n_tiles, int dims,
+    const float2* __restrict__ bounds, int n_tiles,
     float2* __restrict__ super_bounds) {
     int sup = blockIdx.x;
     int lane = threadIdx.x;
     int base = sup << COOC_SUPER_SHIFT;
     int c = min(base + lane, n_tiles - 1);
     bool all_finite = __all_sync(0xffffffff, tiles[c].finite);
-    for (int d = 0; d < dims; ++d) {
-        float2 b = bounds[static_cast<size_t>(c) * dims + d];
-        float lo = b.x, hi = b.y;
-        cooc_warp_minmax(lo, hi);
-        if (lane == 0) {
-            if (d == 0 && !all_finite) lo = __int_as_float(0x7fc00000);
-            super_bounds[static_cast<size_t>(sup) * dims + d] =
-                make_float2(lo, hi);
-        }
+    float2 bx = bounds[static_cast<size_t>(c) * COOC_DIMS + 0];
+    float2 by = bounds[static_cast<size_t>(c) * COOC_DIMS + 1];
+    float lo_x = bx.x, hi_x = bx.y;
+    float lo_y = by.x, hi_y = by.y;
+    cooc_warp_minmax(lo_x, hi_x);
+    cooc_warp_minmax(lo_y, hi_y);
+    if (lane == 0) {
+        if (!all_finite) lo_x = __int_as_float(0x7fc00000);
+        super_bounds[static_cast<size_t>(sup) * COOC_DIMS + 0] =
+            make_float2(lo_x, hi_x);
+        super_bounds[static_cast<size_t>(sup) * COOC_DIMS + 1] =
+            make_float2(lo_y, hi_y);
     }
 }
 
@@ -267,10 +259,13 @@ __device__ __forceinline__ void cooc_reduce_add_4bytes(unsigned int packed,
         odd += __shfl_down_sync(0xffffffff, odd, offset);
     }
     if (lane == 0) {
-        if (base_bin + 0 < limit_bin) hist[base_bin + 0] += (even & 0xffffu);
-        if (base_bin + 1 < limit_bin) hist[base_bin + 1] += (odd & 0xffffu);
-        if (base_bin + 2 < limit_bin) hist[base_bin + 2] += (even >> 16);
-        if (base_bin + 3 < limit_bin) hist[base_bin + 3] += (odd >> 16);
+        if (base_bin + 0 < limit_bin)
+            atomicAdd(hist + base_bin + 0, even & 0xffffu);
+        if (base_bin + 1 < limit_bin)
+            atomicAdd(hist + base_bin + 1, odd & 0xffffu);
+        if (base_bin + 2 < limit_bin)
+            atomicAdd(hist + base_bin + 2, even >> 16);
+        if (base_bin + 3 < limit_bin) atomicAdd(hist + base_bin + 3, odd >> 16);
     }
 }
 
@@ -311,11 +306,13 @@ __device__ __forceinline__ void cooc_count_2d_narrow(
         int prev = 0;
 #pragma unroll
         for (int r = 0; r < S; ++r) {
-            hist[col_lo + r] += static_cast<unsigned int>(c[r] - prev);
+            atomicAdd(hist + col_lo + r,
+                      static_cast<unsigned int>(c[r] - prev));
             prev = c[r];
         }
         if (col_lo + S < bins)
-            hist[col_lo + S] += static_cast<unsigned int>(1024 - prev);
+            atomicAdd(hist + col_lo + S,
+                      static_cast<unsigned int>(1024 - prev));
     }
 }
 
@@ -399,33 +396,29 @@ __device__ __forceinline__ void cooc_count_2d_maxth(
     }
 }
 
-template <int FixedDims, bool FullHist>
-__global__ void cooc_count_tiles(const float* __restrict__ points, int n_dims,
-                                 const CoocSpatialTile* __restrict__ tiles,
-                                 const float2* __restrict__ bounds,
-                                 const float2* __restrict__ super_bounds,
-                                 int n_tiles,
-                                 const float* __restrict__ thresholds, int bins,
-                                 int k, bool within_categories,
-                                 cooc_count_t* __restrict__ counts, int rank,
-                                 int n_devices) {
+template <bool FullHist>
+__global__ void cooc_count_tiles(
+    const float* __restrict__ points, const CoocSpatialTile* __restrict__ tiles,
+    const float2* __restrict__ bounds, const float2* __restrict__ super_bounds,
+    int n_tiles, const float* __restrict__ thresholds, int bins, int k,
+    bool within_categories, cooc_count_t* __restrict__ counts, int rank,
+    int n_devices) {
     int row = rank + blockIdx.x * n_devices;
     if (row >= n_tiles) return;
 
     CoocSpatialTile a = tiles[row];
     int col_limit = within_categories ? a.cat_end : n_tiles;
     int first_super = row >> COOC_SUPER_SHIFT;
-    int last_super = (col_limit + COOC_SUPER_SIZE - 1) >> COOC_SUPER_SHIFT;
+    int last_super = ((col_limit - 1) >> COOC_SUPER_SHIFT) + 1;
     int n_super = last_super - first_super;
     if (static_cast<int>(blockIdx.y) * COOC_COUNT_WARPS >= n_super) return;
 
     int lane = threadIdx.x & 31;
     int warp = threadIdx.x >> 5;
-    int dims = FixedDims ? FixedDims : n_dims;
 
     // Dynamic shared memory layout:
     //   [FullHist] s_thresh: ((bins + 3) & ~3) floats (16-byte aligned)
-    //   [FixedDims == 2] s_b: COOC_COUNT_WARPS * 32 float2s (16-byte aligned)
+    //   s_b: COOC_COUNT_WARPS * 32 float2s (16-byte aligned)
     //   s_hist: COOC_COUNT_WARPS * hist_stride uint32s
     extern __shared__ unsigned int smem[];
     const float* thresh = thresholds;
@@ -437,15 +430,11 @@ __global__ void cooc_count_tiles(const float* __restrict__ points, int n_dims,
         thresh = s_thresh;
         cursor += (bins + 3) & ~3;
     }
-    [[maybe_unused]] float2* sb = nullptr;
-    [[maybe_unused]] float4* sb4 = nullptr;
-    if constexpr (FixedDims == 2) {
-        float2* s_b_all = reinterpret_cast<float2*>(cursor);
-        sb = s_b_all + warp * COOC_TILE_WIDTH;
-        sb4 = reinterpret_cast<float4*>(sb);
-        cursor = reinterpret_cast<unsigned int*>(s_b_all + COOC_COUNT_WARPS *
-                                                               COOC_TILE_WIDTH);
-    }
+    float2* s_b_all = reinterpret_cast<float2*>(cursor);
+    float2* sb = s_b_all + warp * COOC_TILE_WIDTH;
+    float4* sb4 = reinterpret_cast<float4*>(sb);
+    cursor = reinterpret_cast<unsigned int*>(s_b_all + COOC_COUNT_WARPS *
+                                                           COOC_TILE_WIDTH);
     int hist_stride = FullHist ? bins : COOC_WINDOW_HIST_SIZE;
     unsigned int* hist = cursor + warp * hist_stride;
     if constexpr (FullHist) {
@@ -455,24 +444,11 @@ __global__ void cooc_count_tiles(const float* __restrict__ points, int n_dims,
 
     int a_size = a.size;
     size_t i = static_cast<size_t>(a.begin) + min(lane, a_size - 1);
-    const float* pa = points + i * dims;
-
-    [[maybe_unused]] float ax = 0.0f, ay = 0.0f, az = 0.0f;
-    [[maybe_unused]] float2 abx{}, aby{}, abz{};
-    if constexpr (FixedDims == 2) {
-        float2 p2 = cooc_load_float2(points, i);
-        ax = p2.x;
-        ay = p2.y;
-        abx = bounds[static_cast<size_t>(row) * 2 + 0];
-        aby = bounds[static_cast<size_t>(row) * 2 + 1];
-    } else if constexpr (FixedDims == 3) {
-        ax = pa[0];
-        ay = pa[1];
-        az = pa[2];
-        abx = bounds[static_cast<size_t>(row) * 3 + 0];
-        aby = bounds[static_cast<size_t>(row) * 3 + 1];
-        abz = bounds[static_cast<size_t>(row) * 3 + 2];
-    }
+    float2 p2 = cooc_load_float2(points, i);
+    float ax = p2.x;
+    float ay = p2.y;
+    float2 abx = bounds[static_cast<size_t>(row) * COOC_DIMS + 0];
+    float2 aby = bounds[static_cast<size_t>(row) * COOC_DIMS + 1];
     float max_th = thresh[bins - 1];
 
     int n_warps = gridDim.y * COOC_COUNT_WARPS;
@@ -524,50 +500,19 @@ __global__ void cooc_count_tiles(const float* __restrict__ points, int n_dims,
         int s_idx = sup_base + lane;
         bool sup_pass = false;
         if (s_idx < s_stop) {
-            if (super_bounds == nullptr || !a.finite) {
+            if (!a.finite) {
                 sup_pass = true;
-            } else if constexpr (FixedDims == 2) {
-                float2 sbx = super_bounds[static_cast<size_t>(s_idx) * 2 + 0];
-                float2 sby = super_bounds[static_cast<size_t>(s_idx) * 2 + 1];
+            } else {
+                float2 sbx =
+                    super_bounds[static_cast<size_t>(s_idx) * COOC_DIMS + 0];
+                float2 sby =
+                    super_bounds[static_cast<size_t>(s_idx) * COOC_DIMS + 1];
                 if (!isfinite(sbx.x)) {
                     sup_pass = true;
                 } else {
                     float nx = cooc_bbox_near(abx, sbx);
                     float ny = cooc_bbox_near(aby, sby);
                     sup_pass = !(fmaf(nx, nx, ny * ny) > max_th);
-                }
-            } else if constexpr (FixedDims == 3) {
-                float2 sbx = super_bounds[static_cast<size_t>(s_idx) * 3 + 0];
-                if (!isfinite(sbx.x)) {
-                    sup_pass = true;
-                } else {
-                    float2 sby =
-                        super_bounds[static_cast<size_t>(s_idx) * 3 + 1];
-                    float2 sbz =
-                        super_bounds[static_cast<size_t>(s_idx) * 3 + 2];
-                    float nx = cooc_bbox_near(abx, sbx);
-                    float ny = cooc_bbox_near(aby, sby);
-                    float nz = cooc_bbox_near(abz, sbz);
-                    sup_pass = !(fmaf(nx, nx, fmaf(ny, ny, nz * nz)) > max_th);
-                }
-            } else {
-                float2 sb0 =
-                    super_bounds[static_cast<size_t>(s_idx) * dims + 0];
-                if (!isfinite(sb0.x)) {
-                    sup_pass = true;
-                } else {
-                    float dmin = 0.0f;
-                    for (int d = dims - 1; d >= 1; --d) {
-                        float2 ab = bounds[static_cast<size_t>(row) * dims + d];
-                        float2 sbd =
-                            super_bounds[static_cast<size_t>(s_idx) * dims + d];
-                        float near = cooc_bbox_near(ab, sbd);
-                        dmin = fmaf(near, near, dmin);
-                    }
-                    float near0 = cooc_bbox_near(
-                        bounds[static_cast<size_t>(row) * dims + 0], sb0);
-                    dmin = fmaf(near0, near0, dmin);
-                    sup_pass = !(dmin > max_th);
                 }
             }
         }
@@ -587,40 +532,14 @@ __global__ void cooc_count_tiles(const float* __restrict__ points, int n_dims,
             if (in_range) {
                 b_tile = tiles[c];
                 if (a.finite && b_tile.finite) {
-                    float dmin = 0.0f, dmax = 0.0f;
-                    if constexpr (FixedDims == 2) {
-                        float2 bbx = bounds[static_cast<size_t>(c) * 2 + 0];
-                        float2 bby = bounds[static_cast<size_t>(c) * 2 + 1];
-                        float nx = cooc_bbox_near(abx, bbx);
-                        float fx = cooc_bbox_far(abx, bbx);
-                        float ny = cooc_bbox_near(aby, bby);
-                        float fy = cooc_bbox_far(aby, bby);
-                        dmin = fmaf(nx, nx, ny * ny);
-                        dmax = fmaf(fx, fx, fy * fy);
-                    } else if constexpr (FixedDims == 3) {
-                        float2 bbx = bounds[static_cast<size_t>(c) * 3 + 0];
-                        float2 bby = bounds[static_cast<size_t>(c) * 3 + 1];
-                        float2 bbz = bounds[static_cast<size_t>(c) * 3 + 2];
-                        float nx = cooc_bbox_near(abx, bbx);
-                        float fx = cooc_bbox_far(abx, bbx);
-                        float ny = cooc_bbox_near(aby, bby);
-                        float fy = cooc_bbox_far(aby, bby);
-                        float nz = cooc_bbox_near(abz, bbz);
-                        float fz = cooc_bbox_far(abz, bbz);
-                        dmin = fmaf(nx, nx, fmaf(ny, ny, nz * nz));
-                        dmax = fmaf(fx, fx, fmaf(fy, fy, fz * fz));
-                    } else {
-                        for (int d = dims - 1; d >= 0; --d) {
-                            float2 ab =
-                                bounds[static_cast<size_t>(row) * dims + d];
-                            float2 bb =
-                                bounds[static_cast<size_t>(c) * dims + d];
-                            float near = cooc_bbox_near(ab, bb);
-                            float far = cooc_bbox_far(ab, bb);
-                            dmin = fmaf(near, near, dmin);
-                            dmax = fmaf(far, far, dmax);
-                        }
-                    }
+                    float2 bbx = bounds[static_cast<size_t>(c) * COOC_DIMS + 0];
+                    float2 bby = bounds[static_cast<size_t>(c) * COOC_DIMS + 1];
+                    float nx = cooc_bbox_near(abx, bbx);
+                    float fx = cooc_bbox_far(abx, bbx);
+                    float ny = cooc_bbox_near(aby, bby);
+                    float fy = cooc_bbox_far(aby, bby);
+                    float dmin = fmaf(nx, nx, ny * ny);
+                    float dmax = fmaf(fx, fx, fy * fy);
                     if (!(dmin > max_th)) {
                         pass = true;
                         lo = cooc_distance_bin(thresh, dmin, 0, bins - 1);
@@ -646,7 +565,8 @@ __global__ void cooc_count_tiles(const float* __restrict__ points, int n_dims,
                 if constexpr (FullHist) {
                     prepare_cat(col_cat);
                     if (lane == 0)
-                        hist[col_lo] += static_cast<unsigned int>(pairs);
+                        atomicAdd(hist + col_lo,
+                                  static_cast<unsigned int>(pairs));
                 } else {
                     if (lane == 0)
                         atomicAdd(pair_counts(col_cat) + col_lo,
@@ -669,89 +589,38 @@ __global__ void cooc_count_tiles(const float* __restrict__ points, int n_dims,
 
                 size_t ib =
                     static_cast<size_t>(col_begin) + min(lane, col_size - 1);
-                [[maybe_unused]] const float* pb = nullptr;
-                [[maybe_unused]] float bx = 0.0f, by = 0.0f, bz = 0.0f;
-                if constexpr (FixedDims == 2) {
-                    sb[lane] = cooc_load_float2(points, ib);
-                    __syncwarp();
+                __syncwarp();
+                sb[lane] = cooc_load_float2(points, ib);
+                __syncwarp();
 
-                    if constexpr (FullHist) {
-                        int col_fin =
-                            __shfl_sync(0xffffffff, b_tile.finite ? 1 : 0, bit);
-                        int s = col_hi - col_lo;
-                        bool full = (a_size == COOC_TILE_WIDTH &&
-                                     col_size == COOC_TILE_WIDTH &&
-                                     row != col && a.finite && col_fin);
-                        if (full) {
-                            if (col_hi == bins && s > 8 && !isnan(max_th)) {
-                                cooc_count_2d_maxth(ax, ay, sb4, thresh, col_lo,
-                                                    bins, max_th, hist);
-                                continue;
-                            }
-                            if (s <= 8) {
-                                cooc_count_2d_narrow_dispatch<1>(
-                                    s, ax, ay, sb4, thresh, col_lo, bins, lane,
-                                    hist);
-                                continue;
-                            }
-                            if (s <= 15) {
-                                cooc_count_2d_packed16(ax, ay, sb4, thresh,
-                                                       col_lo, s, bins, lane,
-                                                       hist);
-                                continue;
-                            }
+                if constexpr (FullHist) {
+                    int col_fin =
+                        __shfl_sync(0xffffffff, b_tile.finite ? 1 : 0, bit);
+                    int s = col_hi - col_lo;
+                    bool full = (a_size == COOC_TILE_WIDTH &&
+                                 col_size == COOC_TILE_WIDTH && row != col &&
+                                 a.finite && col_fin);
+                    if (full) {
+                        if (col_hi == bins && s > 8 && !isnan(max_th)) {
+                            cooc_count_2d_maxth(ax, ay, sb4, thresh, col_lo,
+                                                bins, max_th, hist);
+                            continue;
                         }
-                    }
-                } else {
-                    pb = points + ib * dims;
-                    if constexpr (FixedDims == 3) {
-                        bx = pb[0];
-                        by = pb[1];
-                        bz = pb[2];
+                        if (s <= 8) {
+                            cooc_count_2d_narrow_dispatch<1>(s, ax, ay, sb4,
+                                                             thresh, col_lo,
+                                                             bins, lane, hist);
+                            continue;
+                        }
+                        if (s <= 15) {
+                            cooc_count_2d_packed16(ax, ay, sb4, thresh, col_lo,
+                                                   s, bins, lane, hist);
+                            continue;
+                        }
                     }
                 }
-
-                auto pair_dist = [&](int j) __attribute__((always_inline)) {
-                    if constexpr (FixedDims == 2) {
-                        float2 bp = sb[j];
-                        float dx = ax - bp.x;
-                        float dy = ay - bp.y;
-                        return fmaf(dx, dx, dy * dy);
-                    } else if constexpr (FixedDims == 3) {
-                        float dx = ax - __shfl_sync(0xffffffff, bx, j);
-                        float dy = ay - __shfl_sync(0xffffffff, by, j);
-                        float dz = az - __shfl_sync(0xffffffff, bz, j);
-                        return fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-                    } else {
-                        float distance = 0.0f;
-                        for (int d = dims - 1; d >= 0; --d) {
-                            float delta =
-                                pa[d] - __shfl_sync(0xffffffff, pb[d], j);
-                            distance = fmaf(delta, delta, distance);
-                        }
-                        return distance;
-                    }
-                };
 
                 bool a_valid = lane < a_size;
-                if constexpr (FullHist && FixedDims == 3) {
-                    if (col_hi == bins && !isnan(max_th)) {
-                        for (int j = 0; j < col_size; ++j) {
-                            float d2 = pair_dist(j);
-                            bool hit = a_valid && (row != col || lane < j) &&
-                                       (d2 <= max_th);
-                            if (__any_sync(0xffffffff, hit)) {
-                                if (hit)
-                                    atomicAdd(hist + cooc_distance_bin(
-                                                         thresh, d2, col_lo,
-                                                         bins - 1),
-                                              1u);
-                            }
-                        }
-                        continue;
-                    }
-                }
-
                 [[maybe_unused]] cooc_count_t* out = nullptr;
                 [[maybe_unused]] int width = 0;
                 if constexpr (!FullHist) {
@@ -763,7 +632,10 @@ __global__ void cooc_count_tiles(const float* __restrict__ points, int n_dims,
                     __syncwarp();
                 }
                 for (int j = 0; j < col_size; ++j) {
-                    float d2 = pair_dist(j);
+                    float2 bp = sb[j];
+                    float dx = ax - bp.x;
+                    float dy = ay - bp.y;
+                    float d2 = fmaf(dx, dx, dy * dy);
                     if (a_valid && (row != col || lane < j)) {
                         int bin = cooc_distance_bin(thresh, d2, col_lo, col_hi);
                         if constexpr (FullHist) {
