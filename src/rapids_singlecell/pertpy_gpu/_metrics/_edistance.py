@@ -242,9 +242,14 @@ class _Source:
             groups = (norms, cat_offsets, cell_indices)
             sizes = cp.diff(cat_offsets).astype(cp.int64)
             out = cp.empty(pair_left.size, dtype=self.dtype)
-            if self.precision == "float32":
-                retry_count = cp.empty(1, dtype=cp.uint64)
-                retry_buf = cp.empty((_RETRY_CAP, 4), dtype=cp.int32)
+            if self.precision == "float32" and pair_left.size:
+                max_pairs = max(1, cell_indices.size * (cell_indices.size - 1) // 2)
+                retry_cap = min(_RETRY_CAP, max_pairs)
+                retry_count = cp.zeros(1, dtype=cp.uint64)
+                retry_buf = cp.empty((retry_cap, 4), dtype=cp.int32)
+                retry_overflow = cp.zeros((min(pair_left.size, _PAIR_CHUNK) + 31) // 32, dtype=cp.uint32)
+            else:
+                retry_count = retry_buf = retry_overflow = None
             for start in range(0, pair_left.size, _PAIR_CHUNK):
                 left, right = pair_left[start : start + _PAIR_CHUNK], pair_right[start : start + _PAIR_CHUNK]
                 # Blocks per pair follow its tiles (the triangle within a group): at least 1, at most its A tiles
@@ -265,16 +270,9 @@ class _Source:
                 cp.cumsum(n_blocks, dtype=cp.int32, out=block_offsets[1:])
                 sums = cp.zeros(left.size, dtype=cp.float64)
                 grid = int(block_offsets[-1])
-                if self.precision == "float32":
+                if retry_count is not None and start > 0:
                     retry_count.fill(0)
-                    retry_overflow = cp.zeros((left.size + 31) // 32, dtype=cp.uint32)
-                    retry_kw = {
-                        "retry_count": retry_count,
-                        "retry_buf": retry_buf,
-                        "retry_overflow": retry_overflow,
-                    }
-                else:
-                    retry_kw = {}
+                    retry_overflow.fill(0)
                 fn(
                     *args,
                     *groups,
@@ -284,14 +282,14 @@ class _Source:
                     grid,
                     sums,
                     norms_only=False,
-                    **retry_kw,
+                    retry_count=retry_count,
+                    retry_buf=retry_buf,
+                    retry_overflow=retry_overflow,
                     stream=stream.ptr,
                 )
                 out[start : start + left.size] = sums / scale[split]
                 stream.synchronize()  # the chunk's arrays stay referenced until its kernel has finished
                 del n_blocks, block_offsets, sums  # and are freed before the next chunk's
-                if self.precision == "float32":
-                    del retry_overflow
         return out
 
 

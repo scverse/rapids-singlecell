@@ -27,13 +27,12 @@ static void set_smem(K* kernel, int bytes) {
 // when that keeps the blocks per SM of the launch that streams them with B.
 struct EdPlan {
     bool a_resident;
-    int smem, norms_smem;
+    int smem;
 };
 template <class M>
 static EdPlan plan(int kp) {
     constexpr int TA = M::TA, KW = ED_WB / sizeof(typename M::E);
     const int streamed = (TA + ED_TB) * ED_PITCH;
-    const int norms_smem = TA * ED_PITCH;
     const long long nwin = (kp + KW - 1) / KW;
     const long long res = TA * (nwin * ED_WB + 16) + ED_TB * ED_PITCH;
     const int fixed = (TA + ED_TB) * (4 + (int)sizeof(typename M::Acc)) +
@@ -48,8 +47,8 @@ static EdPlan plan(int kp) {
                    : std::min<long long>(M::min_blocks, per_sm / (dyn + fixed));
     };
     const long long target = blocks(streamed);
-    if (blocks(res) == target) return {true, (int)res, norms_smem};
-    return {false, streamed, norms_smem};
+    if (blocks(res) == target) return {true, (int)res};
+    return {false, streamed};
 }
 
 #define ED_LAUNCH_ARGS                                                         \
@@ -70,20 +69,21 @@ template <class M, class L, typename Device>
 static void launch(const L& ld, size_t centers, ED_LAUNCH_ARGS) {
     nb_require(centers > 0 && slots.size() == centers + 1,
                "edistance: nm, sc and slots do not match");
-    const int n_splits = static_cast<int>(centers);
-    const EdPlan p = plan<M>(kp);
-    const auto s = reinterpret_cast<cudaStream_t>(stream);
     if (grid == 0) return;
+    const int n_splits = static_cast<int>(centers);
+    const auto s = reinterpret_cast<cudaStream_t>(stream);
     if (norms_only) {
         nb_require(block_offsets.size() == centers + 1,
                    "edistance: block_offsets and slots do not match");
-        set_smem(edistance_norms_kernel<M, L>, p.norms_smem);
-        edistance_norms_kernel<M, L><<<grid, ED_THREADS, p.norms_smem, s>>>(
+        constexpr int norms_smem = M::TA * ED_PITCH;
+        set_smem(edistance_norms_kernel<M, L>, norms_smem);
+        edistance_norms_kernel<M, L><<<grid, ED_THREADS, norms_smem, s>>>(
             ld, cell_indices.is_valid() ? cell_indices.data() : nullptr,
             slots.data(), block_offsets.data(), n_splits, kp, norms.data());
         CUDA_CHECK_LAST_ERROR(edistance_norms_kernel);
         return;
     }
+    const EdPlan p = plan<M>(kp);
     const int num_pairs = static_cast<int>(pair_left.size());
     unsigned int retry_cap = 0;
     unsigned long long* retry_count_ptr = nullptr;

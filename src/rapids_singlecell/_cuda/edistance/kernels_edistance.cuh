@@ -146,13 +146,10 @@ struct EdFma {
         return E(fma(W(x), sc, nm));
     }
     __device__ static T dist(T v, T nr, T nc) {
+        static_assert(sizeof(T) == 8);
         const T d2 = fma(T(-2), v, nr + nc);
         const T c = d2 < T(0) ? T(0) : d2;  // keeps NaN
-        if constexpr (sizeof(T) == 4) {
-            return edistance_sqrt_approx(c);
-        } else {
-            return sqrt(c);
-        }
+        return sqrt(c);
     }
     __device__ static void dot(T& c, const float4& a, const float4& b) {
         c = fma(a.x, b.x, c), c = fma(a.y, b.y, c), c = fma(a.z, b.z, c),
@@ -410,7 +407,7 @@ struct EdDenseRows {
     __device__ void split(int s) {  // the rows loaded next are those of split s
         nm += (size_t)s * d, sc = scs[s];
     }
-    __device__ __noinline__ float direct(int a, int b) const {
+    __device__ float direct(int a, int b) const {
         const In* x = X + (size_t)a * ldx;
         const In* y = X + (size_t)b * ldx;
         double sum = 0;
@@ -423,25 +420,48 @@ struct EdDenseRows {
     __device__ void load(unsigned char* s, int p, const int* rows, int r0,
                          int nr, int cap, int w) {
         constexpr int NE = 16 / sizeof(E), CH = ED_WB / 16;
-        for (int v = threadIdx.x; v < cap * CH; v += ED_THREADS) {
-            const int r = v / CH;
-            union {
-                uint4 u;
-                E e[NE];
-            } ch;
-            if (r < nr) {
-                const int c = w * (ED_WB / (int)sizeof(E)) + v % CH * NE;
+        static_assert(ED_THREADS % CH == 0 && (CH & (CH - 1)) == 0);
+        const int col_lane = threadIdx.x & (CH - 1);
+        const int c = w * (ED_WB / (int)sizeof(E)) + col_lane * NE;
+        const int byte_off = col_lane * 16;
+        if (nr == cap) {
+            for (int v = threadIdx.x; v < nr * CH; v += ED_THREADS) {
+                const int r = v / CH;
                 In x[NE];
                 edistance_ld(x, X + (size_t)rows[r0 + r] * ldx + c, d - c,
                              align);
+                union {
+                    uint4 u;
+                    E e[NE];
+                } ch;
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     ch.e[i] =
                         c + i < d ? M::cvt(x[i], sc, __ldg(nm + c + i)) : E(0);
-            } else {
-                ch.u = uint4{0, 0, 0, 0};
+                *reinterpret_cast<uint4*>(s + r * p + byte_off) = ch.u;
             }
-            *reinterpret_cast<uint4*>(s + r * p + v % CH * 16) = ch.u;
+        } else {
+            const int limit = (w == 0 || p != ED_PITCH) ? cap * CH : nr * CH;
+            for (int v = threadIdx.x; v < limit; v += ED_THREADS) {
+                const int r = v / CH;
+                union {
+                    uint4 u;
+                    E e[NE];
+                } ch;
+                if (r < nr) {
+                    In x[NE];
+                    edistance_ld(x, X + (size_t)rows[r0 + r] * ldx + c, d - c,
+                                 align);
+#pragma unroll
+                    for (int i = 0; i < NE; ++i)
+                        ch.e[i] = c + i < d
+                                      ? M::cvt(x[i], sc, __ldg(nm + c + i))
+                                      : E(0);
+                } else {
+                    ch.u = uint4{0, 0, 0, 0};
+                }
+                *reinterpret_cast<uint4*>(s + r * p + byte_off) = ch.u;
+            }
         }
     }
 };
@@ -493,7 +513,7 @@ struct EdCsrRows {
         nm += (size_t)s * width, sc = scs[s];
         zero += (size_t)s * width * sizeof(E) / 16;
     }
-    __device__ __noinline__ float direct(int a, int b) const {
+    __device__ float direct(int a, int b) const {
         IndptrT i = indptr[a], j = indptr[b];
         const IndptrT ie = indptr[a + 1], je = indptr[b + 1];
         double sum = 0;
@@ -515,8 +535,10 @@ struct EdCsrRows {
         if (t < 0 || t >= cap) return;
         uint4* row = reinterpret_cast<uint4*>(s + t * p);
         if (t >= nr) {
+            if (w == 0 || p != ED_PITCH) {
 #pragma unroll
-            for (int c = 0; c < ED_WB / 16; ++c) row[c] = uint4{0, 0, 0, 0};
+                for (int c = 0; c < ED_WB / 16; ++c) row[c] = uint4{0, 0, 0, 0};
+            }
             return;
         }
         if (w == 0)
@@ -562,6 +584,50 @@ __device__ __forceinline__ void edistance_tile(typename M::Frag& f, L& l,
     }
 }
 
+__device__ __forceinline__ bool edistance_overflow_get(
+    const unsigned int* __restrict__ bits, int p) {
+    return ((bits[p >> 5] >> (p & 31)) & 1u) != 0u;
+}
+__device__ __forceinline__ void edistance_overflow_set(
+    unsigned int* __restrict__ bits, int p) {
+    atomicOr(&bits[p >> 5], 1u << (p & 31));
+}
+
+__device__ __forceinline__ int edistance_block_pair_id(
+    const int* __restrict__ block_offsets, int num_pairs, int b) {
+    const int extra = block_offsets[num_pairs] - num_pairs;
+    // the last pair whose first block is <= b
+    return edistance_last(block_offsets, max(0, b - extra),
+                          min(b, num_pairs - 1), b);
+}
+
+struct EDistancePairWork {
+    int block_in_pair, blocks_per_pair;
+    bool diag;
+    EDistancePairTiles t;
+    int n_a, n_b, split_id;
+};
+
+__device__ __forceinline__ EDistancePairWork edistance_pair_work(
+    int b, int pair_id, const int* __restrict__ block_offsets,
+    const int* __restrict__ pair_left, const int* __restrict__ pair_right,
+    const int* __restrict__ cat_offsets, const int* __restrict__ slots,
+    int n_splits) {
+    const int first_block = block_offsets[pair_id];
+    const EDistancePairTiles t = edistance_pair_tiles(
+        pair_left[pair_id], pair_right[pair_id], cat_offsets);
+    // centered as the split of the A cells (any, for a pair without cells)
+    return {
+        b - first_block,
+        block_offsets[pair_id + 1] - first_block,
+        pair_left[pair_id] == pair_right[pair_id],
+        t,
+        t.end_a - t.start_a,
+        t.end_b - t.start_b,
+        edistance_last(slots, 0, n_splits - 1, t.start_a),
+    };
+}
+
 // Pair sums: pairwise_sums[p] += the distances of pair p (cross: all i, j;
 // within: i < j), in the units of the scaled rows. block_offsets[p] is the
 // first block of pair p (prefix sums of per-pair block counts).
@@ -585,17 +651,11 @@ __global__ void __launch_bounds__(ED_THREADS, M::min_blocks) edistance_kernel(
         __shared__ int s_rows[TA + ED_TB];
         __shared__ T s_norm[TA + ED_TB];
 
-        const int b = blockIdx.x, extra = block_offsets[num_pairs] - num_pairs;
-        // the last pair whose first block is <= b
-        const int pair_id = edistance_last(block_offsets, max(0, b - extra),
-                                           min(b, num_pairs - 1), b);
-        const int block_in_pair = blockIdx.x - block_offsets[pair_id];
-        const int blocks_per_pair =
-            block_offsets[pair_id + 1] - block_offsets[pair_id];
-        const bool diag = pair_left[pair_id] == pair_right[pair_id];
-        const EDistancePairTiles t = edistance_pair_tiles(
-            pair_left[pair_id], pair_right[pair_id], cat_offsets);
-        const int n_a = t.end_a - t.start_a, n_b = t.end_b - t.start_b;
+        const int pair_id =
+            edistance_block_pair_id(block_offsets, num_pairs, blockIdx.x);
+        const EDistancePairWork work =
+            edistance_pair_work(blockIdx.x, pair_id, block_offsets, pair_left,
+                                pair_right, cat_offsets, slots, n_splits);
         // Recompute when the Gram subtraction loses half the float32 digits,
         // approaches the rounding error of kp multiply-adds, or is subnormal.
         const float cancellation_tol =
@@ -603,43 +663,35 @@ __global__ void __launch_bounds__(ED_THREADS, M::min_blocks) edistance_kernel(
         const int pa = a_resident ? (kp + KW - 1) / KW * ED_WB + 16 : ED_PITCH;
         unsigned char* sA = smem;
         unsigned char* sB = smem + TA * pa;
-        // centered as the split of the A cells (any, for a pair without cells)
-        const int split_id = edistance_last(slots, 0, n_splits - 1, t.start_a);
         L l = ld;
-        l.split(split_id);
+        l.split(work.split_id);
         typename M::Frag f;
         // float32 / float16 accumulate tiles directly in float64 (53 bits, 2
         // regs); float64 keeps 4 Kahan chains.
-        double total_f4 = 0.0;
+        double total = 0.0;
         EDistanceKahan<double> sum64[sizeof(T) == 8 ? 4 : 1];
 
-        for (int ia = block_in_pair * TA; ia < n_a;
-             ia += blocks_per_pair * TA) {
-            const int ma = min(TA, n_a - ia);
+        for (int ia = work.block_in_pair * TA; ia < work.n_a;
+             ia += work.blocks_per_pair * TA) {
+            const int ma = min(TA, work.n_a - ia);
             // Within-group pairs: B tiles holding only j <= the tile's first A
             // cell add nothing.
-            const int jb_start = diag ? (ia + 1) / ED_TB * ED_TB : 0;
-            for (int jb = jb_start; jb < n_b; jb += ED_TB) {
-                const int mb = min(ED_TB, n_b - jb);
+            const int jb_start = work.diag ? (ia + 1) / ED_TB * ED_TB : 0;
+            for (int jb = jb_start; jb < work.n_b; jb += ED_TB) {
+                const int mb = min(ED_TB, work.n_b - jb);
                 // the previous tile's epilogue is done with s_rows / s_norm
                 __syncthreads();
-                if (jb == jb_start) {
-                    if (threadIdx.x < TA + ED_TB) {
-                        const bool is_a = threadIdx.x < TA;
-                        const int r = is_a ? threadIdx.x : threadIdx.x - TA;
-                        const int pos =
-                            (is_a ? t.start_a + ia : t.start_b + jb) +
-                            min(r, (is_a ? ma : mb) - 1);
-                        const int row = cell_indices[pos];
-                        s_rows[threadIdx.x] = row;
-                        s_norm[threadIdx.x] = norms[row];
-                    }
-                } else if (threadIdx.x < ED_TB) {
-                    const int pos =
-                        t.start_b + jb + min((int)threadIdx.x, mb - 1);
-                    const int row = cell_indices[pos];
-                    s_rows[TA + threadIdx.x] = row;
-                    s_norm[TA + threadIdx.x] = norms[row];
+                if (jb == jb_start && threadIdx.x < TA) {
+                    const int row = cell_indices[work.t.start_a + ia +
+                                                 min((int)threadIdx.x, ma - 1)];
+                    s_rows[threadIdx.x] = row;
+                    s_norm[threadIdx.x] = norms[row];
+                } else if (threadIdx.x >= TA && threadIdx.x < TA + ED_TB) {
+                    const int row =
+                        cell_indices[work.t.start_b + jb +
+                                     min((int)threadIdx.x - TA, mb - 1)];
+                    s_rows[threadIdx.x] = row;
+                    s_norm[threadIdx.x] = norms[row];
                 }
                 __syncthreads();
                 if (a_resident && jb == jb_start) {
@@ -650,14 +702,15 @@ __global__ void __launch_bounds__(ED_THREADS, M::min_blocks) edistance_kernel(
                                   mb);
                 if constexpr (std::is_same_v<M, EdMma16>) {
                     if (M::wm() >= ma || M::wn() >= mb ||
-                        (diag && ia + M::wm() >= jb + M::wn() + 32))
+                        (work.diag && ia + M::wm() >= jb + M::wn() + 32))
                         continue;
                 }
                 T part[4] = {};
                 unsigned long long retry = 0;
                 M::each_norm(
                     f, s_norm, [&](int i, int j, int k, T v, T nr, T nc) {
-                        if (i >= ma || j >= mb || (diag && ia + i >= jb + j))
+                        if (i >= ma || j >= mb ||
+                            (work.diag && ia + i >= jb + j))
                             return;
                         if constexpr (std::is_same_v<M, EdFma<float>>) {
                             const float norm = nr + nc;
@@ -672,45 +725,37 @@ __global__ void __launch_bounds__(ED_THREADS, M::min_blocks) edistance_kernel(
                         }
                     });
                 if constexpr (std::is_same_v<M, EdFma<float>>) {
-                    if (retry) {
-                        while (retry) {
-                            if ((retry_overflow[pair_id >> 5] >>
-                                 (pair_id & 31)) &
-                                1u)
+                    while (retry) {
+                        if (edistance_overflow_get(retry_overflow, pair_id))
+                            break;
+                        const int k = __ffsll(retry) - 1;
+                        retry &= retry - 1;
+                        const int a = s_rows[M::tm() + 16 * (k / 8)];
+                        const int b = s_rows[TA + M::tn() + 16 * (k % 8)];
+                        if (a != b) {
+                            unsigned long long idx = *retry_count;
+                            if (idx <= retry_cap)
+                                idx = atomicAdd(retry_count, 1ULL);
+                            if (idx < retry_cap) {
+                                retry_buf[idx] =
+                                    make_int4(pair_id, a, b, work.split_id);
+                            } else {
+                                edistance_overflow_set(retry_overflow, pair_id);
                                 break;
-                            const int k = __ffsll(retry) - 1;
-                            retry &= retry - 1;
-                            const int a = s_rows[M::tm() + 16 * (k / 8)];
-                            const int b = s_rows[TA + M::tn() + 16 * (k % 8)];
-                            if (a != b) {
-                                unsigned long long idx = *retry_count;
-                                if (idx <= retry_cap)
-                                    idx = atomicAdd(retry_count, 1ULL);
-                                if (idx < retry_cap) {
-                                    retry_buf[idx] =
-                                        make_int4(pair_id, a, b, split_id);
-                                } else {
-                                    atomicOr(&retry_overflow[pair_id >> 5],
-                                             1u << (pair_id & 31));
-                                    break;
-                                }
                             }
                         }
                     }
                 }
                 if constexpr (sizeof(T) == 4) {
-                    total_f4 += (double(part[0]) + double(part[1])) +
-                                (double(part[2]) + double(part[3]));
+                    total += (double(part[0]) + double(part[1])) +
+                             (double(part[2]) + double(part[3]));
                 } else {
 #pragma unroll
                     for (int q = 0; q < 4; ++q) sum64[q].add(part[q]);
                 }
             }
         }
-        double total = 0.0;
-        if constexpr (sizeof(T) == 4) {
-            total = total_f4;
-        } else {
+        if constexpr (sizeof(T) == 8) {
 #pragma unroll
             for (int q = 0; q < 4; ++q) total += sum64[q].s - sum64[q].c;
         }
@@ -728,8 +773,7 @@ __global__ void edistance_direct_kernel(
     const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n) return;
     const int4 e = retry_buf[idx];
-    if (retry_overflow && ((retry_overflow[e.x >> 5] >> (e.x & 31)) & 1u))
-        return;
+    if (retry_overflow && edistance_overflow_get(retry_overflow, e.x)) return;
     L l = ld;
     l.split(e.w);
     atomicAdd(&pairwise_sums[e.x], double(l.direct(e.y, e.z)));
@@ -740,7 +784,7 @@ static __global__ void edistance_zero_overflow_kernel(
     const unsigned int* __restrict__ retry_overflow, int num_pairs,
     double* __restrict__ pairwise_sums) {
     const int p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p < num_pairs && ((retry_overflow[p >> 5] >> (p & 31)) & 1u))
+    if (p < num_pairs && edistance_overflow_get(retry_overflow, p))
         pairwise_sums[p] = 0.0;
 }
 
@@ -754,25 +798,20 @@ __global__ void edistance_direct_overflow_kernel(
     const int* __restrict__ block_offsets, int num_pairs,
     const unsigned int* __restrict__ retry_overflow,
     double* __restrict__ pairwise_sums) {
-    const int b = blockIdx.x, extra = block_offsets[num_pairs] - num_pairs;
-    const int pair_id = edistance_last(block_offsets, max(0, b - extra),
-                                       min(b, num_pairs - 1), b);
-    if (!((retry_overflow[pair_id >> 5] >> (pair_id & 31)) & 1u)) return;
-    const int block_in_pair = blockIdx.x - block_offsets[pair_id];
-    const int blocks_per_pair =
-        block_offsets[pair_id + 1] - block_offsets[pair_id];
-    const bool diag = pair_left[pair_id] == pair_right[pair_id];
-    const EDistancePairTiles t = edistance_pair_tiles(
-        pair_left[pair_id], pair_right[pair_id], cat_offsets);
-    const int n_a = t.end_a - t.start_a, n_b = t.end_b - t.start_b;
+    const int pair_id =
+        edistance_block_pair_id(block_offsets, num_pairs, blockIdx.x);
+    if (!edistance_overflow_get(retry_overflow, pair_id)) return;
+    const EDistancePairWork work =
+        edistance_pair_work(blockIdx.x, pair_id, block_offsets, pair_left,
+                            pair_right, cat_offsets, slots, n_splits);
     L l = ld;
-    l.split(edistance_last(slots, 0, n_splits - 1, t.start_a));
+    l.split(work.split_id);
     EDistanceKahan<double> sum;
-    for (int i = block_in_pair; i < n_a; i += blocks_per_pair) {
-        const int a = cell_indices[t.start_a + i];
-        const int j0 = diag ? i + 1 : 0;
-        for (int j = j0 + (int)threadIdx.x; j < n_b; j += ED_THREADS) {
-            const int b_row = cell_indices[t.start_b + j];
+    for (int i = work.block_in_pair; i < work.n_a; i += work.blocks_per_pair) {
+        const int a = cell_indices[work.t.start_a + i];
+        const int j0 = work.diag ? i + 1 : 0;
+        for (int j = j0 + (int)threadIdx.x; j < work.n_b; j += ED_THREADS) {
+            const int b_row = cell_indices[work.t.start_b + j];
             if (a != b_row) sum.add(double(l.direct(a, b_row)));
         }
     }
@@ -1018,9 +1057,7 @@ __global__ void edistance_trim_kernel(const int* __restrict__ first, In trim,
             if (threadIdx.x == 0) count = c;
         }
         __syncthreads();
-        c = count;
-        __syncthreads();
-        return c;
+        return count;
     };
     // the r-th smallest of them: the largest value with at most r below it
     auto nth = [&](int r) {
