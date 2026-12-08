@@ -367,7 +367,8 @@ __global__ void __launch_bounds__(kBlock)
 template <typename WI>
 IngestInfo run_ingest_check(IdxPtr indptr, IdxPtr indices, const WI* data,
                             i64 n, i64 nnz, bool use_weights, Control* ctl,
-                            void* pinned, cudaStream_t s) {
+                            void* pinned, cudaStream_t s,
+                            bool verify_symmetry = true) {
     if (n < 0 || n >= kMaxVertices - 1)  // and its CUB scans fit
         throw std::invalid_argument("leiden: n must be in [0, 2^30 - 1)");
     if (n == 0) {
@@ -419,7 +420,7 @@ IngestInfo run_ingest_check(IdxPtr indptr, IdxPtr indices, const WI* data,
             "leiden: graphs with >= 2^40 counted entries are not supported");
     if (info.h_fwd != info.h_rev || 2 * h.n_upper != info.n_counted) {
         info.flags |= kFlagAsymmetric;
-    } else if (info.n_counted > 0 &&
+    } else if (verify_symmetry && info.n_counted > 0 &&
                !(info.flags &
                  (kFlagNonCanonical | kFlagNegative | kFlagNonFinite))) {
         const i64 ntiles = (nnz + kSymTile - 1) / kSymTile;
@@ -1668,9 +1669,11 @@ __global__ void sym_dir_scatter_in_kernel(
     }
 }
 
-// Emit a symmetric traversal CSR with unique columns per row: surviving
-// outgoing entries remain in sorted order, and the appended incoming-only tail
-// (scattered concurrently by sym_dir_scatter_in_kernel) may be unsorted.
+// Emit a symmetric traversal CSR with unique columns per row: diagonal and
+// non-positive entries are dropped; surviving outgoing entries remain in sorted
+// order, while the appended incoming-only tail (scattered concurrently by
+// sym_dir_scatter_in_kernel) carries data_out = 0 and may be unsorted, so
+// overall row order is unspecified.
 template <typename WI, typename OutW>
 __global__ void sym_dir_emit_linear_kernel(
     IdxPtr indptr, IdxPtr indices, const WI* __restrict__ data, bool weighted,
@@ -1759,9 +1762,11 @@ __global__ void sym_dir_emit_linear_kernel(
     flush_sym_meta(max_bits, not_exact, has_heavy, meta);
 }
 
-// Build a symmetric traversal CSR with unique columns per row (surviving
-// outgoing entries stay sorted; the appended incoming-only tail may be
-// unsorted) and separate outgoing/incoming weight arrays for directed Leiden.
+// Build a symmetric traversal CSR with unique columns per row and separate
+// outgoing/incoming weight arrays for directed Leiden. Diagonal and
+// non-positive entries are dropped; surviving outgoing entries stay sorted,
+// while appended incoming-only tail entries carry data = 0 and may be unsorted,
+// leaving overall row order unspecified.
 template <typename WI, typename OutW>
 nb::tuple run_symmetrize_directed(IdxPtr indptr, IdxPtr indices, const WI* data,
                                   i64 n, i64 nnz, bool use_weights,
@@ -1936,25 +1941,52 @@ inline void register_ingest_api(nb::module_& m) {
             if (n >= kMaxVertices - 1)
                 throw std::invalid_argument(
                     "leiden: n must be in [0, 2^30 - 1)");
-            if (static_cast<i64>(data.size()) != nnz)
+            if (indices.ndim() != 1 || data.ndim() != 1 ||
+                static_cast<i64>(data.size()) != nnz)
                 throw std::invalid_argument(
-                    "data and indices must have equal length");
-            check_csr_devices(indptr, indices, data);
+                    "data and indices must be 1-D with equal length");
+            check_csr_devices(indptr, indices, data, /*allow_host=*/false);
             const IdxPtr ip = check_idx_array(indptr, "indptr");
             const IdxPtr ix = check_idx_array(indices, "indices");
             const bool f32 = check_data_is_f32(data);
+            const void* wdata = data.data();
             const auto s = (cudaStream_t)stream;
+            {
+                nb::gil_scoped_release release;
+                std::lock_guard<std::mutex> lock(ingest_check_mutex());
+                void* ctl = nullptr;
+                cuda_check(cudaGetSymbolAddress(&ctl, g_ingest_check_ctl),
+                           "leiden: symmetrize_directed check accumulators");
+                const IngestInfo info = run_synced(s, [&] {
+                    if (f32)
+                        return run_ingest_check<float>(
+                            ip, ix, static_cast<const float*>(wdata), n, nnz,
+                            use_weights, static_cast<Control*>(ctl), nullptr, s,
+                            /*verify_symmetry=*/false);
+                    return run_ingest_check<double>(
+                        ip, ix, static_cast<const double*>(wdata), n, nnz,
+                        use_weights, static_cast<Control*>(ctl), nullptr, s,
+                        /*verify_symmetry=*/false);
+                });
+                if (info.flags & kFlagNonCanonical)
+                    throw std::invalid_argument(
+                        "leiden: symmetrize_directed requires canonical CSR "
+                        "rows (strictly increasing column indices)");
+                if (info.flags & (kFlagNonFinite | kFlagNegative))
+                    throw std::invalid_argument(
+                        "leiden: adjacency weights must be finite and "
+                        "non-negative");
+            }
             if (f32)
                 return run_symmetrize_directed<float, float>(
-                    ip, ix, static_cast<const float*>(data.data()), n, nnz,
+                    ip, ix, static_cast<const float*>(wdata), n, nnz,
                     use_weights, s);
             if (!use_weights)
                 return run_symmetrize_directed<double, float>(
-                    ip, ix, static_cast<const double*>(data.data()), n, nnz,
-                    false, s);
+                    ip, ix, static_cast<const double*>(wdata), n, nnz, false,
+                    s);
             return run_symmetrize_directed<double, double>(
-                ip, ix, static_cast<const double*>(data.data()), n, nnz, true,
-                s);
+                ip, ix, static_cast<const double*>(wdata), n, nnz, true, s);
         },
         "indptr"_a.noconvert(), nb::kw_only(), "indices"_a.noconvert(),
         "data"_a.noconvert(), "use_weights"_a = true, "stream"_a = 0);

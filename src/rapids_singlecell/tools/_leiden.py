@@ -1119,12 +1119,14 @@ def _canonicalize(
 def _symmetrize_directed(graph: SimpleNamespace, info: dict, *, use_weights: bool) -> SimpleNamespace:
     """Build a symmetric traversal CSR on the device with unique columns per row, keeping out and in weights separate.
 
-    Surviving outgoing entries stay in sorted order, followed by an appended incoming-only tail that may be unsorted.
+    Diagonal and non-positive entries are dropped. Surviving outgoing entries stay in sorted order,
+    followed by an appended incoming-only tail carrying ``data = 0`` that may be unsorted, so overall
+    row order is unspecified.
     """
     indptr, indices, data, incoming, sym_wmax, exact_f32, has_heavy = _ld.symmetrize_directed(
-        graph.indptr,
-        indices=graph.indices,
-        data=graph.data,
+        cp.asarray(graph.indptr),
+        indices=cp.asarray(graph.indices),
+        data=cp.asarray(graph.data),
         use_weights=use_weights,
         stream=cp.cuda.get_current_stream().ptr,
     )
@@ -1137,7 +1139,8 @@ def _symmetrize_directed(graph: SimpleNamespace, info: dict, *, use_weights: boo
 
 def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float, *, directed: bool = False) -> SimpleNamespace:
     """Build a symmetric CSR for traversal, retaining both arc weights for directed modularity."""
-    host = graph.host or 2 * graph.nnz >= 2**31  # cupyx indexes up to 2 * nnz entries with int32
+    # cupyx indexes up to 2 * nnz entries with int32; directed fallback also runs on the host past its threshold.
+    host = graph.host or 2 * graph.nnz >= (_DIRECTED_PACK_THRESHOLD if directed else 2**31)
     if host:
         xp, sp = np, sparse
         data, indices, indptr = (cp.asnumpy(a) for a in (graph.data, graph.indices, graph.indptr))
