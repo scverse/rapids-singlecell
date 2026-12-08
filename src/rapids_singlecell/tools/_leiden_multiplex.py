@@ -79,7 +79,7 @@ def _ingest_layer(
     source = _input_device(adjacency)
     device_ctx: Any = cp.cuda.Device(device if source is None else source)
     with device_ctx:
-        csr = _as_csr(adjacency)
+        csr = _as_csr(adjacency, wide_int=True)
     if not csr.nnz:
         return None, use_weights, 0
     if source not in (None, device):
@@ -230,6 +230,7 @@ def leiden_multiplex(
     masses = [_scaled_mass(w, v, shift) for w, v, shift in zip(weight_list, volumes, layer_shifts, strict=True)]
 
     active = [i for i in range(n_layers) if weight_list[i] > 0.0 and volumes[i] > 0.0]
+    labels_out: cp.ndarray
     if active:
         scales, alphas = _compute_active_scales(
             active,
@@ -269,6 +270,9 @@ def leiden_multiplex(
             stream,
         )
         del fused_indptr, fused_indices, fused_data, k_norm, alpha_dev
+    elif init_labels is not None:
+        labels_out = init_labels
+        n_comms = int(init_labels.max()) + 1 if n > 0 else 0
     else:
         labels_out = cp.arange(n, dtype=cp.int32)
         n_comms = n

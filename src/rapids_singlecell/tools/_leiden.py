@@ -153,7 +153,9 @@ def leiden(
         modality. Defaults to one per graph. Multiplex Leiden finds one partition
         by maximizing the weighted sum of the layers' unnormalized modularity
         objectives, using each graph's own strengths and resolution. Weights
-        must be finite and non-negative, with at least one positive weight.
+        must be finite and non-negative, with at least one positive weight;
+        zero-weight layers are excluded from the union graph (their modularities
+        are still reported).
     directed
         Must not be ``True``: the graph is treated as undirected.
     use_weights
@@ -262,6 +264,9 @@ def leiden(
         if flavor == "cugraph":
             msg = "Multiplex Leiden requires flavor='rsc' on one GPU."
             raise ValueError(msg)
+        if theta is not None:
+            msg = "Multiplex Leiden does not support `theta`; use `beta` instead."
+            raise ValueError(msg)
     flavor = _validate_flavor(
         flavor,
         directed=directed,
@@ -270,6 +275,9 @@ def leiden(
         clustering_args=clustering_args,
     )
     dtype = _check_dtype(dtype)
+    if is_multiplex and np.dtype(dtype) != np.float32:
+        msg = "Multiplex Leiden does not support non-default `dtype`; it runs in float64 precision."
+        raise ValueError(msg)
     use_weights = bool(use_weights)  # the bindings take a Python bool
     _validate_n_iterations(n_iterations, flavor=flavor)
     rng = np.random.default_rng(rng)
@@ -434,7 +442,8 @@ def _restrict_graph(graph, indices):
                 csr = graph.tocsr()
             else:
                 csr = graph
-            return csr[indices, :][:, indices]
+            idx = cp.asarray(indices)
+            return csr[idx, :][:, idx]
     if sparse.issparse(graph):
         if graph.format == "coo":
             csr = _coo_to_csr(graph)
@@ -1012,7 +1021,7 @@ def _as_contiguous_cupy_sparse(mat, *, match_index_dtype: bool = False):
         return out
 
 
-def _as_csr(adjacency, *, use_weights: bool = True):
+def _as_csr(adjacency, *, use_weights: bool = True, wide_int: bool = False):
     """CSR with float weights, kept on the host or device it lives on."""
     if isinstance(adjacency, DaskArray):
         msg = "flavor='rsc' does not support Dask arrays as adjacency input."
@@ -1034,8 +1043,10 @@ def _as_csr(adjacency, *, use_weights: bool = True):
         adjacency = _as_aligned_contiguous_cupy(adjacency)
         if adjacency.dtype.kind in "fc":
             target_dtype = adjacency.dtype
+        elif wide_int and not np.can_cast(adjacency.dtype, np.float32):
+            target_dtype = cp.float64
         else:
-            target_dtype = cp.float64 if not np.can_cast(adjacency.dtype, np.float32) else cp.float32
+            target_dtype = cp.float32
         csr = cpx_sparse.csr_matrix(adjacency.astype(target_dtype, copy=False))
     else:
         csr = sparse.csr_matrix(np.asarray(adjacency))
@@ -1077,7 +1088,9 @@ def _as_csr(adjacency, *, use_weights: bool = True):
             else:
                 data = (data != 0).astype(np.float32)
         else:
-            target_dtype = np.float64 if not np.can_cast(csr.dtype, np.float32) else np.float32
+            target_dtype = (
+                np.float64 if (wide_int and not np.can_cast(csr.dtype, np.float32)) else np.float32
+            )
             data = data.astype(target_dtype)
         # Sparse astype may coalesce duplicates before we validate or count them.
         csr = type(csr)((data, csr.indices, csr.indptr), shape=csr.shape)

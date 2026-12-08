@@ -1157,15 +1157,15 @@ inline void mpx_move_decide_hubs(const i64* indptr, const int* indices,
             CUDA_CHECK_LAST_ERROR(mpx_scatter_starts_kernel);
 
             double* d_uw = (dv.Current() == va) ? vb : va;
-            cuda_check(cudaMemsetAsync(cnts + 4, 0, sizeof(int), s),
+            cuda_check(cudaMemsetAsync(cnts + 6, 0, sizeof(int), s),
                        "mpx_move_decide_hubs: clear n_heavy");
             mpx_hub_reduce_normal_kernel<<<grid_rows(h_n_uniq), kBlock, 0, s>>>(
                 dk.Current(), dv.Current(), d_st, h_n_uniq, h_valid_end, d_ulh,
-                d_uc, d_uw, d_flg, cnts + 4);
+                d_uc, d_uw, d_flg, cnts + 6);
             CUDA_CHECK_LAST_ERROR(mpx_hub_reduce_normal_kernel);
 
             int h_nh = 0;
-            cuda_check(cudaMemcpyAsync(&h_nh, cnts + 4, sizeof(int),
+            cuda_check(cudaMemcpyAsync(&h_nh, cnts + 6, sizeof(int),
                                        cudaMemcpyDeviceToHost, s),
                        "mpx_move_decide_hubs: read n_heavy");
             cuda_check(cudaStreamSynchronize(s),

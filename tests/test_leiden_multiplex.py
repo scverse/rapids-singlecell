@@ -22,7 +22,10 @@ if find_spec("mudata") is not None:
 else:
     MuData = None
 
-pytestmark = pytest.mark.skipif(_leiden._ld is None or not hasattr(_leiden._ld, "leiden"), reason="no native Leiden")
+pytestmark = pytest.mark.skipif(
+    _leiden._ld is None or not hasattr(_leiden._ld, "multiplex_leiden"),
+    reason="no native multiplex Leiden",
+)
 
 
 @pytest.fixture
@@ -445,3 +448,113 @@ def test_multiplex_n_iterations_convergence_and_local_restrict(layers):
     rsc.tl.leiden(adata, use=["obsp.rna", "obsp.atac"], restrict_to=("grp", ["a"]), rng=0)
     assert adata.obs["leiden_R"].iloc[3] == "b"
     assert all(str(v).startswith("a,") for v in adata.obs["leiden_R"].iloc[:3])
+
+    # GPU CSR multiplex restrict_to matches host result.
+    adata_gpu = AnnData(shape=(4, 0), obsp={"rna": gpu_sparse.csr_matrix(rna), "atac": gpu_sparse.csr_matrix(atac)})
+    adata_gpu.obs["grp"] = pd.Categorical(["a", "a", "a", "b"])
+    rsc.tl.leiden(adata_gpu, use=["obsp.rna", "obsp.atac"], restrict_to=("grp", ["a"]), rng=0)
+    pd.testing.assert_series_equal(adata_gpu.obs["leiden_R"], adata.obs["leiden_R"])
+
+
+def test_single_graph_int_stays_float32_and_multiplex_widens():
+    mat = sparse.csr_matrix([[0, 1], [1, 0]], dtype=np.int64)
+    assert _leiden._as_csr(mat).dtype == np.float32
+    assert _leiden._as_csr(cp.array([[0, 1], [1, 0]], dtype=cp.int64)).dtype == np.float32
+    assert _leiden._as_csr(mat, wide_int=True).dtype == np.float64
+    assert _leiden._as_csr(cp.array([[0, 1], [1, 0]], dtype=cp.int64), wide_int=True).dtype == np.float64
+
+
+def test_multiplex_empty_positive_layers_honor_initial_membership(layers):
+    rna, _ = layers
+    empty = sparse.csr_matrix(rna.shape, dtype=np.float64)
+    init = np.array([10, 10, 5, 5], dtype=np.int64)
+    # Positive-weight layer is empty, zero-weight layer has edges: preserve & canonicalize initial_membership.
+    res = leiden_multiplex(
+        [empty, rna],
+        [1.0, 1.0],
+        [1.0, 0.0],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+        initial_membership=init,
+    )
+    np.testing.assert_array_equal(res.membership, [0, 0, 1, 1])
+    assert res.n_clusters == 2
+    assert res.modularity[0] == 0.0
+    assert res.modularity[1] == pytest.approx(_rb_quality(rna, res.membership, 1.0) / rna.sum())
+    assert res.quality == 0.0
+
+    # Non-equal cluster sizes canonicalize largest-first just like the non-empty path.
+    empty5 = sparse.csr_matrix((5, 5), dtype=np.float64)
+    res5 = leiden_multiplex(
+        [empty5, empty5],
+        [1.0, 1.0],
+        [1.0, 1.0],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+        initial_membership=np.array([5, 5, 10, 10, 10], dtype=np.int32),
+    )
+    np.testing.assert_array_equal(res5.membership, [1, 1, 0, 0, 0])
+    assert res5.n_clusters == 2
+    with pytest.raises(ValueError, match="initial_membership"):
+        leiden_multiplex(
+            [empty5, empty5],
+            [1.0, 1.0],
+            [1.0, 1.0],
+            use_weights=True,
+            n_iterations=2,
+            rng=np.random.default_rng(0),
+            initial_membership=np.array([0, 1], dtype=np.int32),
+        )
+
+
+def test_multiplex_rejects_dtype_and_theta(layers):
+    rna, atac = layers
+    adata = AnnData(shape=(4, 0), obsp={"rna": rna, "atac": atac})
+    with pytest.raises(ValueError, match="theta"):
+        rsc.tl.leiden(adata, use=["obsp.rna", "obsp.atac"], theta=0.5)
+    for dt in (np.float64, "float64"):
+        with pytest.raises(ValueError, match="dtype"):
+            rsc.tl.leiden(adata, use=["obsp.rna", "obsp.atac"], dtype=dt)
+
+
+def test_multiplex_hub_heavy_tier_and_reproducibility():
+    # n > 4096 with hubs of degree > 1024 exercises multiplex_fuse heavy rows and mpx_move_decide_hubs.
+    n = 4200
+
+    def _layer(offset):
+        r = np.random.default_rng(17 + offset)
+        rows, cols = [], []
+        for b in range(7):
+            lo = b * 600
+            rows.append(r.integers(lo, lo + 600, size=2400, dtype=np.int32))
+            cols.append(r.integers(lo, lo + 600, size=2400, dtype=np.int32))
+        for h in range(2):
+            nbrs = r.choice(n, size=1200, replace=False).astype(np.int32)
+            rows.append(np.full(nbrs.size, h, dtype=np.int32))
+            cols.append(nbrs)
+        rr = np.concatenate(rows)
+        cc = np.concatenate(cols)
+        ww = r.uniform(0.2, 1.0, size=rr.size).astype(np.float32)
+        m = sparse.csr_matrix((ww, (rr, cc)), shape=(n, n))
+        m = (m + m.T).tocsr()
+        m.setdiag(0)
+        m.eliminate_zeros()
+        m.sort_indices()
+        return m
+
+    l0, l1 = _layer(0), _layer(1)
+    assert np.diff(l0.indptr).max() > 1024
+    assert np.diff(l1.indptr).max() > 1024
+    res1 = leiden_multiplex(
+        [l0, l1], [1.0, 0.8], [1.0, 0.5], use_weights=True, n_iterations=2, rng=np.random.default_rng(0)
+    )
+    res2 = leiden_multiplex(
+        [l0, l1], [1.0, 0.8], [1.0, 0.5], use_weights=True, n_iterations=2, rng=np.random.default_rng(0)
+    )
+    np.testing.assert_array_equal(res1.membership, res2.membership)
+    assert res1.modularity == res2.modularity
+    assert float.hex(res1.quality) == float.hex(res2.quality)
+    assert 2 <= res1.n_clusters < n
+    assert np.isfinite(res1.quality) and res1.quality > 0.0
