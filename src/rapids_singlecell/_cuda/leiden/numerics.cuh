@@ -465,18 +465,25 @@ __device__ __forceinline__ int shared_load_relaxed(const int* p) {
     int v;
     asm volatile("ld.relaxed.cta.shared::cta.b32 %0, [%1];"
                  : "=r"(v)
-                 : "r"(static_cast<unsigned>(__cvta_generic_to_shared(p))));
+                 : "r"(static_cast<unsigned>(__cvta_generic_to_shared(p)))
+                 : "memory");
     return v;
 }
 
 __device__ __forceinline__ u32 global_load_relaxed(const u32* p) {
     u32 v;
-    asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];" : "=r"(v) : "l"(p));
+    asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];"
+                 : "=r"(v)
+                 : "l"(p)
+                 : "memory");
     return v;
 }
 
 __device__ __forceinline__ void global_store_relaxed(int* p, int v) {
-    asm volatile("st.relaxed.gpu.global.b32 [%0], %1;" ::"l"(p), "r"(v));
+    asm volatile("st.relaxed.gpu.global.b32 [%0], %1;"
+                 :
+                 : "l"(p), "r"(v)
+                 : "memory");
 }
 
 // Shared-memory hash tables: int keys (-1 = free) probed linearly from

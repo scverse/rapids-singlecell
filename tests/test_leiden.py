@@ -252,9 +252,9 @@ def test_device_csr_layout(layout):
 def test_device_input_on_another_gpu(peer):
     a = _graph("rings")
     with cp.cuda.Device(0):
-        coo = cpx_sparse.coo_matrix(a)
+        csc = cpx_sparse.csc_matrix(a)
     with cp.cuda.Device(1):
-        assert_same(native(coo), native(a))
+        assert_same(native(csc), native(a))
 
 
 @needs_native
@@ -761,9 +761,8 @@ def test_invalid_weights(adata_neighbors, bad):
 @needs_native
 @pytest.mark.parametrize("device", [False, True])
 def test_non_canonical_input(device):
-    """Unsorted rows and duplicate entries (as stored; also COO input, of
-    either kind) give the result of the canonical float64 matrix
-    (duplicates summed)."""
+    """Unsorted rows and duplicate entries (as stored) give the result of the
+    canonical float64 matrix (duplicates summed)."""
     a = _graph("pbmc68k")
     rng = np.random.default_rng(0)
     rows = np.repeat(np.arange(a.shape[0]), np.diff(a.indptr))
@@ -782,10 +781,6 @@ def test_non_canonical_input(device):
     clean = messy.astype(np.float64)
     clean.sum_duplicates()
     expected = native(clean)
-    xp, sp = (cp, cpx_sparse) if device else (np, sparse)
-    values, r, c = (xp.asarray(x) for x in (data[order], rows[order], cols[order]))
-    for coo in (sp.coo_matrix, sp.coo_array):  # duplicates kept in their order
-        assert_same(native(coo((values, (r, c)), shape=a.shape)), expected)
     if device:
         messy = cpx_sparse.csr_matrix(messy)
     assert_same(native(messy), expected)
@@ -860,20 +855,55 @@ def test_asymmetric_input_warns(adata_neighbors, unpatched_warn):
 
 
 @needs_native
-def test_asymmetric_hash_collision_rejected():
-    """Exact symmetry verification rejects directed graphs whose order-free hashes collide."""
-    indptr = cp.array([0, 1, 1, 2, 2], dtype=cp.int32)
-    indices = cp.array([1, 3], dtype=cp.int32)
-    data = cp.array([158.0, 16097.704445220581], dtype=cp.float64)
+@pytest.mark.parametrize("idx_dtype", [cp.int32, cp.int64])
+def test_asymmetric_hash_collision_rejected(idx_dtype):
+    """Exact symmetry verification rejects directed graphs whose order-free hashes collide.
+
+    One upper-triangle entry (0, 1) and one lower-triangle entry (3, 2) satisfy
+    2 * n_upper == n_counted and h_fwd == h_rev, so only ingest_verify_sym_kernel
+    can detect the asymmetry (tested for both int32 fast32 and int64 paths).
+    """
+    indptr = cp.array([0, 1, 1, 1, 2], dtype=idx_dtype)
+    indices = cp.array([1, 2], dtype=idx_dtype)
+    data = cp.array([111.0, 0.03318995589630412], dtype=cp.float64)
     info = _leiden._ld.ingest_check(
         indptr, indices=indices, data=data, use_weights=True, stream=cp.cuda.get_current_stream().ptr
     )
     assert info["h_fwd"] == info["h_rev"]
+    assert info["nnz_counted"] == 2
     assert not info["symmetric"]
     a = sparse.csr_matrix((data.get(), indices.get(), indptr.get()), shape=(4, 4))
     with pytest.warns(UserWarning, match="not symmetric"):
         parts = native(a)
     assert_same(parts, native((a + a.T).tocsr()))
+
+
+@needs_native
+@pytest.mark.parametrize("device", [False, True])
+def test_duplicate_large_fp64_edges(device):
+    """Counted FP64 duplicate edges whose raw sum would overflow are scaled before coalescing."""
+    big = float(np.ldexp(1.0, 1023))  # 2**1023: finite, but big + big overflows to inf
+    a = sparse.csr_matrix(
+        (
+            np.array([big, big, big, big, big, big], dtype=np.float64),
+            np.array([1, 1, 0, 0, 2, 1], dtype=np.int32),
+            np.array([0, 2, 5, 6], dtype=np.int32),
+        ),
+        shape=(3, 3),
+    )
+    assert not a.has_canonical_format
+    clean = sparse.csr_matrix(
+        (
+            np.array([2.0, 2.0, 1.0, 1.0], dtype=np.float64),
+            np.array([1, 0, 2, 1], dtype=np.int32),
+            np.array([0, 1, 3, 4], dtype=np.int32),
+        ),
+        shape=(3, 3),
+    )
+    parts = native(cpx_sparse.csr_matrix(a) if device else a)
+    for part in parts:
+        assert np.isfinite(part.modularity)
+    assert_same(parts, native(clean))
 
 
 @needs_native

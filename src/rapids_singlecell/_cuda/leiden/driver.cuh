@@ -638,8 +638,8 @@ class LeidenDriver {
                 check_device_flags(c.flags);
             }
             const CoarseLevel lv = aggregate_finish(
-                g.n, cmap, plan, c.n_next, c.nnz_next, c.coarse_hub_ints,
-                L_.aggregate, arena, P, level_partition(lvl + 1), s_,
+                plan, c.n_next, c.nnz_next, c.coarse_hub_ints, L_.aggregate,
+                arena, P, level_partition(lvl + 1), s_,
                 c.coarse_heavy_rows > 0);
             g.cmap = cmap;
             LevelGraph ng;

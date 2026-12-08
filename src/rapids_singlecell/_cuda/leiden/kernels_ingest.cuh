@@ -282,8 +282,7 @@ __global__ void __launch_bounds__(kBlock)
                 __syncthreads();
             }
             int cur_off = 0;
-            const int e1_32 = static_cast<int>(e1);
-            for (int j = static_cast<int>(e0) + tid; j < e1_32; j += kBlock) {
+            for (i64 j = e0 + tid; j < e1; j += kBlock) {
                 const int u = __ldcs(&ix32[j]);
                 if (u <= r0_32) continue;
                 int v = r0_32;
@@ -362,8 +361,8 @@ __global__ void __launch_bounds__(kBlock)
     if (warp_or(asym) && lane == 0) atomicOr(&ctl->flags, kFlagAsymmetric);
 }
 
-// I1 (one sync): structural errors raise; weight errors and the fix-up
-// conditions come back as flags.
+// I1 (scan, optional heavy-row scan, and exact symmetry check): structural
+// errors raise; weight errors and the fix-up conditions come back as flags.
 template <typename WI>
 IngestInfo run_ingest_check(IdxPtr indptr, IdxPtr indices, const WI* data,
                             i64 n, i64 nnz, bool use_weights, Control* ctl,

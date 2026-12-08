@@ -1378,8 +1378,7 @@ AggregatePlan aggregate_begin(const i64* indptr, const int* indices, EdgeW<K> w,
 // Stage 2, after SL2: exact metadata and compacted rows (arena bottom, one
 // block with the level's hub scratch and room for its cmap), then P_{l+1} if
 // P is given.
-inline CoarseLevel aggregate_finish(i64 n, const int* cmap,
-                                    const AggregatePlan& plan, i64 n_next,
+inline CoarseLevel aggregate_finish(const AggregatePlan& plan, i64 n_next,
                                     i64 nnz_next, i64 hub_ints,
                                     const AggregateBufs& ab, LevelArena& arena,
                                     const int* P, int* P_next, cudaStream_t s,
@@ -1416,8 +1415,6 @@ inline CoarseLevel aggregate_finish(i64 n, const int* cmap,
         }
     }
     arena.release_top();
-    (void)n;
-    (void)cmap;
     agg_finish_kernel<<<grid_items(n_next + 1), kBlock, 0, s>>>(
         n_next, ab.member_start, ab.members, P, P_next, ab.indptr_next,
         ab.khat_next, lv.indptr, lv.khat);

@@ -584,16 +584,7 @@ def _as_csr(adjacency):
     if isinstance(adjacency, DaskArray):
         msg = "flavor='rsc' does not support Dask arrays as adjacency input."
         raise TypeError(msg)
-    device = cpx_sparse.issparse(adjacency)
-    if (device or sparse.issparse(adjacency)) and adjacency.format == "coo":
-        # tocsr sums duplicates in the data dtype (cupyx: with float atomics, in
-        # any order): keep them for `_canonicalize`
-        xp, sp = (cp, cpx_sparse) if device else (np, sparse)
-        order = xp.argsort(adjacency.row, kind="stable")
-        indptr = xp.zeros(adjacency.shape[0] + 1, dtype=xp.int64)
-        xp.cumsum(xp.bincount(adjacency.row, minlength=adjacency.shape[0]), out=indptr[1:])
-        csr = sp.csr_matrix((adjacency.data[order], adjacency.col[order], indptr), shape=adjacency.shape)
-    elif device or sparse.issparse(adjacency):
+    if cpx_sparse.issparse(adjacency) or sparse.issparse(adjacency):
         csr = adjacency.tocsr()
     elif isinstance(adjacency, cp.ndarray):
         csr = cpx_sparse.csr_matrix(adjacency if adjacency.dtype.kind in "fc" else adjacency.astype(cp.float32))
@@ -687,7 +678,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                     graph = _drop_ignored_entries(graph)
                     graph.nnz = int(graph.indices.shape[0])
                 if graph.nnz:
-                    graph = _canonicalize(graph)
+                    graph = _canonicalize(graph, info["wmax"])
             else:
                 msg = "adjacency is not symmetric; clustering A + A.T instead."
                 warnings.warn(msg, UserWarning, skip_file_prefixes=_SKIP)
@@ -782,12 +773,19 @@ def _copy_to_device(src: np.ndarray, dst: cp.ndarray, *, narrow_n=None) -> None:
         stream.synchronize()
 
 
-def _canonicalize(graph: SimpleNamespace) -> SimpleNamespace:
+def _canonicalize(graph: SimpleNamespace, max_weight: float = 0.0) -> SimpleNamespace:
     """Sort rows and sum duplicates (fp64, stored order) on the device."""
+    data = cp.asarray(graph.data)
+    if data.dtype == np.float64 and graph.nnz > 1 and max_weight > np.finfo(np.float64).max / graph.nnz:
+        # Power-of-two scaling keeps counted FP64 duplicate sums finite without
+        # altering modularity or fixed-point quantization.
+        scale = np.ldexp(1.0, -(int(graph.nnz).bit_length() + 1))
+        min_pos = float(np.nextafter(0.0, 1.0))
+        data = cp.maximum(data * scale, min_pos)
     indptr, indices, data = _ld.canonicalize(
         cp.asarray(graph.indptr),
         indices=cp.asarray(graph.indices),
-        data=cp.asarray(graph.data),
+        data=data,
         stream=cp.cuda.get_current_stream().ptr,
     )
     return SimpleNamespace(indptr=indptr, indices=indices, data=data, host=False)
