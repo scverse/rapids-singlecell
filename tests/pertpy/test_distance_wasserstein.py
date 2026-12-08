@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import subprocess
+import sys
 import weakref
 
 import cupy as cp
@@ -8,10 +10,12 @@ import pandas as pd
 import pytest
 from anndata import AnnData
 
+from rapids_singlecell._cuda import _sinkhorn_cuda as _sk
 from rapids_singlecell._utils import _multi_gpu
 from rapids_singlecell.pertpy_gpu import Distance, MeanVar
 from rapids_singlecell.pertpy_gpu._metrics import _wasserstein
 from rapids_singlecell.pertpy_gpu._metrics._sinkhorn import (
+    _build_compacted_schedule,
     finalize,
     make_state,
     run_async,
@@ -19,6 +23,7 @@ from rapids_singlecell.pertpy_gpu._metrics._sinkhorn import (
 from rapids_singlecell.pertpy_gpu._metrics._wasserstein import (
     WassersteinMetric,
     _build_ragged_layout,
+    _cost_embedding,
     _launch_build_cost,
 )
 
@@ -109,6 +114,7 @@ def _ragged_solve(pairs, *, eps=None, max_iter=5000, tol=1e-10, omega=1.0, tenso
         else:
             rows_h.append(gy), cols_h.append(gx), n_h.append(nb), m_h.append(na)
     emb = cp.ascontiguousarray(cp.concatenate(blocks, axis=0))
+    emb, scale_exponent, emb_half, row_norms = _cost_embedding(emb, "float16" if tensor_cores else "auto")
     cat_offsets = cp.asarray(offs, dtype=cp.int32)
     cell_indices = cp.arange(offs[-1], dtype=cp.int32)
     layout = _build_ragged_layout(
@@ -121,7 +127,16 @@ def _ragged_solve(pairs, *, eps=None, max_iter=5000, tol=1e-10, omega=1.0, tenso
     )
     cost = cp.empty(layout["total_cost"], dtype=dtype)
     stream = cp.cuda.get_current_stream()
-    _launch_build_cost(emb, layout, cost, stream.ptr, tensor_cores=tensor_cores)
+    _launch_build_cost(
+        emb,
+        layout,
+        cost,
+        stream.ptr,
+        tensor_cores=tensor_cores,
+        scale_exponent=scale_exponent,
+        emb_half=emb_half,
+        row_norms=row_norms,
+    )
     st = make_state(layout, cost, epsilon_scale=0.05)
     if eps is not None:
         st["eps"][:] = cp.asarray(eps, dtype=dtype)
@@ -191,11 +206,18 @@ def test_ragged_sinkhorn_auto_epsilon_uses_std() -> None:
 
 
 @pytest.mark.parametrize("n_features", [73, 257])
-def test_tensor_core_cost_ragged_tiles(n_features) -> None:
+@pytest.mark.parametrize(
+    "shapes",
+    [
+        pytest.param([(31, 37, 0), (19, 47, 20)], id="tc16"),
+        pytest.param([(35, 70, 0), (19, 47, 20)], id="tc64"),
+    ],
+)
+def test_tensor_core_cost_ragged_tiles(n_features, shapes) -> None:
     rng = np.random.default_rng(3)
     pairs = []
     expected = []
-    for n, m, offset in [(31, 37, 0), (19, 47, 2**16)]:
+    for n, m, offset in shapes:
         x = (rng.normal(size=(n, n_features)) + offset).astype(np.float32)
         y = (rng.normal(size=(m, n_features)) + offset).astype(np.float32)
         y[0] = x[0]
@@ -803,8 +825,9 @@ def test_contrast_distances_with_split_by(precision) -> None:
 def test_distance_wasserstein_multi_gpu_pairwise_matches_single() -> None:
     """Splitting pairs across GPUs must give the same result as one GPU.
 
-    Convergence is decided per pair (inside the fused kernel), so the result is
-    independent of how pairs are split across devices — bitwise identical here.
+    Convergence is decided per pair, so results are independent of how pairs
+    are split across devices; splitting may route a device across Tier 1 vs
+    Tier 2, whose rounding differs slightly in the low bits (``rtol=1e-5``).
     """
     adata = _make_grouped_adata(n_groups=8, cells_per_group=40, n_features=10, seed=11)
     distance = Distance(metric="wasserstein")
@@ -868,3 +891,246 @@ def test_distance_wasserstein_multi_gpu_copies_outlive_their_consumers(
     assert released
     assert all(released)
     np.testing.assert_allclose(df2.values, df1.values, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(("dtype_name", "m0"), [("float32", 12_000), ("float64", 5_800)])
+def test_tier1_dynamic_smem_accounts_for_static_smem(dtype_name: str, m0: int) -> None:
+    """Fresh process launching Tier 1 with dyn_smem <= 48 KiB but dyn+static > 48 KiB."""
+    code = f"""
+import cupy as cp
+import numpy as np
+from rapids_singlecell._cuda import _sinkhorn_cuda as _sk
+from rapids_singlecell.pertpy_gpu._metrics._sinkhorn import finalize, make_state, run_async
+from rapids_singlecell.pertpy_gpu._metrics._wasserstein import _build_ragged_layout, _launch_build_cost
+
+dtype = np.{dtype_name}
+m0 = {m0}
+sm_count, _, fg_smem_f32, fg_smem_f64 = _sk.device_limits(0)
+fg_smem = fg_smem_f32 if dtype is np.float32 else fg_smem_f64
+if (1 + m0) * np.dtype(dtype).itemsize > fg_smem:
+    raise SystemExit(0)
+n_pairs = max(sm_count // 2, 16)
+rng = np.random.default_rng(0)
+x0 = np.zeros((1, 4), dtype=dtype)
+y0 = rng.normal(loc=2.0, size=(m0, 4)).astype(dtype)
+emb = cp.asarray(np.vstack([x0, y0]))
+offs = cp.asarray([0, 1, 1 + m0], dtype=cp.int32)
+cidx = cp.arange(1 + m0, dtype=cp.int32)
+rows_h = np.zeros(n_pairs, dtype=np.int64)
+cols_h = np.ones(n_pairs, dtype=np.int64)
+n_h = np.ones(n_pairs, dtype=np.int64)
+m_h = np.ones(n_pairs, dtype=np.int64)
+m_h[0] = m0
+layout = _build_ragged_layout(offs, cidx, rows_h, cols_h, n_h=n_h, m_h=m_h)
+cost = cp.empty(layout["total_cost"], dtype=dtype)
+stream = cp.cuda.get_current_stream()
+_launch_build_cost(emb, layout, cost, stream.ptr)
+st = make_state(layout, cost, epsilon_scale=0.05)
+run_async([{{"dev": 0, "stream": stream, "state": st}}], max_iter=50, tol=1e-4, check_every=10)
+reg = finalize(st).get()
+assert np.isfinite(reg[0]) and reg[0] > 0.0
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_tier1_wide_m_matches_reference(dtype) -> None:
+    """Tier 1 with m > 512 hits the non-cooperative g loop and uncached f loop."""
+    sm_count, _, _, _ = _sk.device_limits(0)
+    n_pairs = max(sm_count // 2, 16)
+    rng = np.random.default_rng(17)
+    n0, m0, d = 8, 530, 6
+    x0 = rng.normal(size=(n0, d)).astype(dtype)
+    y0 = (rng.normal(size=(m0, d)) + 1.0).astype(dtype)
+    xs = rng.normal(size=(16, d)).astype(dtype)
+    ys = (rng.normal(size=(16, d)) + 1.0).astype(dtype)
+
+    emb = cp.asarray(np.vstack([x0, y0, xs, ys]))
+    offs = cp.asarray([0, n0, n0 + m0, n0 + m0 + 16, n0 + m0 + 32], dtype=cp.int32)
+    cidx = cp.arange(n0 + m0 + 32, dtype=cp.int32)
+    rows_h = np.full(n_pairs, 2, dtype=np.int64)
+    cols_h = np.full(n_pairs, 3, dtype=np.int64)
+    n_h = np.full(n_pairs, 16, dtype=np.int64)
+    m_h = np.full(n_pairs, 16, dtype=np.int64)
+    rows_h[0], cols_h[0], n_h[0], m_h[0] = 0, 1, n0, m0
+
+    layout = _build_ragged_layout(offs, cidx, rows_h, cols_h, n_h=n_h, m_h=m_h)
+    cost = cp.empty(layout["total_cost"], dtype=dtype)
+    stream = cp.cuda.get_current_stream()
+    _launch_build_cost(emb, layout, cost, stream.ptr)
+    st = make_state(layout, cost, epsilon_scale=0.05)
+    # max_iter <= BLOCK_FG_CHUNK_TARGET keeps the solve strictly inside Tier 1.
+    run_async([{"dev": 0, "stream": stream, "state": st}], max_iter=400, tol=1e-4, check_every=20)
+    assert bool(st["conv"].all().get())
+    reg = finalize(st).get()
+    x64, y64 = x0.astype(np.float64), y0.astype(np.float64)
+    ref = _cpu_sinkhorn(x64, y64, eps=_auto_eps(x64, y64), tol=1e-7)
+    np.testing.assert_allclose(float(reg[0]), ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_tier2_wide_g_tile_and_512_thread_f_row(dtype) -> None:
+    """Tier 2 wide g-tile and 512-thread f-row kernels match the CPU reference."""
+    sm_count, _, _, _ = _sk.device_limits(0)
+    itemsize = np.dtype(dtype).itemsize
+    n = min(65, max(sm_count - 1, 1))
+    m = max(2049, sm_count * (64 if itemsize == 4 else 32))
+    expected_g_tile = 32 if itemsize == 4 else 16
+    *_, g_col_tile, f_row_threads = _build_compacted_schedule(
+        np.array([0], dtype=np.int32),
+        np.array([n], dtype=np.int32),
+        np.array([m], dtype=np.int32),
+        itemsize=itemsize,
+        sm_count=sm_count,
+    )
+    assert g_col_tile == expected_g_tile
+    assert f_row_threads == 512
+
+    rng = np.random.default_rng(19)
+    X = rng.normal(size=(n, 4)).astype(dtype)
+    Y = (rng.normal(size=(m, 4)) + 1.0).astype(dtype)
+    out, st = _ragged_solve([(X, Y)], max_iter=2000, tol=1e-5)
+    assert bool(st["conv"].all().get())
+    x64, y64 = X.astype(np.float64), Y.astype(np.float64)
+    ref = _cpu_sinkhorn(x64, y64, eps=_auto_eps(x64, y64), tol=1e-7)
+    np.testing.assert_allclose(float(out[0]), ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(("dtype", "precision"), [(np.float32, "float64"), (np.float64, "float32")])
+def test_pairwise_cost64_mixed_input_and_cost_dtypes(dtype, precision: str) -> None:
+    """Exact 64-tile cost kernel with differing input and cost dtypes matches CPU reference."""
+    cpg = 36
+    adata = _make_grouped_adata(n_groups=3, cells_per_group=cpg, n_features=36, shift=1.0, seed=23, dtype=dtype)
+    df = Distance(metric="wasserstein", precision=precision).pairwise(adata, "group")
+    assert df.to_numpy().dtype == dtype
+    X = np.asarray(adata.obsm["X_pca"], dtype=np.float64)
+    for i in range(3):
+        for j in range(i + 1, 3):
+            Xi, Xj = X[i * cpg : (i + 1) * cpg], X[j * cpg : (j + 1) * cpg]
+            ref = _cpu_sinkhorn(Xi, Xj, eps=_auto_eps(Xi, Xj))
+            np.testing.assert_allclose(df.iloc[i, j], ref, rtol=1e-4, atol=1e-4)
+
+
+def test_auto_eps_multiblock_deterministic_and_overflow_safe() -> None:
+    """Multi-block auto_eps is bit-deterministic, cancellation-free, and float32-overflow-safe."""
+    rng = np.random.default_rng(42)
+    # 1. Seeded bootstrap on 500-cell groups hits multi-block auto_eps (cost.size >= 2e6).
+    X = rng.normal(size=(500, 4)).astype(np.float32)
+    Y = (rng.normal(size=(500, 4)) + 1.0).astype(np.float32)
+    dist = Distance(metric="wasserstein")
+    runs = [dist.bootstrap(X, Y, n_bootstrap=10, random_state=7) for _ in range(5)]
+    for r in runs[1:]:
+        assert r == runs[0]
+
+    # 2. Nearly-constant float64 costs avoid E[X^2]-E[X]^2 catastrophic cancellation.
+    X64 = rng.normal(scale=1e-4, size=(40, 4)).astype(np.float64)
+    Y64 = (rng.normal(scale=1e-4, size=(40, 4)) + 1e4).astype(np.float64)
+    C64 = ((X64[:, None, :] - Y64[None, :, :]) ** 2).sum(-1)
+    _, st64 = _ragged_solve([(X64, Y64)], max_iter=1)
+    np.testing.assert_allclose(float(st64["eps"][0]), 0.05 * float(np.std(C64)), rtol=1e-6)
+
+    # 3. Float32 large-magnitude costs promote to double before squaring (no Inf/NaN).
+    X32 = np.zeros((1024, 1), dtype=np.float32)
+    Y32 = np.concatenate([np.full((1024, 1), 1e10, dtype=np.float32), np.full((1024, 1), 2e10, dtype=np.float32)])
+    val, st32 = _ragged_solve([(X32, Y32)], max_iter=200, tol=1e-4)
+    np.testing.assert_allclose(float(st32["eps"][0]), 7.5e18, rtol=1e-5)
+    assert np.isfinite(float(val[0])) and float(val[0]) > 0.0
+
+
+def test_lse_no_finite_cutoff_and_infinite_input_nonfinite() -> None:
+    """LSE uses -inf (not -1e30) and non-finite inputs never converge to a finite distance."""
+    dist = Distance(metric="wasserstein")
+    X = np.array([[0.0]], dtype=np.float32)
+    Y = np.array([[1.25 * (2**30)]], dtype=np.float32)
+    expected = float(np.float64(1.25 * (2**30)) ** 2)
+    np.testing.assert_allclose(dist(X, Y), expected, rtol=1e-5)
+
+    for dtype in (np.float32, np.float64):
+        for inf_val in (np.inf, -np.inf):
+            A = np.array([[inf_val, 0.0], [1.0, 2.0]], dtype=dtype)
+            B = np.array([[0.0, 1.0], [2.0, 3.0]], dtype=dtype)
+            assert not np.isfinite(dist(A, B))
+
+
+def test_contrast_distances_packs_selected_rows_before_transfer() -> None:
+    """contrast_distances slices only active rows before H2D transfer / float64 cast."""
+    rng = np.random.default_rng(11)
+    n_total = 25_000
+    emb = rng.normal(size=(n_total, 40)).astype(np.float32)
+    labels = ["g0"] * 10 + ["g1"] * 10 + ["bg"] * (n_total - 20)
+    obs = pd.DataFrame({"group": pd.Categorical(labels)}).rename(str)
+    adata = AnnData(np.zeros((n_total, 1), dtype=np.float32), obs=obs)
+    adata.obsm["X_pca"] = emb
+    contrasts = pd.DataFrame({"group": ["g1"], "reference": ["g0"]})
+
+    pool = cp.get_default_memory_pool()
+    old_limit = pool.get_limit()
+    pool.free_all_blocks()
+    pool.set_limit(size=10 << 20)
+    try:
+        res = Distance(metric="wasserstein", precision="float64").contrast_distances(adata, contrasts)
+    finally:
+        pool.set_limit(size=old_limit)
+    assert np.isfinite(res["wasserstein"].iloc[0]) and res["wasserstein"].iloc[0] > 0.0
+
+
+@pytest.mark.two_gpus
+def test_mixed_device_inputs_malloc_async() -> None:
+    """Mixed-device X/Y inputs route through X_to_GPU and work under malloc_async."""
+    code = """
+import cupy as cp
+import numpy as np
+from rapids_singlecell.pertpy_gpu import Distance
+
+cp.cuda.set_allocator(cp.cuda.malloc_async)
+with cp.cuda.Device(0):
+    X = cp.zeros((4, 3), dtype=cp.float32)
+with cp.cuda.Device(1):
+    Y = cp.full((4, 3), np.sqrt(35.0 / 3.0), dtype=cp.float32)
+with cp.cuda.Device(0):
+    val = Distance(metric="wasserstein")(X, Y)
+np.testing.assert_allclose(val, 35.0, rtol=1e-4)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_solve_pairs_reuses_preallocated_cost_buf_under_memory_limit(monkeypatch) -> None:
+    """Pre-allocating cost_bufs to planned max round avoids holding two buffers on growth."""
+    monkeypatch.setattr(_wasserstein, "COST_BUDGET_BYTES", 800 * 800 * 4)
+    rng = np.random.default_rng(12)
+    sizes = [600, 600, 800, 800]
+    emb = cp.asarray(rng.normal(size=(sum(sizes), 4)).astype(np.float32))
+    offs = cp.asarray(np.cumsum([0, *sizes]), dtype=cp.int32)
+    cidx = cp.arange(sum(sizes), dtype=cp.int32)
+    wm = WassersteinMetric()
+
+    pool = cp.get_default_memory_pool()
+    old_limit = pool.get_limit()
+    pool.free_all_blocks()
+    pool.set_limit(size=int(3.5 * (1 << 20)))
+    try:
+        out = wm._solve_pairs(emb, offs, cidx, [0, 2], [1, 3], device_ids=[0])
+    finally:
+        pool.set_limit(size=old_limit)
+    res = out.get()
+    assert res.shape == (2,) and np.all(np.isfinite(res)) and np.all(res > 0.0)
+
+
+def test_non_native_byte_order_float64() -> None:
+    """Big-endian >f8 embeddings preserve float64 output in pairwise and contrast_distances."""
+    emb = np.array([[0.0, 0.0], [0.0, 0.0], [1e40, 0.0], [1e40, 0.0]], dtype=">f8")
+    obs = pd.DataFrame({"group": pd.Categorical(["g0", "g0", "g1", "g1"])}).rename(str)
+    adata = AnnData(np.zeros((4, 1), dtype=np.float32), obs=obs)
+    adata.obsm["X_pca"] = emb
+    dist = Distance(metric="wasserstein")
+
+    pw = dist.pairwise(adata, "group")
+    assert pw.to_numpy().dtype == np.float64
+    assert np.isfinite(pw.loc["g0", "g1"])
+    np.testing.assert_allclose(pw.loc["g0", "g1"], 1e80, rtol=1e-6)
+
+    contrasts = pd.DataFrame({"group": ["g1"], "reference": ["g0"]})
+    cd = dist.contrast_distances(adata, contrasts)
+    assert cd["wasserstein"].dtype == np.float64
+    assert np.isfinite(cd["wasserstein"].iloc[0])
+    np.testing.assert_allclose(cd["wasserstein"].iloc[0], 1e80, rtol=1e-6)

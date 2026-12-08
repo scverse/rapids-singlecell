@@ -15,6 +15,7 @@ import pandas as pd
 
 from rapids_singlecell._cuda import _sinkhorn_cuda as _sk
 from rapids_singlecell._utils import _copies_on_device, _copy_to_device
+from rapids_singlecell.get import X_to_GPU
 from rapids_singlecell.squidpy_gpu._utils import _assert_categorical_obs
 
 from ._base_metric import BaseMetric, parse_device_ids
@@ -49,64 +50,73 @@ MAX_RELAXATION = 2.0
 
 
 def _result_dtype(dtype):
-    if dtype.kind not in "biuf":
+    dt = np.dtype(dtype)
+    if dt.kind not in "biuf":
         raise ValueError(f"Unsupported dtype {dtype}")
-    return np.dtype(np.float64 if dtype == np.float64 else np.float32)
+    return np.dtype(np.float64 if dt.kind == "f" and dt.itemsize == 8 else np.float32)
 
 
 def _cost_embedding(embedding, precision):
     dtype = _result_dtype(embedding.dtype)
-    if precision != "float16":
-        return cp.ascontiguousarray(embedding, dtype=dtype if precision == "auto" else precision), 0, None, None
+    dev_ctx = embedding.device if isinstance(embedding, cp.ndarray) else cp.cuda.Device()
+    with dev_ctx:
+        if precision != "float16":
+            return cp.ascontiguousarray(embedding, dtype=dtype if precision == "auto" else precision), 0, None, None
 
-    # Estimate a typical coordinate range from a bounded sample; one outlier
-    # must not set the half-precision scale for all the other cells.
-    n_rows, features = embedding.shape
-    if not features:
-        return (
-            cp.ascontiguousarray(embedding, dtype=cp.float32),
-            0,
-            cp.empty((n_rows, 0), dtype=cp.uint16),
-            cp.zeros(n_rows, dtype=cp.float32),
-        )
-    input_dtype = embedding.dtype
-    if input_dtype.kind != "f" or input_dtype == cp.float16:
-        input_dtype = cp.float64 if input_dtype.itemsize >= 4 else cp.float32
-    embedding = cp.ascontiguousarray(embedding, dtype=input_dtype)
-    stream_ptr = cp.cuda.get_current_stream().ptr
-    # A cell with a missing coordinate has no defined Euclidean ground cost.
-    # Exclude it from the shared scaling statistics and range check.
-    valid = cp.empty(n_rows, dtype=cp.bool_)
-    _sk.row_valid(embedding, valid, stream_ptr)
-    valid_rows = cp.flatnonzero(valid)
-    if not valid_rows.size:
-        return (
-            cp.full(embedding.shape, cp.nan, dtype=cp.float32),
-            0,
-            cp.full(embedding.shape, cp.nan, dtype=cp.float16).view(cp.uint16),
-            cp.full(n_rows, cp.nan, dtype=cp.float32),
-        )
-    sample_rows = min(256, max(1, 2**18 // features))
-    stride = -(-valid_rows.size // sample_rows)
-    sample = embedding[valid_rows[::stride]]
-    # Transpose so the segmented sort along the short sample axis is contiguous.
-    center = cp.ascontiguousarray(cp.sort(cp.ascontiguousarray(sample.T), axis=1)[:, len(sample) // 2])
-    radius = float(cp.nanmedian(cp.max(cp.abs(sample - center), axis=1)))
-    exponent = 11 - int(np.frexp(radius)[1]) if np.isfinite(radius) and radius > 0 else 0
-    emb_half = cp.empty(embedding.shape, dtype=cp.uint16)
-    row_norms = cp.empty(n_rows, dtype=cp.float32)
-    overflow = cp.zeros(1, dtype=cp.int32)
-    _sk.scale_half_inputs(embedding, center, valid, exponent, emb_half, row_norms, overflow, stream_ptr)
-    if bool(overflow[0]):
-        raise ValueError("Cells exceed the float16 range after centering and scaling; use precision='float32'.")
-    return embedding, exponent, emb_half, row_norms
+        # Estimate a typical coordinate range from a bounded sample; one outlier
+        # must not set the half-precision scale for all the other cells.
+        n_rows, features = embedding.shape
+        if not features:
+            return (
+                cp.ascontiguousarray(embedding, dtype=cp.float32),
+                0,
+                cp.empty((n_rows, 0), dtype=cp.uint16),
+                cp.zeros(n_rows, dtype=cp.float32),
+            )
+        input_dtype = np.dtype(embedding.dtype)
+        if input_dtype.kind != "f" or input_dtype.itemsize == 2:
+            input_dtype = np.dtype(np.float64 if input_dtype.itemsize >= 4 else np.float32)
+        else:
+            input_dtype = input_dtype.newbyteorder("=")
+        embedding = cp.ascontiguousarray(embedding, dtype=input_dtype)
+        stream_ptr = cp.cuda.get_current_stream().ptr
+        # A cell with a missing coordinate has no defined Euclidean ground cost.
+        # Exclude it from the shared scaling statistics and range check.
+        valid = cp.empty(n_rows, dtype=cp.bool_)
+        _sk.row_valid(embedding, valid, stream_ptr)
+        valid_rows = cp.flatnonzero(valid)
+        if not valid_rows.size:
+            return (
+                cp.full(embedding.shape, cp.nan, dtype=cp.float32),
+                0,
+                cp.full(embedding.shape, cp.nan, dtype=cp.float16).view(cp.uint16),
+                cp.full(n_rows, cp.nan, dtype=cp.float32),
+            )
+        sample_rows = min(256, max(1, 2**18 // features))
+        stride = -(-valid_rows.size // sample_rows)
+        sample = embedding[valid_rows[::stride]]
+        # Transpose so the segmented sort along the short sample axis is contiguous.
+        center = cp.ascontiguousarray(cp.sort(cp.ascontiguousarray(sample.T), axis=1)[:, len(sample) // 2])
+        radius = float(cp.nanmedian(cp.max(cp.abs(sample - center), axis=1)))
+        exponent = 11 - int(np.frexp(radius)[1]) if np.isfinite(radius) and radius > 0 else 0
+        emb_half = cp.empty(embedding.shape, dtype=cp.uint16)
+        row_norms = cp.empty(n_rows, dtype=cp.float32)
+        overflow = cp.zeros(1, dtype=cp.int32)
+        _sk.scale_half_inputs(embedding, center, valid, exponent, emb_half, row_norms, overflow, stream_ptr)
+        if bool(overflow[0]):
+            raise ValueError("Cells exceed the float16 range after centering and scaling; use precision='float32'.")
+        return embedding, exponent, emb_half, row_norms
 
 
 def _two_array_embedding(X, Y):
-    x, y = cp.asarray(X), cp.asarray(Y)
-    if len(x) == 0 or len(y) == 0:
+    x_arr = X if isinstance(X, (cp.ndarray, np.ndarray)) else np.asarray(X)
+    y_arr = Y if isinstance(Y, (cp.ndarray, np.ndarray)) else np.asarray(Y)
+    if len(x_arr) == 0 or len(y_arr) == 0:
         raise ValueError("Neither X nor Y can be empty.")
-    dtype = np.promote_types(_result_dtype(x.dtype), _result_dtype(y.dtype))
+    dtype = np.promote_types(_result_dtype(x_arr.dtype), _result_dtype(y_arr.dtype))
+    dev = cp.cuda.runtime.getDevice()
+    x = X_to_GPU(x_arr, device=dev, dtype=dtype)
+    y = X_to_GPU(y_arr, device=dev, dtype=dtype)
     return cp.ascontiguousarray(cp.concatenate((x, y), dtype=dtype)), len(x), len(y)
 
 
@@ -258,11 +268,7 @@ def _launch_build_cost(
     common = (*(layout[k] for k in _COST_LAYOUT_KEYS), cost, int(layout["cost_tile"]))
     if tensor_cores:
         if emb_half is None or row_norms is None:
-            emb_f = cp.ascontiguousarray(emb, dtype=cp.float32)
-            emb_h_f16 = emb_f.astype(cp.float16)
-            emb_half = emb_h_f16.view(cp.uint16)
-            row_norms = cp.sum(cp.square(emb_h_f16, dtype=cp.float32), axis=1)
-            emb = emb_f
+            raise ValueError("tensor_cores=True requires emb_half and row_norms from _cost_embedding")
         _sk.build_cost_tc(emb_half, row_norms, emb, *common, scale_exponent, stream_ptr)
     else:
         _sk.build_cost(emb, *common, stream_ptr)
@@ -451,22 +457,25 @@ class WassersteinMetric(BaseMetric):
         out = cp.empty(n_pairs, dtype=dtype)
         output_device = out.device.id
 
-        # Move the shared inputs to each participating device once.
+        # Move the shared inputs to each participating device once, and
+        # pre-allocate each device's reusable cost buffer to its planned max
+        # round size (avoids retaining both old and new buffers during growth).
+        work = n_row.astype(np.int64) * n_col.astype(np.int64)
         streams: dict[int, cp.cuda.Stream] = {}
         inputs: dict[int, tuple] = {}
+        cost_bufs: dict[int, cp.ndarray] = {}
         for di, dev in enumerate(device_ids):
             if not plans[di]:
                 continue
+            max_cost = max(int(work[s:e].sum()) for s, e in plans[di])
             with cp.cuda.Device(dev):
                 streams[dev] = cp.cuda.Stream(non_blocking=True)
                 with streams[dev]:
                     inputs[dev] = _copy_inputs_to_device(
                         dev, embedding, cat_offsets, cell_indices, emb_half=emb_half, row_norms=row_norms
                     )
+                    cost_bufs[dev] = cp.empty(max_cost, dtype=dtype)
 
-        # Grow-only per-device cost buffers, reused across rounds (avoids a fresh
-        # cudaMalloc per round; safe since a round finishes before the next).
-        cost_bufs: dict[int, cp.ndarray] = {}
         converged = True
         for r in range(max((len(p) for p in plans), default=0)):
             batch = [(dev, *plans[di][r]) for di, dev in enumerate(device_ids) if r < len(plans[di])]
@@ -489,11 +498,7 @@ class WassersteinMetric(BaseMetric):
                 emb, _, _, emb_h, norms = inputs[dev]
                 with cp.cuda.Device(dev), streams[dev]:
                     need = layout["total_cost"]
-                    buf = cost_bufs.get(dev)
-                    if buf is None or buf.size < need:
-                        buf = cp.empty(need, dtype=dtype)
-                        cost_bufs[dev] = buf
-                    cost = buf[:need]
+                    cost = cost_bufs[dev][:need]
                     _launch_build_cost(
                         emb,
                         layout,
@@ -514,6 +519,7 @@ class WassersteinMetric(BaseMetric):
                         "layout": layout,
                     }
                 )
+            preps = []
 
             # Phase 3: per-pair solver state.
             for u in units:
@@ -544,6 +550,8 @@ class WassersteinMetric(BaseMetric):
             for u in units:
                 with cp.cuda.Device(u["dev"]):
                     converged = converged and bool(u["state"]["conv"].all().get())
+            del u, reg
+            units = []
 
         if not converged:
             self._warn_not_converged()
@@ -604,18 +612,17 @@ class WassersteinMetric(BaseMetric):
             reg = cp.empty(n_units, dtype=dtype)
             itemsize = cp.dtype(dtype).itemsize
             plans = _plan_batches(0, n_units, nrow_u, ncol_u, itemsize)
+            work_u = nrow_u.astype(np.int64) * ncol_u.astype(np.int64)
+            max_cost = max((int(work_u[u0:u1].sum()) for u0, u1 in plans), default=0)
             rng = cp.random.default_rng(random_state)
             stream = cp.cuda.get_current_stream()
-            cost_buf: cp.ndarray | None = None
+            cost_buf = cp.empty(max_cost, dtype=dtype)
             converged = True
             for u0, u1 in plans:
                 layout = _build_ragged_layout(
                     offs, cidx, rows_u[u0:u1], cols_u[u0:u1], n_h=nrow_u[u0:u1], m_h=ncol_u[u0:u1], rng=rng
                 )
                 need = layout["total_cost"]
-                if cost_buf is None or cost_buf.size < need:
-                    cost_buf = None
-                    cost_buf = cp.empty(need, dtype=dtype)
                 cost = cost_buf[:need]
                 _launch_build_cost(
                     emb,
@@ -637,7 +644,7 @@ class WassersteinMetric(BaseMetric):
                 )
                 reg[u0:u1] = finalize(st)
                 converged = converged and bool(st["conv"].all().get())
-                del st, cost
+                del layout, st, cost
             if not converged:
                 self._warn_not_converged()
             reg = reg.reshape(n_pairs, n_bootstrap)
@@ -911,12 +918,13 @@ class WassersteinMetric(BaseMetric):
 
         flat_cell_idx = np.concatenate(all_cells) if all_cells else np.array([], dtype=np.int64)
         cat_offsets = cp.asarray(offsets_host, dtype=cp.int32)
-        if self.precision == "float16":
-            embedding = cp.asarray(embedding_raw[flat_cell_idx])
-            cell_indices = cp.arange(len(embedding), dtype=cp.int32)
+        if isinstance(embedding_raw, cp.ndarray):
+            with embedding_raw.device:
+                selected = embedding_raw[cp.asarray(flat_cell_idx)]
         else:
-            embedding = cp.asarray(embedding_raw)
-            cell_indices = cp.asarray(flat_cell_idx, dtype=cp.int32)
+            selected = np.asarray(embedding_raw)[flat_cell_idx]
+        embedding = X_to_GPU(selected, device=cp.cuda.Device().id)
+        cell_indices = cp.arange(len(embedding), dtype=cp.int32)
 
         # Deduplicate canonical pairs (i, j) with i < j
         canon_to_flat: dict[tuple[int, int], int] = {}

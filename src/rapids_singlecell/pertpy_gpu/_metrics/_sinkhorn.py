@@ -26,9 +26,37 @@ EPSILON_FLOOR = 1e-12
 # Max iterations per Tier-1 (L2-resident block-per-pair) launch before
 # spilling non-converging stragglers to multi-block Tier 2.
 BLOCK_FG_CHUNK_TARGET = 400
-# Thresholds for splitting auto_eps across multiple blocks per pair.
+# Thresholds and launch parameters for multi-block auto_eps.
 AUTO_EPS_MULTI_MAX_B = 64
 AUTO_EPS_MULTI_MIN_COST = 2_000_000
+AUTO_EPS_MIN_BLOCKS_PER_PAIR = 2
+AUTO_EPS_MAX_BLOCKS_PER_PAIR = 64
+AUTO_EPS_TARGET_TOTAL_BLOCKS = 256
+AUTO_EPS_PARTIAL_FIELDS = 3
+
+# Tier-1 (L2-resident block-per-pair) dispatch thresholds and L2 budgeting.
+TIER1_MIN_PAIR_L2_BYTES = 512 * 1024
+TIER1_MIN_PAIRS = 16
+TIER1_MIN_PAIRS_SM_DIV = 2
+TIER1_FULL_ITER_SM_MULT = 4
+TIER1_L2_BUDGET_PCT = 85
+TIER1_MAX_BLOCKS_PER_SM = 4
+
+# Tier-2 (active-pair compacted) kernel-config and re-compaction thresholds.
+FLOAT32_ITEMSIZE = 4
+G_COL_TILE_F32_NARROW = 16
+G_COL_TILE_F32_WIDE = 32
+G_COL_NARROW_COLS_PER_SM_F32 = 64
+G_COL_TILE_F64_NARROW = 8
+G_COL_TILE_F64_WIDE = 16
+G_COL_NARROW_COLS_PER_SM_F64 = 32
+F_ROW_THREADS_WARP = 32
+F_ROW_THREADS_BLOCK = 256
+F_ROW_THREADS_WIDE = 512
+F_ROW_WARP_MAX_M = 256
+F_ROW_WIDE_MIN_M = 2048
+TIER2_RECOMPACT_NUM = 4
+TIER2_RECOMPACT_DEN = 5
 
 
 def make_state(layout: dict, cost: cp.ndarray, *, epsilon_scale: float) -> dict:
@@ -48,8 +76,12 @@ def make_state(layout: dict, cost: cp.ndarray, *, epsilon_scale: float) -> dict:
     conv = cp.empty(B, dtype=cp.int32)
     sp = cp.cuda.get_current_stream().ptr
     multi = 0 < B < AUTO_EPS_MULTI_MAX_B and cost.size >= AUTO_EPS_MULTI_MIN_COST
-    blocks = min(64, max(2, 256 // B)) if multi else 1
-    partials = cp.empty(2 * B, dtype=cp.float64) if multi else None
+    blocks = (
+        min(AUTO_EPS_MAX_BLOCKS_PER_PAIR, max(AUTO_EPS_MIN_BLOCKS_PER_PAIR, AUTO_EPS_TARGET_TOTAL_BLOCKS // B))
+        if multi
+        else 1
+    )
+    partials = cp.empty(AUTO_EPS_PARTIAL_FIELDS * B * blocks, dtype=cp.float64) if multi else None
     _sk.auto_eps(
         cost,
         layout["cost_off"],
@@ -102,13 +134,14 @@ def finalize(st) -> cp.ndarray:
 
 
 def _expand_slots(active: np.ndarray, counts: np.ndarray, stride: int = 1) -> tuple[np.ndarray, np.ndarray]:
-    total = int(counts.sum())
-    pairs = np.repeat(active, counts)
-    offsets = np.cumsum(counts, dtype=np.int32) - counts
-    local = np.arange(total, dtype=np.int32) - np.repeat(offsets, counts)
+    counts64 = np.asarray(counts, dtype=np.int64)
+    total = int(counts64.sum())
+    pairs = np.repeat(active, counts64)
+    offsets = np.cumsum(counts64, dtype=np.int64) - counts64
+    local = np.arange(total, dtype=np.int64) - np.repeat(offsets, counts64)
     if stride != 1:
         local *= stride
-    return pairs, local
+    return pairs, local.astype(np.int32)
 
 
 def _build_compacted_schedule(
@@ -120,27 +153,31 @@ def _build_compacted_schedule(
     sm_count: int,
 ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray, int, int]:
     """Build compacted Tier-2 column-tile and row-slot schedules on current device."""
-    n_act = n_h[active]
-    m_act = m_h[active]
-    total_cols = int(m_act.sum())
-    total_rows = int(n_act.sum())
-    max_m = int(m_act.max()) if len(m_act) > 0 else 0
+    n_act64 = n_h[active].astype(np.int64)
+    m_act64 = m_h[active].astype(np.int64)
+    total_cols = int(m_act64.sum())
+    total_rows = int(n_act64.sum())
+    max_m = int(m_act64.max()) if len(m_act64) > 0 else 0
 
-    if itemsize == 4:
-        g_col_tile = 16 if total_cols < sm_count * 64 else 32
+    if itemsize == FLOAT32_ITEMSIZE:
+        g_col_tile = (
+            G_COL_TILE_F32_NARROW if total_cols < sm_count * G_COL_NARROW_COLS_PER_SM_F32 else G_COL_TILE_F32_WIDE
+        )
     else:
-        g_col_tile = 8 if total_cols < sm_count * 32 else 16
+        g_col_tile = (
+            G_COL_TILE_F64_NARROW if total_cols < sm_count * G_COL_NARROW_COLS_PER_SM_F64 else G_COL_TILE_F64_WIDE
+        )
 
-    n_gtiles = (m_act + g_col_tile - 1) // g_col_tile
+    n_gtiles = (m_act64 + g_col_tile - 1) // g_col_tile
     g_tile_pair, g_tile_j0 = _expand_slots(active, n_gtiles, stride=g_col_tile)
-    f_row_pair, f_row_idx = _expand_slots(active, n_act)
+    f_row_pair, f_row_idx = _expand_slots(active, n_act64)
 
-    if max_m <= 256:
-        f_row_threads = 32
-    elif total_rows < sm_count and max_m > 2048:
-        f_row_threads = 512
+    if max_m <= F_ROW_WARP_MAX_M:
+        f_row_threads = F_ROW_THREADS_WARP
+    elif total_rows < sm_count and max_m > F_ROW_WIDE_MIN_M:
+        f_row_threads = F_ROW_THREADS_WIDE
     else:
-        f_row_threads = 256
+        f_row_threads = F_ROW_THREADS_BLOCK
 
     packed_d = cp.asarray(np.concatenate((active, g_tile_pair, g_tile_j0, f_row_pair, f_row_idx), dtype=np.int32))
     o1, n_gt, n_fr = len(active), len(g_tile_pair), len(f_row_pair)
@@ -189,7 +226,7 @@ def run_async(units, *, max_iter, tol, check_every, omega=DEFAULT_RELAXATION):
             continue
         itemsize = cp.dtype(st["dtype"]).itemsize
         sm_count, l2_bytes, fg_smem_f32, fg_smem_f64 = _sk.device_limits(dev)
-        fg_smem = fg_smem_f32 if itemsize == 4 else fg_smem_f64
+        fg_smem = fg_smem_f32 if itemsize == FLOAT32_ITEMSIZE else fg_smem_f64
 
         n_h = np.asarray(st["n_h"], dtype=np.int32)
         m_h = np.asarray(st["m_h"], dtype=np.int32)
@@ -198,17 +235,21 @@ def run_async(units, *, max_iter, tol, check_every, omega=DEFAULT_RELAXATION):
         valid_mask = (n64 > 0) & (m64 > 0)
         fg_need = (n64 + m64) * itemsize
         cost_bytes = n64 * m64 * itemsize
-        max_pair_l2 = max(l2_bytes // max(sm_count, 1), 512 * 1024)
+        max_pair_l2 = max(l2_bytes // max(sm_count, 1), TIER1_MIN_PAIR_L2_BYTES)
         fg_mask = valid_mask & (fg_need <= fg_smem) & (cost_bytes <= max_pair_l2)
         fg_ids = np.flatnonzero(fg_mask).astype(np.int32)
         other_ids = np.flatnonzero(valid_mask & ~fg_mask).astype(np.int32)
 
-        use_fg = len(fg_ids) >= max(sm_count // 2, 16)
+        use_fg = len(fg_ids) >= max(sm_count // TIER1_MIN_PAIRS_SM_DIV, TIER1_MIN_PAIRS)
         if use_fg:
-            fg_steps = max_iter if (itemsize == 4 and len(fg_ids) >= sm_count * 4) else min(tier1_target, max_iter)
+            fg_steps = (
+                max_iter
+                if (itemsize == FLOAT32_ITEMSIZE and len(fg_ids) >= sm_count * TIER1_FULL_ITER_SM_MULT)
+                else min(tier1_target, max_iter)
+            )
             avg_bytes = max(int(cost_bytes[fg_ids].mean()), 1)
-            l2_blocks = max(sm_count, int((l2_bytes * 85 // 100) // avg_bytes))
-            grid_blocks = min(len(fg_ids), min(l2_blocks, sm_count * 4))
+            l2_blocks = max(sm_count, int((l2_bytes * TIER1_L2_BUDGET_PCT // 100) // avg_bytes))
+            grid_blocks = min(len(fg_ids), min(l2_blocks, sm_count * TIER1_MAX_BLOCKS_PER_SM))
             has_handoff = fg_steps < max_iter
             with cp.cuda.Device(dev), stream:
                 fg_ids_d = cp.asarray(fg_ids, dtype=cp.int32)
@@ -279,7 +320,7 @@ def run_async(units, *, max_iter, tol, check_every, omega=DEFAULT_RELAXATION):
                     w["g_prev"] = cp.empty_like(st["g"])
                 if (
                     w["cached_sched"] is None
-                    or len(active) * 5 <= w["cached_active_len"] * 4
+                    or len(active) * TIER2_RECOMPACT_DEN <= w["cached_active_len"] * TIER2_RECOMPACT_NUM
                     or (len(active) == 1 and w["cached_active_len"] != 1)
                 ):
                     w["cached_sched"] = _build_compacted_schedule(

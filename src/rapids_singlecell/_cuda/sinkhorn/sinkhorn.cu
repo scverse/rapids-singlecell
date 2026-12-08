@@ -11,16 +11,51 @@
 using namespace nb::literals;
 
 namespace {
+constexpr int WARP_SIZE = 32;
 constexpr int SINKHORN_BLOCK = 256;
 constexpr int SINKHORN_FUSED_BLOCK = 512;
 constexpr int MAX_CACHED_DEVICES = 64;
 
+constexpr int DEFAULT_OPTIN_SMEM_BYTES = 48 * 1024;
+constexpr int DEFAULT_L2_BYTES = 4 * 1024 * 1024;
+constexpr int DEFAULT_BLOCK_FG_SMEM_F32_BYTES = 40 * 1024;
+constexpr int DEFAULT_BLOCK_FG_SMEM_F64_BYTES = 36 * 1024;
+constexpr int FALLBACK_STATIC_SMEM_BYTES = 10240;
+
+constexpr int MIN_TC_CC_MAJOR = 7;
+constexpr int MIN_TC_CC_MINOR = 5;
+
+constexpr int AUTO_EPS_MAX_BLOCKS_PER_PAIR = 65535;
+constexpr int AUTO_EPS_PARTIAL_FIELDS = 3;
+constexpr int AUTO_EPS_FINALIZE_BLOCK = 64;
+
+constexpr int G_COL_TILE_F32_NARROW = 16;
+constexpr int G_ROW_THREADS_F32_NARROW = 32;
+constexpr int G_COL_TILE_F32_WIDE = 32;
+constexpr int G_ROW_THREADS_F32_WIDE = 8;
+constexpr int G_BLOCK_F32_NARROW =
+    G_COL_TILE_F32_NARROW * G_ROW_THREADS_F32_NARROW;
+
+constexpr int G_COL_TILE_F64_NARROW = 8;
+constexpr int G_ROW_THREADS_F64_NARROW = 32;
+constexpr int G_COL_TILE_F64_WIDE = 16;
+constexpr int G_ROW_THREADS_F64_WIDE = 16;
+
+constexpr int F_ROW_THREADS_WARP = WARP_SIZE;
+constexpr int F_ROW_THREADS_WIDE = SINKHORN_FUSED_BLOCK;
+
+constexpr int COST_TILE_SMALL = 16;
+constexpr int COST_TILE_LARGE = 64;
+constexpr int COST64_K_TILE_F32 = 32;
+constexpr int COST64_K_TILE_F64 = 16;
+constexpr int COST16_FEAT_TILE = 128;
+
 struct DeviceLimits {
-    int optin_smem = 49152;
+    int optin_smem = DEFAULT_OPTIN_SMEM_BYTES;
     int sm_count = 1;
-    int l2_bytes = 4 * 1024 * 1024;
-    int block_fg_smem_f32 = 40 * 1024;
-    int block_fg_smem_f64 = 36 * 1024;
+    int l2_bytes = DEFAULT_L2_BYTES;
+    int block_fg_smem_f32 = DEFAULT_BLOCK_FG_SMEM_F32_BYTES;
+    int block_fg_smem_f64 = DEFAULT_BLOCK_FG_SMEM_F64_BYTES;
     int cc_major = 0;
     int cc_minor = 0;
 };
@@ -30,7 +65,7 @@ constexpr unsigned int ceil_div_u32(int64_t n, int d) {
 }
 
 constexpr unsigned int warp_grid(int64_t n_rows) {
-    return ceil_div_u32(n_rows, SINKHORN_BLOCK / 32);
+    return ceil_div_u32(n_rows, SINKHORN_BLOCK / WARP_SIZE);
 }
 
 template <typename KernelT>
@@ -39,7 +74,9 @@ int max_dyn_smem_for(KernelT kernel, int optin_smem, bool check_error = false) {
     const cudaError_t err = cudaFuncGetAttributes(&attr, kernel);
     if (err != cudaSuccess) {
         if (check_error) cuda_check(err, "cudaFuncGetAttributes");
-        return optin_smem > 10240 ? optin_smem - 10240 : 0;
+        return optin_smem > FALLBACK_STATIC_SMEM_BYTES
+                   ? optin_smem - FALLBACK_STATIC_SMEM_BYTES
+                   : 0;
     }
     const size_t used = attr.sharedSizeBytes;
     const size_t avail =
@@ -89,34 +126,51 @@ DeviceLimits get_device_limits(int dev) {
 template <typename KernelT>
 void ensure_dynamic_smem(KernelT kernel, size_t smem_bytes,
                          std::atomic<size_t>* configured) {
-    if (smem_bytes <= 48 * 1024) return;
     int dev = 0;
     cuda_check(cudaGetDevice(&dev), "cudaGetDevice");
     if (dev >= 0 && dev < MAX_CACHED_DEVICES) {
-        size_t prev = configured[dev].load(std::memory_order_acquire);
+        const size_t prev = configured[dev].load(std::memory_order_acquire);
         if (prev >= smem_bytes) return;
     }
+    cudaFuncAttributes attr{};
+    cuda_check(cudaFuncGetAttributes(&attr, kernel), "cudaFuncGetAttributes");
+    const size_t cur_max = static_cast<size_t>(attr.maxDynamicSharedSizeBytes);
+    auto update_cache = [&](size_t val) {
+        if (dev >= 0 && dev < MAX_CACHED_DEVICES) {
+            size_t expected = configured[dev].load(std::memory_order_relaxed);
+            while (expected < val &&
+                   !configured[dev].compare_exchange_weak(
+                       expected, val, std::memory_order_release,
+                       std::memory_order_relaxed)) {
+            }
+        }
+    };
+    if (smem_bytes <= cur_max) {
+        update_cache(cur_max);
+        return;
+    }
     const DeviceLimits lim = get_device_limits(dev);
+    const size_t used = attr.sharedSizeBytes;
     const size_t max_dyn =
-        static_cast<size_t>(max_dyn_smem_for(kernel, lim.optin_smem, true));
+        static_cast<size_t>(lim.optin_smem) > used ? lim.optin_smem - used : 0;
     nb_require(smem_bytes <= max_dyn,
                "requested dynamic shared memory exceeds device opt-in limit");
     cuda_check(cudaFuncSetAttribute(kernel,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(max_dyn)),
                "cudaFuncSetAttribute");
-    if (dev >= 0 && dev < MAX_CACHED_DEVICES) {
-        configured[dev].store(max_dyn, std::memory_order_release);
-    }
+    update_cache(max_dyn);
 }
 
 void require_tensor_cores() {
     int dev = 0;
     cuda_check(cudaGetDevice(&dev), "cudaGetDevice");
     const DeviceLimits lim = get_device_limits(dev);
-    nb_require(lim.cc_major > 7 || (lim.cc_major == 7 && lim.cc_minor >= 5),
-               "precision='float16' needs compute capability 7.5 or newer; "
-               "use precision='float32'.");
+    nb_require(
+        lim.cc_major > MIN_TC_CC_MAJOR || (lim.cc_major == MIN_TC_CC_MAJOR &&
+                                           lim.cc_minor >= MIN_TC_CC_MINOR),
+        "precision='float16' needs compute capability 7.5 or newer; "
+        "use precision='float32'.");
 }
 
 }  // namespace
@@ -181,29 +235,30 @@ struct Bindings {
                int blocks_per_pair, std::uintptr_t stream_ptr) {
                 const int B = (int)n.shape(0);
                 if (B == 0) return;
-                nb_require(blocks_per_pair >= 1,
-                           "blocks_per_pair must be >= 1");
+                nb_require(blocks_per_pair >= 1 &&
+                               blocks_per_pair <= AUTO_EPS_MAX_BLOCKS_PER_PAIR,
+                           "blocks_per_pair must be in [1, 65535]");
                 auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
                 if (blocks_per_pair > 1) {
-                    nb_require(partials.has_value() &&
-                                   partials->size() >= (size_t)2 * B,
-                               "partials must have >= 2 * B elements");
-                    cuda_check(
-                        cudaMemsetAsync(partials->data(), 0,
-                                        (size_t)2 * B * sizeof(double), stream),
-                        "cudaMemsetAsync");
+                    const size_t need =
+                        (size_t)AUTO_EPS_PARTIAL_FIELDS * B * blocks_per_pair;
+                    nb_require(partials.has_value() && partials->size() >= need,
+                               "partials must have >= 3 * B * blocks_per_pair "
+                               "elements");
+                    const dim3 grid((unsigned int)B,
+                                    (unsigned int)blocks_per_pair);
                     sinkhorn::auto_eps_partial_kernel<T, BLOCK>
-                        <<<(unsigned int)(B * blocks_per_pair), BLOCK, 0,
-                           stream>>>(cost.data(), cost_off.data(), n.data(),
-                                     m.data(), blocks_per_pair,
-                                     partials->data());
+                        <<<grid, BLOCK, 0, stream>>>(
+                            cost.data(), cost_off.data(), n.data(), m.data(),
+                            blocks_per_pair, partials->data());
                     CUDA_CHECK_LAST_ERROR(auto_eps_partial_kernel);
                     sinkhorn::auto_eps_finalize_kernel<T>
-                        <<<ceil_div_u32(B, 64), 64, 0, stream>>>(
+                        <<<ceil_div_u32(B, AUTO_EPS_FINALIZE_BLOCK),
+                           AUTO_EPS_FINALIZE_BLOCK, 0, stream>>>(
                             partials->data(), n.data(), m.data(),
-                            static_cast<T>(scale), static_cast<T>(floor),
-                            eps.data(), log_a.data(), log_b.data(), conv.data(),
-                            B);
+                            blocks_per_pair, static_cast<T>(scale),
+                            static_cast<T>(floor), eps.data(), log_a.data(),
+                            log_b.data(), conv.data(), B);
                     CUDA_CHECK_LAST_ERROR(auto_eps_finalize_kernel);
                 } else {
                     sinkhorn::auto_eps_kernel<T, BLOCK>
@@ -273,33 +328,46 @@ struct Bindings {
                 if (K == 0 || g_tiles == 0 || n_rows == 0 || steps <= 0) return;
                 auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
                 const unsigned int f_grid =
-                    (f_row_threads == 32) ? warp_grid(n_rows)
-                                          : static_cast<unsigned int>(n_rows);
+                    (f_row_threads == F_ROW_THREADS_WARP)
+                        ? warp_grid(n_rows)
+                        : static_cast<unsigned int>(n_rows);
 
                 auto g_kernel = [&] {
                     if constexpr (std::is_same_v<T, float>) {
-                        return (g_col_tile == 16)
-                                   ? sinkhorn::update_g_2d_kernel<float, 16, 32>
-                                   : sinkhorn::update_g_2d_kernel<float, 32, 8>;
+                        return (g_col_tile == G_COL_TILE_F32_NARROW)
+                                   ? sinkhorn::update_g_2d_kernel<
+                                         float, G_COL_TILE_F32_NARROW,
+                                         G_ROW_THREADS_F32_NARROW>
+                                   : sinkhorn::update_g_2d_kernel<
+                                         float, G_COL_TILE_F32_WIDE,
+                                         G_ROW_THREADS_F32_WIDE>;
                     } else {
-                        return (g_col_tile == 8)
-                                   ? sinkhorn::update_g_2d_kernel<double, 8, 32>
-                                   : sinkhorn::update_g_2d_kernel<double, 16,
-                                                                  16>;
+                        return (g_col_tile == G_COL_TILE_F64_NARROW)
+                                   ? sinkhorn::update_g_2d_kernel<
+                                         double, G_COL_TILE_F64_NARROW,
+                                         G_ROW_THREADS_F64_NARROW>
+                                   : sinkhorn::update_g_2d_kernel<
+                                         double, G_COL_TILE_F64_WIDE,
+                                         G_ROW_THREADS_F64_WIDE>;
                     }
                 }();
                 const unsigned int g_block =
-                    (std::is_same_v<T, float> && g_col_tile == 16) ? 512
-                                                                   : BLOCK;
+                    (std::is_same_v<T, float> &&
+                     g_col_tile == G_COL_TILE_F32_NARROW)
+                        ? G_BLOCK_F32_NARROW
+                        : BLOCK;
 
                 auto f_kernel =
-                    (f_row_threads == 32)
-                        ? sinkhorn::update_f_compacted_kernel<T, 32>
-                    : (f_row_threads == 512)
-                        ? sinkhorn::update_f_compacted_kernel<T, 512>
+                    (f_row_threads == F_ROW_THREADS_WARP)
+                        ? sinkhorn::update_f_compacted_kernel<
+                              T, F_ROW_THREADS_WARP>
+                    : (f_row_threads == F_ROW_THREADS_WIDE)
+                        ? sinkhorn::update_f_compacted_kernel<
+                              T, F_ROW_THREADS_WIDE>
                         : sinkhorn::update_f_compacted_kernel<T, BLOCK>;
                 const unsigned int f_block =
-                    (f_row_threads == 512) ? 512 : BLOCK;
+                    (f_row_threads == F_ROW_THREADS_WIDE) ? F_ROW_THREADS_WIDE
+                                                          : BLOCK;
 
                 for (int i = 0; i < steps; ++i) {
                     const bool check = (i == steps - 1);
@@ -362,14 +430,17 @@ struct Bindings {
                 if (num_tiles == 0) return;
                 const int D = (int)emb.shape(1);
                 auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-                nb_require(cost_tile == 64 || cost_tile == 16,
+                nb_require(cost_tile == COST_TILE_LARGE ||
+                               cost_tile == COST_TILE_SMALL,
                            "cost_tile must be 16 or 64");
-                constexpr int K_TILE = std::is_same_v<T, float> ? 32 : 16;
-                constexpr int FEAT_TILE = 128;
+                constexpr int K_TILE = std::is_same_v<T, float>
+                                           ? COST64_K_TILE_F32
+                                           : COST64_K_TILE_F64;
                 auto kernel =
-                    (cost_tile == 64)
+                    (cost_tile == COST_TILE_LARGE)
                         ? sinkhorn::pairwise_cost_64_kernel<T, Out, K_TILE>
-                        : sinkhorn::pairwise_cost_16_kernel<T, Out, FEAT_TILE>;
+                        : sinkhorn::pairwise_cost_16_kernel<T, Out,
+                                                            COST16_FEAT_TILE>;
                 kernel<<<(unsigned int)num_tiles, SINKHORN_BLOCK, 0, stream>>>(
                     emb.data(), cidx_l.data(), f_off.data(), cidx_r.data(),
                     g_off.data(), n.data(), m.data(), cost_off.data(),
@@ -379,7 +450,7 @@ struct Bindings {
             },
             "emb"_a, "cidx_l"_a, "f_off"_a, "cidx_r"_a, "g_off"_a, "n"_a, "m"_a,
             "cost_off"_a, "tile_pair"_a, "tile_i0"_a, "tile_j0"_a, "cost"_a,
-            "cost_tile"_a = 64, "stream"_a = 0);
+            "cost_tile"_a = COST_TILE_LARGE, "stream"_a = 0);
 
         m.def(
             "build_cost_tc",
@@ -394,11 +465,12 @@ struct Bindings {
                 if (num_tiles == 0) return;
                 const int D = (int)emb_orig.shape(1);
                 auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-                nb_require(cost_tile == 64 || cost_tile == 16,
+                nb_require(cost_tile == COST_TILE_LARGE ||
+                               cost_tile == COST_TILE_SMALL,
                            "cost_tile must be 16 or 64");
                 const auto* eh =
                     reinterpret_cast<const __half*>(emb_half.data());
-                auto kernel = (cost_tile == 64)
+                auto kernel = (cost_tile == COST_TILE_LARGE)
                                   ? sinkhorn::pairwise_cost_tc64_kernel<T, Out>
                                   : sinkhorn::pairwise_cost_tc16_kernel<T, Out>;
                 kernel<<<(unsigned int)num_tiles, SINKHORN_BLOCK, 0, stream>>>(
@@ -410,7 +482,7 @@ struct Bindings {
             },
             "emb_half"_a, "row_norms"_a, "emb_orig"_a, "cidx_l"_a, "f_off"_a,
             "cidx_r"_a, "g_off"_a, "n"_a, "m"_a, "cost_off"_a, "tile_pair"_a,
-            "tile_i0"_a, "tile_j0"_a, "cost"_a, "cost_tile"_a = 64,
+            "tile_i0"_a, "tile_j0"_a, "cost"_a, "cost_tile"_a = COST_TILE_LARGE,
             "scale_exponent"_a = 0, "stream"_a = 0);
     }
 
