@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <stdint.h>
 
+#include <cuda/atomic>
 #include <type_traits>
 
 // Warp size (threads per warp on NVIDIA GPUs)
@@ -588,9 +589,17 @@ __device__ __forceinline__ bool edistance_overflow_get(
     const unsigned int* __restrict__ bits, int p) {
     return ((bits[p >> 5] >> (p & 31)) & 1u) != 0u;
 }
+__device__ __forceinline__ bool edistance_overflow_load(
+    unsigned int* __restrict__ bits, int p) {
+    const unsigned int word =
+        cuda::atomic_ref<unsigned int, cuda::thread_scope_device>(bits[p >> 5])
+            .load(cuda::memory_order_relaxed);
+    return ((word >> (p & 31)) & 1u) != 0u;
+}
 __device__ __forceinline__ void edistance_overflow_set(
     unsigned int* __restrict__ bits, int p) {
-    atomicOr(&bits[p >> 5], 1u << (p & 31));
+    cuda::atomic_ref<unsigned int, cuda::thread_scope_device>(bits[p >> 5])
+        .fetch_or(1u << (p & 31), cuda::memory_order_relaxed);
 }
 
 __device__ __forceinline__ int edistance_block_pair_id(
@@ -726,16 +735,21 @@ __global__ void __launch_bounds__(ED_THREADS, M::min_blocks) edistance_kernel(
                     });
                 if constexpr (std::is_same_v<M, EdFma<float>>) {
                     while (retry) {
-                        if (edistance_overflow_get(retry_overflow, pair_id))
+                        if (edistance_overflow_load(retry_overflow, pair_id))
                             break;
                         const int k = __ffsll(retry) - 1;
                         retry &= retry - 1;
                         const int a = s_rows[M::tm() + 16 * (k / 8)];
                         const int b = s_rows[TA + M::tn() + 16 * (k % 8)];
                         if (a != b) {
-                            unsigned long long idx = *retry_count;
+                            cuda::atomic_ref<unsigned long long,
+                                             cuda::thread_scope_device>
+                                retry_counter(*retry_count);
+                            unsigned long long idx =
+                                retry_counter.load(cuda::memory_order_relaxed);
                             if (idx <= retry_cap)
-                                idx = atomicAdd(retry_count, 1ULL);
+                                idx = retry_counter.fetch_add(
+                                    1ULL, cuda::memory_order_relaxed);
                             if (idx < retry_cap) {
                                 retry_buf[idx] =
                                     make_int4(pair_id, a, b, work.split_id);
