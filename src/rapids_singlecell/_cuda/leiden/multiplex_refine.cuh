@@ -38,15 +38,16 @@ __device__ __forceinline__ double mpx_refine_delta(
         const double kv = kvn_ptr[l];
         if (!(kv > 0.0)) continue;
         const MpxKAcc kt_q = kt_ptr[l];
-        const double kt =
-            (kt_q.hi != 0ll || kt_q.lo != 0ull)
-                ? mpx_acc_to_f64(kt_q)
-                : ((sz_t == 1)
-                       ? k_norm[static_cast<i64>(t) * L + l]
-                       : (K_sub_f64 != nullptr
-                              ? fmax(K_sub_f64[static_cast<i64>(t) * L + l],
-                                     0.0)
-                              : 0.0));
+        double kt;
+        if (sz_t == 1) {
+            kt = k_norm[static_cast<i64>(t) * L + l];
+        } else {
+            const double kt_sub =
+                (K_sub_f64 != nullptr)
+                    ? fmax(K_sub_f64[static_cast<i64>(t) * L + l], 0.0)
+                    : 0.0;
+            kt = __dadd_rn(mpx_acc_to_f64(kt_q), kt_sub);
+        }
         const double al = alpha[l];
         pen = __dadd_rn(pen, __dmul_rn(__dmul_rn(al, kv), kt));
         pmag = __dadd_rn(pmag, __dmul_rn(__dmul_rn(fabs(al), kv), kt));
@@ -322,23 +323,15 @@ __global__ void mpx_refine_well_conn_kernel(
         for (int l = 0; l < L; ++l) {
             const MpxKAcc kc_q = kc_ptr[l];
             const MpxKAcc ks_q = ks_ptr[l];
-            const bool kc_nz = (kc_q.hi != 0ll || kc_q.lo != 0ull);
-            const double kc =
-                kc_nz ? mpx_acc_to_f64(kc_q)
-                      : (K_sub_f64 != nullptr ? fmax(K_sub_f64[c * L + l], 0.0)
-                                              : 0.0);
+            const double kc_sub =
+                (K_sub_f64 != nullptr) ? fmax(K_sub_f64[c * L + l], 0.0) : 0.0;
+            const double kc = __dadd_rn(mpx_acc_to_f64(kc_q), kc_sub);
             const MpxKAcc rem_q = mpx_acc_sub(ks_q, kc_q);
-            double rem;
-            if (rem_q.hi != 0ll || rem_q.lo != 0ull) {
-                rem = mpx_acc_to_f64(rem_q);
-            } else if (K_parent_f64 != nullptr) {
-                const double kc_sub = (K_sub_f64 != nullptr)
-                                          ? fmax(K_sub_f64[c * L + l], 0.0)
-                                          : 0.0;
-                rem = fmax(__dsub_rn(K_parent_f64[S * L + l], kc_sub), 0.0);
-            } else {
-                rem = 0.0;
-            }
+            const double rem_sub =
+                (K_parent_f64 != nullptr)
+                    ? fmax(__dsub_rn(K_parent_f64[S * L + l], kc_sub), 0.0)
+                    : 0.0;
+            const double rem = __dadd_rn(mpx_acc_to_f64(rem_q), rem_sub);
             const double al = alpha[l];
             const double term = __dmul_rn(__dmul_rn(al, kc), rem);
             rhs = __dadd_rn(rhs, term);
@@ -388,7 +381,7 @@ __global__ void __launch_bounds__(kWarps* kWarp) mpx_refine_decide_warp_kernel(
     const int* __restrict__ vlist, int n_list, int* __restrict__ prop,
     double* __restrict__ prop_gain, double* __restrict__ prop_mag,
     int* __restrict__ incoming_cnt, u64* __restrict__ receiver_winner,
-    MpxKAcc* __restrict__ incoming_k, double* __restrict__ incoming_k_f64) {
+    MpxKAcc* __restrict__ incoming_k) {
     __shared__ int s_keys[kWarps][kSlots];
     __shared__ double s_vals[kWarps][kSlots];
     __shared__ double s_w[kWarps][kWarp];
@@ -481,18 +474,10 @@ __global__ void __launch_bounds__(kWarps* kWarp) mpx_refine_decide_warp_kernel(
                 atomicMax(&receiver_winner[best_t],
                           mpx_pack_winner(best_d, static_cast<int>(v)));
                 const MpxKAcc* kv_ptr = k_acc + v * L;
-                const double* kvn_ptr = k_norm + v * L;
                 MpxKAcc* ik_ptr = incoming_k + static_cast<i64>(best_t) * L;
-                double* ikf_ptr =
-                    incoming_k_f64
-                        ? (incoming_k_f64 + static_cast<i64>(best_t) * L)
-                        : nullptr;
 #pragma unroll 4
                 for (int l = 0; l < L; ++l) {
-                    const MpxKAcc kv_q = kv_ptr[l];
-                    mpx_acc_atomic_add_nonneg(&ik_ptr[l], kv_q);
-                    if (ikf_ptr && kv_q.hi == 0ll && kv_q.lo == 0ull)
-                        atomicAdd(&ikf_ptr[l], kvn_ptr[l]);
+                    mpx_acc_atomic_add_nonneg(&ik_ptr[l], kv_ptr[l]);
                 }
             }
         }
@@ -539,8 +524,7 @@ __global__ void mpx_refine_decide_hub_block_kernel(
     const std::uint8_t* __restrict__ well_conn, int L, u64 round_ctx,
     int* __restrict__ prop, double* __restrict__ prop_gain,
     double* __restrict__ prop_mag, int* __restrict__ incoming_cnt,
-    u64* __restrict__ receiver_winner, MpxKAcc* __restrict__ incoming_k,
-    double* __restrict__ incoming_k_f64) {
+    u64* __restrict__ receiver_winner, MpxKAcc* __restrict__ incoming_k) {
     __shared__ double s_d[kBlock];
     __shared__ double s_mag[kBlock];
     __shared__ int s_t[kBlock];
@@ -600,17 +584,10 @@ __global__ void mpx_refine_decide_hub_block_kernel(
                 atomicMax(&receiver_winner[bt],
                           mpx_pack_winner(s_d[0], static_cast<int>(v)));
                 const MpxKAcc* kv_ptr = k_acc + v * L;
-                const double* kvn_ptr = k_norm + v * L;
                 MpxKAcc* ik_ptr = incoming_k + static_cast<i64>(bt) * L;
-                double* ikf_ptr =
-                    incoming_k_f64 ? (incoming_k_f64 + static_cast<i64>(bt) * L)
-                                   : nullptr;
 #pragma unroll 4
                 for (int l = 0; l < L; ++l) {
-                    const MpxKAcc kv_q = kv_ptr[l];
-                    mpx_acc_atomic_add_nonneg(&ik_ptr[l], kv_q);
-                    if (ikf_ptr && kv_q.hi == 0ll && kv_q.lo == 0ull)
-                        atomicAdd(&ikf_ptr[l], kvn_ptr[l]);
+                    mpx_acc_atomic_add_nonneg(&ik_ptr[l], kv_ptr[l]);
                 }
             }
         }
@@ -625,8 +602,7 @@ inline void mpx_refine_decide_hubs(
     const int* sub_size, const std::uint8_t* well_conn, int L, u64 round_ctx,
     const int* hub_list, int n_hubs, int* prop, double* prop_gain,
     double* prop_mag, int* incoming_cnt, u64* receiver_winner,
-    MpxKAcc* incoming_k, double* incoming_k_f64, MpxWorkspace& ws,
-    cudaStream_t s) {
+    MpxKAcc* incoming_k, MpxWorkspace& ws, cudaStream_t s) {
     if (n_hubs <= 0) return;
 
     i64* d_degs = ws.i64_a.as<i64>(static_cast<std::size_t>(n_hubs));
@@ -781,7 +757,7 @@ inline void mpx_refine_decide_hubs(
                 hub_list + hi, n_ch, hstart, hend, d_ut, d_uw, k_acc, k_norm,
                 alpha, K_sub, K_sub_f64, sub_size, well_conn, L, round_ctx,
                 prop, prop_gain, prop_mag, incoming_cnt, receiver_winner,
-                incoming_k, incoming_k_f64);
+                incoming_k);
             CUDA_CHECK_LAST_ERROR(mpx_refine_decide_hub_block_kernel);
         } else {
             mpx_clear_prop_list_kernel<<<grid_items(n_ch), kBlock, 0, s>>>(
@@ -827,6 +803,34 @@ __global__ void mpx_refine_apply_kernel(
         movers[idx] = v;
         old_c[idx] = v;
         new_c[idx] = t;
+    }
+}
+
+__global__ void mpx_refine_clear_touched_slab_kernel(
+    const int* __restrict__ l0, int n0, const int* __restrict__ l1, int n1,
+    const int* __restrict__ l2, int n2, const int* __restrict__ prop, int L,
+    int* __restrict__ incoming_cnt, u64* __restrict__ receiver_winner,
+    MpxKAcc* __restrict__ incoming_k, double* __restrict__ incoming_k_f64) {
+    const i64 total = static_cast<i64>(n0) + n1 + n2;
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total; i += stride) {
+        const int v = mpx_tri_list_get(i, l0, n0, l1, n1, l2);
+        const int t = prop[v];
+        if (t < 0) continue;
+        incoming_cnt[t] = 0;
+        receiver_winner[t] = 0ull;
+        MpxKAcc* ik = incoming_k + static_cast<i64>(t) * L;
+#pragma unroll 4
+        for (int l = 0; l < L; ++l) {
+            ik[l].hi = 0ll;
+            ik[l].lo = 0ull;
+        }
+        if (incoming_k_f64) {
+            double* ikf = incoming_k_f64 + static_cast<i64>(t) * L;
+#pragma unroll 4
+            for (int l = 0; l < L; ++l) ikf[l] = 0.0;
+        }
     }
 }
 
@@ -900,6 +904,9 @@ inline i64 mpx_refine(const i64* indptr, const int* indices, const double* data,
         n, L, well_conn);
     CUDA_CHECK_LAST_ERROR(mpx_refine_well_conn_kernel);
 
+    cuda_check(cudaMemsetAsync(slab, 0, slab_bytes, s),
+               "mpx_refine: clear round slab");
+
     int consecutive_zero = 0;
     for (int rd = 0; rd < kMpxMaxRefineRounds; ++rd) {
         const u64 round_ctx = ctx(seed64_val, kTagOrder, iter, lvl,
@@ -924,16 +931,13 @@ inline i64 mpx_refine(const i64* indptr, const int* indices, const double* data,
             continue;
         }
 
-        cuda_check(cudaMemsetAsync(slab, 0, slab_bytes, s),
-                   "mpx_refine: clear round slab");
-
         if (n_norm > 0) {
             mpx_refine_decide_warp_kernel<kMpxWarpSlots, kWarpsPerBlock>
                 <<<grid_rows(n_norm), kBlock, 0, s>>>(
                     indptr, indices, data, k_acc, k_norm, alpha, P, R, K_sub,
                     K_sub_f64, sub_size, well_conn, L, round_ctx, normal_list,
                     n_norm, prop, prop_gain, prop_mag, incoming_cnt,
-                    receiver_winner, incoming_k, incoming_k_f64);
+                    receiver_winner, incoming_k);
             CUDA_CHECK_LAST_ERROR(mpx_refine_decide_warp_kernel);
         }
         if (n_wide > 0) {
@@ -943,16 +947,22 @@ inline i64 mpx_refine(const i64* indptr, const int* indices, const double* data,
                    0, s>>>(indptr, indices, data, k_acc, k_norm, alpha, P, R,
                            K_sub, K_sub_f64, sub_size, well_conn, L, round_ctx,
                            wide_list, n_wide, prop, prop_gain, prop_mag,
-                           incoming_cnt, receiver_winner, incoming_k,
-                           incoming_k_f64);
+                           incoming_cnt, receiver_winner, incoming_k);
             CUDA_CHECK_LAST_ERROR(mpx_refine_decide_warp_kernel);
         }
         if (n_hub > 0) {
-            mpx_refine_decide_hubs(
-                indptr, indices, data, k_acc, k_norm, alpha, P, R, K_sub,
-                K_sub_f64, sub_size, well_conn, L, round_ctx, hub_list, n_hub,
-                prop, prop_gain, prop_mag, incoming_cnt, receiver_winner,
-                incoming_k, incoming_k_f64, ws, s);
+            mpx_refine_decide_hubs(indptr, indices, data, k_acc, k_norm, alpha,
+                                   P, R, K_sub, K_sub_f64, sub_size, well_conn,
+                                   L, round_ctx, hub_list, n_hub, prop,
+                                   prop_gain, prop_mag, incoming_cnt,
+                                   receiver_winner, incoming_k, ws, s);
+        }
+
+        if (has_subfloor) {
+            mpx_fill_batch_k_f64_deterministic(
+                normal_list, n_norm, wide_list, n_wide, hub_list, n_hub, prop,
+                nullptr, nullptr, incoming_cnt, false, k_acc, k_norm, L,
+                incoming_k_f64, ws, s);
         }
 
         const i64 n_tot = static_cast<i64>(n_norm) + n_wide + n_hub;
@@ -962,6 +972,12 @@ inline i64 mpx_refine(const i64* indptr, const int* indices, const double* data,
             incoming_k_f64, k_acc, k_norm, alpha, L, R, sub_size, movers, old_c,
             new_c, cnts + 3);
         CUDA_CHECK_LAST_ERROR(mpx_refine_apply_kernel);
+
+        mpx_refine_clear_touched_slab_kernel<<<grid_items(n_tot), kBlock, 0,
+                                               s>>>(
+            normal_list, n_norm, wide_list, n_wide, hub_list, n_hub, prop, L,
+            incoming_cnt, receiver_winner, incoming_k, incoming_k_f64);
+        CUDA_CHECK_LAST_ERROR(mpx_refine_clear_touched_slab_kernel);
 
         int h_merged = 0;
         cuda_check(cudaMemcpyAsync(&h_merged, cnts + 3, sizeof(int),

@@ -249,8 +249,8 @@ def test_multiplex_batched_moves_recover_planted_groups():
 
 @pytest.mark.parametrize(
     "convert",
-    [lambda g: g, gpu_sparse.csr_matrix, gpu_sparse.coo_matrix],
-    ids=["csr", "cupy_csr", "cupy_coo"],
+    [lambda g: g, gpu_sparse.csr_matrix],
+    ids=["csr", "cupy_csr"],
 )
 def test_multiplex_restrict_to(layers, convert):
     # Even-indexed cells reproduce the four-cell reference after restricting both layers.
@@ -292,8 +292,7 @@ def test_multiplex_cross_gpu_layer(layers):
 
 
 def test_multiplex_large_layer_indices(layers, monkeypatch):
-    # Exercise both index-width paths using small CSR arrays.
-    monkeypatch.setattr(_leiden, "_MAX_MASK_SIZE", 3)
+    # Exercise index-width / CuPy NNZ limit validation using small CSR arrays.
     rna, atac = layers
     rna.setdiag(100)
     adata = AnnData(shape=(4, 0), obsp={"a": gpu_sparse.csr_matrix(rna), "b": atac})
@@ -337,37 +336,75 @@ def test_multiplex_strength_cancellation_preserves_residual():
 
 def test_multiplex_strength_cancellation_heavy_delta_path():
     # Exercise mpx_apply_k_deltas_heavy_kernel (> kMpxHeavyRunLen = 4096 deltas
-    # on one community in ONE sub-round): with 4 sub-rounds, 20000 movers leaving
-    # connected community 0 puts ~5000 > 4096 deltas on community 0 per sub-round
-    # while a ~2**-60-strength vertex remains.
+    # on one community in ONE sub-round) WITH has_subfloor == True (K_f64 != nullptr):
+    # 20000 movers leaving connected community 0 puts ~5000 > 4096 deltas on
+    # community 0 per sub-round while a ~2**-61-strength vertex (v_weak, in K)
+    # remains, and a separate community {v_sub_big, v_sub} leaves a sub-floor
+    # ~2**-82-strength vertex (v_sub, < 2**-73, in K_f64) behind.
     n_pairs = 20000
     v_weak = 2 * n_pairs
     v_partner = v_weak + 1
-    n = v_partner + 1
+    v_sub_anchor = v_partner + 1
+    v_sub_big = v_sub_anchor + 1
+    v_sub = v_sub_big + 1
+    v_sub_partner = v_sub + 1
+    n = v_sub_partner + 1
     pair_u = np.arange(0, 2 * n_pairs, 2, dtype=np.int64)
     pair_v = pair_u + 1
     w_pair = 1.0 / n_pairs  # total weight across pairs = 1.0 (vol contribution = 2.0)
-    # Vertex v_partner gets strength 1.0 via edge (0, v_partner) so vol_0 ~= 4.0,
-    # k_norm[v_partner] = 0.25, and k_norm[v_weak] ~= 2**-60. Tiny chain edges
-    # keep initial community 0 = pair_u U {v_weak} connected through mpx_cc_split.
+    # vol_0 ~= 8.0: k_norm[v_partner] ~= 0.125, k_norm[v_weak] ~= 2**-61 (in K),
+    # k_norm[v_sub_partner] ~= 0.125, k_norm[v_sub] ~= 2**-82 < 2**-73 (in K_f64).
     eps = 2.0**-58
     eps_chain = 2.0**-65
+    eps_sub = 2.0**-80
     chain_u = np.concatenate([pair_u[:-1], [pair_u[-1]]])
     chain_v = np.concatenate([pair_u[1:], [v_weak]])
-    r0 = np.concatenate([pair_u, pair_v, chain_u, chain_v, [0, v_partner, v_weak, v_partner]])
-    c0 = np.concatenate([pair_v, pair_u, chain_v, chain_u, [v_partner, 0, v_partner, v_weak]])
-    d0 = np.concatenate(
+    extra_r = np.array(
         [
-            np.full(2 * n_pairs, w_pair),
-            np.full(2 * chain_u.size, eps_chain),
-            [1.0, 1.0, eps, eps],
-        ]
+            0,
+            v_partner,
+            v_weak,
+            v_partner,
+            v_sub_anchor,
+            v_sub_big,
+            v_sub_big,
+            v_sub_partner,
+            v_sub_big,
+            v_sub,
+            v_sub,
+            v_sub_partner,
+        ],
+        dtype=np.int64,
     )
+    extra_c = np.array(
+        [
+            v_partner,
+            0,
+            v_partner,
+            v_weak,
+            v_sub_big,
+            v_sub_anchor,
+            v_sub_partner,
+            v_sub_big,
+            v_sub,
+            v_sub_big,
+            v_sub_partner,
+            v_sub,
+        ],
+        dtype=np.int64,
+    )
+    extra_d = np.array(
+        [1.0, 1.0, eps, eps, 1.0, 1.0, 1.0, 1.0, eps_sub, eps_sub, eps_sub, eps_sub],
+        dtype=np.float64,
+    )
+    r0 = np.concatenate([pair_u, pair_v, chain_u, chain_v, extra_r])
+    c0 = np.concatenate([pair_v, pair_u, chain_v, chain_u, extra_c])
+    d0 = np.concatenate([np.full(2 * n_pairs, w_pair), np.full(2 * chain_u.size, eps_chain), extra_d])
     layer0 = sparse.csr_matrix((d0, (r0, c0)), shape=(n, n), dtype=np.float64)
 
-    r1 = np.concatenate([pair_u, pair_v])
-    c1 = np.concatenate([pair_v, pair_u])
-    d1 = np.ones(2 * n_pairs, dtype=np.float64)
+    r1 = np.concatenate([pair_u, pair_v, [v_sub_anchor, v_sub_big]])
+    c1 = np.concatenate([pair_v, pair_u, [v_sub_big, v_sub_anchor]])
+    d1 = np.ones(r1.size, dtype=np.float64)
     layer1 = sparse.csr_matrix((d1, (r1, c1)), shape=(n, n), dtype=np.float64)
 
     init = np.empty(n, dtype=np.int32)
@@ -375,6 +412,10 @@ def test_multiplex_strength_cancellation_heavy_delta_path():
     init[v_weak] = 0
     init[pair_v] = np.arange(1, n_pairs + 1, dtype=np.int32)
     init[v_partner] = n_pairs + 1
+    init[v_sub_anchor] = n_pairs + 2
+    init[v_sub_big] = n_pairs + 3
+    init[v_sub] = n_pairs + 3
+    init[v_sub_partner] = n_pairs + 4
 
     result = leiden_multiplex(
         [layer0, layer1],
@@ -386,7 +427,12 @@ def test_multiplex_strength_cancellation_heavy_delta_path():
         initial_membership=init,
     )
     labels = result.membership
+    # Cancellation residual (K) prevents false merge of v_weak with v_partner.
     assert labels[v_weak] != labels[v_partner]
+    # Sub-floor residual (K_f64) prevents false merge of v_sub with v_sub_partner.
+    assert labels[v_sub_anchor] == labels[v_sub_big]
+    assert labels[v_sub] != labels[v_sub_partner]
+    assert labels[v_sub] != labels[v_sub_big]
 
 
 def test_multiplex_extreme_fp64_scales(layers):
@@ -720,24 +766,29 @@ def test_multiplex_asymmetric_fp64_halving_scale_propagation():
     np.testing.assert_array_equal(res.membership, [0, 0])
     assert res.quality == 3.0
 
-    # Also verify optimization uses the true mass (3.0) rather than halved mass (1.5):
-    # layer 0 wants {0, 1} together (gain +1.5 at res=0.5, weight 3.0), while
-    # layer 1 wants {0, 1} apart (weight 1.0, vol 2.0, res=2.0 -> delta = -2.0).
-    # Wait: compare competing edges on 3 nodes: arc (0->1, mass 3.0) vs symmetric (1--2, mass 2.0).
-    arc3 = sparse.csr_matrix(([1.5 * (2.0**1023)], ([0], [1])), shape=(3, 3), dtype=np.float64)
-    other3 = sparse.csr_matrix(([1.0, 1.0], ([1, 2], [2, 1])), shape=(3, 3), dtype=np.float64)
+    # Conflicting 4-node graph where dropping scale_exp flips the global optimum:
+    # Layer 0 (asymmetric, halved -> scale_exp=1) has arcs 0->1 and 2->3 with
+    # weight 1.5 * 2**1023 -> true mass = 6.0 (favors {{0,1},{2,3}} by +3.0 vs -3.0).
+    # Layer 1 (symmetric, scale_exp=0) has edges (0,2) and (1,3) with weight 1.0
+    # -> mass = 4.0 (favors {{0,2},{1,3}} by +2.0 vs -2.0).
+    # With scale_exp=1: {{0,1},{2,3}} has Q=+1.0 (unique optimum); without
+    # scale_exp (mass 3.0 < 4.0): {{0,2},{1,3}} would wrongly win with Q=+0.5.
+    arc4 = sparse.csr_matrix(([1.5 * (2.0**1023), 1.5 * (2.0**1023)], ([0, 2], [1, 3])), shape=(4, 4), dtype=np.float64)
+    other4 = sparse.csr_matrix(([1.0, 1.0, 1.0, 1.0], ([0, 2, 1, 3], [2, 0, 3, 1])), shape=(4, 4), dtype=np.float64)
     with pytest.warns(UserWarning, match="not symmetric"):
-        res3 = leiden_multiplex(
-            [arc3, other3],
+        res4 = leiden_multiplex(
+            [arc4, other4],
             [1.0, 1.0],
             [2.0**-1023, 1.0],
             use_weights=True,
             n_iterations=2,
             rng=np.random.default_rng(0),
         )
-    # Merging (0, 1) gives Q_0 = 3*(1 - 1) = 0 vs singletons 3*(0 - 0.5) = -1.5 (delta +1.5);
-    # merging (1, 2) gives delta +1.0. If halving were lost, delta_0 would be +0.75 < +1.0!
-    assert res3.membership[0] == res3.membership[1]
+    assert res4.n_clusters == 2
+    assert res4.membership[0] == res4.membership[1]
+    assert res4.membership[2] == res4.membership[3]
+    assert res4.membership[0] != res4.membership[2]
+    assert res4.quality == pytest.approx(1.0)
 
 
 def test_multiplex_cancelling_huge_layer_qualities():
@@ -834,5 +885,189 @@ def test_multiplex_native_binding_rejects_host_arrays():
 def test_multiplex_rejects_directed_true(layers):
     rna, atac = layers
     adata = AnnData(shape=(4, 0), obsp={"rna": rna, "atac": atac})
-    with pytest.raises(NotImplementedError, match="directed=True"):
+    with pytest.raises(ValueError, match="directed=True"):
         rsc.tl.leiden(adata, use=["obsp.rna", "obsp.atac"], directed=True)
+
+
+@pytest.mark.parametrize("eps", [1.1 * (2.0**-125), 1.1 * (2.0**-73)], ids=["near_2m126", "near_2m74"])
+def test_multiplex_near_quantum_move_gain_sign(eps):
+    # 3-cell path 0--1--2 with weights (1.0, eps) and resolution=0.85:
+    # k_norm[2] ~= eps / 2 (just above 2**-126 or at ~2**-74) must stay in K_f64
+    # at full 53-bit float64 precision rather than rounding up to 1 quantum (2**-125),
+    # which previously inflated the null-model penalty and flipped the move gain sign.
+    path = sparse.csr_matrix(
+        ([1.0, 1.0, eps, eps], ([0, 1, 1, 2], [1, 0, 2, 1])),
+        shape=(3, 3),
+        dtype=np.float64,
+    )
+    for seed in range(5):
+        res = leiden_multiplex(
+            [path, path],
+            [0.85, 0.85],
+            [1.0, 1.0],
+            use_weights=True,
+            n_iterations=2,
+            rng=np.random.default_rng(seed),
+        )
+        np.testing.assert_array_equal(res.membership, [0, 0, 0])
+        assert res.n_clusters == 1
+
+
+def test_multiplex_exact_quality_top53_cancellation():
+    # Two layers at ~2**1026 mass scale where pre-rounding mw * mv in float64
+    # makes both masses identical (losing the 2**-104 term and reporting 0.0),
+    # whereas exact Fraction(weight) * Fraction(scaled_vol) * Fraction(q) preserves
+    # the exact representable difference -2**922.
+    e0 = (1.0 + 2.0**-52) * (2.0**1022)
+    e1 = 2.0**1022
+    w0 = 8.0 * (1.0 + 2.0**-52)
+    w1 = 8.0 * (1.0 + 2.0**-51)
+    assert float(w0 * (1.0 + 2.0**-52)) == float(w1 * 1.0)
+    g0 = sparse.csr_matrix(([e0, e0], ([0, 1], [1, 0])), shape=(2, 2), dtype=np.float64)
+    g1 = sparse.csr_matrix(([e1, e1], ([0, 1], [1, 0])), shape=(2, 2), dtype=np.float64)
+    res = leiden_multiplex(
+        [g0, g1],
+        [2.0, 0.0],
+        [w0, w1],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+    )
+    np.testing.assert_array_equal(res.membership, [0, 0])
+    assert res.quality == -(2.0**922)
+
+
+def test_multiplex_out_true_skips_overflowing_quality(layers):
+    rna, atac = layers
+    adata = AnnData(shape=(4, 0), obsp={"rna": (4 * rna) * 1e305, "atac": atac * 1e305})
+    with pytest.raises(ValueError, match="exceeds float64 range"):
+        rsc.tl.leiden(
+            adata,
+            use=["obsp.rna", "obsp.atac"],
+            resolution=[1.5, 0.5],
+            layer_weights=[2e10, 1e10],
+            rng=0,
+        )
+    labels = rsc.tl.leiden(
+        adata,
+        use=["obsp.rna", "obsp.atac"],
+        resolution=[1.5, 0.5],
+        layer_weights=[2e10, 1e10],
+        out=True,
+        rng=0,
+    )
+    ref = rsc.tl.leiden(
+        AnnData(shape=(4, 0), obsp={"rna": 4 * rna, "atac": atac}),
+        use=["obsp.rna", "obsp.atac"],
+        resolution=[1.5, 0.5],
+        layer_weights=[2.0, 1.0],
+        out=True,
+        rng=0,
+    )
+    np.testing.assert_array_equal(labels.codes, ref.codes)
+
+
+def test_multiplex_native_csr_and_label_validation():
+    stream = cp.cuda.get_current_stream().ptr
+    ip_ok = cp.array([0, 1, 2], dtype=cp.int64)
+    ix_ok = cp.array([1, 0], dtype=cp.int32)
+    da_ok = cp.array([0.5, 0.5], dtype=cp.float64)
+    kn_ok = cp.array([[0.5], [0.5]], dtype=cp.float64)
+    al_ok = cp.array([1.0], dtype=cp.float64)
+    k_out = cp.empty(2, dtype=cp.float64)
+    k_raw_ok = cp.array([0.5, 0.5], dtype=cp.float64)
+    lbl_ok = cp.array([0, 0], dtype=cp.int32)
+    out = cp.empty(2, dtype=cp.int32)
+
+    bad_csrs = [
+        (cp.array([1, 1, 2], dtype=cp.int64), ix_ok, da_ok),
+        (cp.array([0, 1, 3], dtype=cp.int64), ix_ok, da_ok),
+        (cp.array([0, 2, 1], dtype=cp.int64), ix_ok, da_ok),
+        (ip_ok, cp.array([-1, 0], dtype=cp.int32), da_ok),
+        (ip_ok, cp.array([2, 0], dtype=cp.int32), da_ok),
+        (ip_ok, ix_ok, cp.array([-0.5, 0.5], dtype=cp.float64)),
+        (ip_ok, ix_ok, cp.array([np.nan, 0.5], dtype=cp.float64)),
+        (ip_ok, ix_ok, cp.array([np.inf, 0.5], dtype=cp.float64)),
+    ]
+    for ip, ix, da in bad_csrs:
+        with pytest.raises(ValueError):
+            _leiden._ld.multiplex_leiden(ip, ix, da, kn_ok, al_ok, 1, 0, None, out, stream)
+        with pytest.raises(ValueError):
+            _leiden._ld.multiplex_fuse([(ip, ix, da, True, 1.0, 0)], 2, stream)
+        with pytest.raises(ValueError):
+            _leiden._ld.multiplex_layer_stats(ip, ix, da, True, k_out, stream)
+        with pytest.raises(ValueError):
+            _leiden._ld.multiplex_layer_modularity(ip, ix, da, True, lbl_ok, 1, k_raw_ok, 1.0, 1.0, stream)
+
+    # Invalid k_norm and alpha on multiplex_leiden
+    for bad_kn in (cp.array([[-0.5], [0.5]], dtype=cp.float64), cp.array([[np.nan], [0.5]], dtype=cp.float64)):
+        with pytest.raises(ValueError, match="k_norm"):
+            _leiden._ld.multiplex_leiden(ip_ok, ix_ok, da_ok, bad_kn, al_ok, 1, 0, None, out, stream)
+    for bad_al in (cp.array([-1.0], dtype=cp.float64), cp.array([np.nan], dtype=cp.float64)):
+        with pytest.raises(ValueError, match="alpha"):
+            _leiden._ld.multiplex_leiden(ip_ok, ix_ok, da_ok, kn_ok, bad_al, 1, 0, None, out, stream)
+
+    # Out-of-range labels and invalid k_raw on multiplex_layer_modularity
+    for bad_lbl in (cp.array([-1, 0], dtype=cp.int32), cp.array([0, 1], dtype=cp.int32)):
+        with pytest.raises(ValueError, match="labels"):
+            _leiden._ld.multiplex_layer_modularity(ip_ok, ix_ok, da_ok, True, bad_lbl, 1, k_raw_ok, 1.0, 1.0, stream)
+    with pytest.raises(ValueError, match="k_raw"):
+        _leiden._ld.multiplex_layer_modularity(
+            ip_ok, ix_ok, da_ok, True, lbl_ok, 1, cp.array([-0.5, 0.5], dtype=cp.float64), 1.0, 1.0, stream
+        )
+    with pytest.raises(ValueError):
+        _leiden._ld.multiplex_layer_modularity(ip_ok, ix_ok, da_ok, True, lbl_ok, 0, k_raw_ok, 1.0, 1.0, stream)
+
+
+@pytest.mark.two_gpus
+@pytest.mark.skipif(cp.cuda.runtime.getDeviceCount() < 2, reason="requires at least 2 GPUs")
+def test_multiplex_native_bindings_reject_wrong_gpu():
+    with cp.cuda.Device(1):
+        ip1 = cp.array([0, 1, 2], dtype=cp.int64)
+        ix1 = cp.array([1, 0], dtype=cp.int32)
+        da1 = cp.array([0.5, 0.5], dtype=cp.float64)
+        kn1 = cp.array([[0.5], [0.5]], dtype=cp.float64)
+        al1 = cp.array([1.0], dtype=cp.float64)
+        k_out1 = cp.empty(2, dtype=cp.float64)
+        lbl1 = cp.array([0, 0], dtype=cp.int32)
+        out1 = cp.empty(2, dtype=cp.int32)
+    with cp.cuda.Device(0):
+        stream = cp.cuda.get_current_stream().ptr
+        ip0 = cp.array([0, 1, 2], dtype=cp.int64)
+        ix0 = cp.array([1, 0], dtype=cp.int32)
+        da0 = cp.array([0.5, 0.5], dtype=cp.float64)
+        kn0 = cp.array([[0.5], [0.5]], dtype=cp.float64)
+        al0 = cp.array([1.0], dtype=cp.float64)
+        k_out0 = cp.empty(2, dtype=cp.float64)
+        lbl0 = cp.array([0, 0], dtype=cp.int32)
+        out0 = cp.empty(2, dtype=cp.int32)
+
+        with pytest.raises(ValueError, match="device"):
+            _leiden._ld.multiplex_leiden(ip1, ix0, da0, kn0, al0, 1, 0, None, out0, stream)
+        with pytest.raises(ValueError, match="device"):
+            _leiden._ld.multiplex_leiden(ip0, ix1, da0, kn0, al0, 1, 0, None, out0, stream)
+        with pytest.raises(ValueError, match="device"):
+            _leiden._ld.multiplex_leiden(ip0, ix0, da0, kn1, al0, 1, 0, None, out0, stream)
+        with pytest.raises(ValueError, match="device"):
+            _leiden._ld.multiplex_leiden(ip0, ix0, da0, kn0, al1, 1, 0, None, out0, stream)
+        with pytest.raises(ValueError, match="device"):
+            _leiden._ld.multiplex_leiden(ip0, ix0, da0, kn0, al0, 1, 0, None, out1, stream)
+
+        with pytest.raises(ValueError, match="device"):
+            _leiden._ld.multiplex_fuse([(ip1, ix0, da0, True, 1.0, 0)], 2, stream)
+        with pytest.raises(ValueError, match="device"):
+            _leiden._ld.multiplex_fuse([(ip0, ix1, da0, True, 1.0, 0)], 2, stream)
+        with pytest.raises(ValueError, match="device"):
+            _leiden._ld.multiplex_fuse([(ip0, ix0, da1, True, 1.0, 0)], 2, stream)
+
+        with pytest.raises(ValueError, match="device"):
+            _leiden._ld.multiplex_layer_stats(ip1, ix0, da0, True, k_out0, stream)
+        with pytest.raises(ValueError, match="device"):
+            _leiden._ld.multiplex_layer_stats(ip0, ix0, da0, True, k_out1, stream)
+
+        with pytest.raises(ValueError, match="device"):
+            _leiden._ld.multiplex_layer_modularity(ip1, ix0, da0, True, lbl0, 1, k_out0, 1.0, 1.0, stream)
+        with pytest.raises(ValueError, match="device"):
+            _leiden._ld.multiplex_layer_modularity(ip0, ix0, da0, True, lbl1, 1, k_out0, 1.0, 1.0, stream)
+        with pytest.raises(ValueError, match="device"):
+            _leiden._ld.multiplex_layer_modularity(ip0, ix0, da0, True, lbl0, 1, k_out1, 1.0, 1.0, stream)

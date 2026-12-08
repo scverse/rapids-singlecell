@@ -1,8 +1,8 @@
 #pragma once
 
 // Native CUDA multiplex Leiden driver: graph contraction (mpx_aggregate),
-// union-connectedness (ECL-CC), exact float64 quality, deterministic label
-// ranking, and outer coarsening / multi-iteration driver.
+// union-connectedness (shared atomic union-find), exact float64 quality,
+// deterministic label ranking, and outer coarsening / multi-iteration driver.
 
 #include <cmath>
 #include <limits>
@@ -17,7 +17,7 @@ namespace leiden {
 constexpr int kMpxMaxItersUntilStable = 20;
 
 // ---------------------------------------------------------------------------
-// Native ECL-CC on fused float64 CSR graph (guarantees union-connectedness)
+// Atomic union-find on fused float64 CSR graph (guarantees union-connectedness)
 // ---------------------------------------------------------------------------
 
 __global__ void mpx_cc_hook_normal_kernel(const i64* __restrict__ indptr,
@@ -324,11 +324,9 @@ __global__ void mpx_comm_pen_kernel(const MpxKAcc* __restrict__ K,
         const MpxKAcc* kc = K + c * L;
 #pragma unroll 4
         for (int l = 0; l < L; ++l) {
-            const MpxKAcc q = kc[l];
-            const double kl =
-                (q.hi != 0ll || q.lo != 0ull)
-                    ? mpx_acc_to_f64(q)
-                    : (K_f64 != nullptr ? fmax(K_f64[c * L + l], 0.0) : 0.0);
+            const double kl_sub =
+                (K_f64 != nullptr) ? fmax(K_f64[c * L + l], 0.0) : 0.0;
+            const double kl = __dadd_rn(mpx_acc_to_f64(kc[l]), kl_sub);
             acc = __dadd_rn(acc, __dmul_rn(alpha[l], __dmul_rn(kl, kl)));
         }
         pen_out[c] = acc;
@@ -973,17 +971,19 @@ inline MpxCoarseLevel mpx_aggregate(const i64* indptr, const int* indices,
 
             std::vector<MpxAggChunkOut> partials;
             i64 partials_tot = 0;
+            i64 next_fold_at = kMpxHubChunkEdges / 2;
             auto push_partial = [&](MpxAggChunkOut&& po) {
                 if (po.n_uniq <= 0) return;
                 partials_tot += po.n_uniq;
                 partials.push_back(std::move(po));
-                if (n_next <= kMpxHubChunkEdges / 2 && partials.size() >= 2 &&
-                    partials_tot >= kMpxHubChunkEdges / 2) {
+                if (partials.size() >= 2 && partials_tot >= next_fold_at) {
                     std::vector<MpxAggChunkOut> folded;
                     mpx_merge_giant_partials(partials, n_next, folded, ws, s);
                     partials = std::move(folded);
                     partials_tot = 0;
                     for (const auto& f : partials) partials_tot += f.n_uniq;
+                    next_fold_at =
+                        std::max<i64>(kMpxHubChunkEdges / 2, 2 * partials_tot);
                 }
             };
             i64 mi = 0;
@@ -1299,33 +1299,32 @@ inline bool mpx_partitions_equal(const int* a, const int* b, i64 n,
 // Public nanobind entrypoint: multiplex_leiden(...)
 // ---------------------------------------------------------------------------
 
-inline int mpx_current_cuda_device() {
-    int dev = 0;
-    cuda_check(cudaGetDevice(&dev), "multiplex_leiden: cudaGetDevice");
-    return dev;
-}
-
-template <typename Arr>
-inline void mpx_require_current_device(const Arr& arr, int cur_dev,
-                                       const char* name) {
-    const int dt = arr.device_type();
-    if (dt != nb::device::cuda::value &&
-        dt != nb::device::cuda_managed::value) {
-        throw std::invalid_argument(
-            std::string("multiplex_leiden: ") + name +
-            " must be a CUDA array on the current device");
+__global__ void mpx_validate_fused_inputs_kernel(
+    const i64* __restrict__ indptr, const int* __restrict__ indices,
+    const double* __restrict__ data, const double* __restrict__ alpha, i64 n,
+    i64 nnz, int L, u32* __restrict__ err_flags) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    const i64 tid0 = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+    u32 local_err = 0u;
+    if (tid0 == 0) {
+        if (indptr[0] != 0 || indptr[n] != nnz) local_err |= kMpxErrIndptr;
     }
-    if (dt == nb::device::cuda::value && arr.device_id() != cur_dev) {
-        throw std::invalid_argument(std::string("multiplex_leiden: ") + name +
-                                    " must reside on the current CUDA device");
+    for (i64 v = tid0; v < n; v += stride) {
+        const i64 b = indptr[v];
+        const i64 e = indptr[v + 1];
+        if (b < 0 || e < b || e > nnz) local_err |= kMpxErrIndptr;
     }
-}
-
-template <typename Arr>
-inline void mpx_require_cpu_or_current_device(const Arr& arr, int cur_dev,
-                                              const char* name) {
-    if (arr.device_type() == nb::device::cpu::value) return;
-    mpx_require_current_device(arr, cur_dev, name);
+    for (i64 j = tid0; j < nnz; j += stride) {
+        const int u = indices[j];
+        if (u < 0 || u >= n) local_err |= kMpxErrIndices;
+        const double w = data[j];
+        if (!isfinite(w) || w < 0.0) local_err |= kMpxErrData;
+    }
+    for (i64 l = tid0; l < L; l += stride) {
+        const double a = alpha[l];
+        if (!isfinite(a) || a < 0.0) local_err |= kMpxErrAlpha;
+    }
+    if (local_err) atomicOr(err_flags, local_err);
 }
 
 inline nb::tuple run_multiplex_leiden(
@@ -1356,7 +1355,7 @@ inline nb::tuple run_multiplex_leiden(
     nb_require(n_iterations == -1 || n_iterations >= 0,
                "n_iterations must be -1 or >= 0");
 
-    const int cur_dev = mpx_current_cuda_device();
+    const int cur_dev = current_cuda_device();
     mpx_require_cpu_or_current_device(indptr, cur_dev, "indptr");
     mpx_require_current_device(indices, cur_dev, "indices");
     mpx_require_current_device(data, cur_dev, "data");
@@ -1367,7 +1366,7 @@ inline nb::tuple run_multiplex_leiden(
     const auto s = (cudaStream_t)stream;
 
     // Optional init_labels extraction & device validation while GIL is held.
-    MpxDevBuf init_copy_buf;
+    MpxDevBuf init_copy_buf(s);
     const int* d_init = nullptr;
     if (!init_labels.is_none()) {
         auto init_arr =
@@ -1391,10 +1390,8 @@ inline nb::tuple run_multiplex_leiden(
         }
     }
 
-    if (n == 0) return nb::make_tuple(0, 0.0);
-
     // Prepare indptr as int64 device pointer.
-    MpxDevBuf indptr64_buf;
+    MpxDevBuf indptr64_buf(s);
     const i64* d_indptr = nullptr;
     if (indptr.dtype() == nb::dtype<int64_t>()) {
         if (indptr.device_type() == nb::device::cpu::value) {
@@ -1431,7 +1428,7 @@ inline nb::tuple run_multiplex_leiden(
     }
 
     // Prepare alpha on device if passed from host.
-    MpxDevBuf alpha_buf;
+    MpxDevBuf alpha_buf(s);
     const double* d_alpha = alpha.data();
     if (alpha.device_type() == nb::device::cpu::value) {
         double* dst = alpha_buf.as<double>(static_cast<std::size_t>(L));
@@ -1447,12 +1444,17 @@ inline nb::tuple run_multiplex_leiden(
     const double* d_knorm = k_norm.data();
     int* d_labels_out = labels_out.data();
 
-    MpxWorkspace ws;
-    MpxDevBuf P_cur_buf, P_best_buf, P_cand_buf, k_acc0_buf;
-    int* P_cur = P_cur_buf.as<int>(static_cast<std::size_t>(n));
-    int* P_best = P_best_buf.as<int>(static_cast<std::size_t>(n));
-    int* P_cand = P_cand_buf.as<int>(static_cast<std::size_t>(n));
-    MpxKAcc* d_kacc0 = k_acc0_buf.as<MpxKAcc>(static_cast<std::size_t>(n) * L);
+    MpxWorkspace ws(s);
+    MpxDevBuf P_cur_buf(s), P_best_buf(s), P_cand_buf(s), k_acc0_buf(s);
+    int* P_cur =
+        (n > 0) ? P_cur_buf.as<int>(static_cast<std::size_t>(n)) : nullptr;
+    int* P_best =
+        (n > 0) ? P_best_buf.as<int>(static_cast<std::size_t>(n)) : nullptr;
+    int* P_cand =
+        (n > 0) ? P_cand_buf.as<int>(static_cast<std::size_t>(n)) : nullptr;
+    MpxKAcc* d_kacc0 =
+        (n > 0) ? k_acc0_buf.as<MpxKAcc>(static_cast<std::size_t>(n) * L)
+                : nullptr;
 
     i64 best_C = n;
     double best_Q = 0.0;
@@ -1460,20 +1462,32 @@ inline nb::tuple run_multiplex_leiden(
     {
         nb::gil_scoped_release release;
         run_synced(s, [&] {
-            int* d_has_sub = ws.counters.as<int>(8);
-            cuda_check(cudaMemsetAsync(d_has_sub, 0, sizeof(int), s),
-                       "multiplex_leiden: clear has_subfloor");
-            mpx_quantize_k_norm_kernel<<<grid_items(n * L), kBlock, 0, s>>>(
-                d_knorm, n * L, d_kacc0, d_has_sub);
-            CUDA_CHECK_LAST_ERROR(mpx_quantize_k_norm_kernel);
+            int* d_flags = ws.counters.as<int>(8);
+            cuda_check(cudaMemsetAsync(d_flags, 0, 2 * sizeof(int), s),
+                       "multiplex_leiden: clear init flags");
+            u32* d_err = reinterpret_cast<u32*>(d_flags + 1);
+            const i64 n_chk =
+                std::max<i64>(std::max<i64>(n, nnz), static_cast<i64>(L));
+            mpx_validate_fused_inputs_kernel<<<grid_items(n_chk), kBlock, 0,
+                                               s>>>(d_indptr, d_indices, d_data,
+                                                    d_alpha, n, nnz, L, d_err);
+            CUDA_CHECK_LAST_ERROR(mpx_validate_fused_inputs_kernel);
 
-            int h_has_sub = 0;
-            cuda_check(cudaMemcpyAsync(&h_has_sub, d_has_sub, sizeof(int),
+            if (n > 0) {
+                mpx_quantize_k_norm_kernel<<<grid_items(n * L), kBlock, 0, s>>>(
+                    d_knorm, n * L, d_kacc0, d_flags, d_err);
+                CUDA_CHECK_LAST_ERROR(mpx_quantize_k_norm_kernel);
+            }
+
+            u32 h_flags[2] = {0u, 0u};
+            cuda_check(cudaMemcpyAsync(h_flags, d_flags, 2 * sizeof(u32),
                                        cudaMemcpyDeviceToHost, s),
-                       "multiplex_leiden: read has_subfloor");
+                       "multiplex_leiden: read init flags");
             cuda_check(cudaStreamSynchronize(s),
-                       "multiplex_leiden: sync has_subfloor");
-            const bool has_subfloor = (h_has_sub != 0);
+                       "multiplex_leiden: sync init flags");
+            mpx_throw_validation_error(h_flags[1], "multiplex_leiden");
+            if (n == 0) return;
+            const bool has_subfloor = (h_flags[0] != 0u);
 
             // Isolated graph (nnz == 0): every vertex is its own community.
             if (nnz == 0) {
@@ -1542,7 +1556,7 @@ inline nb::tuple run_multiplex_leiden(
 
             for (int it = 0; it < max_iters; ++it) {
                 // Working copy of level-0 partition for this iteration.
-                MpxDevBuf P_work_buf;
+                MpxDevBuf P_work_buf(s);
                 int* P_work = P_work_buf.as<int>(static_cast<std::size_t>(n));
                 cuda_check(
                     cudaMemcpyAsync(P_work, P_cur,
@@ -1576,7 +1590,7 @@ inline nb::tuple run_multiplex_leiden(
                     cur_C = C_after;
                     if (cur_C >= cur_n || lvl + 1 >= kMaxLevels) break;
 
-                    MpxDevBuf R_buf;
+                    MpxDevBuf R_buf(s);
                     int* R_lvl = R_buf.as<int>(static_cast<std::size_t>(cur_n));
                     i64 n_next =
                         mpx_refine(cur_ip, cur_ix, cur_da, cur_kn, cur_kn_f64,
@@ -1620,7 +1634,7 @@ inline nb::tuple run_multiplex_leiden(
 
                 // Project top-level partition back down to level 0.
                 if (on_coarse) {
-                    MpxDevBuf proj_a, proj_b;
+                    MpxDevBuf proj_a(s), proj_b(s);
                     const int* src_p = cur_P;
                     for (int l = static_cast<int>(level_maps.size()) - 1;
                          l >= 0; --l) {

@@ -30,12 +30,15 @@ struct MpxDevBuf {
     nb::object obj;
     void* ptr = nullptr;
     std::size_t cap = 0;
+    cudaStream_t stream = nullptr;
 
     MpxDevBuf() = default;
+    explicit MpxDevBuf(cudaStream_t s) : stream(s) {
+    }
     MpxDevBuf(const MpxDevBuf&) = delete;
     MpxDevBuf& operator=(const MpxDevBuf&) = delete;
     MpxDevBuf(MpxDevBuf&& o) noexcept
-        : obj(std::move(o.obj)), ptr(o.ptr), cap(o.cap) {
+        : obj(std::move(o.obj)), ptr(o.ptr), cap(o.cap), stream(o.stream) {
         o.ptr = nullptr;
         o.cap = 0;
     }
@@ -45,6 +48,7 @@ struct MpxDevBuf {
             obj = std::move(o.obj);
             ptr = o.ptr;
             cap = o.cap;
+            stream = o.stream;
             o.ptr = nullptr;
             o.cap = 0;
         }
@@ -63,9 +67,14 @@ struct MpxDevBuf {
         cap = 0;
     }
 
-    void reserve(std::size_t bytes) {
+    void reserve(std::size_t bytes, cudaStream_t s = nullptr) {
+        if (s != nullptr) stream = s;
         if (bytes <= cap && ptr != nullptr) return;
         const std::size_t alloc_bytes = std::max<std::size_t>(bytes, 1);
+        if (obj.is_valid()) {
+            cuda_check(cudaStreamSynchronize(stream),
+                       "MpxDevBuf: sync before regrow");
+        }
         nb::gil_scoped_acquire gil;
         auto empty = nb::module_::import_("cupy").attr("empty");
         obj = empty(alloc_bytes, "uint8");
@@ -75,8 +84,8 @@ struct MpxDevBuf {
     }
 
     template <typename T>
-    T* as(std::size_t count) {
-        reserve(count * sizeof(T));
+    T* as(std::size_t count, cudaStream_t s = nullptr) {
+        reserve(count * sizeof(T), s);
         return reinterpret_cast<T*>(ptr);
     }
 
@@ -123,6 +132,21 @@ struct MpxWorkspace {
     MpxDevBuf i32_b;
     MpxDevBuf i32_c;
     MpxDevBuf cub_tmp;
+
+    explicit MpxWorkspace(cudaStream_t s = nullptr) {
+        set_stream(s);
+    }
+
+    void set_stream(cudaStream_t s) {
+        MpxDevBuf* all[] = {
+            &K,         &K_f64,    &K_parent,    &K_parent_f64, &cut_sub,
+            &ext_v,     &csize,    &round_slab,  &active,       &prop,
+            &prop_gain, &prop_mag, &normal_list, &wide_list,    &hub_list,
+            &movers,    &old_c,    &new_c,       &counters,     &u64_a,
+            &u64_b,     &f64_a,    &f64_b,       &i64_a,        &i64_b,
+            &i32_a,     &i32_b,    &i32_c,       &cub_tmp};
+        for (MpxDevBuf* b : all) b->stream = s;
+    }
 };
 
 __device__ __forceinline__ void mpx_store_relaxed_u8(std::uint8_t* p,
@@ -227,22 +251,16 @@ __device__ __forceinline__ MpxKAcc mpx_f64_to_acc(double x) {
     if (biased_exp == 0) return {0ll, 0ull};
     const int exp = biased_exp - 1023;
     const u64 mant = (1ull << 52) | frac;
-    const int shift = exp + 73;  // round(mant * 2^(exp - 52 + 125))
+    const int shift = exp + 73;  // exact mant * 2^(exp - 52 + 125)
+    // Any value < 2^-73 cannot be represented bit-exact in 128-bit scale 2^125
+    // without rounding; route it to K_f64 at full 53-bit float64 precision.
+    if (shift < 0) return {0ll, 0ull};
     if (shift >= 74) return {1ll << 62, 0ull};
     if (shift >= 64) return {static_cast<i64>(mant << (shift - 64)), 0ull};
     if (shift > 0) {
         return {static_cast<i64>(mant >> (64 - shift)), mant << shift};
     }
-    if (shift == 0) return {0ll, mant};
-    const int rshift = -shift;
-    if (rshift >= 54) return {0ll, 0ull};
-    if (rshift == 53) return {0ll, (frac > 0ull) ? 1ull : 0ull};
-    const u64 q = mant >> rshift;
-    const u64 rem = mant & ((1ull << rshift) - 1ull);
-    const u64 half = 1ull << (rshift - 1);
-    const u64 rounded =
-        q + ((rem > half || (rem == half && (q & 1ull))) ? 1ull : 0ull);
-    return {0ll, rounded};
+    return {0ll, mant};
 }
 
 __device__ __forceinline__ double mpx_acc_to_f64(MpxKAcc a) {
@@ -274,20 +292,26 @@ __device__ __forceinline__ double mpx_acc_to_f64(MpxKAcc a) {
     return neg ? -mag : mag;
 }
 
-__global__ void mpx_quantize_k_norm_kernel(const double* __restrict__ k_norm,
-                                           i64 count,
-                                           MpxKAcc* __restrict__ k_acc,
-                                           int* __restrict__ has_subfloor) {
+__global__ void mpx_quantize_k_norm_kernel(
+    const double* __restrict__ k_norm, i64 count, MpxKAcc* __restrict__ k_acc,
+    int* __restrict__ has_subfloor, u32* __restrict__ err_flags = nullptr) {
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     int local_sub = 0;
+    int local_bad = 0;
     for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < count; i += stride) {
         const double x = k_norm[i];
+        if (!isfinite(x) || x < 0.0) {
+            local_bad = 1;
+            k_acc[i] = {0ll, 0ull};
+            continue;
+        }
         const MpxKAcc q = mpx_f64_to_acc(x);
         k_acc[i] = q;
         if (x > 0.0 && q.hi == 0ll && q.lo == 0ull) local_sub = 1;
     }
     if (local_sub && has_subfloor) atomicOr(has_subfloor, 1);
+    if (local_bad && err_flags) atomicOr(err_flags, kMpxErrKnorm);
 }
 
 // ---------------------------------------------------------------------------
@@ -343,10 +367,10 @@ __global__ void mpx_sum_k_from_sorted_normal_kernel(
             if (lane == 0) {
                 K_out[c * L + l] = acc;
                 if (write_f64) {
-                    K_f64_out[c * L + l] = (!f64_subfloor_only &&
-                                            (acc.hi != 0ll || acc.lo != 0ull))
-                                               ? mpx_acc_to_f64(acc)
-                                               : acc_f;
+                    K_f64_out[c * L + l] =
+                        f64_subfloor_only
+                            ? acc_f
+                            : __dadd_rn(mpx_acc_to_f64(acc), acc_f);
                 }
             }
         }
@@ -386,10 +410,10 @@ __global__ void __launch_bounds__(kTreeThreads)
             if (tid == 0) {
                 K_out[c * L + l] = sum;
                 if (write_f64) {
-                    K_f64_out[c * L + l] = (!f64_subfloor_only &&
-                                            (sum.hi != 0ll || sum.lo != 0ull))
-                                               ? mpx_acc_to_f64(sum)
-                                               : sum_f;
+                    K_f64_out[c * L + l] =
+                        f64_subfloor_only
+                            ? sum_f
+                            : __dadd_rn(mpx_acc_to_f64(sum), sum_f);
                 }
             }
             __syncthreads();
@@ -862,29 +886,22 @@ __device__ __forceinline__ double mpx_move_delta(
         const bool kv_nz = (kv_q.hi != 0ll || kv_q.lo != 0ull);
         const MpxKAcc ks_q = ks_ptr[l];
         const MpxKAcc kt_q = kt_ptr ? kt_ptr[l] : MpxKAcc{0ll, 0ull};
-        const bool ks_nz = (ks_q.hi != 0ll || ks_q.lo != 0ull);
-        const bool kt_nz = (kt_q.hi != 0ll || kt_q.lo != 0ull);
         const double kt_sub =
             (t >= 0) ? fmax(K_f64[static_cast<i64>(t) * L + l], 0.0) : 0.0;
         const double ks_sub = fmax(K_f64[static_cast<i64>(s) * L + l], 0.0);
-        const double kt = kt_nz ? mpx_acc_to_f64(kt_q) : kt_sub;
+        const double kt = __dadd_rn(mpx_acc_to_f64(kt_q), kt_sub);
         const double ks =
-            (csize_s <= 1) ? kv : (ks_nz ? mpx_acc_to_f64(ks_q) : ks_sub);
+            (csize_s <= 1) ? kv : __dadd_rn(mpx_acc_to_f64(ks_q), ks_sub);
         double diff;
         if (csize_s <= 1) {
             diff = kt;
         } else {
             const MpxKAcc rem_s_q = mpx_acc_sub(ks_q, kv_q);
-            const bool rem_s_nz = (rem_s_q.hi != 0ll || rem_s_q.lo != 0ull);
             const double rem_s_sub =
                 kv_nz ? ks_sub : fmax(__dsub_rn(ks_sub, kv), 0.0);
-            if (rem_s_nz || kt_nz) {
-                diff = mpx_acc_to_f64(mpx_acc_sub(kt_q, rem_s_q));
-                if (t >= 0 && !kt_nz) diff = __dadd_rn(diff, kt_sub);
-                if (!rem_s_nz) diff = __dsub_rn(diff, rem_s_sub);
-            } else {
-                diff = __dsub_rn(kt_sub, rem_s_sub);
-            }
+            const double diff_q = mpx_acc_to_f64(mpx_acc_sub(kt_q, rem_s_q));
+            const double diff_sub = __dsub_rn(kt_sub, rem_s_sub);
+            diff = __dadd_rn(diff_q, diff_sub);
         }
         const double al = alpha[l];
         pen = __dadd_rn(pen, __dmul_rn(__dmul_rn(al, kv), diff));
@@ -954,13 +971,12 @@ __device__ __forceinline__ void mpx_batch_comm_penalty(
         const MpxKAcc kv_q = kv_ptr[l];
         const bool kv_nz = (kv_q.hi != 0ll || kv_q.lo != 0ull);
         const MpxKAcc other_q = mpx_acc_sub(bk_ptr[l], kv_q);
-        const bool other_nz = (other_q.hi != 0ll || other_q.lo != 0ull);
-        const double other =
-            other_nz ? mpx_acc_to_f64(other_q)
-                     : (bkf_ptr != nullptr
-                            ? (kv_nz ? fmax(bkf_ptr[l], 0.0)
-                                     : fmax(__dsub_rn(bkf_ptr[l], kv), 0.0))
-                            : 0.0);
+        const double other_sub =
+            (bkf_ptr != nullptr)
+                ? (kv_nz ? fmax(bkf_ptr[l], 0.0)
+                         : fmax(__dsub_rn(bkf_ptr[l], kv), 0.0))
+                : 0.0;
+        const double other = __dadd_rn(mpx_acc_to_f64(other_q), other_sub);
         if (!(other > 0.0)) continue;
         const double al = alpha[l];
         const double term = __dmul_rn(__dmul_rn(al, kv), other);
@@ -1590,10 +1606,9 @@ __global__ void mpx_move_filter_kernel(
     const double* __restrict__ prop_gain, const int* __restrict__ leaving_cnt,
     const int* __restrict__ incoming_cnt, u64 round_ctx,
     const int* __restrict__ P, const int* __restrict__ csize,
-    const MpxKAcc* __restrict__ k_acc, const double* __restrict__ k_norm, int L,
-    std::uint8_t* __restrict__ active, int* __restrict__ elig_cnt,
-    u64* __restrict__ comm_winner, MpxKAcc* __restrict__ batch_k,
-    double* __restrict__ batch_k_f64, int* __restrict__ n_deferred) {
+    const MpxKAcc* __restrict__ k_acc, int L, std::uint8_t* __restrict__ active,
+    int* __restrict__ elig_cnt, u64* __restrict__ comm_winner,
+    MpxKAcc* __restrict__ batch_k, int* __restrict__ n_deferred) {
     const i64 total = static_cast<i64>(n0) + n1 + n2;
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1603,7 +1618,7 @@ __global__ void mpx_move_filter_kernel(
         if (t < 0) continue;
         const int s = P[v];
         if (t == s) {
-            prop[v] = -1;
+            prop[v] = -(t + 2);
             continue;
         }
         const bool is_fresh = (csize[t] == 0);
@@ -1611,7 +1626,7 @@ __global__ void mpx_move_filter_kernel(
         const bool t_conflict = (!is_fresh) && (leaving_cnt[t] > 0);
         if ((s_conflict && mpx_comm_role(round_ctx, s) == 1) ||
             (t_conflict && mpx_comm_role(round_ctx, t) == 0)) {
-            prop[v] = -1;
+            prop[v] = -(t + 2);
             active[v] = 1;
             atomicAdd(n_deferred, 1);
             continue;
@@ -1623,36 +1638,266 @@ __global__ void mpx_move_filter_kernel(
         if (track_s || track_t) {
             const u64 packed = mpx_pack_winner(prop_gain[v], v);
             const MpxKAcc* kv_ptr = k_acc + static_cast<i64>(v) * L;
-            const double* kvn_ptr = k_norm + static_cast<i64>(v) * L;
             if (track_s) {
                 atomicAdd(&elig_cnt[s], 1);
                 atomicMax(&comm_winner[s], packed);
                 MpxKAcc* bk_ptr = batch_k + static_cast<i64>(s) * L;
-                double* bkf_ptr = batch_k_f64
-                                      ? (batch_k_f64 + static_cast<i64>(s) * L)
-                                      : nullptr;
 #pragma unroll 4
                 for (int l = 0; l < L; ++l) {
-                    const MpxKAcc kv_q = kv_ptr[l];
-                    mpx_acc_atomic_add_nonneg(&bk_ptr[l], kv_q);
-                    if (bkf_ptr && kv_q.hi == 0ll && kv_q.lo == 0ull)
-                        atomicAdd(&bkf_ptr[l], kvn_ptr[l]);
+                    mpx_acc_atomic_add_nonneg(&bk_ptr[l], kv_ptr[l]);
                 }
             }
             if (track_t) {
                 atomicAdd(&elig_cnt[t], 1);
                 atomicMax(&comm_winner[t], packed);
                 MpxKAcc* bk_ptr = batch_k + static_cast<i64>(t) * L;
-                double* bkf_ptr = batch_k_f64
-                                      ? (batch_k_f64 + static_cast<i64>(t) * L)
-                                      : nullptr;
 #pragma unroll 4
                 for (int l = 0; l < L; ++l) {
-                    const MpxKAcc kv_q = kv_ptr[l];
-                    mpx_acc_atomic_add_nonneg(&bk_ptr[l], kv_q);
-                    if (bkf_ptr && kv_q.hi == 0ll && kv_q.lo == 0ull)
-                        atomicAdd(&bkf_ptr[l], kvn_ptr[l]);
+                    mpx_acc_atomic_add_nonneg(&bk_ptr[l], kv_ptr[l]);
                 }
+            }
+        }
+    }
+}
+
+// Deterministic sorted segmented reduction for sub-floor batch_k_f64 /
+// incoming_k_f64 (only launched when has_subfloor == true; zero overhead on
+// normal graphs).
+__global__ void mpx_emit_batch_f64_pairs_kernel(
+    const int* __restrict__ l0, int n0, const int* __restrict__ l1, int n1,
+    const int* __restrict__ l2, int n2, const int* __restrict__ prop,
+    const int* __restrict__ P, const int* __restrict__ csize,
+    const int* __restrict__ comm_cnt, bool is_move, u64* __restrict__ keys,
+    int* __restrict__ n_pairs) {
+    const i64 total = static_cast<i64>(n0) + n1 + n2;
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total; i += stride) {
+        const int v = mpx_tri_list_get(i, l0, n0, l1, n1, l2);
+        const int t = prop[v];
+        if (t < 0) continue;
+        if (is_move) {
+            const int s = P[v];
+            if (comm_cnt[s] > 1) {
+                const int p = atomicAdd(n_pairs, 1);
+                keys[p] = (static_cast<u64>(static_cast<u32>(s)) << 32) |
+                          static_cast<u64>(static_cast<u32>(v));
+            }
+            if (csize[t] > 0 && comm_cnt[t] > 1) {
+                const int p = atomicAdd(n_pairs, 1);
+                keys[p] = (static_cast<u64>(static_cast<u32>(t)) << 32) |
+                          static_cast<u64>(static_cast<u32>(v));
+            }
+        } else {
+            if (comm_cnt[t] > 1) {
+                const int p = atomicAdd(n_pairs, 1);
+                keys[p] = (static_cast<u64>(static_cast<u32>(t)) << 32) |
+                          static_cast<u64>(static_cast<u32>(v));
+            }
+        }
+    }
+}
+
+__global__ void mpx_sum_batch_f64_normal_kernel(
+    const u64* __restrict__ keys, const i64* __restrict__ starts, i64 n_runs,
+    i64 total, const MpxKAcc* __restrict__ k_acc,
+    const double* __restrict__ k_norm, int L, double* __restrict__ out_f64,
+    int* __restrict__ heavy_runs, int* __restrict__ n_heavy) {
+    const int lane = threadIdx.x & (kWarp - 1);
+    const i64 warp0 =
+        static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
+    const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
+    for (i64 r = warp0; r < n_runs; r += nwarps) {
+        const i64 b = starts[r];
+        const i64 e = (r + 1 < n_runs) ? starts[r + 1] : total;
+        if (e - b > kMpxHeavyRunLen) {
+            if (lane == 0) {
+                const int pos = atomicAdd(n_heavy, 1);
+                heavy_runs[pos] = static_cast<int>(r);
+            }
+            continue;
+        }
+        const i64 c = static_cast<i64>(keys[b] >> 32);
+        for (int l = 0; l < L; ++l) {
+            double acc = 0.0;
+            for (i64 i = b + lane; i < e; i += kWarp) {
+                const i64 v = static_cast<i64>(keys[i] & 0xffffffffull);
+                const MpxKAcc kv = k_acc[v * L + l];
+                if (kv.hi == 0ll && kv.lo == 0ull)
+                    acc = __dadd_rn(acc, k_norm[v * L + l]);
+            }
+            acc = warp_sum_rn(acc);
+            if (lane == 0) out_f64[c * L + l] = acc;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kTreeThreads) mpx_sum_batch_f64_heavy_kernel(
+    const u64* __restrict__ keys, const i64* __restrict__ starts, i64 n_runs,
+    i64 total, const MpxKAcc* __restrict__ k_acc,
+    const double* __restrict__ k_norm, const int* __restrict__ heavy_runs,
+    int n_heavy, int L, double* __restrict__ out_f64) {
+    __shared__ double smem[kTreeThreads];
+    const int tid = threadIdx.x;
+    for (int hi = blockIdx.x; hi < n_heavy; hi += gridDim.x) {
+        const i64 r = heavy_runs[hi];
+        const i64 b = starts[r];
+        const i64 e = (r + 1 < n_runs) ? starts[r + 1] : total;
+        const i64 c = static_cast<i64>(keys[b] >> 32);
+        for (int l = 0; l < L; ++l) {
+            double acc = 0.0;
+            for (i64 i = b + tid; i < e; i += kTreeThreads) {
+                const i64 v = static_cast<i64>(keys[i] & 0xffffffffull);
+                const MpxKAcc kv = k_acc[v * L + l];
+                if (kv.hi == 0ll && kv.lo == 0ull)
+                    acc = __dadd_rn(acc, k_norm[v * L + l]);
+            }
+            const double sum = tree1024_finish(acc, smem);
+            if (tid == 0) out_f64[c * L + l] = sum;
+            __syncthreads();
+        }
+    }
+}
+
+inline void mpx_fill_batch_k_f64_deterministic(
+    const int* l0, int n0, const int* l1, int n1, const int* l2, int n2,
+    const int* prop, const int* P, const int* csize, const int* comm_cnt,
+    bool is_move, const MpxKAcc* k_acc, const double* k_norm, int L,
+    double* out_f64, MpxWorkspace& ws, cudaStream_t s) {
+    const i64 n_tot = static_cast<i64>(n0) + n1 + n2;
+    if (n_tot <= 0 || out_f64 == nullptr) return;
+    const i64 max_pairs = is_move ? (2 * n_tot) : n_tot;
+    u64* ka = ws.u64_a.as<u64>(static_cast<std::size_t>(max_pairs));
+    int* cnts = ws.counters.as<int>(8);
+    cuda_check(cudaMemsetAsync(cnts + 6, 0, sizeof(int), s),
+               "mpx_fill_batch_k_f64: clear n_pairs");
+    mpx_emit_batch_f64_pairs_kernel<<<grid_items(n_tot), kBlock, 0, s>>>(
+        l0, n0, l1, n1, l2, n2, prop, P, csize, comm_cnt, is_move, ka,
+        cnts + 6);
+    CUDA_CHECK_LAST_ERROR(mpx_emit_batch_f64_pairs_kernel);
+
+    int h_np = 0;
+    cuda_check(cudaMemcpyAsync(&h_np, cnts + 6, sizeof(int),
+                               cudaMemcpyDeviceToHost, s),
+               "mpx_fill_batch_k_f64: read n_pairs");
+    cuda_check(cudaStreamSynchronize(s), "mpx_fill_batch_k_f64: sync n_pairs");
+    if (h_np <= 0) return;
+
+    const i64 cnt = static_cast<i64>(h_np);
+    u64* kb = ws.u64_b.as<u64>(static_cast<std::size_t>(cnt));
+    int* flg = ws.i32_a.as<int>(static_cast<std::size_t>(cnt + 1));
+    i64* rnk = ws.i64_a.as<i64>(static_cast<std::size_t>(cnt + 1));
+    i64* st = ws.i64_b.as<i64>(static_cast<std::size_t>(cnt));
+    int* heavy = ws.i32_b.as<int>(static_cast<std::size_t>(cnt));
+
+    std::size_t tb_sort = 0, tb_scan = 0;
+    {
+        cub::DoubleBuffer<u64> dk(ka, kb);
+        cuda_check(
+            cub::DeviceRadixSort::SortKeys(
+                nullptr, tb_sort, dk, cub_items(cnt, "batch f64 sort"), 0, 64),
+            "mpx_fill_batch_k_f64: sort query");
+        cuda_check(
+            cub::DeviceScan::ExclusiveSum(nullptr, tb_scan, flg, rnk,
+                                          cub_items(cnt + 1, "batch f64 scan")),
+            "mpx_fill_batch_k_f64: scan query");
+    }
+    const std::size_t tb = std::max(tb_sort, tb_scan);
+    void* cub_p = ws.cub_tmp.as<std::uint8_t>(std::max<std::size_t>(tb, 1));
+
+    cub::DoubleBuffer<u64> dk(ka, kb);
+    std::size_t tmp_b = tb;
+    cuda_check(
+        cub::DeviceRadixSort::SortKeys(
+            cub_p, tmp_b, dk, cub_items(cnt, "batch f64 sort"), 0, 64, s),
+        "mpx_fill_batch_k_f64: sort");
+    mpx_mark_delta_runs_kernel<<<grid_items(cnt), kBlock, 0, s>>>(dk.Current(),
+                                                                  cnt, flg);
+    CUDA_CHECK_LAST_ERROR(mpx_mark_delta_runs_kernel);
+
+    tmp_b = tb;
+    cuda_check(
+        cub::DeviceScan::ExclusiveSum(cub_p, tmp_b, flg, rnk,
+                                      cub_items(cnt + 1, "batch f64 scan"), s),
+        "mpx_fill_batch_k_f64: scan");
+    i64 n_runs = 0;
+    cuda_check(cudaMemcpyAsync(&n_runs, rnk + cnt, sizeof(i64),
+                               cudaMemcpyDeviceToHost, s),
+               "mpx_fill_batch_k_f64: read n_runs");
+    cuda_check(cudaStreamSynchronize(s), "mpx_fill_batch_k_f64: sync n_runs");
+    if (n_runs <= 0) return;
+
+    mpx_scatter_starts_kernel<<<grid_items(cnt), kBlock, 0, s>>>(flg, rnk, cnt,
+                                                                 st);
+    CUDA_CHECK_LAST_ERROR(mpx_scatter_starts_kernel);
+    cuda_check(cudaMemsetAsync(cnts + 7, 0, sizeof(int), s),
+               "mpx_fill_batch_k_f64: clear n_heavy");
+    mpx_sum_batch_f64_normal_kernel<<<grid_rows(n_runs), kBlock, 0, s>>>(
+        dk.Current(), st, n_runs, cnt, k_acc, k_norm, L, out_f64, heavy,
+        cnts + 7);
+    CUDA_CHECK_LAST_ERROR(mpx_sum_batch_f64_normal_kernel);
+
+    int h_nh = 0;
+    cuda_check(cudaMemcpyAsync(&h_nh, cnts + 7, sizeof(int),
+                               cudaMemcpyDeviceToHost, s),
+               "mpx_fill_batch_k_f64: read n_heavy");
+    cuda_check(cudaStreamSynchronize(s), "mpx_fill_batch_k_f64: sync heavy");
+    if (h_nh > 0) {
+        const unsigned gh = grid_resident(h_nh, 1, 1);
+        mpx_sum_batch_f64_heavy_kernel<<<gh, kTreeThreads, 0, s>>>(
+            dk.Current(), st, n_runs, cnt, k_acc, k_norm, heavy, h_nh, L,
+            out_f64);
+        CUDA_CHECK_LAST_ERROR(mpx_sum_batch_f64_heavy_kernel);
+    }
+}
+
+// Clear only communities touched by the active sub-round vertices in round_slab
+// (runs after mpx_move_accept_kernel and BEFORE mpx_move_commit_p_kernel so
+// P[v] still holds source s and prop[v] encodes target t).
+__global__ void mpx_clear_touched_comm_slab_kernel(
+    const int* __restrict__ l0, int n0, const int* __restrict__ l1, int n1,
+    const int* __restrict__ l2, int n2, const int* __restrict__ prop,
+    const int* __restrict__ P, int L, int* __restrict__ leaving_cnt,
+    int* __restrict__ incoming_cnt, int* __restrict__ elig_cnt,
+    u64* __restrict__ comm_winner, MpxKAcc* __restrict__ batch_k,
+    double* __restrict__ batch_k_f64) {
+    const i64 total = static_cast<i64>(n0) + n1 + n2;
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total; i += stride) {
+        const int v = mpx_tri_list_get(i, l0, n0, l1, n1, l2);
+        const int pv = prop[v];
+        if (pv == -1) continue;
+        const int s = P[v];
+        const int t = (pv >= 0) ? pv : (-pv - 2);
+        leaving_cnt[s] = 0;
+        incoming_cnt[t] = 0;
+        if (pv >= 0) {
+            elig_cnt[s] = 0;
+            comm_winner[s] = 0ull;
+            MpxKAcc* bks = batch_k + static_cast<i64>(s) * L;
+#pragma unroll 4
+            for (int l = 0; l < L; ++l) {
+                bks[l].hi = 0ll;
+                bks[l].lo = 0ull;
+            }
+            if (batch_k_f64) {
+                double* bkfs = batch_k_f64 + static_cast<i64>(s) * L;
+#pragma unroll 4
+                for (int l = 0; l < L; ++l) bkfs[l] = 0.0;
+            }
+            elig_cnt[t] = 0;
+            comm_winner[t] = 0ull;
+            MpxKAcc* bkt = batch_k + static_cast<i64>(t) * L;
+#pragma unroll 4
+            for (int l = 0; l < L; ++l) {
+                bkt[l].hi = 0ll;
+                bkt[l].lo = 0ull;
+            }
+            if (batch_k_f64) {
+                double* bkft = batch_k_f64 + static_cast<i64>(t) * L;
+#pragma unroll 4
+                for (int l = 0; l < L; ++l) bkft[l] = 0.0;
             }
         }
     }
@@ -1854,6 +2099,8 @@ inline std::pair<i64, i64> mpx_local_move(
 
     cuda_check(cudaMemsetAsync(active, 1, static_cast<std::size_t>(n), s),
                "mpx_local_move: set active");
+    cuda_check(cudaMemsetAsync(slab, 0, slab_bytes, s),
+               "mpx_local_move: clear round slab");
 
     i64 total_moves = 0;
     for (int sw = 0; sw < max_sweeps; ++sw) {
@@ -1879,9 +2126,6 @@ inline std::pair<i64, i64> mpx_local_move(
 
             const int n_norm = h_cnt[0], n_wide = h_cnt[1], n_hub = h_cnt[2];
             if (n_norm + n_wide + n_hub == 0) continue;
-
-            cuda_check(cudaMemsetAsync(slab, 0, slab_bytes, s),
-                       "mpx_local_move: clear round slab");
 
             if (n_norm > 0) {
                 mpx_move_decide_warp_kernel<kMpxWarpSlots, kWarpsPerBlock>
@@ -1913,9 +2157,15 @@ inline std::pair<i64, i64> mpx_local_move(
             mpx_move_filter_kernel<<<grid_items(n_tot), kBlock, 0, s>>>(
                 normal_list, n_norm, wide_list, n_wide, hub_list, n_hub, prop,
                 prop_gain, leaving_cnt, incoming_cnt, round_ctx, P, csize,
-                k_acc, k_norm, L, active, elig_cnt, comm_winner, batch_k,
-                batch_k_f64, cnts + 4);
+                k_acc, L, active, elig_cnt, comm_winner, batch_k, cnts + 4);
             CUDA_CHECK_LAST_ERROR(mpx_move_filter_kernel);
+
+            if (has_subfloor) {
+                mpx_fill_batch_k_f64_deterministic(
+                    normal_list, n_norm, wide_list, n_wide, hub_list, n_hub,
+                    prop, P, csize, elig_cnt, true, k_acc, k_norm, L,
+                    batch_k_f64, ws, s);
+            }
 
             mpx_move_accept_kernel<<<grid_items(n_tot), kBlock, 0, s>>>(
                 normal_list, n_norm, wide_list, n_wide, hub_list, n_hub, prop,
@@ -1923,6 +2173,13 @@ inline std::pair<i64, i64> mpx_local_move(
                 batch_k_f64, k_acc, k_norm, alpha, L, P, csize, active, movers,
                 old_c, new_c, cnts + 3, cnts + 4);
             CUDA_CHECK_LAST_ERROR(mpx_move_accept_kernel);
+
+            mpx_clear_touched_comm_slab_kernel<<<grid_items(n_tot), kBlock, 0,
+                                                 s>>>(
+                normal_list, n_norm, wide_list, n_wide, hub_list, n_hub, prop,
+                P, L, leaving_cnt, incoming_cnt, elig_cnt, comm_winner, batch_k,
+                batch_k_f64);
+            CUDA_CHECK_LAST_ERROR(mpx_clear_touched_comm_slab_kernel);
 
             int h_res[2] = {0, 0};
             cuda_check(cudaMemcpyAsync(h_res, cnts + 3, 2 * sizeof(int),

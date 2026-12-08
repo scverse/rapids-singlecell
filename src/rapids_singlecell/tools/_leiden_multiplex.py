@@ -110,19 +110,22 @@ def _scaled_mass(weight: float, scaled_vol: float, val_shift: int, scale_exp: in
     return mm, ew + ev + em - val_shift + scale_exp
 
 
-def _sum_quality_terms(masses: Sequence[tuple[float, int]], modularities: Sequence[float]) -> float:
-    """Sum ``mass_mant * 2**mass_exp * modularity`` exactly before converting to float64."""
+def _sum_quality_terms(
+    factors: Sequence[tuple[float, float, int]],
+    modularities: Sequence[float],
+) -> float:
+    """Sum ``weight * scaled_vol * 2**exp_shift * modularity`` exactly before converting to float64."""
     total = Fraction(0)
-    for (mass_mant, mass_exp), q in zip(masses, modularities, strict=True):
-        if mass_mant == 0.0 or q == 0.0:
+    for (weight, scaled_vol, exp_shift), q in zip(factors, modularities, strict=True):
+        if weight == 0.0 or scaled_vol == 0.0 or q == 0.0:
             continue
         if not math.isfinite(q):
             raise ValueError("Multiplex quality exceeds float64 range. Rescale the layer weights.")
-        term = Fraction(mass_mant) * Fraction(q)
-        if mass_exp >= 0:
-            term *= 1 << mass_exp
+        term = Fraction(weight) * Fraction(scaled_vol) * Fraction(q)
+        if exp_shift >= 0:
+            term *= 1 << exp_shift
         else:
-            term /= 1 << -mass_exp
+            term /= 1 << -exp_shift
         total += term
     try:
         quality = float(total)
@@ -188,6 +191,7 @@ def leiden_multiplex(
     n_iterations: int,
     rng: np.random.Generator,
     initial_membership: Any = None,
+    compute_quality: bool = True,
 ) -> SimpleNamespace:
     """Optimize one partition for the layer-weighted sum of RBConfiguration qualities."""
     n = _validate_layer_shapes(graphs)
@@ -250,6 +254,10 @@ def leiden_multiplex(
         _scaled_mass(w, v, shift, scale_exp)
         for w, v, shift, scale_exp in zip(weight_list, volumes, layer_shifts, layer_scale_exps, strict=True)
     ]
+    quality_factors = [
+        (w, v, scale_exp - shift)
+        for w, v, shift, scale_exp in zip(weight_list, volumes, layer_shifts, layer_scale_exps, strict=True)
+    ]
 
     active = [i for i in range(n_layers) if weight_list[i] > 0.0 and volumes[i] > 0.0]
     labels_out: cp.ndarray
@@ -299,29 +307,31 @@ def leiden_multiplex(
         labels_out = cp.arange(n, dtype=cp.int32)
         n_comms = n
 
-    modularity = [0.0] * n_layers
-    for i, (graph, weighted, val_shift, k_raw, vol, gamma) in enumerate(
-        zip(layer_graphs, layer_weighted, layer_shifts, k_raws, volumes, res_list, strict=True)
-    ):
-        if graph is None or k_raw is None or vol <= 0.0:
-            continue
-        modularity[i] = float(
-            _ld.multiplex_layer_modularity(
-                graph.indptr,
-                graph.indices,
-                graph.data,
-                weighted,
-                labels_out,
-                int(n_comms),
-                k_raw,
-                vol,
-                gamma,
-                stream,
-                val_shift=val_shift,
+    modularity: list[float] | None = None
+    quality: float | None = None
+    if compute_quality:
+        modularity = [0.0] * n_layers
+        for i, (graph, weighted, val_shift, k_raw, vol, gamma) in enumerate(
+            zip(layer_graphs, layer_weighted, layer_shifts, k_raws, volumes, res_list, strict=True)
+        ):
+            if graph is None or k_raw is None or vol <= 0.0:
+                continue
+            modularity[i] = float(
+                _ld.multiplex_layer_modularity(
+                    graph.indptr,
+                    graph.indices,
+                    graph.data,
+                    weighted,
+                    labels_out,
+                    int(n_comms),
+                    k_raw,
+                    vol,
+                    gamma,
+                    stream,
+                    val_shift=val_shift,
+                )
             )
-        )
-
-    quality = _sum_quality_terms(masses, modularity)
+        quality = _sum_quality_terms(quality_factors, modularity)
 
     membership, n_clusters = _size_ordered_codes(labels_out.get())
     return SimpleNamespace(

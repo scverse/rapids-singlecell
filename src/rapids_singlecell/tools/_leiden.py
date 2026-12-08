@@ -57,7 +57,6 @@ if TYPE_CHECKING:
 # copied to the device in chunks through pinned buffers.
 _HOST_ZERO_COPY = True
 _H2D_CHUNK_BYTES = 1 << 23
-_MAX_MASK_SIZE = np.iinfo(np.int32).max  # CuPy's boolean indexing counts positions in int32
 _WORKSPACE_CACHE_BYTES = 1 << 31  # see `_WORKSPACE_CACHE`; 0 disables it
 _N_ITER_WARN = 20  # above this: warn and run the -1 rule
 _MAX_RESOLUTION = 2.0**20  # bound of the integer no-overflow proof
@@ -260,7 +259,7 @@ def leiden(
     if is_multiplex:
         if directed:
             msg = "directed=True is not supported for multiplex/multilayer Leiden."
-            raise NotImplementedError(msg)
+            raise ValueError(msg)
         if use_dask:
             msg = "Multiplex Leiden does not support `use_dask=True`; it runs on one GPU with flavor='rsc'."
             raise ValueError(msg)
@@ -352,7 +351,7 @@ def leiden(
                 adata,
                 restrict_key,
                 restrict_categories=restrict_categories,
-                adjacency=_as_indexable_graph(adjacency),
+                adjacency=adjacency,
             )
     try:
         if flavor == "rsc":
@@ -420,40 +419,14 @@ def _leiden_labels(adata, part, *, restrict_to, indices):
     return pd.Categorical(values=groups.astype("U"), categories=natsorted(map(str, np.unique(groups))))
 
 
-def _coo_to_csr(graph):
-    """Convert COO to CSR without coalescing duplicates (keeps order for validation and `_canonicalize`)."""
-    device = cpx_sparse.issparse(graph)
-    xp, sp = (cp, cpx_sparse) if device else (np, sparse)
-    order = xp.argsort(graph.row, kind="stable")
-    indptr = xp.zeros(graph.shape[0] + 1, dtype=xp.int64)
-    xp.cumsum(xp.bincount(graph.row, minlength=graph.shape[0]), out=indptr[1:])
-    return sp.csr_matrix((graph.data[order], graph.col[order], indptr), shape=graph.shape)
-
-
-def _as_indexable_graph(graph):
-    if (sparse.issparse(graph) or cpx_sparse.issparse(graph)) and graph.format == "coo":
-        return _coo_to_csr(graph)
-    return graph
-
-
 def _restrict_graph(graph, indices):
     if cpx_sparse.issparse(graph):
         with cp.cuda.Device(graph.data.device.id):
-            if graph.format == "coo":
-                csr = _coo_to_csr(graph)
-            elif graph.format != "csr":
-                csr = graph.tocsr()
-            else:
-                csr = graph
+            csr = graph if graph.format == "csr" else graph.tocsr()
             idx = cp.asarray(indices)
             return csr[idx, :][:, idx]
     if sparse.issparse(graph):
-        if graph.format == "coo":
-            csr = _coo_to_csr(graph)
-        elif graph.format not in ("csr", "csc"):
-            csr = graph.tocsr()
-        else:
-            csr = graph
+        csr = graph if graph.format in ("csr", "csc") else graph.tocsr()
         return csr[indices, :][:, indices]
     if isinstance(graph, cp.ndarray):
         with cp.cuda.Device(graph.device.id):
@@ -560,7 +533,7 @@ def _leiden_layers(
                 adata,
                 restrict_to[0],
                 restrict_categories=restrict_to[1],
-                adjacency=_as_indexable_graph(graphs[0]),
+                adjacency=graphs[0],
             )
         graphs[1:] = [_restrict_graph(g, indices) for g in graphs[1:]]
     try:
@@ -572,6 +545,7 @@ def _leiden_layers(
             n_iterations=-1 if n_iterations > _N_ITER_WARN else n_iterations,
             rng=rng,
             initial_membership=initial_membership,
+            compute_quality=out is not True,
         )
     except BaseException as err:
         traceback.clear_frames(err.__traceback__)
@@ -1174,7 +1148,10 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                     graph = _drop_ignored_entries(graph, info["nnz_counted"])
                     graph.nnz = int(graph.indices.shape[0])
                 if graph.nnz:
-                    graph, asymmetric_underflow = _canonicalize(graph, info["wmax"], pinned_ptr=pinned.ptr)
+                    graph, asymmetric_underflow, can_scale_exp = _canonicalize(
+                        graph, info["wmax"], pinned_ptr=pinned.ptr
+                    )
+                    scale_exp += can_scale_exp
             else:
                 asymmetric_underflow = False
                 msg = "adjacency is not symmetric; clustering A + A.T instead."
@@ -1302,21 +1279,22 @@ def _canonicalize(
     max_weight: float = 0.0,
     *,
     pinned_ptr: int,
-) -> tuple[SimpleNamespace, bool]:
+) -> tuple[SimpleNamespace, bool, int]:
     """Sort rows and sum duplicates (fp64, stored order) on the device."""
     stream = cp.cuda.get_current_stream().ptr
     indptr_in = cp.asarray(graph.indptr)
     indices_in = cp.asarray(graph.indices)
     raw_data = cp.asarray(graph.data)
+    scale_exp = 0
     scale = 1.0
     lossy_threshold = 0.0
     if raw_data.dtype == np.float64 and graph.nnz > 1 and max_weight >= np.finfo(np.float64).max / (4.0 * graph.nnz):
         # Power-of-two scaling with conservative headroom keeps counted FP64
         # duplicate sums finite under sequential rounding without altering
         # modularity or fixed-point quantization.
-        shift = int(graph.nnz).bit_length() + 2
-        scale = float(np.ldexp(1.0, -shift))
-        candidate = float(np.ldexp(np.finfo(np.float64).tiny, shift))
+        scale_exp = int(graph.nnz).bit_length() + 2
+        scale = float(np.ldexp(1.0, -scale_exp))
+        candidate = float(np.ldexp(np.finfo(np.float64).tiny, scale_exp))
         if bool(cp.any((raw_data > 0.0) & (raw_data < candidate))):
             lossy_threshold = candidate
     res = _ld.canonicalize(
@@ -1341,7 +1319,7 @@ def _canonicalize(
     else:
         indptr, indices, out_data = res
         asymmetric_underflow = False
-    return SimpleNamespace(indptr=indptr, indices=indices, data=out_data, host=False), asymmetric_underflow
+    return SimpleNamespace(indptr=indptr, indices=indices, data=out_data, host=False), asymmetric_underflow, scale_exp
 
 
 def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> tuple[SimpleNamespace, int]:

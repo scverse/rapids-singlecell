@@ -93,21 +93,136 @@ struct MpxLayerView {
         return ix64 ? static_cast<int>(static_cast<const i64*>(indices)[j])
                     : static_cast<const int*>(indices)[j];
     }
+    __device__ __forceinline__ i64 get_col_i64(i64 j) const {
+        return ix64 ? static_cast<const i64*>(indices)[j]
+                    : static_cast<i64>(static_cast<const int*>(indices)[j]);
+    }
+    __device__ __forceinline__ double get_raw_val(i64 j) const {
+        return wf64 ? static_cast<const double*>(data)[j]
+                    : static_cast<double>(static_cast<const float*>(data)[j]);
+    }
     __device__ __forceinline__ double get_val(i64 j) const {
         if (!weighted) {
             const bool nz = wf64 ? (static_cast<const double*>(data)[j] != 0.0)
                                  : (static_cast<const float*>(data)[j] != 0.0f);
             return nz ? 1.0 : 0.0;
         }
-        const double w =
-            wf64 ? static_cast<const double*>(data)[j]
-                 : static_cast<double>(static_cast<const float*>(data)[j]);
+        const double w = get_raw_val(j);
         if (!(w > 0.0)) return 0.0;
         if (val_shift == 0) return w;
         const double sw = scalbn(w, val_shift);
         return sw > 0.0 ? sw : __longlong_as_double(1ll);
     }
 };
+
+constexpr u32 kMpxErrIndptr = 1u << 0;
+constexpr u32 kMpxErrIndices = 1u << 1;
+constexpr u32 kMpxErrData = 1u << 2;
+constexpr u32 kMpxErrKnorm = 1u << 3;
+constexpr u32 kMpxErrAlpha = 1u << 4;
+constexpr u32 kMpxErrLabels = 1u << 5;
+constexpr u32 kMpxErrKraw = 1u << 6;
+
+template <typename Arr>
+inline void mpx_require_current_device(const Arr& arr, int cur_dev,
+                                       const char* name) {
+    const int dt = arr.device_type();
+    if (dt != nb::device::cuda::value &&
+        dt != nb::device::cuda_managed::value) {
+        throw std::invalid_argument(
+            std::string("leiden: ") + name +
+            " must be a CUDA array on the current device");
+    }
+    if (dt == nb::device::cuda::value && arr.device_id() != cur_dev) {
+        throw std::invalid_argument(
+            std::string("leiden: ") + name + " is on CUDA device " +
+            std::to_string(arr.device_id()) + ", expected current device " +
+            std::to_string(cur_dev));
+    }
+}
+
+template <typename Arr>
+inline void mpx_require_cpu_or_current_device(const Arr& arr, int cur_dev,
+                                              const char* name) {
+    if (arr.device_type() == nb::device::cpu::value) return;
+    mpx_require_current_device(arr, cur_dev, name);
+}
+
+inline void mpx_throw_validation_error(u32 err, const char* fn) {
+    if (!err) return;
+    if (err & kMpxErrIndptr) {
+        throw std::invalid_argument(
+            std::string(fn) +
+            ": invalid CSR indptr (must satisfy indptr[0] == 0, "
+            "indptr[n] == nnz, and 0 <= indptr[v] <= indptr[v+1] <= nnz)");
+    }
+    if (err & kMpxErrIndices) {
+        throw std::invalid_argument(
+            std::string(fn) +
+            ": invalid CSR indices (must satisfy 0 <= indices[j] < n)");
+    }
+    if (err & kMpxErrData) {
+        throw std::invalid_argument(
+            std::string(fn) +
+            ": invalid CSR data (weights must be finite and non-negative)");
+    }
+    if (err & kMpxErrKnorm) {
+        throw std::invalid_argument(
+            std::string(fn) +
+            ": invalid k_norm (values must be finite and non-negative)");
+    }
+    if (err & kMpxErrAlpha) {
+        throw std::invalid_argument(
+            std::string(fn) +
+            ": invalid alpha (values must be finite and non-negative)");
+    }
+    if (err & kMpxErrLabels) {
+        throw std::invalid_argument(
+            std::string(fn) +
+            ": invalid labels (must satisfy 0 <= labels[v] < C)");
+    }
+    if (err & kMpxErrKraw) {
+        throw std::invalid_argument(
+            std::string(fn) +
+            ": invalid k_raw (values must be finite and non-negative)");
+    }
+}
+
+__global__ void mpx_validate_layer_view_kernel(MpxLayerView g,
+                                               const int* __restrict__ labels,
+                                               i64 C,
+                                               const double* __restrict__ k_raw,
+                                               u32* __restrict__ err_flags) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    const i64 tid0 = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+    u32 local_err = 0u;
+    if (tid0 == 0) {
+        if (g.get_indptr(0) != 0 || g.get_indptr(g.n) != g.nnz)
+            local_err |= kMpxErrIndptr;
+    }
+    for (i64 v = tid0; v < g.n; v += stride) {
+        const i64 b = g.get_indptr(v);
+        const i64 e = g.get_indptr(v + 1);
+        if (b < 0 || e < b || e > g.nnz) local_err |= kMpxErrIndptr;
+        if (labels != nullptr) {
+            const int c = labels[v];
+            if (c < 0 || static_cast<i64>(c) >= C) local_err |= kMpxErrLabels;
+        }
+        if (k_raw != nullptr) {
+            const double kv = k_raw[v];
+            if (!isfinite(kv) || kv < 0.0) local_err |= kMpxErrKraw;
+        }
+    }
+    for (i64 j = tid0; j < g.nnz; j += stride) {
+        const i64 u = g.get_col_i64(j);
+        if (u < 0 || u >= g.n) local_err |= kMpxErrIndices;
+        if (g.weighted) {
+            const double w = g.get_raw_val(j);
+            if (!isfinite(w) || w < 0.0) local_err |= kMpxErrData;
+        }
+    }
+    if (local_err) atomicOr(err_flags, local_err);
+}
 
 inline MpxLayerView make_layer_view(const nb::ndarray<nb::c_contig>& indptr,
                                     const nb::ndarray<nb::c_contig>& indices,
@@ -119,25 +234,26 @@ inline MpxLayerView make_layer_view(const nb::ndarray<nb::c_contig>& indptr,
     nb_require(indices.ndim() == 1 && data.ndim() == 1 &&
                    indices.size() == data.size(),
                "indices and data must be 1-D with equal length");
-    auto check_dev = [](const nb::ndarray<nb::c_contig>& a) {
-        const int dt = a.device_type();
-        if (dt == nb::device::cpu::value) {
+    nb_require(std::isfinite(scale) && scale >= 0.0,
+               "scale must be finite and non-negative");
+    const int cur_dev = current_cuda_device();
+    auto check_dev = [&](const nb::ndarray<nb::c_contig>& a, const char* name) {
+        if (a.device_type() == nb::device::cpu::value) {
             require_pageable_access();
-        } else if (dt != nb::device::cuda::value &&
-                   dt != nb::device::cuda_managed::value) {
-            throw std::invalid_argument(
-                "leiden: unsupported array device for multiplex layer");
+        } else {
+            mpx_require_current_device(a, cur_dev, name);
         }
     };
-    check_dev(indptr);
-    check_dev(indices);
-    check_dev(data);
+    check_dev(indptr, "indptr");
+    check_dev(indices, "indices");
+    check_dev(data, "data");
 
     MpxLayerView v;
     v.indptr = indptr.data();
     v.indices = indices.data();
     v.data = data.data();
     v.n = static_cast<i64>(indptr.size()) - 1;
+    nb_require(v.n < kMaxVertices, "graph too large: n must be < 2^30");
     v.nnz = static_cast<i64>(indices.size());
     v.scale = scale;
     v.val_shift = val_shift;
@@ -435,10 +551,10 @@ __global__ void mpx_fuse_heavy_emit_kernel(
     const int* __restrict__ chunk_rows, int n_chunk,
     const i64* __restrict__ seg_off,  // [n_chunk * L + 1]
     u64* __restrict__ keys, double* __restrict__ vals) {
-    const int total_segs = n_chunk * L;
-    for (int s = blockIdx.x; s < total_segs; s += gridDim.x) {
-        const int lr = s / L;
-        const int l = s % L;
+    const i64 total_segs = static_cast<i64>(n_chunk) * L;
+    for (i64 s = blockIdx.x; s < total_segs; s += gridDim.x) {
+        const int lr = static_cast<int>(s / L);
+        const int l = static_cast<int>(s % L);
         const i64 v = chunk_rows[lr];
         const i64 b = layers[l].get_indptr(v);
         const i64 e = layers[l].get_indptr(v + 1);
@@ -709,8 +825,34 @@ inline nb::dict run_multiplex_layer_stats(
     int val_shift = 0) {
     MpxLayerView g =
         make_layer_view(indptr, indices, data, use_weights, 1.0, val_shift);
-    nb_require(static_cast<i64>(k_out.size()) == g.n,
-               "k_out must have length n");
+    nb_require(k_out.ndim() == 1 && static_cast<i64>(k_out.size()) == g.n,
+               "k_out must be 1-D of length n");
+    const int cur_dev = current_cuda_device();
+    mpx_require_current_device(k_out, cur_dev, "k_out");
+
+    auto empty = nb::module_::import_("cupy").attr("empty");
+    nb::object err_o = empty(1, "uint32");
+    auto err_buf = nb::cast<nb::ndarray<u32, nb::c_contig>>(err_o);
+    u32 h_err = 0u;
+    {
+        nb::gil_scoped_release release;
+        const auto s = (cudaStream_t)stream;
+        run_synced(s, [&] {
+            cuda_check(cudaMemsetAsync(err_buf.data(), 0, sizeof(u32), s),
+                       "multiplex_layer_stats: clear err");
+            const i64 n_chk = std::max<i64>(std::max<i64>(g.n, g.nnz), 1);
+            mpx_validate_layer_view_kernel<<<grid_items(n_chk), kBlock, 0, s>>>(
+                g, nullptr, 0, nullptr, err_buf.data());
+            CUDA_CHECK_LAST_ERROR(mpx_validate_layer_view_kernel);
+            cuda_check(cudaMemcpyAsync(&h_err, err_buf.data(), sizeof(u32),
+                                       cudaMemcpyDeviceToHost, s),
+                       "multiplex_layer_stats: read err");
+            cuda_check(cudaStreamSynchronize(s),
+                       "multiplex_layer_stats: sync err");
+        });
+    }
+    mpx_throw_validation_error(h_err, "multiplex_layer_stats");
+
     nb::dict res;
     if (g.n == 0 || g.nnz == 0) {
         if (g.n > 0) {
@@ -727,7 +869,6 @@ inline nb::dict run_multiplex_layer_stats(
         return res;
     }
 
-    auto empty = nb::module_::import_("cupy").attr("empty");
     nb::object row_min_o = empty(g.n, "float64");
     nb::object heavy_o = empty(g.n, "int32");
     nb::object out_o = empty(sizeof(MpxStatsOut), "uint8");
@@ -793,6 +934,7 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
                                          std::uintptr_t stream) {
     const int L = static_cast<int>(layer_tuples.size());
     nb_require(L >= 1, "multiplex_fuse requires at least 1 active layer");
+    nb_require(n >= 0 && n < kMaxVertices, "n must be in [0, 2^30)");
     std::vector<MpxLayerView> h_layers(static_cast<std::size_t>(L));
     for (int l = 0; l < L; ++l) {
         nb::tuple tup = nb::cast<nb::tuple>(layer_tuples[l]);
@@ -811,6 +953,31 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
 
     auto empty = nb::module_::import_("cupy").attr("empty");
     const auto s = (cudaStream_t)stream;
+
+    nb::object err_o = empty(1, "uint32");
+    auto err_buf = nb::cast<nb::ndarray<u32, nb::c_contig>>(err_o);
+    u32 h_err = 0u;
+    {
+        nb::gil_scoped_release release;
+        run_synced(s, [&] {
+            cuda_check(cudaMemsetAsync(err_buf.data(), 0, sizeof(u32), s),
+                       "multiplex_fuse: clear err");
+            for (int l = 0; l < L; ++l) {
+                const MpxLayerView& g = h_layers[static_cast<std::size_t>(l)];
+                const i64 n_chk = std::max<i64>(std::max<i64>(g.n, g.nnz), 1);
+                mpx_validate_layer_view_kernel<<<grid_items(n_chk), kBlock, 0,
+                                                 s>>>(g, nullptr, 0, nullptr,
+                                                      err_buf.data());
+                CUDA_CHECK_LAST_ERROR(mpx_validate_layer_view_kernel);
+            }
+            cuda_check(cudaMemcpyAsync(&h_err, err_buf.data(), sizeof(u32),
+                                       cudaMemcpyDeviceToHost, s),
+                       "multiplex_fuse: read err");
+            cuda_check(cudaStreamSynchronize(s), "multiplex_fuse: sync err");
+        });
+    }
+    mpx_throw_validation_error(h_err, "multiplex_fuse");
+
     if (n == 0) {
         nb::object ip_o = empty(1, "int64");
         cuda_check(cudaMemsetAsync(
@@ -1165,14 +1332,45 @@ inline double run_multiplex_layer_modularity(
     double gamma, std::uintptr_t stream, int val_shift = 0) {
     MpxLayerView g =
         make_layer_view(indptr, indices, data, use_weights, 1.0, val_shift);
-    if (g.n == 0 || g.nnz == 0 || volume <= 0.0) return 0.0;
-    nb_require(static_cast<i64>(labels.size()) == g.n,
-               "labels must have length n");
-    nb_require(static_cast<i64>(k_raw.size()) == g.n,
-               "k_raw must have length n");
+    nb_require(labels.ndim() == 1 && static_cast<i64>(labels.size()) == g.n,
+               "labels must be 1-D of length n");
+    nb_require(k_raw.ndim() == 1 && static_cast<i64>(k_raw.size()) == g.n,
+               "k_raw must be 1-D of length n");
+    nb_require(C >= 0 && (g.n == 0 || C >= 1),
+               "C must be >= 1 when n > 0 (and >= 0 when n == 0)");
+    nb_require(std::isfinite(volume) && volume >= 0.0,
+               "volume must be finite and non-negative");
+    nb_require(std::isfinite(gamma), "gamma must be finite");
+    const int cur_dev = current_cuda_device();
+    mpx_require_current_device(labels, cur_dev, "labels");
+    mpx_require_current_device(k_raw, cur_dev, "k_raw");
 
     auto empty = nb::module_::import_("cupy").attr("empty");
     const auto s = (cudaStream_t)stream;
+
+    nb::object err_o = empty(1, "uint32");
+    auto err_buf = nb::cast<nb::ndarray<u32, nb::c_contig>>(err_o);
+    u32 h_err = 0u;
+    {
+        nb::gil_scoped_release release;
+        run_synced(s, [&] {
+            cuda_check(cudaMemsetAsync(err_buf.data(), 0, sizeof(u32), s),
+                       "multiplex_layer_modularity: clear err");
+            const i64 n_chk = std::max<i64>(std::max<i64>(g.n, g.nnz), 1);
+            mpx_validate_layer_view_kernel<<<grid_items(n_chk), kBlock, 0, s>>>(
+                g, g.n > 0 ? labels.data() : nullptr, C,
+                g.n > 0 ? k_raw.data() : nullptr, err_buf.data());
+            CUDA_CHECK_LAST_ERROR(mpx_validate_layer_view_kernel);
+            cuda_check(cudaMemcpyAsync(&h_err, err_buf.data(), sizeof(u32),
+                                       cudaMemcpyDeviceToHost, s),
+                       "multiplex_layer_modularity: read err");
+            cuda_check(cudaStreamSynchronize(s),
+                       "multiplex_layer_modularity: sync err");
+        });
+    }
+    mpx_throw_validation_error(h_err, "multiplex_layer_modularity");
+
+    if (g.n == 0 || g.nnz == 0 || volume <= 0.0) return 0.0;
 
     nb::object row_l_o = empty(g.n, "float64");
     nb::object heavy_o = empty(g.n, "int32");
