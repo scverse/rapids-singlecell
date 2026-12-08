@@ -121,104 +121,51 @@ def test_convert_complex_matrix_by_shard(tmp_path, monkeypatch):
 
 
 @needs_zarr_kvikio
-def test_convert_3d_array_chunked(tmp_path, monkeypatch):
-    img = np.arange(12 * 8 * 3, dtype=np.uint8).reshape(12, 8, 3)
-    src, dst = tmp_path / "src.zarr", tmp_path / "dst.zarr"
-    root = zarr.open_group(src, mode="w")
-    ad.io.write_elem(root, "X", np.eye(2, dtype=np.float32))
-    uns = root.create_group("uns")
-    uns.attrs.update({"encoding-type": "dict", "encoding-version": "0.1.0"})
-    arr = uns.create_array("img", data=img, chunks=(3, 8, 3))
-    arr.attrs.update({"encoding-type": "array", "encoding-version": "0.2.0", "custom": "meta"})
+def test_convert_zarr_slots(tmp_path, monkeypatch):
+    adata = make_adata("csr", n_obs=16, n_vars=12)
+    adata.layers["counts"] = adata.X.copy()
+    adata.layers["dense"] = np.arange(16 * 12, dtype=np.float32).reshape(16, 12)
+    adata.obsm["X_pca"] = np.arange(32, dtype=np.float32).reshape(16, 2)
+    adata.varm["PCs"] = np.arange(24, dtype=np.float32).reshape(12, 2)
+    adata.obsp["connectivities"] = sparse.eye(16, format="csr", dtype=np.float32)
+    adata.varp["covariance"] = np.eye(12, dtype=np.float32)
+    adata.uns["info"] = {"img": np.arange(24, dtype=np.uint8).reshape(2, 4, 3), "k": "v"}
+    adata.raw = adata.copy()
 
-    slices_per_read = []
-    getitem = zarr.Array.__getitem__
+    converted_paths: list[str] = []
+    orig_convert = zk.convert_array
 
-    def record_read(array, key):
-        block = getitem(array, key)
-        if array.store.root == src and array.path == "uns/img":
-            slices_per_read.append(block.shape[0])
-        return block
+    def record_convert(src_arr, dst_g, key, **kwargs):
+        converted_paths.append(src_arr.path)
+        return orig_convert(src_arr, dst_g, key, **kwargs)
 
-    monkeypatch.setattr(zarr.Array, "__getitem__", record_read)
-    rio.convert_zarr(src, dst)
-    assert slices_per_read
-    assert max(slices_per_read) <= 3
-    converted = zarr.open_group(dst, mode="r")["uns"]["img"]
-    np.testing.assert_array_equal(converted[:], img)
-    assert dict(converted.attrs) == dict(arr.attrs)
+    monkeypatch.setattr(zk, "convert_array", record_convert)
+    dst = convert(adata, tmp_path)
+    assert set(converted_paths) == {
+        "X/indptr",
+        "X/data",
+        "X/indices",
+        "layers/counts/indptr",
+        "layers/counts/data",
+        "layers/counts/indices",
+        "layers/dense",
+        "raw/X/indptr",
+        "raw/X/data",
+        "raw/X/indices",
+    }
 
-
-@needs_zarr_kvikio
-def test_convert_3d_array_bounded_trailing_axes(tmp_path, monkeypatch):
-    img = np.arange(16 * 16, dtype=np.uint8).reshape(1, 16, 16)
-    src, dst = tmp_path / "src.zarr", tmp_path / "dst.zarr"
-    root = zarr.open_group(src, mode="w")
-    ad.io.write_elem(root, "X", np.eye(2, dtype=np.float32))
-    uns = root.create_group("uns")
-    uns.attrs.update({"encoding-type": "dict", "encoding-version": "0.1.0"})
-    arr = uns.create_array("img", data=img, chunks=(1, 4, 4))
-    arr.attrs.update({"encoding-type": "array", "encoding-version": "0.2.0", "custom": "meta"})
-
-    read_bytes = []
-    getitem = zarr.Array.__getitem__
-
-    def record_read(array, key):
-        block = getitem(array, key)
-        if array.store.root == src and array.path == "uns/img":
-            read_bytes.append(block.nbytes)
-        return block
-
-    monkeypatch.setattr(_convert, "_MAX_ND_COPY_BYTES", 64)
-    monkeypatch.setattr(zarr.Array, "__getitem__", record_read)
-    rio.convert_zarr(src, dst)
-    assert read_bytes
-    assert max(read_bytes) <= 64
-    converted = zarr.open_group(dst, mode="r")["uns"]["img"]
-    np.testing.assert_array_equal(converted[:], img)
-    assert dict(converted.attrs) == dict(arr.attrs)
-
-
-@needs_zarr_kvikio
-@pytest.mark.parametrize(
-    ("dtype", "sentinel", "corrupted_value"),
-    [
-        (np.float32, np.nan, -999.0),
-        (np.complex64, complex(1.0, np.nan), complex(2.0, np.nan)),
-        (np.complex128, complex(1.0, np.nan), complex(2.0, np.nan)),
-    ],
-)
-def test_convert_3d_array_verify(tmp_path, monkeypatch, dtype, sentinel, corrupted_value):
-    img = np.arange(2 * 4 * 3, dtype=dtype).reshape(2, 4, 3)
-    img[0, 0, 0] = sentinel
-    src, dst_ok, dst_bad = tmp_path / "src.zarr", tmp_path / "dst_ok.zarr", tmp_path / "dst_bad.zarr"
-    root = zarr.open_group(src, mode="w")
-    ad.io.write_elem(root, "X", np.eye(2, dtype=np.float32))
-    uns = root.create_group("uns")
-    uns.attrs.update({"encoding-type": "dict", "encoding-version": "0.1.0"})
-    arr = uns.create_array("img", data=img, chunks=(1, 4, 3))
-    arr.attrs.update({"encoding-type": "array", "encoding-version": "0.2.0"})
-
-    rio.convert_zarr(src, dst_ok, verify=True)
-    actual_ok = zarr.open_group(dst_ok, mode="r")["uns"]["img"][:]
-    if np.iscomplexobj(img):
-        np.testing.assert_array_equal(actual_ok.real, img.real)
-        np.testing.assert_array_equal(actual_ok.imag, img.imag)
-    else:
-        np.testing.assert_array_equal(actual_ok, img)
-
-    setitem = zarr.Array.__setitem__
-
-    def corrupt_write(array, key, value):
-        if array.store.root == dst_bad and array.path == "uns/img":
-            corrupted = np.array(value, copy=True)
-            corrupted.flat[0] = corrupted_value
-            return setitem(array, key, corrupted)
-        return setitem(array, key, value)
-
-    monkeypatch.setattr(zarr.Array, "__setitem__", corrupt_write)
-    with pytest.raises(ValueError, match="Verification failed"):
-        rio.convert_zarr(src, dst_bad, verify=True)
+    converted = ad.io.read_zarr(dst)
+    assert (converted.layers["counts"] != adata.layers["counts"]).nnz == 0
+    np.testing.assert_array_equal(converted.layers["dense"], adata.layers["dense"])
+    assert (converted.raw.X != adata.raw.X).nnz == 0
+    pd.testing.assert_frame_equal(converted.raw.var, adata.raw.var)
+    np.testing.assert_array_equal(converted.raw.varm["PCs"], adata.raw.varm["PCs"])
+    np.testing.assert_array_equal(converted.obsm["X_pca"], adata.obsm["X_pca"])
+    np.testing.assert_array_equal(converted.varm["PCs"], adata.varm["PCs"])
+    assert (converted.obsp["connectivities"] != adata.obsp["connectivities"]).nnz == 0
+    np.testing.assert_array_equal(converted.varp["covariance"], adata.varp["covariance"])
+    np.testing.assert_array_equal(converted.uns["info"]["img"], adata.uns["info"]["img"])
+    assert converted.uns["info"]["k"] == "v"
 
 
 @needs_zarr_kvikio

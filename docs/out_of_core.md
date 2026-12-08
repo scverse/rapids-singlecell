@@ -82,7 +82,7 @@ rsc.io.convert_zarr("data.zarr", "data_gpu.zarr")
 ```
 
 - Local stores (`LocalStore`) with small Zstd-compressed (or uncompressed) chunks grouped into shards qualify for GPU decoding; {func}`~rapids_singlecell.io.check` verifies both `read_lazy` dtype/encoding compatibility and local GPU-read eligibility.
-- {func}`~rapids_singlecell.io.convert_zarr` streams an existing AnnData Zarr store into an optimized sharded Zstd layout while preserving dtype and sparse orientation (`chunk_bytes` and `chunks_per_shard` tune on-disk layout; `read_lazy(..., chunks=...)` controls Dask block size).
+- {func}`~rapids_singlecell.io.convert_zarr` streams expression matrices (`X`, `layers`, and `raw.X`) in an existing AnnData Zarr store into an optimized sharded Zstd layout while copying other elements unchanged and preserving dtype and sparse orientation (`chunk_bytes` and `chunks_per_shard` tune on-disk layout; `read_lazy(..., chunks=...)` controls Dask block size).
 - {func}`~rapids_singlecell.dask.start_cluster` enables GPU reads on workers automatically when dependencies are available (`gpu_reads="auto"`); pass `gpu_reads=True` to require them or `gpu_reads=False` to skip activation.
 
 ````{dropdown} Advanced GPU I/O (custom clusters, GDS, and single-process reads)

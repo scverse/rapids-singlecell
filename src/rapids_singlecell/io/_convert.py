@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from os import PathLike
 from pathlib import Path, PurePath, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
@@ -32,19 +31,20 @@ def convert_zarr(
 ) -> None:
     """Rewrite an AnnData zarr store so it can be read fast on the GPU.
 
-    The new store has the same AnnData content, with `X` laid out for GPU decoding by zarr-kvikio.
+    The new store has the same AnnData content, with `X`, `layers`, and `raw.X` laid out
+    for GPU decoding by zarr-kvikio.
 
-    * It is zstd-compressed (which nvCOMP decodes on the GPU), in chunks of `chunk_bytes`:
-      nvCOMP decodes every chunk with a single thread block, so large chunks decode slowly.
-      A sparse `X` is chunked along `data`, `indices` and `indptr`; a dense `X` by whole rows
-      (or row pieces, if a single row is larger than `chunk_bytes`).
+    * Each converted matrix is zstd-compressed (which nvCOMP decodes on the GPU), in chunks
+      of `chunk_bytes`: nvCOMP decodes every chunk with a single thread block, so large chunks
+      decode slowly. A sparse matrix is chunked along `data`, `indices` and `indptr`; a dense
+      matrix by whole rows (or row pieces, if a single row is larger than `chunk_bytes`).
     * The chunks are sharded, `chunks_per_shard` per file, so a read opens a few files
       instead of one per chunk.
     * Sparse indices and offsets use signed 32- or 64-bit integers for SciPy compatibility.
 
-    Other matrices (e.g. in `layers`, `raw`, `obsm` or `obsp`) are streamed the same way,
-    so none is read into memory at once; all other elements (`obs`, `var`, `uns`, …)
-    are copied unchanged.
+    `X`, `layers`, and `raw.X` are streamed shard by shard into GPU-direct Zarr layout,
+    while all other elements (`obs`, `var`, `obsm`, `varm`, `obsp`, `varp`, `uns`,
+    `raw.var`, `raw.varm`, …) are copied unchanged.
     Conversions run one at a time per process. Other Zarr reads in this process see the
     temporary CPU buffer and codec settings during conversion.
 
@@ -93,7 +93,23 @@ def convert_zarr(
         dst_g = zarr.open_group(dst, mode="w-", zarr_format=3)
         dst_g.attrs.update({"encoding-type": "anndata", "encoding-version": "0.1.0"})
         for key, elem in src_g.members():
-            _copy(zk, elem, dst_g, key, opts)
+            if key == "X":
+                _convert_matrix(zk, elem, dst_g, key, opts)
+            elif key == "layers" and isinstance(elem, zarr.Group):
+                sub = dst_g.create_group(key)
+                sub.attrs.update(dict(elem.attrs))
+                for k, child in elem.members():
+                    _convert_matrix(zk, child, sub, k, opts)
+            elif key == "raw" and isinstance(elem, zarr.Group):
+                sub = dst_g.create_group(key)
+                sub.attrs.update(dict(elem.attrs))
+                for k, child in elem.members():
+                    if k == "X":
+                        _convert_matrix(zk, child, sub, k, opts)
+                    else:
+                        ad.io.write_elem(sub, k, ad.io.read_elem(child))
+            else:
+                ad.io.write_elem(dst_g, key, ad.io.read_elem(elem))
         zarr.consolidate_metadata(dst_g.store_path)
 
 
@@ -196,74 +212,16 @@ def _store_location(store: StoreLike) -> tuple[object, PurePath] | None:
     return None
 
 
-# elements whose children are copied one by one, so no matrix is read into memory at once
-_MAPPINGS = {"dict", "raw"}
-_MAX_ND_COPY_BYTES = 64 << 20
-
-
-def _copy(zk: Any, elem: zarr.Array | zarr.Group, dst_g: zarr.Group, key: str, opts: dict[str, Any]) -> None:
+def _convert_matrix(zk: Any, elem: zarr.Array | zarr.Group, dst_g: zarr.Group, key: str, opts: dict[str, Any]) -> None:
     enc = elem.attrs.get("encoding-type")
     if enc in _SPARSE_ENCODINGS and isinstance(elem, zarr.Group):
         _convert_sparse(zk, elem, dst_g.create_group(key), opts)
-    elif enc in _MAPPINGS and isinstance(elem, zarr.Group):
-        sub = dst_g.create_group(key)
-        sub.attrs.update(dict(elem.attrs))
-        for k, child in elem.members():
-            _copy(zk, child, sub, k, opts)
     elif (
-        enc == "array" and isinstance(elem, zarr.Array) and elem.ndim >= 1 and elem.dtype.kind in "biufc" and elem.size
+        enc == "array" and isinstance(elem, zarr.Array) and elem.ndim == 2 and elem.dtype.kind in "biufc" and elem.size
     ):
-        if elem.ndim == 2:
-            zk.convert_array(elem, dst_g, key, **opts)
-        else:
-            _copy_array_chunked(elem, dst_g, key, verify=opts["verify"])
+        zk.convert_array(elem, dst_g, key, **opts)
     else:
         ad.io.write_elem(dst_g, key, ad.io.read_elem(elem))
-
-
-def _copy_array_chunked(src: zarr.Array, dst_g: zarr.Group, key: str, *, verify: bool = True) -> None:
-    dst_arr = dst_g.create_array(
-        key,
-        shape=src.shape,
-        chunks=src.chunks,
-        shards=src.shards,
-        dtype=src.dtype,
-    )
-    dst_arr.attrs.update(dict(src.attrs))
-    max_elems = max(1, _MAX_ND_COPY_BYTES // max(1, src.dtype.itemsize))
-    tile = [min(c, s) for c, s in zip(src.chunks, src.shape, strict=True)]
-    prod = math.prod(tile)
-    if prod > max_elems:
-        for i in range(src.ndim):
-            if prod <= max_elems:
-                break
-            other = prod // tile[i]
-            tile[i] = max(1, max_elems // other)
-            prod = other * tile[i]
-    else:
-        for i in range(src.ndim - 1, -1 if src.ndim == 1 else 0, -1):
-            mult = max_elems // prod
-            if mult > 1 and tile[i] < src.shape[i]:
-                other = prod // tile[i]
-                tile[i] = min(src.shape[i], tile[i] * mult)
-                prod = other * tile[i]
-    equal_nan = src.dtype.kind == "f"
-    grid = tuple((s + t - 1) // t for s, t in zip(src.shape, tile, strict=True))
-    for idx in np.ndindex(*grid):
-        slc = tuple(slice(i * t, min((i + 1) * t, s)) for i, t, s in zip(idx, tile, src.shape, strict=True))
-        buf = np.asarray(src[slc])
-        dst_arr[slc] = buf
-        if verify:
-            actual = np.asarray(dst_arr[slc])
-            if src.dtype.kind == "c":
-                ok = np.array_equal(buf.real, actual.real, equal_nan=True) and np.array_equal(
-                    buf.imag, actual.imag, equal_nan=True
-                )
-            else:
-                ok = np.array_equal(buf, actual, equal_nan=equal_nan)
-            if not ok:
-                msg = f"Verification failed for `{key}` at slice {slc}"
-                raise ValueError(msg)
 
 
 def _convert_sparse(zk: Any, sx: zarr.Group, dx: zarr.Group, opts: dict[str, Any]) -> None:
