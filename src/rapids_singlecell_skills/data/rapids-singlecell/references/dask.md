@@ -5,6 +5,8 @@ Use managed memory for moderate overflow, and Dask when data exceed host-backed 
 
 ## Cluster
 
+Prefer `client = rsc.dask.start_cluster()` for a local multi-GPU cluster, or configure `LocalCUDACluster` manually:
+
 ```python
 from dask.distributed import Client
 from dask_cuda import LocalCUDACluster
@@ -12,7 +14,7 @@ from dask_cuda import LocalCUDACluster
 cluster = LocalCUDACluster(
     CUDA_VISIBLE_DEVICES="0,1",
     threads_per_worker=1,
-    rmm_pool_size="80%",  # or rmm_managed_memory=True for capacity
+    rmm_pool_size=0.8,  # or rmm_managed_memory=True for capacity
     rmm_allocator_external_lib_list=["cupy"],
 )
 client = Client(cluster)
@@ -20,7 +22,7 @@ client = Client(cluster)
 
 - Workers get RMM from the cluster arguments.
   `rmm.reinitialize` in the notebook process does not reach them.
-- `protocol="ucx"` enables NVLink but cannot be combined with managed memory.
+- `protocol="ucx"` enables NVLink peer-to-peer transfers, but requires RMM's pool allocator (`rmm_async=False`, or a nonzero `pool_size` in `start_cluster` / `rmm_pool_size` in `LocalCUDACluster`) and must not be combined with `rmm_async=True` or `rmm_managed_memory=True`.
   TCP is the robust default.
 
 ## Load lazily
@@ -55,7 +57,6 @@ For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocess
 - `persist()` after filtering only if the result fits across workers, and call `adata.X.compute_chunk_sizes()` after row filtering.
 - `compute()` only reduced results, because it gathers everything onto the client GPU.
 - On OOM, shrink chunks and task concurrency before adding workers.
-- CuPy sparse blocks hold at most 2**31 - 1 nonzeros, which row chunks avoid.
 
 ## Multi-GPU without Dask
 
