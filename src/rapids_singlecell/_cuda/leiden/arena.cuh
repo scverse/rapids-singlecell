@@ -572,10 +572,14 @@ inline std::size_t arena_bytes(const LayoutParams& p) {
 // Device blocks of the caller's allocator (both called with the stream's work
 // that used a freed block ordered or finished). `free_nothrow`, when set,
 // frees best-effort without letting exceptions escape (used from destructors).
+// `on_unwind`, when set, is invoked before stream sync during exception
+// unwinding (e.g., to abort active NCCL communicators before syncing).
 struct ArenaGrower {
     std::function<void*(std::size_t)> alloc;
     std::function<void(void*)> free;
     std::function<void(void*)> free_nothrow;
+    void (*on_unwind)(void*) noexcept = nullptr;
+    void* on_unwind_ctx = nullptr;
 };
 
 struct GiantTempBlock {
@@ -599,6 +603,7 @@ struct GiantTempBlock {
         p = nullptr;
         const cudaError_t err = cudaStreamSynchronize(s);
         if (err != cudaSuccess) {
+            if (grow && grow->on_unwind) grow->on_unwind(grow->on_unwind_ctx);
             free_nothrow(ptr);
             cuda_check(err, "leiden: giant temp sync");
         }
@@ -612,6 +617,9 @@ struct GiantTempBlock {
         if (!p) return;
         char* ptr = p;
         p = nullptr;
+        if (std::uncaught_exceptions() > 0 && grow && grow->on_unwind) {
+            grow->on_unwind(grow->on_unwind_ctx);
+        }
         cudaStreamSynchronize(s);
         cudaGetLastError();
         free_nothrow(ptr);
@@ -626,6 +634,9 @@ struct GiantTempBlock {
             if (p) {
                 char* ptr = p;
                 p = nullptr;
+                if (std::uncaught_exceptions() > 0 && grow && grow->on_unwind) {
+                    grow->on_unwind(grow->on_unwind_ctx);
+                }
                 cudaStreamSynchronize(s);
                 cudaGetLastError();
                 free_nothrow(ptr);
@@ -676,6 +687,32 @@ struct LevelArena {
     void reset() {
         restore(0);
         release_top();
+    }
+    void reset_nothrow() noexcept {
+        bottom = 0;
+        bnext = 0;
+        tnext = 0;
+        auto free_one = [&](char* p) noexcept {
+            if (!p) return;
+            if (grow && grow->free_nothrow) {
+                grow->free_nothrow(p);
+            } else if (grow && grow->free) {
+                try {
+                    grow->free(p);
+                } catch (...) {
+                }
+            }
+        };
+        while (!bblocks.empty()) {
+            char* p = bblocks.back().p;
+            bblocks.pop_back();
+            free_one(p);
+        }
+        while (!tblocks.empty()) {
+            char* p = tblocks.back().p;
+            tblocks.pop_back();
+            free_one(p);
+        }
     }
     bool has_bottom_spills(std::size_t mark) const noexcept {
         return !bblocks.empty() && bblocks.back().at >= mark;

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import _warnings
 import contextlib
+import os
+import subprocess
 import sys
 import time
 import warnings
@@ -3955,6 +3957,388 @@ def test_multi_gpu_true_splits_out_of_memory(partitions, monkeypatch, first_root
     monkeypatch.setattr(_leiden, "_MAX_REPLICAS", None)  # split runs have no replicas
     with pytest.raises(MemoryError, match="out of memory"):
         native(a, [0.5, 1.0], multi_gpu=True)
+
+
+@needs_native
+@pytest.mark.two_gpus
+def test_nccl_nonblocking_bitwise_parity():
+    """NCCL_COMM_BLOCKING=0 with RSC_LEIDEN_MG_BACKEND=nccl matches 1-GPU bitwise."""
+    if not _leiden._ld.nccl_available():
+        pytest.skip("libnccl.so.2 unavailable")
+    code = "\n".join(
+        [
+            "import numpy as np",
+            "from scanpy.datasets import pbmc3k_processed",
+            "from rapids_singlecell.tools import _leiden",
+            "_leiden._MAX_REPLICAS = 1",
+            "a = pbmc3k_processed().obsp['connectivities'].tocsr()",
+            "r1 = _leiden._leiden_rsc(a, [0.5, 1.0], rng=np.random.default_rng(0), "
+            "n_iterations=2, use_weights=True, multi_gpu=False)",
+            "orig = _leiden._ld.leiden_mg",
+            "backends = []",
+            "def spy(*args, **kwargs):",
+            "    out = orig(*args, **kwargs)",
+            "    if out.get('status') == 'ok': backends.append(out.get('backend'))",
+            "    return out",
+            "class Wrap:",
+            "    def __getattr__(self, k): return spy if k == 'leiden_mg' else getattr(_leiden._ld, k)",
+            "real_ld = _leiden._ld",
+            "_leiden._ld = type('W', (), {'__getattr__': lambda self, k: spy if k == 'leiden_mg' else getattr(real_ld, k)})()",
+            "r2 = _leiden._leiden_rsc(a, [0.5, 1.0], rng=np.random.default_rng(0), "
+            "n_iterations=2, use_weights=True, multi_gpu=[0, 1])",
+            "assert backends == ['nccl'], backends",
+            "for x, y in zip(r1, r2, strict=True):",
+            "    assert np.array_equal(x.membership, y.membership)",
+            "    assert x.modularity == y.modularity",
+            "    assert x.n_clusters == y.n_clusters",
+            "print('OK')",
+        ]
+    )
+    env = os.environ.copy()
+    env["NCCL_COMM_BLOCKING"] = "0"
+    env["RSC_LEIDEN_MG_BACKEND"] = "nccl"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "OK" in proc.stdout
+
+
+@needs_native
+def test_slab_planner_grid_stride():
+    """part_count_seg_slabs_kernel and part_fill_seg_slabs_kernel handle > resident_threads segments."""
+    n_threads = int(_leiden._ld._test_grid_items_threads(1 << 22))
+    n_segs = n_threads + 1
+    with cp.cuda.Device(0):
+        # Each segment covers 2 rows [2*j, 2*j + 2) with 1 edge per row; cost_cap allows 1 row per slab -> 2 slabs/seg.
+        edge_prefix = cp.arange(2 * n_segs + 1, dtype=cp.int64)
+        seg_a = cp.arange(0, 2 * n_segs, 2, dtype=cp.int64)
+        seg_b = seg_a + 2
+        seg_cnt = cp.full(n_segs, -1, dtype=cp.int32)
+        seg_off = cp.arange(0, 2 * n_segs, 2, dtype=cp.int32)
+        out_s0 = cp.full(2 * n_segs, -1, dtype=cp.int64)
+        out_s1 = cp.full(2 * n_segs, -1, dtype=cp.int64)
+        P = 2
+        # Single row cost = 8*P + 12 = 28; two rows = 56 -> cost_cap = 40 splits every segment into 2 slabs.
+        _leiden._ld._test_plan_seg_slabs(edge_prefix, seg_a, seg_b, P, 40, seg_cnt, seg_off, out_s0, out_s1)
+        assert int(seg_cnt[-1]) == 2
+        assert bool(cp.all(seg_cnt == 2))
+        assert int(out_s0[-2]) == 2 * (n_segs - 1)
+        assert int(out_s1[-2]) == 2 * (n_segs - 1) + 1
+        assert int(out_s0[-1]) == 2 * (n_segs - 1) + 1
+        assert int(out_s1[-1]) == 2 * n_segs
+        assert bool(cp.all(out_s0 >= 0))
+        assert bool(cp.all(out_s1 > out_s0))
+
+
+@needs_native
+def test_mg_arena_cleanup_preserves_original_error_and_frees_all_blocks():
+    """Failing arena_free during error unwind never masks the original exception and frees every block."""
+    a = _graph("pbmc3k")
+    n = a.shape[0]
+    g = SimpleNamespace(indptr=a.indptr, indices=a.indices, data=a.data, nnz=a.nnz, host=True)
+    parts, info = _leiden._ingest_host_parts(g, n, 2, [0, 0], use_weights=True)
+    args = {
+        "indices": parts.indices,
+        "data": parts.data,
+        "devices": parts.devices,
+        "bounds": parts.bounds,
+        "use_weights": True,
+        "check": info,
+        "peer": True,
+        "resolutions": [1.0],
+        "seeds": [0],
+        "n_iterations": 2,
+        "initial_membership": None,
+        "validated": True,
+    }
+    sizes = _leiden._ld.leiden_mg(parts.indptrs, **args, workspaces=[])["required_bytes"]
+    with cp.cuda.Device(0):
+        workspaces = [cp.empty(sz, dtype=cp.uint8) for sz in sizes]
+        cp.cuda.get_current_stream().synchronize()
+    codes = np.empty((1, n), dtype=np.int32)
+    live: dict[int, cp.ndarray] = {}
+    freed_during_unwind: set[int] = set()
+    alloc_count = 0
+    alloc_failed = False
+
+    def alloc_cb(nbytes: int, dev: int) -> int:
+        nonlocal alloc_count, alloc_failed
+        alloc_count += 1
+        if len(live) >= 2 and alloc_count >= 4:
+            alloc_failed = True
+            raise ValueError("original alloc failure")
+        with cp.cuda.Device(dev):
+            buf = cp.empty(nbytes, dtype=cp.uint8)
+            cp.cuda.get_current_stream().synchronize()
+        live[buf.data.ptr] = buf
+        return buf.data.ptr
+
+    def free_cb(ptr: int) -> None:
+        live.pop(ptr, None)
+        if alloc_failed:
+            freed_during_unwind.add(ptr)
+            raise RuntimeError("secondary free callback failure")
+
+    with pytest.raises(ValueError, match="original alloc failure"):
+        _leiden._ld.leiden_mg(
+            parts.indptrs,
+            **args,
+            workspaces=workspaces,
+            labels_out=codes,
+            arena_alloc=alloc_cb,
+            arena_free=free_cb,
+            handoff_edges=0,
+        )
+    assert alloc_failed
+    assert not live, f"Leaked arena blocks after failing free callback: {len(live)}"
+    assert len(freed_during_unwind) >= 2
+
+
+@needs_native
+def test_nccl_malloc_oom_detection_and_retry(partitions, monkeypatch):
+    """NCCL allocator diagnostics ('Failed to malloc ...') map to OOM -> MemoryError -> low_memory retry."""
+    for msg in (
+        "Failed to malloc 8 bytes",
+        "Failed to allocate 1048576 bytes",
+        "Failed to cuda malloc 65536 bytes",
+        "Failed to mmap shared memory",
+        "Cannot allocate memory",
+        "NCCL OOM error",
+        "out of memory",
+    ):
+        assert _leiden._ld._test_nccl_msg_indicates_oom(msg), msg
+    for msg in ("invalid usage", "room full", "peer disconnected"):
+        assert not _leiden._ld._test_nccl_msg_indicates_oom(msg), msg
+
+    a = _graph("pbmc3k")
+    partitions(None)
+    expected = native(a, 1.0, seed=0, n_iterations=2)
+
+    class FailFirstWithNcclMalloc(_SpyLd):
+        def __init__(self, inner):
+            super().__init__(inner)
+            self.attempts = []
+
+        def leiden_mg(self, *args, **kwargs):
+            if kwargs["workspaces"]:
+                self.attempts.append(kwargs["low_memory"])
+                if len(self.attempts) == 1:
+                    raise RuntimeError(
+                        "leiden_mg: ncclCommInitAll: system error: Failed to malloc 8 bytes (out of memory)"
+                    )
+            return super().leiden_mg(*args, **kwargs)
+
+    spy = FailFirstWithNcclMalloc(_leiden._ld)
+    monkeypatch.setattr(_leiden, "_ld", spy)
+    partitions(2)
+    got = native(a, 1.0, seed=0, n_iterations=2)
+    assert spy.attempts == [False, True]
+    assert_same(got, expected)
+
+
+@needs_native
+@pytest.mark.two_gpus
+def test_idle_mg_cache_evicted_on_oom_retry(monkeypatch):
+    """Warming NCCL on [0, 1] and faulting [1, 0] while [0, 1] is cached evicts idle cache and succeeds on retry."""
+    if not _leiden._ld.nccl_available():
+        pytest.skip("libnccl.so.2 unavailable")
+    _leiden._clear_device_caches()
+    monkeypatch.setenv("RSC_LEIDEN_MG_BACKEND", "nccl")
+    monkeypatch.setattr(_leiden, "_MAX_REPLICAS", 1)
+    a = _graph("pbmc3k")
+    expected = native(a, 1.0, seed=0, n_iterations=2, multi_gpu=False)
+    try:
+        # Warm NCCL communicators on [0, 1].
+        warm = native(a, 1.0, seed=0, n_iterations=2, multi_gpu=[0, 1])
+        assert_same(warm, expected)
+        assert _leiden._ld.has_mg_cache(0)
+        assert _leiden._ld.has_mg_cache(1)
+
+        orig_alloc = _leiden._ArenaBlocks.alloc
+        faults = []
+
+        def conditional_oom_alloc(self, nbytes: int, device: int) -> int:
+            if not self.tight and _leiden._ld.has_mg_cache(0):
+                faults.append((device, self.tight))
+                raise MemoryError("synthetic OOM while [0, 1] native pool is cached")
+            return orig_alloc(self, nbytes, device)
+
+        monkeypatch.setattr(_leiden._ArenaBlocks, "alloc", conditional_oom_alloc)
+        got = native(a, 1.0, seed=0, n_iterations=2, multi_gpu=[1, 0])
+        assert faults, "Expected first attempt to hit conditional OOM while [0, 1] was cached"
+        assert_same(got, expected)
+    finally:
+        _leiden._clear_device_caches()
+
+
+@needs_native
+@pytest.mark.two_gpus
+def test_cached_bytes_on_counts_idle_nccl_vram(monkeypatch):
+    """_cached_bytes_on reports idle native MgResourcePool NCCL VRAM."""
+    if not _leiden._ld.nccl_available():
+        pytest.skip("libnccl.so.2 unavailable")
+    _leiden._clear_device_caches()
+    monkeypatch.setenv("RSC_LEIDEN_MG_BACKEND", "nccl")
+    monkeypatch.setattr(_leiden, "_MAX_REPLICAS", 1)
+    a = _graph("pbmc3k")
+    try:
+        assert _leiden._ld.mg_cache_bytes(0) == 0
+        assert _leiden._ld.mg_cache_bytes(1) == 0
+        native(a, 1.0, seed=0, n_iterations=2, multi_gpu=[0, 1])
+        # Clear Python caches only so _cached_bytes_on reflects native NCCL VRAM.
+        with _leiden._CACHE_LOCK:
+            _leiden._WORKSPACE_CACHE.clear()
+            _leiden._ARENA_CACHE.clear()
+            _leiden._MG_WORKSPACE_CACHE.clear()
+            _leiden._MG_ARENA_CACHE.clear()
+        b0 = _leiden._ld.mg_cache_bytes(0)
+        b1 = _leiden._ld.mg_cache_bytes(1)
+        assert b0 > 0
+        assert b1 > 0
+        assert _leiden._cached_bytes_on(0) >= b0
+        assert _leiden._cached_bytes_on(1) >= b1
+    finally:
+        _leiden._clear_device_caches()
+    assert _leiden._ld.mg_cache_bytes(0) == 0
+    assert _leiden._ld.mg_cache_bytes(1) == 0
+
+
+@needs_native
+def test_canonicalize_host_sequential_matches_gpu(monkeypatch):
+    """Host fallback duplicate summation is left-to-right sequential and bit-identical to GPU."""
+    n = 4
+    big = float(np.ldexp(1.0, 1020))
+    eps = float(np.ldexp(1.0, -53))
+    t801 = float(np.ldexp(1.0, -801))
+    t800 = float(np.ldexp(1.0, -800))
+    t747 = float(np.ldexp(1.0, -747))
+    # Row 0: (0,1) has [2^-53, 2^-53, 1.0] -> (2^-52 + 1.0); (0,2) has huge weight; (0,3) has tiny weights.
+    # Row 1: (1,0) has [1.0, 2^-53, 2^-53] -> 1.0 (differs by 1 ULP if summed sequentially!).
+    # Row 2: (2,0) has huge weight; (2,3) has [2^-801, 2^-801, 2^-800, 2^-747].
+    # Row 3: (3,0) has tiny weights; (3,2) has [2^-801, 2^-801, 2^-800, 2^-747].
+    rows = np.array([0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3], dtype=np.int32)
+    cols = np.array([1, 1, 1, 2, 3, 0, 0, 0, 0, 3, 3, 3, 3, 0, 2, 2, 2, 2], dtype=np.int32)
+    vals = np.array(
+        [
+            eps,
+            eps,
+            1.0,
+            big,
+            float(np.ldexp(1.0, -1020)),
+            1.0,
+            eps,
+            eps,
+            big,
+            t801,
+            t801,
+            t800,
+            t747,
+            float(np.ldexp(1.0, -1020)),
+            t801,
+            t801,
+            t800,
+            t747,
+        ],
+        dtype=np.float64,
+    )
+    indptr = np.zeros(n + 1, dtype=np.int64)
+    np.add.at(indptr[1:], rows, 1)
+    np.cumsum(indptr, out=indptr)
+    g = SimpleNamespace(indptr=indptr, indices=cols, data=vals, nnz=vals.size, host=True)
+    shift = int(g.nnz).bit_length() + 2
+    scale = float(np.ldexp(1.0, -shift))
+    lossy_threshold = float(np.ldexp(np.finfo(np.float64).tiny, shift))
+
+    host_res, host_s = _leiden._canonicalize_host(g, n, scale=scale, lossy_threshold=lossy_threshold, has_lossy=True)
+    with cp.cuda.Device(0):
+        stream = cp.cuda.get_current_stream().ptr
+        g_ip, g_ix, g_da, g_s = _leiden._ld.canonicalize(
+            cp.asarray(indptr),
+            indices=cp.asarray(cols),
+            data=cp.asarray(vals),
+            scale=scale,
+            lossy_threshold=lossy_threshold,
+            stream=stream,
+        )
+        np.testing.assert_array_equal(host_res.indptr, cp.asnumpy(g_ip))
+        np.testing.assert_array_equal(host_res.indices, cp.asnumpy(g_ix))
+        np.testing.assert_array_equal(host_res.data.view(np.uint64), cp.asnumpy(g_da).view(np.uint64))
+        np.testing.assert_array_equal(host_s.view(np.uint64), cp.asnumpy(g_s).view(np.uint64))
+
+    # Symmetric matrix where partition 0 (rows 0..1) hits host fallback and partition 1 (rows 2..3)
+    # runs on GPU, with identical [2^-53, 2^-53, 1.0] cross-partition duplicates + tiny/huge weights,
+    # must stay bit-identical across partitions and emit NO "not symmetric" warning.
+    tiny = float(np.ldexp(1.0, -1020))
+    # (0,2) and (2,0) both have [eps, eps, 1.0]; (0,3)/(3,0) have tiny; (1,2)/(2,1) have big.
+    s4_ip = np.array([0, 4, 5, 9, 10], dtype=np.int64)
+    s4_ix = np.array([2, 2, 2, 3, 2, 0, 0, 0, 1, 0], dtype=np.int32)
+    s4_da = np.array([eps, eps, 1.0, tiny, big, eps, eps, 1.0, big, tiny], dtype=np.float64)
+    parts_obj = SimpleNamespace(
+        devices=[0, 0],
+        bounds=[0, 2, 4],
+        indptrs=[cp.asarray(s4_ip[:3]), cp.asarray(s4_ip[2:] - s4_ip[2])],
+        indices=[cp.asarray(s4_ix[:5]), cp.asarray(s4_ix[5:])],
+        data=[cp.asarray(s4_da[:5]), cp.asarray(s4_da[5:])],
+    )
+    calls = [0]
+
+    class _OomFirstPartCanon(_SpyLd):
+        def canonicalize(self, *args, **kwargs):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise MemoryError("forced host canonicalize fallback on partition 0")
+            return self.module.canonicalize(*args, **kwargs)
+
+    monkeypatch.setattr(_leiden, "_ld", _OomFirstPartCanon(_leiden._ld))
+    g_sym = SimpleNamespace(indptr=s4_ip, indices=s4_ix, data=s4_da, nnz=s4_da.size, host=True)
+    out_g, asym = _leiden._canonicalize_host_parts(g_sym, parts_obj, 4, units=False, max_weight=big)
+    assert not asym
+    out_g.nnz = int(out_g.indices.size)
+    _, chk = _leiden._ingest_host_parts(out_g, 4, 1, [0], use_weights=True)
+    assert chk["symmetric"], "Mixed GPU/host canonicalized symmetric duplicates must remain bit-identical"
+
+
+@needs_native
+@pytest.mark.two_gpus
+def test_nccl_single_rank_failure_aborts_peer_promptly(monkeypatch):
+    """A single-rank exception during NCCL execution aborts peers promptly without hanging."""
+    if not _leiden._ld.nccl_available():
+        pytest.skip("libnccl.so.2 unavailable")
+    _leiden._clear_device_caches()
+    monkeypatch.setenv("RSC_LEIDEN_MG_BACKEND", "nccl")
+    monkeypatch.setattr(_leiden, "_MAX_REPLICAS", 1)
+    a = _graph("pbmc3k")
+    expected = native(a, 1.0, seed=0, n_iterations=2, multi_gpu=False)
+    try:
+        orig_alloc = _leiden._ArenaBlocks.alloc
+        seen_dev0 = [0]
+
+        def fail_rank0(self, nbytes: int, device: int) -> int:
+            if device == 0:
+                seen_dev0[0] += 1
+                if seen_dev0[0] == 2:
+                    raise RuntimeError("injected rank-0 fault")
+            return orig_alloc(self, nbytes, device)
+
+        monkeypatch.setattr(_leiden._ArenaBlocks, "alloc", fail_rank0)
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="injected rank-0 fault"):
+            native(a, 1.0, seed=0, n_iterations=2, multi_gpu=[0, 1])
+        elapsed = time.monotonic() - t0
+        assert elapsed < 15.0, f"Single-rank NCCL failure took too long ({elapsed:.1f}s)"
+
+        # Subsequent NCCL runs must still succeed cleanly after abort + discard.
+        monkeypatch.setattr(_leiden._ArenaBlocks, "alloc", orig_alloc)
+        got = native(a, 1.0, seed=0, n_iterations=2, multi_gpu=[0, 1])
+        assert_same(got, expected)
+    finally:
+        _leiden._clear_device_caches()
 
 
 # ---------- quality ----------

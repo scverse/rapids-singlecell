@@ -104,11 +104,14 @@ class PartThreadPool {
             cv_.notify_all();
         }
         // Main thread runs rank 0 immediately!
-        std::exception_ptr main_err = nullptr;
         try {
             fn(0);
+        } catch (const PeerFaultAbort&) {
+            // Another rank already faulted and triggered abort; let its error
+            // surface cleanly.
         } catch (...) {
-            main_err = std::current_exception();
+            std::lock_guard<std::mutex> lk(err_mu_);
+            if (!first_err_) first_err_ = std::current_exception();
         }
         // Wait for all workers to finish this epoch (spin with pause first so
         // we never surrender our OS timeslice on a 1-2 us async kernel launch).
@@ -121,10 +124,9 @@ class PartThreadPool {
             }
         }
         fn_ = nullptr;
-        std::exception_ptr worker_err = std::move(first_err_);
+        std::exception_ptr err = std::move(first_err_);
         first_err_ = nullptr;
-        if (main_err) std::rethrow_exception(main_err);
-        if (worker_err) std::rethrow_exception(worker_err);
+        if (err) std::rethrow_exception(err);
     }
 
     PartThreadPool(const PartThreadPool&) = delete;
@@ -160,6 +162,9 @@ class PartThreadPool {
             seen = epoch_.load(std::memory_order_acquire);
             try {
                 (*fn_)(idx);
+            } catch (const PeerFaultAbort&) {
+                // Originating rank's error will surface via main_err /
+                // first_err_.
             } catch (...) {
                 std::lock_guard<std::mutex> lk(err_mu_);
                 if (!first_err_) first_err_ = std::current_exception();
@@ -302,15 +307,54 @@ struct NcclApi {
         }
     }
 
+    static bool is_ascii_alpha(unsigned char c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    static bool contains_icase(const char* hay, const char* needle,
+                               bool word_boundary = false) noexcept {
+        if (!hay || !needle || !needle[0]) return false;
+        for (const char* p = hay; *p; ++p) {
+            if (word_boundary && p != hay &&
+                is_ascii_alpha(static_cast<unsigned char>(*(p - 1)))) {
+                continue;
+            }
+            const char* a = p;
+            const char* b = needle;
+            while (*a && *b) {
+                unsigned char ca = static_cast<unsigned char>(*a);
+                unsigned char cb = static_cast<unsigned char>(*b);
+                if (ca >= 'A' && ca <= 'Z')
+                    ca = static_cast<unsigned char>(ca - 'A' + 'a');
+                if (cb >= 'A' && cb <= 'Z')
+                    cb = static_cast<unsigned char>(cb - 'A' + 'a');
+                if (ca != cb) break;
+                ++a;
+                ++b;
+            }
+            if (!*b) {
+                if (!word_boundary || !*a ||
+                    !is_ascii_alpha(static_cast<unsigned char>(*a))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     static bool msg_indicates_oom(const char* msg) noexcept {
         if (!msg || !msg[0]) return false;
-        return std::strstr(msg, "out of memory") != nullptr ||
-               std::strstr(msg, "Out of memory") != nullptr ||
-               std::strstr(msg, "OUT OF MEMORY") != nullptr ||
-               std::strstr(msg, "cudaErrorMemoryAllocation") != nullptr ||
-               std::strstr(msg, "memory allocation") != nullptr ||
-               std::strstr(msg, "allocation") != nullptr ||
-               std::strstr(msg, "ENOMEM") != nullptr;
+        return contains_icase(msg, "out of memory") ||
+               contains_icase(msg, "cudaerrormemoryallocation") ||
+               contains_icase(msg, "memory allocation") ||
+               contains_icase(msg, "allocation") ||
+               contains_icase(msg, "failed to malloc") ||
+               contains_icase(msg, "failed to allocate") ||
+               contains_icase(msg, "failed to cuda malloc") ||
+               contains_icase(msg, "failed to mmap") ||
+               contains_icase(msg, "cannot allocate") ||
+               contains_icase(msg, "enomem") ||
+               contains_icase(msg, "oom", /*word_boundary=*/true);
     }
 
     bool detect_oom(const std::vector<int>* devs = nullptr,
@@ -358,9 +402,13 @@ struct NcclApi {
         return oom;
     }
 
-    int wait_in_progress(const std::vector<Comm>& comms) const noexcept {
+    int wait_in_progress(
+        const std::vector<Comm>& comms,
+        const std::atomic<bool>* fault_flag = nullptr) const noexcept {
         if (!comm_get_async_error || comms.empty()) return kInProgress;
         for (int spin = 0;; ++spin) {
+            if (fault_flag && fault_flag->load(std::memory_order_acquire))
+                return kSystemError;
             bool pending = false;
             for (Comm c : comms) {
                 if (!c) return kInProgress;
@@ -376,10 +424,8 @@ struct NcclApi {
             if (!pending) return kSuccess;
             if (spin < 64) {
                 cpu_pause();
-            } else if (spin < 512) {
-                std::this_thread::yield();
             } else {
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                std::this_thread::yield();
             }
         }
     }
@@ -403,13 +449,16 @@ struct NcclApi {
 
     void check(int res, const char* what,
                const std::vector<int>* devs = nullptr,
-               const std::vector<Comm>* comms = nullptr) const {
+               const std::vector<Comm>* comms = nullptr,
+               void (*abort_fn)(void*) noexcept = nullptr,
+               void* abort_ctx = nullptr) const {
         if (res == kInProgress && comms && !comms->empty()) {
             res = wait_in_progress(*comms);
         }
         if (res != kSuccess) {
             std::string detail;
             const bool oom = detect_oom(devs, comms, &detail);
+            if (abort_fn) abort_fn(abort_ctx);
             throw_error(res, what, oom, detail);
         }
     }
@@ -424,38 +473,6 @@ struct NcclApi {
         return path;
     }
     std::mutex mu_;
-};
-
-// RAII guard balancing ncclGroupStart() / ncclGroupEnd() on every exit path,
-// including exceptions during collective enqueueing (never throws in dtor).
-class NcclGroupGuard {
-   public:
-    explicit NcclGroupGuard(const NcclApi& api,
-                            const std::vector<int>* devs = nullptr,
-                            const std::vector<NcclApi::Comm>* comms = nullptr)
-        : api_(api), devs_(devs), comms_(comms) {
-        api_.check(api_.group_start(), "ncclGroupStart", devs_, comms_);
-        active_ = true;
-    }
-    void finish() {
-        if (!active_) return;
-        active_ = false;
-        api_.check(api_.group_end(), "ncclGroupEnd", devs_, comms_);
-    }
-    ~NcclGroupGuard() noexcept {
-        if (active_) {
-            active_ = false;
-            (void)api_.group_end();
-        }
-    }
-    NcclGroupGuard(const NcclGroupGuard&) = delete;
-    NcclGroupGuard& operator=(const NcclGroupGuard&) = delete;
-
-   private:
-    const NcclApi& api_;
-    const std::vector<int>* devs_ = nullptr;
-    const std::vector<NcclApi::Comm>* comms_ = nullptr;
-    bool active_ = false;
 };
 
 // ============================================================================
@@ -485,7 +502,9 @@ struct PartResources {
 
     // Lazy cached NCCL communicators (for distinct-device cliques, P >= 2).
     std::vector<NcclApi::Comm> nccl_comms;
+    std::vector<std::size_t> nccl_vram;
     std::mutex nccl_mu;
+    std::atomic<bool> peer_faulted{false};
     std::atomic<int> nccl_aborted_err{NcclApi::kSuccess};
     std::atomic<bool> nccl_aborted_oom{false};
     std::string nccl_aborted_detail;
@@ -631,9 +650,17 @@ struct PartResources {
             return false;
         }
         std::vector<NcclApi::Comm> comms(dev.size(), nullptr);
+        std::vector<std::size_t> free_before(dev.size(), 0);
         int res = NcclApi::kSuccess;
         {
             RestoreDevice restore(/*strict=*/false);
+            for (std::size_t i = 0; i < dev.size(); ++i) {
+                std::size_t fb = 0, tb = 0;
+                if (cudaSetDevice(dev[i]) == cudaSuccess &&
+                    cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                    free_before[i] = fb;
+                }
+            }
             res = api.comm_init_all(comms.data(), static_cast<int>(dev.size()),
                                     dev.data());
             if (res == NcclApi::kInProgress) {
@@ -664,7 +691,20 @@ struct PartResources {
             cudaGetLastError();
             return false;
         }
+        nccl_vram.assign(dev.size(), 0);
+        {
+            RestoreDevice restore(/*strict=*/false);
+            for (std::size_t i = 0; i < dev.size(); ++i) {
+                std::size_t fa = 0, tb = 0;
+                if (cudaSetDevice(dev[i]) == cudaSuccess &&
+                    cudaMemGetInfo(&fa, &tb) == cudaSuccess &&
+                    free_before[i] > fa) {
+                    nccl_vram[i] = free_before[i] - fa;
+                }
+            }
+        }
         nccl_comms = std::move(comms);
+        peer_faulted.store(false, std::memory_order_release);
         nccl_aborted_err.store(NcclApi::kSuccess, std::memory_order_relaxed);
         nccl_aborted_oom.store(false, std::memory_order_relaxed);
         nccl_aborted_detail.clear();
@@ -717,6 +757,7 @@ struct PartResources {
                 all_aborted = false;
             }
             nccl_comms.clear();
+            nccl_vram.clear();
         }
         return all_aborted;
     }
@@ -724,6 +765,17 @@ struct PartResources {
     bool abort_nccl() noexcept {
         std::lock_guard<std::mutex> lk(nccl_mu);
         return abort_nccl_locked();
+    }
+
+    void abort_on_peer_fault() noexcept {
+        peer_faulted.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(nccl_mu);
+        (void)abort_nccl_locked();
+    }
+
+    std::vector<NcclApi::Comm> snapshot_nccl_comms() {
+        std::lock_guard<std::mutex> lk(nccl_mu);
+        return nccl_comms;
     }
 
     void destroy_nccl() noexcept {
@@ -741,6 +793,7 @@ struct PartResources {
             }
         }
         nccl_comms.clear();
+        nccl_vram.clear();
     }
 
     // Thread-safe async error check: inspects CUDA + ncclGetLastError BEFORE
@@ -955,6 +1008,82 @@ struct PartResources {
     PartResources& operator=(const PartResources&) = delete;
 };
 
+// RAII guard balancing ncclGroupStart() / ncclGroupEnd() on every exit path,
+// aborting communicators BEFORE throwing or unwinding outer GiantTempBlocks.
+class NcclGroupGuard {
+   public:
+    NcclGroupGuard(const NcclApi& api, PartResources& res,
+                   std::vector<NcclApi::Comm> comms)
+        : api_(api), res_(res), comms_(std::move(comms)) {
+        const int r = api_.group_start();
+        if (r != NcclApi::kSuccess) {
+            std::string detail;
+            const bool oom = api_.detect_oom(&res_.dev, &comms_, &detail);
+            res_.abort_on_peer_fault();
+            api_.throw_error(r, "ncclGroupStart", oom, detail);
+        }
+        active_ = true;
+    }
+
+    const std::vector<NcclApi::Comm>& comms() const noexcept {
+        return comms_;
+    }
+
+    void check(int res, const char* what) {
+        if (res == NcclApi::kInProgress && !comms_.empty()) {
+            res = api_.wait_in_progress(comms_, &res_.peer_faulted);
+        }
+        if (res != NcclApi::kSuccess) {
+            std::string detail;
+            const bool oom = api_.detect_oom(&res_.dev, &comms_, &detail);
+            cancel_and_abort();
+            api_.throw_error(res, what, oom, detail);
+        }
+    }
+
+    void finish() {
+        if (!active_) return;
+        active_ = false;
+        int res = api_.group_end();
+        if (res == NcclApi::kInProgress && !comms_.empty()) {
+            res = api_.wait_in_progress(comms_, &res_.peer_faulted);
+        }
+        if (res != NcclApi::kSuccess) {
+            std::string detail;
+            const bool oom = api_.detect_oom(&res_.dev, &comms_, &detail);
+            res_.abort_on_peer_fault();
+            api_.throw_error(res, "ncclGroupEnd", oom, detail);
+        }
+    }
+
+    ~NcclGroupGuard() noexcept {
+        if (active_) {
+            cancel_and_abort();
+        }
+    }
+    NcclGroupGuard(const NcclGroupGuard&) = delete;
+    NcclGroupGuard& operator=(const NcclGroupGuard&) = delete;
+
+   private:
+    void cancel_and_abort() noexcept {
+        active_ = false;
+        // Poison any partial/asymmetric group so ncclGroupEnd() immediately
+        // cancels and drains TLS ncclGroupCommHead without launching or
+        // hanging, BEFORE ncclCommAbort() frees the communicator structs.
+        if (!comms_.empty() && comms_[0] && api_.send) {
+            (void)api_.send(nullptr, 1, NcclApi::kUint8, -1, comms_[0],
+                            nullptr);
+        }
+        (void)api_.group_end();
+        res_.abort_on_peer_fault();
+    }
+
+    const NcclApi& api_;
+    PartResources& res_;
+    std::vector<NcclApi::Comm> comms_;
+    bool active_ = false;
+};
+
 // Thread-safe pool of cached PartResources keyed by device list. Heap-allocated
 // so process teardown does not invoke CUDA runtime calls after driver shutdown;
 // Python's atexit / RMM-reinit hook calls clear_mg_cache() cleanly instead.
@@ -1060,6 +1189,101 @@ class MgResourcePool {
             }
         }
         return false;
+    }
+
+    std::size_t cached_bytes(int device) {
+        std::lock_guard<std::mutex> lock(mu_);
+        std::size_t total = 0;
+        for (const auto& kv : pool_) {
+            for (const auto& r : kv.second) {
+                if (!r) continue;
+                std::lock_guard<std::mutex> nlk(r->nccl_mu);
+                for (std::size_t i = 0;
+                     i < r->dev.size() && i < r->nccl_vram.size(); ++i) {
+                    if (device < 0 || r->dev[i] == device) {
+                        total += r->nccl_vram[i];
+                    }
+                }
+            }
+        }
+        return total;
+    }
+
+    // Evicts idle pooled entries touching `device` (or all if device < 0)
+    // whose devices are not currently active, without blocking on unrelated
+    // active cliques. Returns true if any pooled resource was evicted.
+    bool clear_idle(int device = -1) {
+        std::vector<std::unique_ptr<PartResources>> dead;
+        std::vector<int> reserved;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            std::set<int> need;
+            std::size_t n_dead = 0;
+            for (const auto& kv : pool_) {
+                if (kv.second.empty()) continue;
+                if (device >= 0 && std::find(kv.first.begin(), kv.first.end(),
+                                             device) == kv.first.end()) {
+                    continue;
+                }
+                bool any_active = false;
+                for (int d : kv.first) {
+                    if (active_devices_.count(d) != 0) {
+                        any_active = true;
+                        break;
+                    }
+                }
+                if (any_active) continue;
+                need.insert(kv.first.begin(), kv.first.end());
+                n_dead += kv.second.size();
+            }
+            if (n_dead == 0) return false;
+            reserved.assign(need.begin(), need.end());
+            std::size_t k = 0;
+            try {
+                for (; k < reserved.size(); ++k) {
+                    active_devices_.insert(reserved[k]);
+                }
+                dead.reserve(n_dead);
+            } catch (...) {
+                for (std::size_t j = 0; j < k; ++j)
+                    active_devices_.erase(reserved[j]);
+                throw;
+            }
+            for (auto it = pool_.begin(); it != pool_.end();) {
+                if (it->second.empty()) {
+                    it = pool_.erase(it);
+                    continue;
+                }
+                if (device >= 0 && std::find(it->first.begin(), it->first.end(),
+                                             device) == it->first.end()) {
+                    ++it;
+                    continue;
+                }
+                bool all_ours = true;
+                for (int d : it->first) {
+                    if (need.count(d) == 0) {
+                        all_ours = false;
+                        break;
+                    }
+                }
+                if (all_ours) {
+                    for (auto& r : it->second) dead.push_back(std::move(r));
+                    it = pool_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& r : dead) {
+            if (r) r->release(/*aborted=*/false);
+        }
+        dead.clear();
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (int d : reserved) active_devices_.erase(d);
+        }
+        cv_.notify_all();
+        return true;
     }
 
     void clear(int device = -1) {
@@ -1844,11 +2068,7 @@ class PeerRingExchange final : public Exchange {
 class NcclExchange final : public Exchange {
    public:
     explicit NcclExchange(PartResources& res)
-        : res_(res),
-          api_(NcclApi::instance()),
-          dev_(res.dev),
-          s_(res.s),
-          comms_(res.nccl_comms) {
+        : res_(res), api_(NcclApi::instance()), dev_(res.dev), s_(res.s) {
     }
     ~NcclExchange() override = default;
     NcclExchange(const NcclExchange&) = delete;
@@ -1870,7 +2090,16 @@ class NcclExchange final : public Exchange {
         return true;
     }
     void parallel_for(const std::function<void(int)>& fn) override {
-        res_.pool->run(fn);
+        res_.pool->run([&](int i) {
+            try {
+                fn(i);
+            } catch (const PeerFaultAbort&) {
+                throw;
+            } catch (...) {
+                res_.abort_on_peer_fault();
+                throw;
+            }
+        });
     }
     bool needs_sum_scratch() const override {
         return false;
@@ -1883,9 +2112,16 @@ class NcclExchange final : public Exchange {
         bool oom = false;
         std::string detail;
         if (res_.check_and_abort_nccl(&err, &oom, &detail)) {
+            res_.peer_faulted.store(true, std::memory_order_release);
             api_.throw_error(err, "leiden_mg: ncclCommGetAsyncError", oom,
                              detail);
         }
+    }
+    void abort_on_error() noexcept override {
+        res_.abort_on_peer_fault();
+    }
+    bool peer_faulted() const noexcept override {
+        return res_.peer_faulted.load(std::memory_order_acquire);
     }
 
     void allgather_slices(void* const* bufs, int elem,
@@ -1906,18 +2142,20 @@ class NcclExchange final : public Exchange {
             if (len0 <= 0) return;
             const std::size_t bytes =
                 static_cast<std::size_t>(len0) * static_cast<std::size_t>(elem);
-            NcclGroupGuard grp(api_, &dev_, &comms_);
+            NcclGroupGuard grp = begin_group();
+            const auto& comms = grp.comms();
             for (int d = 0; d < P; ++d) {
                 set(d);
-                api_.check(
+                grp.check(
                     api_.all_gather(at(bufs[d], bounds[d] * elem), bufs[d],
-                                    bytes, NcclApi::kUint8, comms_[d], s_[d]),
-                    "ncclAllGather", &dev_, &comms_);
+                                    bytes, NcclApi::kUint8, comms[d], s_[d]),
+                    "ncclAllGather");
             }
             grp.finish();
             return;
         }
-        NcclGroupGuard grp(api_, &dev_, &comms_);
+        NcclGroupGuard grp = begin_group();
+        const auto& comms = grp.comms();
         for (int d = 0; d < P; ++d) {
             set(d);
             const i64 send_b = (bounds[d + 1] - bounds[d]) * elem;
@@ -1925,15 +2163,15 @@ class NcclExchange final : public Exchange {
             for (int q = 0; q < P; ++q) {
                 if (q == d) continue;
                 if (send_b > 0)
-                    api_.check(api_.send(sp, static_cast<std::size_t>(send_b),
-                                         NcclApi::kUint8, q, comms_[d], s_[d]),
-                               "ncclSend", &dev_, &comms_);
+                    grp.check(api_.send(sp, static_cast<std::size_t>(send_b),
+                                        NcclApi::kUint8, q, comms[d], s_[d]),
+                              "ncclSend");
                 const i64 recv_b = (bounds[q + 1] - bounds[q]) * elem;
                 if (recv_b > 0)
-                    api_.check(api_.recv(at(bufs[d], bounds[q] * elem),
-                                         static_cast<std::size_t>(recv_b),
-                                         NcclApi::kUint8, q, comms_[d], s_[d]),
-                               "ncclRecv", &dev_, &comms_);
+                    grp.check(api_.recv(at(bufs[d], bounds[q] * elem),
+                                        static_cast<std::size_t>(recv_b),
+                                        NcclApi::kUint8, q, comms[d], s_[d]),
+                              "ncclRecv");
             }
         }
         grp.finish();
@@ -1943,7 +2181,8 @@ class NcclExchange final : public Exchange {
                            int elem2, const i64* bounds) override {
         const int P = parts();
         if (P <= 1) return;
-        NcclGroupGuard grp(api_, &dev_, &comms_);
+        NcclGroupGuard grp = begin_group();
+        const auto& comms = grp.comms();
         for (int d = 0; d < P; ++d) {
             set(d);
             const i64 len_d = bounds[d + 1] - bounds[d];
@@ -1951,28 +2190,24 @@ class NcclExchange final : public Exchange {
                 if (q == d) continue;
                 const i64 len_q = bounds[q + 1] - bounds[q];
                 if (len_d > 0) {
-                    api_.check(
-                        api_.send(at(bufs1[d], bounds[d] * elem1),
-                                  static_cast<std::size_t>(len_d * elem1),
-                                  NcclApi::kUint8, q, comms_[d], s_[d]),
-                        "ncclSend", &dev_, &comms_);
-                    api_.check(
-                        api_.send(at(bufs2[d], bounds[d] * elem2),
-                                  static_cast<std::size_t>(len_d * elem2),
-                                  NcclApi::kUint8, q, comms_[d], s_[d]),
-                        "ncclSend", &dev_, &comms_);
+                    grp.check(api_.send(at(bufs1[d], bounds[d] * elem1),
+                                        static_cast<std::size_t>(len_d * elem1),
+                                        NcclApi::kUint8, q, comms[d], s_[d]),
+                              "ncclSend");
+                    grp.check(api_.send(at(bufs2[d], bounds[d] * elem2),
+                                        static_cast<std::size_t>(len_d * elem2),
+                                        NcclApi::kUint8, q, comms[d], s_[d]),
+                              "ncclSend");
                 }
                 if (len_q > 0) {
-                    api_.check(
-                        api_.recv(at(bufs1[d], bounds[q] * elem1),
-                                  static_cast<std::size_t>(len_q * elem1),
-                                  NcclApi::kUint8, q, comms_[d], s_[d]),
-                        "ncclRecv", &dev_, &comms_);
-                    api_.check(
-                        api_.recv(at(bufs2[d], bounds[q] * elem2),
-                                  static_cast<std::size_t>(len_q * elem2),
-                                  NcclApi::kUint8, q, comms_[d], s_[d]),
-                        "ncclRecv", &dev_, &comms_);
+                    grp.check(api_.recv(at(bufs1[d], bounds[q] * elem1),
+                                        static_cast<std::size_t>(len_q * elem1),
+                                        NcclApi::kUint8, q, comms[d], s_[d]),
+                              "ncclRecv");
+                    grp.check(api_.recv(at(bufs2[d], bounds[q] * elem2),
+                                        static_cast<std::size_t>(len_q * elem2),
+                                        NcclApi::kUint8, q, comms[d], s_[d]),
+                              "ncclRecv");
                 }
             }
         }
@@ -1999,22 +2234,23 @@ class NcclExchange final : public Exchange {
             }
         }
         if (P <= 1) return;
-        NcclGroupGuard grp(api_, &dev_, &comms_);
+        NcclGroupGuard grp = begin_group();
+        const auto& comms = grp.comms();
         for (int d = 0; d < P; ++d) {
             set(d);
             const i64 sb = counts[d] * elem;
             for (int q = 0; q < P; ++q) {
                 if (q == d) continue;
                 if (sb > 0)
-                    api_.check(api_.send(send[d], static_cast<std::size_t>(sb),
-                                         NcclApi::kUint8, q, comms_[d], s_[d]),
-                               "ncclSend", &dev_, &comms_);
+                    grp.check(api_.send(send[d], static_cast<std::size_t>(sb),
+                                        NcclApi::kUint8, q, comms[d], s_[d]),
+                              "ncclSend");
                 const i64 rb = counts[q] * elem;
                 if (rb > 0)
-                    api_.check(api_.recv(at(recv[d], displ[q] * elem),
-                                         static_cast<std::size_t>(rb),
-                                         NcclApi::kUint8, q, comms_[d], s_[d]),
-                               "ncclRecv", &dev_, &comms_);
+                    grp.check(api_.recv(at(recv[d], displ[q] * elem),
+                                        static_cast<std::size_t>(rb),
+                                        NcclApi::kUint8, q, comms[d], s_[d]),
+                              "ncclRecv");
             }
         }
         grp.finish();
@@ -2039,23 +2275,22 @@ class NcclExchange final : public Exchange {
         }
         if (P == 2) {
             {
-                NcclGroupGuard grp(api_, &dev_, &comms_);
+                NcclGroupGuard grp = begin_group();
+                const auto& comms = grp.comms();
                 set(0);
-                api_.check(api_.send(in[0], static_cast<std::size_t>(words),
-                                     NcclApi::kUint32, 1, comms_[0], s_[0]),
-                           "ncclSend", &dev_, &comms_);
-                api_.check(
-                    api_.recv(scratch[0], static_cast<std::size_t>(words),
-                              NcclApi::kUint32, 1, comms_[0], s_[0]),
-                    "ncclRecv", &dev_, &comms_);
+                grp.check(api_.send(in[0], static_cast<std::size_t>(words),
+                                    NcclApi::kUint32, 1, comms[0], s_[0]),
+                          "ncclSend");
+                grp.check(api_.recv(scratch[0], static_cast<std::size_t>(words),
+                                    NcclApi::kUint32, 1, comms[0], s_[0]),
+                          "ncclRecv");
                 set(1);
-                api_.check(api_.send(in[1], static_cast<std::size_t>(words),
-                                     NcclApi::kUint32, 0, comms_[1], s_[1]),
-                           "ncclSend", &dev_, &comms_);
-                api_.check(
-                    api_.recv(scratch[1], static_cast<std::size_t>(words),
-                              NcclApi::kUint32, 0, comms_[1], s_[1]),
-                    "ncclRecv", &dev_, &comms_);
+                grp.check(api_.send(in[1], static_cast<std::size_t>(words),
+                                    NcclApi::kUint32, 0, comms[1], s_[1]),
+                          "ncclSend");
+                grp.check(api_.recv(scratch[1], static_cast<std::size_t>(words),
+                                    NcclApi::kUint32, 0, comms[1], s_[1]),
+                          "ncclRecv");
                 grp.finish();
             }
             for (int d = 0; d < 2; ++d) {
@@ -2080,7 +2315,8 @@ class NcclExchange final : public Exchange {
         }
         for (int step = 0; step < P - 1; ++step) {
             {
-                NcclGroupGuard grp(api_, &dev_, &comms_);
+                NcclGroupGuard grp = begin_group();
+                const auto& comms = grp.comms();
                 for (int d = 0; d < P; ++d) {
                     set(d);
                     const int next = (d + 1) % P;
@@ -2090,17 +2326,17 @@ class NcclExchange final : public Exchange {
                     const i64 slen = lo[sc + 1] - lo[sc];
                     const i64 rlen = lo[rc + 1] - lo[rc];
                     if (slen > 0)
-                        api_.check(
+                        grp.check(
                             api_.send(out[d] + lo[sc],
                                       static_cast<std::size_t>(slen),
-                                      NcclApi::kUint32, next, comms_[d], s_[d]),
-                            "ncclSend", &dev_, &comms_);
+                                      NcclApi::kUint32, next, comms[d], s_[d]),
+                            "ncclSend");
                     if (rlen > 0)
-                        api_.check(
+                        grp.check(
                             api_.recv(scratch[d],
                                       static_cast<std::size_t>(rlen),
-                                      NcclApi::kUint32, prev, comms_[d], s_[d]),
-                            "ncclRecv", &dev_, &comms_);
+                                      NcclApi::kUint32, prev, comms[d], s_[d]),
+                            "ncclRecv");
                 }
                 grp.finish();
             }
@@ -2116,7 +2352,8 @@ class NcclExchange final : public Exchange {
             }
         }
         for (int step = 0; step < P - 1; ++step) {
-            NcclGroupGuard grp(api_, &dev_, &comms_);
+            NcclGroupGuard grp = begin_group();
+            const auto& comms = grp.comms();
             for (int d = 0; d < P; ++d) {
                 set(d);
                 const int next = (d + 1) % P;
@@ -2126,17 +2363,17 @@ class NcclExchange final : public Exchange {
                 const i64 slen = lo[sc + 1] - lo[sc];
                 const i64 rlen = lo[rc + 1] - lo[rc];
                 if (slen > 0)
-                    api_.check(
+                    grp.check(
                         api_.send(out[d] + lo[sc],
                                   static_cast<std::size_t>(slen),
-                                  NcclApi::kUint32, next, comms_[d], s_[d]),
-                        "ncclSend", &dev_, &comms_);
+                                  NcclApi::kUint32, next, comms[d], s_[d]),
+                        "ncclSend");
                 if (rlen > 0)
-                    api_.check(
+                    grp.check(
                         api_.recv(out[d] + lo[rc],
                                   static_cast<std::size_t>(rlen),
-                                  NcclApi::kUint32, prev, comms_[d], s_[d]),
-                        "ncclRecv", &dev_, &comms_);
+                                  NcclApi::kUint32, prev, comms[d], s_[d]),
+                        "ncclRecv");
             }
             grp.finish();
         }
@@ -2146,13 +2383,14 @@ class NcclExchange final : public Exchange {
                                 u32* const* /*scratch*/, i64 count) override {
         const int P = parts();
         if (count <= 0) return;
-        NcclGroupGuard grp(api_, &dev_, &comms_);
+        NcclGroupGuard grp = begin_group();
+        const auto& comms = grp.comms();
         for (int d = 0; d < P; ++d) {
             set(d);
-            api_.check(api_.all_reduce(
-                           in[d], out[d], static_cast<std::size_t>(count),
-                           NcclApi::kUint32, NcclApi::kSum, comms_[d], s_[d]),
-                       "ncclAllReduce", &dev_, &comms_);
+            grp.check(api_.all_reduce(
+                          in[d], out[d], static_cast<std::size_t>(count),
+                          NcclApi::kUint32, NcclApi::kSum, comms[d], s_[d]),
+                      "ncclAllReduce");
         }
         grp.finish();
     }
@@ -2161,13 +2399,14 @@ class NcclExchange final : public Exchange {
                            i64* const* /*scratch*/, i64 count) override {
         const int P = parts();
         if (count <= 0) return;
-        NcclGroupGuard grp(api_, &dev_, &comms_);
+        NcclGroupGuard grp = begin_group();
+        const auto& comms = grp.comms();
         for (int d = 0; d < P; ++d) {
             set(d);
-            api_.check(api_.all_reduce(
-                           in[d], out[d], static_cast<std::size_t>(count),
-                           NcclApi::kInt64, NcclApi::kSum, comms_[d], s_[d]),
-                       "ncclAllReduce", &dev_, &comms_);
+            grp.check(api_.all_reduce(
+                          in[d], out[d], static_cast<std::size_t>(count),
+                          NcclApi::kInt64, NcclApi::kSum, comms[d], s_[d]),
+                      "ncclAllReduce");
         }
         grp.finish();
     }
@@ -2188,19 +2427,20 @@ class NcclExchange final : public Exchange {
                            "leiden: nccl self gatherv");
             }
         }
-        NcclGroupGuard grp(api_, &dev_, &comms_);
+        NcclGroupGuard grp = begin_group();
+        const auto& comms = grp.comms();
         for (int q = 0; q < P; ++q) {
             if (q == root || counts[q] <= 0) continue;
             const std::size_t bytes =
                 static_cast<std::size_t>(counts[q] * elem);
             set(q);
-            api_.check(api_.send(send[q], bytes, NcclApi::kUint8, root,
-                                 comms_[q], s_[q]),
-                       "ncclSend", &dev_, &comms_);
+            grp.check(api_.send(send[q], bytes, NcclApi::kUint8, root, comms[q],
+                                s_[q]),
+                      "ncclSend");
             set(root);
-            api_.check(api_.recv(at(recv, displ[q] * elem), bytes,
-                                 NcclApi::kUint8, q, comms_[root], s_[root]),
-                       "ncclRecv", &dev_, &comms_);
+            grp.check(api_.recv(at(recv, displ[q] * elem), bytes,
+                                NcclApi::kUint8, q, comms[root], s_[root]),
+                      "ncclRecv");
         }
         grp.finish();
     }
@@ -2234,7 +2474,8 @@ class NcclExchange final : public Exchange {
             }
         }
         if (P <= 1) return;
-        NcclGroupGuard grp(api_, &dev_, &comms_);
+        NcclGroupGuard grp = begin_group();
+        const auto& comms = grp.comms();
         for (int s = 0; s < n_specs; ++s) {
             const AllToAllVSpec& sp = specs[s];
             for (int d = 0; d < P; ++d) {
@@ -2244,20 +2485,20 @@ class NcclExchange final : public Exchange {
                     const std::size_t dq = static_cast<std::size_t>(d) * P + q;
                     const i64 sc = sp.counts[dq];
                     if (sc > 0)
-                        api_.check(
+                        grp.check(
                             api_.send(sp.send_ptrs[dq],
                                       static_cast<std::size_t>(sc * sp.elem),
-                                      NcclApi::kUint8, q, comms_[d], s_[d]),
-                            "ncclSend", &dev_, &comms_);
+                                      NcclApi::kUint8, q, comms[d], s_[d]),
+                            "ncclSend");
                     const std::size_t qd = static_cast<std::size_t>(q) * P + d;
                     const i64 rc = sp.counts[qd];
                     if (rc > 0) {
                         const i64 disp = displ[static_cast<std::size_t>(s)][qd];
-                        api_.check(
+                        grp.check(
                             api_.recv(at(sp.recv_ptrs[d], disp * sp.elem),
                                       static_cast<std::size_t>(rc * sp.elem),
-                                      NcclApi::kUint8, q, comms_[d], s_[d]),
-                            "ncclRecv", &dev_, &comms_);
+                                      NcclApi::kUint8, q, comms[d], s_[d]),
+                            "ncclRecv");
                     }
                 }
             }
@@ -2269,18 +2510,19 @@ class NcclExchange final : public Exchange {
                          const void* const* send, void* const* recv,
                          i64 bytes) override {
         if (n_pairs <= 0 || bytes <= 0) return;
-        NcclGroupGuard grp(api_, &dev_, &comms_);
+        NcclGroupGuard grp = begin_group();
+        const auto& comms = grp.comms();
         for (int k = 0; k < n_pairs; ++k) {
             const int src = pairs[k].src;
             const int dst = pairs[k].dst;
             set(src);
-            api_.check(api_.send(send[src], static_cast<std::size_t>(bytes),
-                                 NcclApi::kUint8, dst, comms_[src], s_[src]),
-                       "ncclSend", &dev_, &comms_);
+            grp.check(api_.send(send[src], static_cast<std::size_t>(bytes),
+                                NcclApi::kUint8, dst, comms[src], s_[src]),
+                      "ncclSend");
             set(dst);
-            api_.check(api_.recv(recv[dst], static_cast<std::size_t>(bytes),
-                                 NcclApi::kUint8, src, comms_[dst], s_[dst]),
-                       "ncclRecv", &dev_, &comms_);
+            grp.check(api_.recv(recv[dst], static_cast<std::size_t>(bytes),
+                                NcclApi::kUint8, src, comms[dst], s_[dst]),
+                      "ncclRecv");
         }
         grp.finish();
     }
@@ -2288,13 +2530,14 @@ class NcclExchange final : public Exchange {
     void bcast(int root, void* const* bufs, i64 bytes) override {
         const int P = parts();
         if (P <= 1 || bytes <= 0) return;
-        NcclGroupGuard grp(api_, &dev_, &comms_);
+        NcclGroupGuard grp = begin_group();
+        const auto& comms = grp.comms();
         for (int d = 0; d < P; ++d) {
             set(d);
-            api_.check(api_.broadcast(bufs[d], bufs[d],
-                                      static_cast<std::size_t>(bytes),
-                                      NcclApi::kUint8, root, comms_[d], s_[d]),
-                       "ncclBroadcast", &dev_, &comms_);
+            grp.check(api_.broadcast(bufs[d], bufs[d],
+                                     static_cast<std::size_t>(bytes),
+                                     NcclApi::kUint8, root, comms[d], s_[d]),
+                      "ncclBroadcast");
         }
         grp.finish();
     }
@@ -2304,7 +2547,25 @@ class NcclExchange final : public Exchange {
     const NcclApi& api_;
     const std::vector<int>& dev_;
     const std::vector<cudaStream_t>& s_;
-    const std::vector<NcclApi::Comm>& comms_;
+
+    NcclGroupGuard begin_group() {
+        auto comms = res_.snapshot_nccl_comms();
+        if (comms.size() != dev_.size()) {
+            int err = NcclApi::kSuccess;
+            bool oom = false;
+            std::string detail;
+            if (res_.check_and_abort_nccl(&err, &oom, &detail)) {
+                api_.throw_error(err, "leiden_mg: ncclCommGetAsyncError", oom,
+                                 detail);
+            }
+            if (res_.peer_faulted.load(std::memory_order_acquire)) {
+                throw PeerFaultAbort{};
+            }
+            throw std::runtime_error(
+                "leiden_mg: NCCL communicators unavailable");
+        }
+        return NcclGroupGuard(api_, res_, std::move(comms));
+    }
 
     static void* at(const void* p, i64 off) {
         return static_cast<char*>(const_cast<void*>(p)) + off;
@@ -2531,6 +2792,7 @@ inline nb::dict call_leiden_mg(
         PartResourcesLease res(devices);
         cudaError_t sync_err = cudaSuccess;
         try {
+            res->peer_faulted.store(false, std::memory_order_release);
             if (validated) {
                 check_partition_rows(ip, devices, bounds, nnz);
             } else {
@@ -2553,6 +2815,10 @@ inline nb::dict call_leiden_mg(
                 part.L.pinned = part.pinned;
                 growers[p] = python_grower(arena_alloc, arena_free, devices[p],
                                            res->s[p]);
+                growers[p].on_unwind = [](void* ctx) noexcept {
+                    static_cast<PartResources*>(ctx)->abort_on_peer_fault();
+                };
+                growers[p].on_unwind_ctx = res.ptr.get();
                 part.L.arena.grow = &growers[p];
             }
             std::unique_ptr<Exchange> ex = make_mg_exchange(*res, peer);
@@ -2575,25 +2841,30 @@ inline nb::dict call_leiden_mg(
             bool nccl_oom = false;
             std::string nccl_detail;
             sync_err = res->synchronize(&nccl_err, &nccl_oom, &nccl_detail);
-            for (Part& p : parts) p.L.arena.reset();
-            if (nccl_err != NcclApi::kSuccess) {
+            if (nccl_err == NcclApi::kSuccess && sync_err == cudaSuccess) {
+                for (Part& p : parts) p.L.arena.reset();
+                res.mark_healthy();
+            } else {
                 const bool oom =
-                    nccl_oom || NcclApi::instance().detect_oom(&devices);
+                    nccl_oom || (nccl_err != NcclApi::kSuccess &&
+                                 NcclApi::instance().detect_oom(&devices));
+                res->abort_and_sync();
+                for (Part& p : parts) p.L.arena.reset_nothrow();
                 res.discard();
-                NcclApi::instance().throw_error(
-                    nccl_err, "leiden_mg: ncclCommGetAsyncError", oom,
-                    nccl_detail);
-            }
-            if (sync_err != cudaSuccess) {
-                res.discard();
+                if (nccl_err != NcclApi::kSuccess) {
+                    NcclApi::instance().throw_error(
+                        nccl_err, "leiden_mg: ncclCommGetAsyncError", oom,
+                        nccl_detail);
+                }
                 cuda_check(sync_err, "leiden_mg: stream sync");
             }
-            res.mark_healthy();
         } catch (...) {
             if (res.ptr) {
                 res->abort_and_sync();
-                for (Part& p : parts) p.L.arena.reset();
+                for (Part& p : parts) p.L.arena.reset_nothrow();
                 res.discard();
+            } else {
+                for (Part& p : parts) p.L.arena.reset_nothrow();
             }
             cudaGetLastError();
             throw;
@@ -2664,13 +2935,61 @@ inline void register_mg(nb::module_& m) {
         },
         "device"_a = -1);
     m.def(
+        "clear_idle_mg_cache",
+        [](int device) {
+            nb::gil_scoped_release rel;
+            RestoreDevice restore(/*strict=*/false);
+            return mg_resource_pool().clear_idle(device);
+        },
+        "device"_a = -1);
+    m.def(
         "has_mg_cache",
         [](int device) { return mg_resource_pool().has_device(device); },
+        "device"_a = -1);
+    m.def(
+        "mg_cache_bytes",
+        [](int device) { return mg_resource_pool().cached_bytes(device); },
         "device"_a = -1);
     m.def("set_nccl_lib_path",
           [](const std::string& path) { NcclApi::set_hint_path(path); });
     m.def("nccl_available", []() {
         return NcclApi::instance().loaded.load(std::memory_order_acquire);
+    });
+    m.def("_test_nccl_msg_indicates_oom", [](const std::string& msg) {
+        return NcclApi::msg_indicates_oom(msg.c_str());
+    });
+    m.def(
+        "_test_plan_seg_slabs",
+        [](nb::ndarray<const i64, nb::c_contig> edge_prefix,
+           nb::ndarray<const i64, nb::c_contig> seg_a,
+           nb::ndarray<const i64, nb::c_contig> seg_b, int P,
+           long long cost_cap, nb::ndarray<int, nb::c_contig> seg_cnt,
+           nb::ndarray<const int, nb::c_contig> seg_off,
+           nb::ndarray<i64, nb::c_contig> out_s0,
+           nb::ndarray<i64, nb::c_contig> out_s1) {
+            const int n_segs = static_cast<int>(seg_a.size());
+            if (n_segs <= 0) return;
+            nb::gil_scoped_release rel;
+            const unsigned g = grid_items(n_segs);
+            part_count_seg_slabs_kernel<<<g, kBlock, 0, nullptr>>>(
+                edge_prefix.data(), seg_a.data(), seg_b.data(), n_segs, P,
+                static_cast<i64>(cost_cap), seg_cnt.data());
+            CUDA_CHECK_LAST_ERROR(part_count_seg_slabs_kernel);
+            part_fill_seg_slabs_kernel<<<g, kBlock, 0, nullptr>>>(
+                edge_prefix.data(), seg_a.data(), seg_b.data(), seg_off.data(),
+                n_segs, P, static_cast<i64>(cost_cap), out_s0.data(),
+                out_s1.data());
+            CUDA_CHECK_LAST_ERROR(part_fill_seg_slabs_kernel);
+            cuda_check(cudaStreamSynchronize(nullptr),
+                       "leiden: test plan seg slabs sync");
+        },
+        "edge_prefix"_a.noconvert(), "seg_a"_a.noconvert(),
+        "seg_b"_a.noconvert(), "P"_a, "cost_cap"_a, "seg_cnt"_a.noconvert(),
+        "seg_off"_a.noconvert(), "out_s0"_a.noconvert(),
+        "out_s1"_a.noconvert());
+    m.def("_test_grid_items_threads", [](long long n) {
+        return static_cast<long long>(grid_items(static_cast<i64>(n))) *
+               static_cast<long long>(kBlock);
     });
 }
 

@@ -496,8 +496,8 @@ def _estimate_graph_size(adjacency) -> tuple[int, int] | None:
     return None
 
 
-def _cached_bytes_on(device: int) -> int:
-    """Bytes currently held in our caches on ``device`` that can be reused or freed."""
+def _py_cached_bytes_on(device: int) -> int:
+    """Bytes currently held in Python workspace/arena caches on ``device``."""
     with _CACHE_LOCK:
         total = 0
         ws = _WORKSPACE_CACHE.get(device)
@@ -516,11 +516,30 @@ def _cached_bytes_on(device: int) -> int:
         return total
 
 
+def _cached_bytes_on(device: int) -> int:
+    """Bytes currently held in our caches (Python + idle native MG pool) on ``device``."""
+    total = _py_cached_bytes_on(device)
+    if _ld is not None and hasattr(_ld, "mg_cache_bytes"):
+        total += int(_ld.mg_cache_bytes(device))
+    return total
+
+
+def _cupy_pool_free_bytes(device: int) -> int:
+    """Reclaimable free bytes currently held in CuPy's default memory pool on ``device``."""
+    with cp.cuda.Device(device):
+        return int(cp.get_default_memory_pool().free_bytes())
+
+
 def _exceeds_single_gpu_vram(n: int, nnz: int, device: int) -> bool:
     """True when the estimated 1-GPU peak working set (16*E + 110*N) exceeds 80% of free VRAM."""
     est_bytes = 16 * nnz + 110 * n
-    free_mem = cp.cuda.Device(device).mem_info[0] + _cached_bytes_on(device)
-    return est_bytes > _SINGLE_GPU_VRAM_FRACTION * free_mem
+    free_mem = cp.cuda.Device(device).mem_info[0] + _cached_bytes_on(device) + _cupy_pool_free_bytes(device)
+    if est_bytes <= _SINGLE_GPU_VRAM_FRACTION * free_mem:
+        return False
+    if _ld is not None and hasattr(_ld, "clear_idle_mg_cache") and _ld.clear_idle_mg_cache(device):
+        free_mem = cp.cuda.Device(device).mem_info[0] + _cached_bytes_on(device) + _cupy_pool_free_bytes(device)
+        return est_bytes > _SINGLE_GPU_VRAM_FRACTION * free_mem
+    return True
 
 
 def _leiden_rsc(
@@ -560,7 +579,7 @@ def _leiden_rsc(
     n_parts = _N_PARTITIONS if _N_PARTITIONS is not None else (len(devices) if explicit else 1)
     max_replicas = 4 if _MAX_REPLICAS is None else _MAX_REPLICAS
     proactive_mg = False
-    if n_parts == 1 and not directed and multi_gpu is True and len(devices) > 1:
+    if n_parts == 1 and multi_gpu is True and len(devices) > 1:
         est = _estimate_graph_size(adjacency)
         if (
             est is not None
@@ -713,7 +732,7 @@ def _leiden_rsc(
             try:
                 return run(n_parts, devices)
             except MemoryError as err:
-                if directed or multi_gpu is not True or len(devices) == 1:
+                if multi_gpu is not True or len(devices) == 1:
                     raise
                 # Keep the error message without retaining the failed workspace.
                 oom = MemoryError(str(err))
@@ -796,8 +815,10 @@ class _ArenaBlocks:
             if err is not None:
                 self.free_list.clear()
                 self._evict_gen += 1
-        if isinstance(err, RuntimeError) and "out of memory" in str(err):
-            raise MemoryError(str(err)) from err
+        if isinstance(err, RuntimeError):
+            low = str(err).lower()
+            if "out of memory" in low or "memory allocation" in low:
+                raise MemoryError(str(err)) from err
 
     def alloc(self, nbytes: int, device: int) -> int:
         max_fit = nbytes + max(nbytes // 8, 1 << 18) if self.tight else max(nbytes * 2, nbytes + (1 << 18))
@@ -1143,9 +1164,14 @@ def _leiden_partitioned(
             cached_arena = []
             if low_memory:
                 raise
-            # The driver synchronizes on failure. Drop the failed arena and
+            # The driver synchronizes on failure. Drop the failed arena, evict
+            # idle caches (including idle native MgResourcePool entries), and
             # reuse the fixed workspaces and seeds for the two-pass contraction.
             traceback.clear_frames(err.__traceback__)
+            for device in set(parts.devices):
+                _evict_device_caches(device, mg_pool=True, idle_only=True)
+                with cp.cuda.Device(device):
+                    cp.get_default_memory_pool().free_all_blocks()
     _cache_mg_workspaces(key, workspaces)
     _cache_mg_arena(key, free_arena)
     return _results(codes, out)
@@ -1623,8 +1649,6 @@ def _canonicalize_host_parts(
                 if d.size and bool(cp.any((d > 0.0) & (d < lossy_threshold))):
                     has_lossy = True
                     break
-    cutoff = float(np.ldexp(1.0, -800))
-    min_pos = float(np.nextafter(0.0, 1.0))
     ip = np.empty(n + 1, dtype=np.int64)
     indices = np.empty(graph.nnz, dtype=np.int32)
     data = np.empty(graph.nnz, dtype=graph.data.dtype)
@@ -1646,38 +1670,23 @@ def _canonicalize_host_parts(
                         result = local
                         if has_lossy:
                             s_vals = np.empty(0, dtype=np.float64)
-                    elif has_lossy and local.data.dtype == np.float64:
-                        raw_d = local.data
-                        large_data = cp.where(raw_d >= cutoff, raw_d * scale, 0.0)
-                        small_data = cp.where(raw_d < cutoff, raw_d, 0.0)
+                    elif scale is not None and local.data.dtype == np.float64:
                         stream = cp.cuda.get_current_stream().ptr
-                        indptr_p, indices_p, large_vals = _ld.canonicalize(
+                        eff_lossy = lossy_threshold if has_lossy else 0.0
+                        res = _ld.canonicalize(
                             local.indptr,
                             indices=local.indices,
-                            data=large_data,
+                            data=local.data,
+                            scale=scale,
+                            lossy_threshold=eff_lossy,
                             stream=stream,
                         )
-                        _, _, small_vals = _ld.canonicalize(
-                            local.indptr,
-                            indices=local.indices,
-                            data=small_data,
-                            stream=stream,
-                        )
-                        small_scaled = cp.where(
-                            (large_vals == 0.0) & (small_vals > 0.0),
-                            cp.maximum(small_vals * scale, min_pos),
-                            small_vals * scale,
-                        )
-                        out_data = large_vals + small_scaled
-                        s_vals = cp.where(
-                            (large_vals == 0.0) & (small_vals < 2.0 * lossy_threshold),
-                            small_vals,
-                            0.0,
-                        )
+                        if has_lossy:
+                            indptr_p, indices_p, out_data, s_vals = res
+                        else:
+                            indptr_p, indices_p, out_data = res
                         result = SimpleNamespace(indptr=indptr_p, indices=indices_p, data=out_data, host=False)
                     else:
-                        if scale is not None and local.data.dtype == np.float64:
-                            local.data = local.data * scale
                         result = _canonicalize(local)[0]
             except MemoryError:
                 # A long row can require more sort scratch than the owner's free memory.
@@ -1744,50 +1753,33 @@ def _canonicalize_host(
     n_rows = len(graph.indptr) - 1
     rows = np.repeat(np.arange(n_rows, dtype=np.int32), np.diff(graph.indptr))
     order = np.lexsort((graph.indices, rows))
+    cols_sorted = graph.indices[order]
     raw_data = graph.data[order]
-    if scale is not None and has_lossy and raw_data.dtype == np.float64:
-        cols_sorted = graph.indices[order]
-        rows_sorted = rows[order]
-        n_entries = cols_sorted.shape[0]
-        if n_entries == 0:
-            return (
-                SimpleNamespace(
-                    indptr=np.zeros(n_rows + 1, dtype=np.int64),
-                    indices=cols_sorted,
-                    data=raw_data,
-                    host=True,
-                ),
-                np.empty(0, dtype=np.float64),
-            )
-        is_new = np.empty(n_entries, dtype=bool)
-        is_new[0] = True
-        is_new[1:] = (rows_sorted[1:] != rows_sorted[:-1]) | (cols_sorted[1:] != cols_sorted[:-1])
-        starts = np.flatnonzero(is_new)
-        uniq_rows = rows_sorted[starts]
-        uniq_cols = cols_sorted[starts]
-        out_indptr = np.zeros(n_rows + 1, dtype=np.int64)
-        np.add.at(out_indptr[1:], uniq_rows, 1)
-        np.cumsum(out_indptr, out=out_indptr)
-        cutoff = float(np.ldexp(1.0, -800))
-        min_pos = float(np.nextafter(0.0, 1.0))
-        large_vals = np.add.reduceat(np.where(raw_data >= cutoff, raw_data * scale, 0.0), starts)
-        small_vals = np.add.reduceat(np.where(raw_data < cutoff, raw_data, 0.0), starts)
-        small_scaled = np.where(
-            (large_vals == 0.0) & (small_vals > 0.0),
-            np.maximum(small_vals * scale, min_pos),
-            small_vals * scale,
-        )
-        out_data = large_vals + small_scaled
-        s_vals = np.where(
-            (large_vals == 0.0) & (small_vals < 2.0 * lossy_threshold),
-            small_vals,
-            0.0,
-        )
-        return SimpleNamespace(indptr=out_indptr, indices=uniq_cols, data=out_data, host=True), s_vals
     if scale is not None and raw_data.dtype == np.float64:
-        raw_data = raw_data * scale
+        a = sparse.csr_matrix(
+            (raw_data.copy(), cols_sorted, graph.indptr.copy()),
+            shape=(n_rows, n_cols),
+        )
+        a.has_sorted_indices = True
+        a.sum_duplicates()
+        unscaled = a.data
+        inf_mask = np.isinf(unscaled)
+        min_pos = float(np.nextafter(0.0, 1.0))
+        scaled = np.where(unscaled > 0.0, np.maximum(unscaled * scale, min_pos), 0.0)
+        if np.any(inf_mask):
+            b = sparse.csr_matrix(
+                (raw_data * scale, cols_sorted, graph.indptr.copy()),
+                shape=(n_rows, n_cols),
+            )
+            b.has_sorted_indices = True
+            b.sum_duplicates()
+            out_data = np.where(inf_mask, b.data, scaled)
+        else:
+            out_data = scaled
+        s_vals = np.where((~inf_mask) & (unscaled < 2.0 * lossy_threshold), unscaled, 0.0) if has_lossy else None
+        return SimpleNamespace(indptr=a.indptr, indices=a.indices, data=out_data, host=True), s_vals
     a = sparse.csr_matrix(
-        (raw_data, graph.indices[order], graph.indptr.copy()),
+        (raw_data, cols_sorted, graph.indptr.copy()),
         shape=(n_rows, n_cols),
     )
     a.has_sorted_indices = True
@@ -1909,7 +1901,7 @@ def _has_cached_device_mem(device: int, *, mg_pool: bool = True) -> bool:
     return has_py or (mg_pool and _ld is not None and hasattr(_ld, "has_mg_cache") and _ld.has_mg_cache(device))
 
 
-def _evict_device_caches(device: int, *, mg_pool: bool = True) -> bool:
+def _evict_device_caches(device: int, *, mg_pool: bool = True, idle_only: bool = False) -> bool:
     with _CACHE_LOCK:
         evicted = _WORKSPACE_CACHE.pop(device, None) is not None
         evicted = bool(_ARENA_CACHE.pop(device, None)) or evicted
@@ -1919,10 +1911,14 @@ def _evict_device_caches(device: int, *, mg_pool: bool = True) -> bool:
         for key in [k for k in _MG_ARENA_CACHE if device in k]:
             if _MG_ARENA_CACHE.pop(key, None):
                 evicted = True
-    if mg_pool and _ld is not None and hasattr(_ld, "clear_mg_cache"):
-        if hasattr(_ld, "has_mg_cache") and _ld.has_mg_cache(device):
-            evicted = True
-        _ld.clear_mg_cache(device)
+    if mg_pool and _ld is not None:
+        if idle_only and hasattr(_ld, "clear_idle_mg_cache"):
+            if _ld.clear_idle_mg_cache(device):
+                evicted = True
+        elif hasattr(_ld, "clear_mg_cache"):
+            if hasattr(_ld, "has_mg_cache") and _ld.has_mg_cache(device):
+                evicted = True
+            _ld.clear_mg_cache(device)
     return evicted
 
 
@@ -2028,7 +2024,7 @@ def _make_cache_room(
 ) -> int:
     """Evict other-key cache entries touching ``device`` (arenas first) until ``used + needed <= limit``."""
     with _CACHE_LOCK:
-        used = _cached_bytes_on(device) - replacing_bytes
+        used = _py_cached_bytes_on(device) - replacing_bytes
         if needed > limit or used + needed <= limit:
             return used
         if not keep_single_arena and device in _ARENA_CACHE:
@@ -2122,10 +2118,9 @@ def _allocate_mg_workspaces(
             try:
                 workspaces.append(cp.empty(nbytes, dtype=cp.uint8))
             except (MemoryError, cp.cuda.runtime.CUDARuntimeError) as err:
-                is_oom = isinstance(err, MemoryError) or err.status == 2
-                if not is_oom or not _has_cached_device_mem(device):
+                if not _is_oom_error(err) or not _evict_device_caches(device):
                     raise
-                _evict_device_caches(device)
+                cp.get_default_memory_pool().free_all_blocks()
                 workspaces.append(cp.empty(nbytes, dtype=cp.uint8))
     return workspaces
 
@@ -2156,7 +2151,9 @@ def _cache_mg_workspaces(key: tuple[int, ...], workspaces: list[cp.ndarray]) -> 
             old_dev[dev] = old_dev.get(dev, 0) + ws.nbytes
         for dev, nbytes in per_dev.items():
             _make_cache_room(dev, nbytes, limits[dev], replacing_bytes=old_dev.get(dev, 0), keep_mg_ws=key)
-        if all(_cached_bytes_on(dev) - old_dev.get(dev, 0) + nbytes <= limits[dev] for dev, nbytes in per_dev.items()):
+        if all(
+            _py_cached_bytes_on(dev) - old_dev.get(dev, 0) + nbytes <= limits[dev] for dev, nbytes in per_dev.items()
+        ):
             _MG_WORKSPACE_CACHE[key] = workspaces
 
 
@@ -2193,7 +2190,9 @@ def _cache_mg_arena(key: tuple[int, ...], blocks: list[cp.ndarray]) -> None:
                 keep_mg_ws=key,
                 keep_mg_arena=key,
             )
-        if all(_cached_bytes_on(dev) - old_dev.get(dev, 0) + nbytes <= limits[dev] for dev, nbytes in kept_dev.items()):
+        if all(
+            _py_cached_bytes_on(dev) - old_dev.get(dev, 0) + nbytes <= limits[dev] for dev, nbytes in kept_dev.items()
+        ):
             _MG_ARENA_CACHE[key] = kept
 
 

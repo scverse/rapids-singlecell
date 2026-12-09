@@ -157,7 +157,17 @@ class Exchange {
     }
     virtual void check_async_error() {
     }
+    virtual void abort_on_error() noexcept {
+    }
+    virtual bool peer_faulted() const noexcept {
+        return false;
+    }
 };
+
+// Internal unwind sentinel thrown by peer workers after another rank has
+// already faulted and triggered NCCL abort, so the originating rank's real
+// exception always surfaces from PartThreadPool::run().
+struct PeerFaultAbort {};
 
 // Zero-copy publish of a partition's sub-round mover count to host-mapped
 // pinned memory: eliminates per-sub-round cudaStreamSynchronize on the host.
@@ -330,33 +340,37 @@ __global__ void part_count_seg_slabs_kernel(const i64* __restrict__ edge_prefix,
                                             const i64* __restrict__ seg_b,
                                             int n_segs, int P, i64 cost_cap,
                                             int* __restrict__ seg_cnt) {
-    const int j = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (j >= n_segs) return;
-    i64 s0 = seg_a[j];
-    const i64 hi = seg_b[j];
-    int cnt = 0;
-    while (s0 < hi) {
-        s0 = part_next_slab_end(edge_prefix, s0, hi, P, cost_cap);
-        ++cnt;
+    const int stride = static_cast<int>(gridDim.x * blockDim.x);
+    for (int j = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+         j < n_segs; j += stride) {
+        i64 s0 = seg_a[j];
+        const i64 hi = seg_b[j];
+        int cnt = 0;
+        while (s0 < hi) {
+            s0 = part_next_slab_end(edge_prefix, s0, hi, P, cost_cap);
+            ++cnt;
+        }
+        seg_cnt[j] = cnt;
     }
-    seg_cnt[j] = cnt;
 }
 
 __global__ void part_fill_seg_slabs_kernel(
     const i64* __restrict__ edge_prefix, const i64* __restrict__ seg_a,
     const i64* __restrict__ seg_b, const int* __restrict__ seg_off, int n_segs,
     int P, i64 cost_cap, i64* __restrict__ out_s0, i64* __restrict__ out_s1) {
-    const int j = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (j >= n_segs) return;
-    i64 s0 = seg_a[j];
-    const i64 hi = seg_b[j];
-    int pos = seg_off[j];
-    while (s0 < hi) {
-        const i64 s1 = part_next_slab_end(edge_prefix, s0, hi, P, cost_cap);
-        out_s0[pos] = s0;
-        out_s1[pos] = s1;
-        ++pos;
-        s0 = s1;
+    const int stride = static_cast<int>(gridDim.x * blockDim.x);
+    for (int j = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+         j < n_segs; j += stride) {
+        i64 s0 = seg_a[j];
+        const i64 hi = seg_b[j];
+        int pos = seg_off[j];
+        while (s0 < hi) {
+            const i64 s1 = part_next_slab_end(edge_prefix, s0, hi, P, cost_cap);
+            out_s0[pos] = s0;
+            out_s1[pos] = s1;
+            ++pos;
+            s0 = s1;
+        }
     }
 }
 
@@ -1176,9 +1190,16 @@ class PartitionedDriver {
     template <typename F>
     void each_par(F&& f) {
         ex_.parallel_for([&](int i) {
-            Part& p = parts_[static_cast<std::size_t>(i)];
-            use(p);
-            f(static_cast<std::size_t>(i), p);
+            try {
+                Part& p = parts_[static_cast<std::size_t>(i)];
+                use(p);
+                f(static_cast<std::size_t>(i), p);
+            } catch (const PeerFaultAbort&) {
+                throw;
+            } catch (...) {
+                ex_.abort_on_error();
+                throw;
+            }
         });
     }
     template <typename F>
@@ -1242,16 +1263,19 @@ class PartitionedDriver {
             return;
         }
         for (int spin = 0;; ++spin) {
+            if (ex_.peer_faulted()) throw PeerFaultAbort{};
             const cudaError_t q = cudaStreamQuery(p.s);
             if (q == cudaSuccess) return;
-            if (q != cudaErrorNotReady) cuda_check(q, what);
+            if (q != cudaErrorNotReady) {
+                if (ex_.peer_faulted()) throw PeerFaultAbort{};
+                ex_.abort_on_error();
+                cuda_check(q, what);
+            }
             if ((spin & 63) == 0) ex_.check_async_error();
             if (spin < 64) {
                 poll_pause();
-            } else if (spin < 512) {
-                std::this_thread::yield();
             } else {
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                std::this_thread::yield();
             }
         }
     }
@@ -2186,6 +2210,7 @@ class PartitionedDriver {
             asm volatile("yield" ::: "memory");
 #endif
             if ((spin & 0x3FFF) == 0x3FFF) {
+                if (ex_.peer_faulted()) throw PeerFaultAbort{};
                 ex_.check_async_error();
                 bool all_idle = true;
                 for (Part& p : parts_) {
@@ -2194,6 +2219,8 @@ class PartitionedDriver {
                     if (st == cudaErrorNotReady) {
                         all_idle = false;
                     } else if (st != cudaSuccess) {
+                        if (ex_.peer_faulted()) throw PeerFaultAbort{};
+                        ex_.abort_on_error();
                         cuda_check(st, "leiden: mover count poll");
                     }
                 }
@@ -2209,6 +2236,7 @@ class PartitionedDriver {
                         local_cnt[i] = static_cast<i64>(static_cast<u32>(v));
                     }
                     if (recheck_done) break;
+                    ex_.abort_on_error();
                     throw std::runtime_error(
                         "leiden: mover count poll stream finished without "
                         "publishing generation");
@@ -3800,7 +3828,12 @@ class PartitionedDriver {
                                 "leiden: concat slab wt");
                             off += ch.nnz;
                         }
-                        ch.blk.reset();
+                        if (ch.blk) {
+                            if (ex_.is_nccl())
+                                sync_stream(p, "leiden: concat slab sync");
+                            ch.blk->release();
+                            ch.blk.reset();
+                        }
                     }
                 }
             });
