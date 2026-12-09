@@ -253,6 +253,15 @@ def leiden(
     if restrict_to is not None and out is False and key == "leiden":
         key = "leiden_R"
     adjacency = _use_graph(adata, use, adjacency=adjacency, obsp=obsp, neighbors_key=neighbors_key)
+    if adata is not None:
+        shape = getattr(adjacency, "shape", None)
+        if shape is not None and (len(shape) != 2 or shape[0] != shape[1]):
+            msg = f"adjacency must be square, but has shape {shape}."
+            raise ValueError(msg)
+        expected_shape = (adata.n_obs, adata.n_obs)
+        if shape != expected_shape:
+            msg = f"adjacency must have shape {expected_shape} to match adata.n_obs, got {shape}."
+            raise ValueError(msg)
     if restrict_to is not None:
         restrict_key, restrict_categories = restrict_to
         if flavor == "rsc" and isinstance(adjacency, DaskArray):
@@ -261,10 +270,6 @@ def leiden(
         is_sparse = cpx_sparse.issparse(adjacency) or sparse.issparse(adjacency)
         if flavor == "rsc" and is_sparse and adjacency.format not in ("csr", "csc"):
             msg = f"flavor='rsc' only supports CSR and CSC sparse matrices, got '{adjacency.format}'."
-            raise ValueError(msg)
-        expected_shape = (adata.n_obs, adata.n_obs)
-        if getattr(adjacency, "shape", None) != expected_shape:
-            msg = f"adjacency must have shape {expected_shape} to match adata.n_obs, got {getattr(adjacency, 'shape', None)}."
             raise ValueError(msg)
         if is_sparse and adjacency.format in ("csr", "csc"):
             _validate_compressed_sparse(adjacency)
@@ -275,6 +280,8 @@ def leiden(
                         adjacency = adjacency.tocsr()
             elif adjacency.format == "csc":
                 adjacency = adjacency.tocsr()
+        elif isinstance(adjacency, cp.ndarray):
+            adjacency = _as_aligned_contiguous_cupy(adjacency)
         source = _input_device(adjacency)
         with cp.cuda.Device(source) if source is not None else nullcontext():
             adjacency, restrict_indices = _restrict_adjacency(
@@ -289,6 +296,7 @@ def leiden(
                 init_arr = init if isinstance(init, cp.ndarray) else np.asarray(init)
                 if init_arr.ndim == 1 and init_arr.shape[0] == adata.n_obs and adjacency.shape[0] != adata.n_obs:
                     if isinstance(init_arr, cp.ndarray):
+                        init_arr = _as_aligned_contiguous_cupy(init_arr)
                         with cp.cuda.Device(init_arr.device.id):
                             clustering_args["initial_membership"] = init_arr[cp.asarray(restrict_indices)]
                     else:
@@ -519,6 +527,7 @@ class _ArenaBlocks:
             if blk.device.id == device and nbytes <= sz < best_sz:
                 best_i = i
                 best_sz = sz
+        blk = None
         if best_i >= 0:
             block = self.free_list.pop(best_i)
             self.live[block.data.ptr] = block
@@ -626,6 +635,40 @@ def _input_device(adjacency) -> int | None:
     return None
 
 
+def _is_aligned_contiguous_cupy(arr: cp.ndarray) -> bool:
+    """True if ``arr`` is C-contiguous and naturally aligned for its dtype."""
+    return arr.flags.c_contiguous and (arr.size == 0 or arr.data.ptr % arr.dtype.itemsize == 0)
+
+
+def _as_aligned_contiguous_cupy(arr: cp.ndarray) -> cp.ndarray:
+    """Return a C-contiguous, dtype-aligned CuPy array on ``arr.device`` without misaligned typed reads."""
+    itemsize = arr.dtype.itemsize
+    if arr.flags.c_contiguous and (arr.size == 0 or arr.data.ptr % itemsize == 0):
+        return arr
+    with cp.cuda.Device(arr.device.id):
+        if arr.size == 0:
+            return cp.empty(arr.shape, dtype=arr.dtype)
+        if arr.data.ptr % itemsize == 0 and all(s % itemsize == 0 for s in arr.strides):
+            return cp.ascontiguousarray(arr)
+        if arr.flags.c_contiguous:
+            out_bytes = cp.empty(arr.nbytes, dtype=cp.uint8)
+            cp.cuda.runtime.memcpyAsync(
+                out_bytes.data.ptr,
+                arr.data.ptr,
+                arr.nbytes,
+                cp.cuda.runtime.memcpyDeviceToDevice,
+                cp.cuda.get_current_stream().ptr,
+            )
+            return out_bytes.view(arr.dtype).reshape(arr.shape)
+        byte_view = cp.ndarray(
+            (*arr.shape, itemsize),
+            dtype=cp.uint8,
+            memptr=arr.data,
+            strides=(*arr.strides, 1),
+        )
+        return cp.ascontiguousarray(byte_view).view(arr.dtype).reshape(arr.shape)
+
+
 def _check_csr_storage(csr):
     indptr, indices, data = csr.indptr, csr.indices, csr.data
     is_gpu = cpx_sparse.issparse(csr)
@@ -654,6 +697,8 @@ def _check_csr_storage(csr):
         raise ValueError(msg)
     ctx = cp.cuda.Device(data.device.id) if is_gpu else nullcontext()
     with ctx:
+        if is_gpu:
+            indptr = _as_aligned_contiguous_cupy(indptr)
         if int(indptr[-1]) != indices.size:
             msg = "leiden: indptr must end at nnz"
             raise ValueError(msg)
@@ -694,6 +739,9 @@ def _validate_compressed_sparse(mat) -> None:
     ctx = cp.cuda.Device(data.device.id) if is_gpu else nullcontext()
     nnz = int(indices.size)
     with ctx:
+        if is_gpu:
+            indptr = _as_aligned_contiguous_cupy(indptr)
+            indices = _as_aligned_contiguous_cupy(indices)
         if int(indptr[0]) != 0 or int(indptr[-1]) != nnz:
             msg = "leiden: indptr must start at 0, be non-decreasing and end at nnz"
             raise ValueError(msg)
@@ -706,11 +754,11 @@ def _validate_compressed_sparse(mat) -> None:
 
 
 def _as_contiguous_cupy_sparse(mat, *, match_index_dtype: bool = False):
-    """Ensure a CuPy CSR/CSC matrix has C-contiguous backing arrays on its owning device."""
+    """Ensure a CuPy CSR/CSC matrix has aligned, C-contiguous backing arrays on its owning device."""
     with cp.cuda.Device(mat.data.device.id):
-        data = cp.ascontiguousarray(mat.data)
-        indices = cp.ascontiguousarray(mat.indices)
-        indptr = cp.ascontiguousarray(mat.indptr)
+        data = _as_aligned_contiguous_cupy(mat.data)
+        indices = _as_aligned_contiguous_cupy(mat.indices)
+        indptr = _as_aligned_contiguous_cupy(mat.indptr)
         if match_index_dtype and indptr.dtype != indices.dtype:
             indices = cp.ascontiguousarray(indices, dtype=cp.int64)
             indptr = cp.ascontiguousarray(indptr, dtype=cp.int64)
@@ -745,6 +793,7 @@ def _as_csr(adjacency):
         else:
             csr = adjacency
     elif isinstance(adjacency, cp.ndarray):
+        adjacency = _as_aligned_contiguous_cupy(adjacency)
         csr = cpx_sparse.csr_matrix(adjacency if adjacency.dtype.kind in "fc" else adjacency.astype(cp.float32))
     else:
         csr = sparse.csr_matrix(np.asarray(adjacency))
@@ -752,16 +801,18 @@ def _as_csr(adjacency):
         msg = f"adjacency must be square, but has shape {csr.shape}."
         raise ValueError(msg)
     _check_csr_storage(csr)
+    if cpx_sparse.issparse(csr) and not (
+        _is_aligned_contiguous_cupy(csr.indptr)
+        and _is_aligned_contiguous_cupy(csr.indices)
+        and _is_aligned_contiguous_cupy(csr.data)
+    ):
+        csr = _as_contiguous_cupy_sparse(csr)
     if not csr.indices.size and (csr.data.size or csr.indptr.any()):
         msg = "leiden: an empty CSR must have no stored entries and an all-zero indptr"
         raise ValueError(msg)
     if csr.dtype not in (np.float32, np.float64):
         # Sparse astype may coalesce duplicates before we validate or count them.
         csr = type(csr)((csr.data.astype(np.float32), csr.indices, csr.indptr), shape=csr.shape)
-    if cpx_sparse.issparse(csr) and not (
-        csr.indptr.flags.c_contiguous and csr.indices.flags.c_contiguous and csr.data.flags.c_contiguous
-    ):
-        csr = _as_contiguous_cupy_sparse(csr)
     return csr
 
 
@@ -781,7 +832,12 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                 if isinstance(arrays[0], cp.ndarray)
                 else _memory_kind(cp.empty(1, dtype=cp.uint8))
             )
-        arrays = tuple(a if a.flags.c_contiguous and _memory_kind(a) == kind else a.copy(order="C") for a in arrays)
+        arrays = tuple(
+            a
+            if _is_aligned_contiguous_cupy(a) and _memory_kind(a) == kind
+            else _as_aligned_contiguous_cupy(a).copy(order="C")
+            for a in arrays
+        )
         graph = SimpleNamespace(indptr=arrays[0], indices=arrays[1], data=arrays[2], host=False)
     elif host_input:
         graph = SimpleNamespace(
@@ -1199,7 +1255,7 @@ def _compact_initial_membership(initial_membership, n: int) -> cp.ndarray | None
     if initial_membership is None:
         return None
     if isinstance(initial_membership, cp.ndarray):
-        membership = _copy_to_gpu(initial_membership, cp.cuda.Device().id)
+        membership = _copy_to_gpu(_as_aligned_contiguous_cupy(initial_membership), cp.cuda.Device().id)
     else:
         membership = cp.asarray(np.asarray(initial_membership))
     if membership.shape != (n,) or membership.dtype.kind not in "iu":

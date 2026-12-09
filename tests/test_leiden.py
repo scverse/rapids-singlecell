@@ -302,6 +302,18 @@ def test_restrict_to_mismatched_adjacency_shape_raises(device):
 
 
 @needs_native
+@pytest.mark.parametrize("device", [False, True])
+def test_unrestricted_mismatched_adjacency_shape_raises(device):
+    """Unrestricted leiden validates adjacency.shape == (n_obs, n_obs) even with out=True."""
+    adj = sparse.csr_matrix([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32)
+    if device:
+        adj = cpx_sparse.csr_matrix(adj)
+    adata = AnnData(np.zeros((4, 2), dtype=np.float32))
+    with pytest.raises(ValueError, match=r"\(4, 4\).*\(2, 2\)"):
+        rsc.tl.leiden(adata, adjacency=adj, out=True)
+
+
+@needs_native
 @pytest.mark.parametrize("layout", ["strided", "mixed"])
 def test_device_csr_layout(layout):
     a = _graph("rings")
@@ -369,6 +381,86 @@ def test_strided_cupy_sparse_inputs():
     assert not strided_csc.data.flags.c_contiguous
     got_csc = rsc.tl.leiden(adata, adjacency=strided_csc, restrict_to=("g", ["a"]), out=True)
     np.testing.assert_array_equal(got_csc.to_numpy(), ref_labels.to_numpy())
+
+
+@needs_native
+def test_misaligned_cupy_sparse_inputs():
+    """1-byte-offset misaligned CuPy CSR/CSC, dense, and initial_membership views align safely."""
+
+    def misaligned(arr: np.ndarray, *, offset: int = 1, reverse: bool = False) -> cp.ndarray:
+        src = np.ascontiguousarray(arr[::-1] if reverse else arr)
+        buf = cp.empty(src.nbytes + offset + 16, dtype=cp.uint8)
+        buf[offset : offset + src.nbytes] = cp.asarray(src.ravel().view(np.uint8))
+        view = buf[offset : offset + src.nbytes].view(src.dtype).reshape(src.shape)
+        if reverse:
+            view = view[::-1]
+        assert view.data.ptr % view.dtype.itemsize != 0
+        if src.size > 1:
+            assert view.flags.c_contiguous is (not reverse)
+        return view
+
+    adj4_csr = sparse.csr_matrix(
+        [
+            [0.0, 1.0, 5.0, 0.0],
+            [1.0, 0.0, 0.0, 2.0],
+            [5.0, 0.0, 0.0, 3.0],
+            [0.0, 2.0, 3.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    adj4_csc = adj4_csr.tocsc()
+    ref_parts = native(adj4_csr, [0.5, 1.0])
+    adata = AnnData(
+        np.zeros((4, 2), dtype=np.float32),
+        obs=pd.DataFrame({"g": pd.Categorical(["a", "b", "a", "b"])}),
+    )
+    ref_restricted = rsc.tl.leiden(adata, adjacency=cpx_sparse.csr_matrix(adj4_csr), restrict_to=("g", ["a"]), out=True)
+
+    for reverse in (False, True):
+        for sp_cls, host_mat in ((cpx_sparse.csr_matrix, adj4_csr), (cpx_sparse.csc_matrix, adj4_csc)):
+            mat = sp_cls((4, 4), dtype=cp.float64)
+            mat.data = misaligned(host_mat.data.astype(np.float64), reverse=reverse)
+            mat.indices = misaligned(host_mat.indices.astype(np.int32), reverse=reverse)
+            mat.indptr = misaligned(host_mat.indptr.astype(np.int32), reverse=reverse)
+            assert_same(native(mat, [0.5, 1.0]), ref_parts)
+            got_res = rsc.tl.leiden(adata, adjacency=mat, restrict_to=("g", ["a"]), out=True)
+            np.testing.assert_array_equal(got_res.to_numpy(), ref_restricted.to_numpy())
+
+        init_host = np.array([0, 1, 0, 1], dtype=np.int32)
+        init_mis = misaligned(init_host, reverse=reverse)
+        assert_same(
+            native(cpx_sparse.csr_matrix(adj4_csr), [1.0], initial_membership=init_mis),
+            native(adj4_csr, [1.0], initial_membership=init_host),
+        )
+        got_init_res = rsc.tl.leiden(
+            adata,
+            adjacency=cpx_sparse.csr_matrix(adj4_csr),
+            restrict_to=("g", ["a"]),
+            initial_membership=init_mis,
+            out=True,
+        )
+        ref_init_res = rsc.tl.leiden(
+            adata,
+            adjacency=cpx_sparse.csr_matrix(adj4_csr),
+            restrict_to=("g", ["a"]),
+            initial_membership=init_host,
+            out=True,
+        )
+        np.testing.assert_array_equal(got_init_res.to_numpy(), ref_init_res.to_numpy())
+
+    # Empty CSR with misaligned indptr and integer-data CSR with misaligned data.
+    empty_csr = cpx_sparse.csr_matrix((2, 2), dtype=cp.float64)
+    empty_csr.indptr = misaligned(np.array([0, 0, 0], dtype=np.int32))
+    assert native(empty_csr, [1.0])[0].membership.tolist() == [0, 1]
+
+    int_csr = cpx_sparse.csr_matrix((4, 4), dtype=cp.float32)
+    int_csr.data = misaligned(adj4_csr.data.astype(np.int32))
+    int_csr.indices = misaligned(adj4_csr.indices.astype(np.int32))
+    int_csr.indptr = misaligned(adj4_csr.indptr.astype(np.int32))
+    assert_same(native(int_csr, [0.5, 1.0]), ref_parts)
+
+    dense_mis = misaligned(adj4_csr.toarray())
+    assert_same(native(dense_mis, [0.5, 1.0]), ref_parts)
 
 
 @needs_native
@@ -1918,6 +2010,21 @@ def test_workspace_oom_evicts_idle_arena_and_retries(monkeypatch, site):
         pd.testing.assert_extension_array_equal(got, ref)
     finally:
         _leiden._clear_device_caches()
+
+
+@needs_native
+def test_arena_oom_releases_last_idle_block_in_limited_pool():
+    """_ArenaBlocks.alloc drops its loop variable before clearing free_list on OOM."""
+    device = cp.cuda.Device().id
+    mib = 1024 * 1024
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(4 * mib)
+    with cp.cuda.using_allocator(pool.malloc):
+        with _leiden._ArenaBlocks([cp.empty(2 * mib, dtype=cp.uint8)]) as arena:
+            ptr = arena.alloc(3 * mib, device)
+            assert ptr in arena.live
+            assert arena.live[ptr].nbytes == 3 * mib
+            assert not arena.free_list
 
 
 @needs_native
