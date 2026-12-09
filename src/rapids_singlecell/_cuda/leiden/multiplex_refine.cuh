@@ -297,13 +297,195 @@ inline void mpx_refine_compute_cuts(const i64* indptr, const int* indices,
     }
 }
 
+__global__ void mpx_refine_parent_subfloor_normal_kernel(
+    const u64* __restrict__ sorted_keys, const i64* __restrict__ cstart,
+    const i64* __restrict__ cend, const int* __restrict__ sub_size,
+    const double* __restrict__ K_sub_f64, i64 C, int L,
+    int* __restrict__ parent_top_c, double* __restrict__ parent_top_val,
+    double* __restrict__ parent_rest_f64, int* __restrict__ heavy_comms,
+    int* __restrict__ n_heavy) {
+    const int lane = threadIdx.x & (kWarp - 1);
+    const i64 warp0 =
+        static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
+    const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
+    for (i64 S = warp0; S < C; S += nwarps) {
+        const i64 b = cstart[S];
+        const i64 e = cend[S];
+        if (e - b > kMpxHeavyRunLen) {
+            if (lane == 0) {
+                const int pos = atomicAdd(n_heavy, 1);
+                heavy_comms[pos] = static_cast<int>(S);
+            }
+            continue;
+        }
+        for (int l = 0; l < L; ++l) {
+            double best_v = 0.0;
+            int best_id = -1;
+            for (i64 i = b + lane; i < e; i += kWarp) {
+                const int c = static_cast<int>(sorted_keys[i] & 0xffffffffull);
+                if (sub_size[c] <= 0) continue;
+                const double val =
+                    fmax(K_sub_f64[static_cast<i64>(c) * L + l], 0.0);
+                if (val > 0.0 && (best_id < 0 || val > best_v ||
+                                  (val == best_v && c < best_id))) {
+                    best_v = val;
+                    best_id = c;
+                }
+            }
+            warp_argmax_f64_min_id(best_v, best_id);
+            double rest = 0.0;
+            if (best_id >= 0) {
+                for (i64 i = b + lane; i < e; i += kWarp) {
+                    const int c =
+                        static_cast<int>(sorted_keys[i] & 0xffffffffull);
+                    if (sub_size[c] <= 0 || c == best_id) continue;
+                    rest = __dadd_rn(
+                        rest,
+                        fmax(K_sub_f64[static_cast<i64>(c) * L + l], 0.0));
+                }
+                rest = warp_sum_rn(rest);
+            }
+            if (lane == 0) {
+                const i64 sl = S * L + l;
+                parent_top_c[sl] = best_id;
+                parent_top_val[sl] = best_v;
+                parent_rest_f64[sl] = rest;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kTreeThreads)
+    mpx_refine_parent_subfloor_heavy_kernel(
+        const u64* __restrict__ sorted_keys, const i64* __restrict__ cstart,
+        const i64* __restrict__ cend, const int* __restrict__ sub_size,
+        const double* __restrict__ K_sub_f64,
+        const int* __restrict__ heavy_comms, int n_heavy, int L,
+        int* __restrict__ parent_top_c, double* __restrict__ parent_top_val,
+        double* __restrict__ parent_rest_f64) {
+    __shared__ double smem_v[kTreeThreads];
+    __shared__ int smem_id[kTreeThreads];
+    const int tid = threadIdx.x;
+    for (int hi = blockIdx.x; hi < n_heavy; hi += gridDim.x) {
+        const i64 S = heavy_comms[hi];
+        const i64 b = cstart[S];
+        const i64 e = cend[S];
+        for (int l = 0; l < L; ++l) {
+            double loc_v = 0.0;
+            int loc_id = -1;
+            for (i64 i = b + tid; i < e; i += kTreeThreads) {
+                const int c = static_cast<int>(sorted_keys[i] & 0xffffffffull);
+                if (sub_size[c] <= 0) continue;
+                const double val =
+                    fmax(K_sub_f64[static_cast<i64>(c) * L + l], 0.0);
+                if (val > 0.0 && (loc_id < 0 || val > loc_v ||
+                                  (val == loc_v && c < loc_id))) {
+                    loc_v = val;
+                    loc_id = c;
+                }
+            }
+            double best_v = 0.0;
+            int best_id = -1;
+            tree1024_finish_argmax_f64_min_id(loc_v, loc_id, smem_v, smem_id,
+                                              best_v, best_id);
+            double rest = 0.0;
+            if (best_id >= 0) {
+                double acc = 0.0;
+                for (i64 i = b + tid; i < e; i += kTreeThreads) {
+                    const int c =
+                        static_cast<int>(sorted_keys[i] & 0xffffffffull);
+                    if (sub_size[c] <= 0 || c == best_id) continue;
+                    acc = __dadd_rn(
+                        acc, fmax(K_sub_f64[static_cast<i64>(c) * L + l], 0.0));
+                }
+                rest = tree1024_finish(acc, smem_v);
+            }
+            if (tid == 0) {
+                const i64 sl = S * L + l;
+                parent_top_c[sl] = best_id;
+                parent_top_val[sl] = best_v;
+                parent_rest_f64[sl] = rest;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Compute per-(parent S, layer l) (top_c, top_val, rest_f64) over active
+// sub-communities (sub_size[c] > 0) for cancellation-free complement strength
+// in mpx_refine_well_conn_kernel (only called when has_subfloor == true).
+inline void mpx_refine_compute_parent_subfloor(
+    i64 n, int L, i64 C, const int* P, const int* sub_size,
+    const double* K_sub_f64, int* parent_top_c, double* parent_top_val,
+    double* parent_rest_f64, MpxWorkspace& ws, cudaStream_t s) {
+    if (n == 0 || C == 0 || parent_top_c == nullptr) return;
+    u64* ka = ws.u64_a.as<u64>(static_cast<std::size_t>(n));
+    u64* kb = ws.u64_b.as<u64>(static_cast<std::size_t>(n));
+    i64* cstart = ws.i64_a.as<i64>(static_cast<std::size_t>(C));
+    i64* cend = ws.i64_b.as<i64>(static_cast<std::size_t>(C));
+    int* heavy = ws.i32_a.as<int>(static_cast<std::size_t>(C));
+    int* n_heavy = ws.counters.as<int>(8);
+
+    std::size_t tb = 0;
+    {
+        cub::DoubleBuffer<u64> dk(ka, kb);
+        cuda_check(
+            cub::DeviceRadixSort::SortKeys(
+                nullptr, tb, dk, cub_items(n, "mpx ref subfloor sort"), 0, 64),
+            "mpx_refine_compute_parent_subfloor: sort query");
+    }
+    void* cub_p = ws.cub_tmp.as<std::uint8_t>(std::max<std::size_t>(tb, 1));
+
+    mpx_pack_comm_v_kernel<<<grid_items(n), kBlock, 0, s>>>(P, n, ka);
+    CUDA_CHECK_LAST_ERROR(mpx_pack_comm_v_kernel);
+    cub::DoubleBuffer<u64> dk(ka, kb);
+    std::size_t tmp_b = tb;
+    cuda_check(
+        cub::DeviceRadixSort::SortKeys(
+            cub_p, tmp_b, dk, cub_items(n, "mpx ref subfloor sort"), 0, 64, s),
+        "mpx_refine_compute_parent_subfloor: sort keys");
+
+    cuda_check(cudaMemsetAsync(cstart, 0,
+                               static_cast<std::size_t>(C) * sizeof(i64), s),
+               "mpx_refine_compute_parent_subfloor: clear cstart");
+    cuda_check(
+        cudaMemsetAsync(cend, 0, static_cast<std::size_t>(C) * sizeof(i64), s),
+        "mpx_refine_compute_parent_subfloor: clear cend");
+    cuda_check(cudaMemsetAsync(n_heavy, 0, sizeof(int), s),
+               "mpx_refine_compute_parent_subfloor: clear n_heavy");
+
+    mpx_find_comm_bounds_kernel<<<grid_items(n), kBlock, 0, s>>>(
+        dk.Current(), n, cstart, cend);
+    CUDA_CHECK_LAST_ERROR(mpx_find_comm_bounds_kernel);
+
+    mpx_refine_parent_subfloor_normal_kernel<<<grid_rows(C), kBlock, 0, s>>>(
+        dk.Current(), cstart, cend, sub_size, K_sub_f64, C, L, parent_top_c,
+        parent_top_val, parent_rest_f64, heavy, n_heavy);
+    CUDA_CHECK_LAST_ERROR(mpx_refine_parent_subfloor_normal_kernel);
+
+    int h_nh = 0;
+    cuda_check(
+        cudaMemcpyAsync(&h_nh, n_heavy, sizeof(int), cudaMemcpyDeviceToHost, s),
+        "mpx_refine_compute_parent_subfloor: read n_heavy");
+    cuda_check(cudaStreamSynchronize(s),
+               "mpx_refine_compute_parent_subfloor: sync heavy");
+    if (h_nh > 0) {
+        const unsigned gh = grid_resident(h_nh, 1, 1);
+        mpx_refine_parent_subfloor_heavy_kernel<<<gh, kTreeThreads, 0, s>>>(
+            dk.Current(), cstart, cend, sub_size, K_sub_f64, heavy, h_nh, L,
+            parent_top_c, parent_top_val, parent_rest_f64);
+        CUDA_CHECK_LAST_ERROR(mpx_refine_parent_subfloor_heavy_kernel);
+    }
+}
+
 __global__ void mpx_refine_well_conn_kernel(
     const int* __restrict__ P, const int* __restrict__ sub_size,
     const MpxKAcc* __restrict__ K_sub, const double* __restrict__ K_sub_f64,
-    const MpxKAcc* __restrict__ K_parent,
-    const double* __restrict__ K_parent_f64, const double* __restrict__ alpha,
-    const double* __restrict__ cut_sub, i64 n, int L,
-    std::uint8_t* __restrict__ well_conn) {
+    const MpxKAcc* __restrict__ K_parent, const int* __restrict__ parent_top_c,
+    const double* __restrict__ parent_top_val,
+    const double* __restrict__ parent_rest_f64,
+    const double* __restrict__ alpha, const double* __restrict__ cut_sub, i64 n,
+    int L, std::uint8_t* __restrict__ well_conn) {
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 c = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; c < n;
          c += stride) {
@@ -324,10 +506,17 @@ __global__ void mpx_refine_well_conn_kernel(
                 (K_sub_f64 != nullptr) ? fmax(K_sub_f64[c * L + l], 0.0) : 0.0;
             const double kc = __dadd_rn(mpx_acc_to_f64(kc_q), kc_sub);
             const MpxKAcc rem_q = mpx_acc_sub(ks_q, kc_q);
-            const double rem_sub =
-                (K_parent_f64 != nullptr)
-                    ? fmax(__dsub_rn(K_parent_f64[S * L + l], kc_sub), 0.0)
-                    : 0.0;
+            double rem_sub = 0.0;
+            if (parent_top_c != nullptr) {
+                const i64 sl = S * L + l;
+                if (static_cast<int>(c) == parent_top_c[sl]) {
+                    rem_sub = parent_rest_f64[sl];
+                } else {
+                    rem_sub = __dadd_rn(
+                        parent_top_val[sl],
+                        fmax(__dsub_rn(parent_rest_f64[sl], kc_sub), 0.0));
+                }
+            }
             const double rem = __dadd_rn(mpx_acc_to_f64(rem_q), rem_sub);
             const double al = alpha[l];
             const double term = __dmul_rn(__dmul_rn(al, kc), rem);
@@ -775,7 +964,9 @@ __global__ void mpx_refine_apply_kernel(
     const int* __restrict__ incoming_cnt,
     const u64* __restrict__ receiver_winner,
     const MpxKAcc* __restrict__ incoming_k,
-    const double* __restrict__ incoming_k_f64,
+    const int* __restrict__ incoming_top_v_p1,
+    const double* __restrict__ incoming_top_val,
+    const double* __restrict__ incoming_rest_f64,
     const MpxKAcc* __restrict__ k_acc, const double* __restrict__ k_norm,
     const double* __restrict__ k_sub, const double* __restrict__ alpha, int L,
     int* __restrict__ R, int* __restrict__ sub_size, int* __restrict__ movers,
@@ -790,10 +981,10 @@ __global__ void mpx_refine_apply_kernel(
         if (t < 0) continue;
         if (incoming_cnt[t] > 1) {
             const int win = mpx_winner_vertex(receiver_winner[t]);
-            if (win != v &&
-                !mpx_batch_receiver_pass(v, win, t, L, prop_gain, prop_mag,
-                                         k_acc, k_norm, k_sub, incoming_k,
-                                         incoming_k_f64, alpha)) {
+            if (win != v && !mpx_batch_receiver_pass(
+                                v, win, t, L, prop_gain, prop_mag, k_acc,
+                                k_norm, k_sub, incoming_k, incoming_top_v_p1,
+                                incoming_top_val, incoming_rest_f64, alpha)) {
                 continue;
             }
         }
@@ -811,8 +1002,9 @@ __global__ void mpx_refine_clear_touched_slab_kernel(
     const int* __restrict__ l0, int n0, const int* __restrict__ l1, int n1,
     const int* __restrict__ l2, int n2, const int* __restrict__ prop, int L,
     int* __restrict__ incoming_cnt, u64* __restrict__ receiver_winner,
-    MpxKAcc* __restrict__ incoming_k, double* __restrict__ incoming_k_f64,
-    int* __restrict__ touched) {
+    MpxKAcc* __restrict__ incoming_k, int* __restrict__ incoming_top_v_p1,
+    double* __restrict__ incoming_top_val,
+    double* __restrict__ incoming_rest_f64, int* __restrict__ touched) {
     const i64 total = static_cast<i64>(n0) + n1 + n2;
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -829,10 +1021,17 @@ __global__ void mpx_refine_clear_touched_slab_kernel(
                 ik[l].hi = 0ll;
                 ik[l].lo = 0ull;
             }
-            if (incoming_k_f64) {
-                double* ikf = incoming_k_f64 + static_cast<i64>(t) * L;
+            if (incoming_top_v_p1) {
+                const i64 off = static_cast<i64>(t) * L;
+                int* itv = incoming_top_v_p1 + off;
+                double* itvv = incoming_top_val + off;
+                double* irf = incoming_rest_f64 + off;
 #pragma unroll 4
-                for (int l = 0; l < L; ++l) ikf[l] = 0.0;
+                for (int l = 0; l < L; ++l) {
+                    itv[l] = 0;
+                    itvv[l] = 0.0;
+                    irf[l] = 0.0;
+                }
             }
         }
     }
@@ -855,10 +1054,20 @@ inline i64 mpx_refine(const i64* indptr, const int* indices, const double* data,
 
     MpxKAcc* K_parent =
         ws.K_parent.as<MpxKAcc>(static_cast<std::size_t>(C) * L);
-    double* K_parent_f64 =
-        has_subfloor
-            ? ws.K_parent_f64.as<double>(static_cast<std::size_t>(C) * L)
-            : nullptr;
+    int* parent_top_c = nullptr;
+    double* parent_top_val = nullptr;
+    double* parent_rest_f64 = nullptr;
+    if (has_subfloor) {
+        const std::size_t cl = static_cast<std::size_t>(C) * L;
+        const std::size_t off_tv = 0;
+        const std::size_t off_rf = mpx_align16(off_tv + cl * sizeof(double));
+        const std::size_t off_ptc = mpx_align16(off_rf + cl * sizeof(double));
+        std::uint8_t* pbuf =
+            ws.K_parent_f64.as<std::uint8_t>(off_ptc + cl * sizeof(int));
+        parent_top_val = reinterpret_cast<double*>(pbuf + off_tv);
+        parent_rest_f64 = reinterpret_cast<double*>(pbuf + off_rf);
+        parent_top_c = reinterpret_cast<int*>(pbuf + off_ptc);
+    }
     MpxKAcc* K_sub = ws.K.as<MpxKAcc>(static_cast<std::size_t>(n) * L);
     double* K_sub_f64 =
         has_subfloor ? ws.K_f64.as<double>(static_cast<std::size_t>(n) * L)
@@ -867,12 +1076,20 @@ inline i64 mpx_refine(const i64* indptr, const int* indices, const double* data,
     const std::size_t off_ik = 0;
     const std::size_t off_rw =
         mpx_align16(off_ik + static_cast<std::size_t>(n) * L * sizeof(MpxKAcc));
-    const std::size_t off_ikf =
+    const std::size_t off_itvv =
         mpx_align16(off_rw + static_cast<std::size_t>(n) * sizeof(u64));
-    const std::size_t off_ic =
-        has_subfloor ? mpx_align16(off_ikf + static_cast<std::size_t>(n) * L *
+    const std::size_t off_irf =
+        has_subfloor ? mpx_align16(off_itvv + static_cast<std::size_t>(n) * L *
+                                                  sizeof(double))
+                     : off_itvv;
+    const std::size_t off_itv =
+        has_subfloor ? mpx_align16(off_irf + static_cast<std::size_t>(n) * L *
                                                  sizeof(double))
-                     : off_ikf;
+                     : off_itvv;
+    const std::size_t off_ic =
+        has_subfloor ? mpx_align16(off_itv + static_cast<std::size_t>(n) * L *
+                                                 sizeof(int))
+                     : off_itvv;
     const std::size_t off_tc =
         mpx_align16(off_ic + static_cast<std::size_t>(n) * sizeof(int));
     const std::size_t slab_bytes =
@@ -880,8 +1097,12 @@ inline i64 mpx_refine(const i64* indptr, const int* indices, const double* data,
     std::uint8_t* slab = ws.round_slab.as<std::uint8_t>(slab_bytes);
     MpxKAcc* incoming_k = reinterpret_cast<MpxKAcc*>(slab + off_ik);
     u64* receiver_winner = reinterpret_cast<u64*>(slab + off_rw);
-    double* incoming_k_f64 =
-        has_subfloor ? reinterpret_cast<double*>(slab + off_ikf) : nullptr;
+    double* incoming_top_val =
+        has_subfloor ? reinterpret_cast<double*>(slab + off_itvv) : nullptr;
+    double* incoming_rest_f64 =
+        has_subfloor ? reinterpret_cast<double*>(slab + off_irf) : nullptr;
+    int* incoming_top_v_p1 =
+        has_subfloor ? reinterpret_cast<int*>(slab + off_itv) : nullptr;
     int* incoming_cnt = reinterpret_cast<int*>(slab + off_ic);
     int* touched = reinterpret_cast<int*>(slab + off_tc);
     std::uint8_t* well_conn =
@@ -900,16 +1121,21 @@ inline i64 mpx_refine(const i64* indptr, const int* indices, const double* data,
     double* ext_v = ws.ext_v.as<double>(static_cast<std::size_t>(n));
 
     mpx_compute_K_from_P(n, L, C, P, k_acc, K_parent, nullptr, ws, s, nullptr,
-                         nullptr, nullptr, k_sub, K_parent_f64, nullptr, false);
+                         nullptr, nullptr, nullptr, nullptr, nullptr, false);
     mpx_refine_init_kernel<<<grid_items(n), kBlock, 0, s>>>(
         n, L, k_acc, k_sub, R, sub_size, K_sub, K_sub_f64);
     CUDA_CHECK_LAST_ERROR(mpx_refine_init_kernel);
 
     mpx_refine_compute_cuts(indptr, indices, data, P, R, n, true, ext_v,
                             cut_sub, ws, s);
+    if (has_subfloor) {
+        mpx_refine_compute_parent_subfloor(n, L, C, P, sub_size, K_sub_f64,
+                                           parent_top_c, parent_top_val,
+                                           parent_rest_f64, ws, s);
+    }
     mpx_refine_well_conn_kernel<<<grid_items(n), kBlock, 0, s>>>(
-        P, sub_size, K_sub, K_sub_f64, K_parent, K_parent_f64, alpha, cut_sub,
-        n, L, well_conn);
+        P, sub_size, K_sub, K_sub_f64, K_parent, parent_top_c, parent_top_val,
+        parent_rest_f64, alpha, cut_sub, n, L, well_conn);
     CUDA_CHECK_LAST_ERROR(mpx_refine_well_conn_kernel);
 
     cuda_check(cudaMemsetAsync(slab, 0, slab_bytes, s),
@@ -969,22 +1195,24 @@ inline i64 mpx_refine(const i64* indptr, const int* indices, const double* data,
         if (has_subfloor) {
             mpx_fill_batch_k_f64_deterministic(
                 normal_list, n_norm, wide_list, n_wide, hub_list, n_hub, prop,
-                nullptr, nullptr, incoming_cnt, false, k_sub, L, incoming_k_f64,
-                ws, s);
+                nullptr, nullptr, incoming_cnt, false, k_sub, L,
+                incoming_top_v_p1, incoming_top_val, incoming_rest_f64, ws, s);
         }
 
         const i64 n_tot = static_cast<i64>(n_norm) + n_wide + n_hub;
         mpx_refine_apply_kernel<<<grid_items(n_tot), kBlock, 0, s>>>(
             normal_list, n_norm, wide_list, n_wide, hub_list, n_hub, prop,
             prop_gain, prop_mag, incoming_cnt, receiver_winner, incoming_k,
-            incoming_k_f64, k_acc, k_norm, k_sub, alpha, L, R, sub_size, movers,
-            old_c, new_c, cnts + 3);
+            incoming_top_v_p1, incoming_top_val, incoming_rest_f64, k_acc,
+            k_norm, k_sub, alpha, L, R, sub_size, movers, old_c, new_c,
+            cnts + 3);
         CUDA_CHECK_LAST_ERROR(mpx_refine_apply_kernel);
 
         mpx_refine_clear_touched_slab_kernel<<<grid_items(n_tot), kBlock, 0,
                                                s>>>(
             normal_list, n_norm, wide_list, n_wide, hub_list, n_hub, prop, L,
-            incoming_cnt, receiver_winner, incoming_k, incoming_k_f64, touched);
+            incoming_cnt, receiver_winner, incoming_k, incoming_top_v_p1,
+            incoming_top_val, incoming_rest_f64, touched);
         CUDA_CHECK_LAST_ERROR(mpx_refine_clear_touched_slab_kernel);
 
         int h_merged = 0;
@@ -1008,9 +1236,15 @@ inline i64 mpx_refine(const i64* indptr, const int* indices, const double* data,
                                k_acc, K_sub, ws, s, k_sub, K_sub_f64, false);
             mpx_refine_compute_cuts(indptr, indices, data, P, R, n, false,
                                     ext_v, cut_sub, ws, s);
+            if (has_subfloor) {
+                mpx_refine_compute_parent_subfloor(
+                    n, L, C, P, sub_size, K_sub_f64, parent_top_c,
+                    parent_top_val, parent_rest_f64, ws, s);
+            }
             mpx_refine_well_conn_kernel<<<grid_items(n), kBlock, 0, s>>>(
-                P, sub_size, K_sub, K_sub_f64, K_parent, K_parent_f64, alpha,
-                cut_sub, n, L, well_conn);
+                P, sub_size, K_sub, K_sub_f64, K_parent, parent_top_c,
+                parent_top_val, parent_rest_f64, alpha, cut_sub, n, L,
+                well_conn);
             CUDA_CHECK_LAST_ERROR(mpx_refine_well_conn_kernel);
         }
     }

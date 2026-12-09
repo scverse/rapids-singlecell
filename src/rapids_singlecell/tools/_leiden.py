@@ -419,15 +419,23 @@ def _leiden_labels(adata, part, *, restrict_to, indices):
     return pd.Categorical(values=groups.astype("U"), categories=natsorted(map(str, np.unique(groups))))
 
 
+def _validate_restrict_sparse(graph) -> None:
+    if cpx_sparse.issparse(graph) or sparse.issparse(graph):
+        if graph.format not in ("csr", "csc"):
+            msg = f"flavor='rsc' only supports CSR and CSC sparse matrices, got '{graph.format}'."
+            raise ValueError(msg)
+        _validate_compressed_sparse(graph)
+
+
 def _restrict_graph(graph, indices):
+    _validate_restrict_sparse(graph)
     if cpx_sparse.issparse(graph):
         with cp.cuda.Device(graph.data.device.id):
             csr = graph if graph.format == "csr" else graph.tocsr()
             idx = cp.asarray(indices)
             return csr[idx, :][:, idx]
     if sparse.issparse(graph):
-        csr = graph if graph.format in ("csr", "csc") else graph.tocsr()
-        return csr[indices, :][:, indices]
+        return graph[indices, :][:, indices]
     if isinstance(graph, cp.ndarray):
         with cp.cuda.Device(graph.device.id):
             idx = cp.asarray(indices)
@@ -527,15 +535,27 @@ def _leiden_layers(
 
     indices = None
     if restrict_to is not None:
+        _validate_restrict_sparse(graphs[0])
         source = _input_device(graphs[0])
         with cp.cuda.Device(source) if source is not None else nullcontext():
+            g0 = graphs[0].tocsr() if cpx_sparse.issparse(graphs[0]) and graphs[0].format == "csc" else graphs[0]
             graphs[0], indices = _restrict_adjacency(
                 adata,
                 restrict_to[0],
                 restrict_categories=restrict_to[1],
-                adjacency=graphs[0],
+                adjacency=g0,
             )
         graphs[1:] = [_restrict_graph(g, indices) for g in graphs[1:]]
+        if initial_membership is not None:
+            init_arr = (
+                initial_membership if isinstance(initial_membership, cp.ndarray) else np.asarray(initial_membership)
+            )
+            if init_arr.ndim == 1 and init_arr.shape[0] == adata.n_obs and graphs[0].shape[0] != adata.n_obs:
+                if isinstance(init_arr, cp.ndarray):
+                    with cp.cuda.Device(init_arr.device.id):
+                        initial_membership = init_arr[cp.asarray(indices)]
+                else:
+                    initial_membership = init_arr[indices]
     try:
         part = leiden_multiplex(
             graphs,
