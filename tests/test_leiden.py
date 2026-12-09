@@ -2204,6 +2204,119 @@ def test_directed_prescaled_duplicate_subnormals_parity(device):
 
 
 @needs_native
+@pytest.mark.parametrize("device", [False, True])
+def test_directed_prescaled_stored_order_duplicate_sum_parity(device):
+    """Prescaled directed duplicates sum in stored order and handle asymmetric subnormals without warnings."""
+    big = float(np.ldexp(1.0, 1023))
+    med = float(2.5 * np.ldexp(1.0, 970))
+    w_small = float(np.ldexp(1.0, -801))
+    w_mid = float(np.ldexp(1.0, -800))
+    w_hi = float(np.ldexp(1.0, -747))
+    expected_sum = float(np.nextafter(w_hi, np.inf))
+    s = float(np.nextafter(0.0, 1.0))
+
+    def _run(mat):
+        adata = AnnData(shape=(5, 0))
+        adata.obsp["connectivities"] = cpx_sparse.csr_matrix(mat) if device else mat
+        rsc.tl.leiden(
+            adata,
+            use="obsp.connectivities",
+            resolution=2,
+            directed=True,
+            random_state=42,
+        )
+        return adata.obs["leiden"].to_numpy(), adata.uns["leiden"]["modularity"]
+
+    # Round 7 reproducer: 2->3 as 4 duplicates crossing 2^-800 vs single nextafter(2^-747, +inf),
+    # tested both with and without the reciprocal 3->2 arc.
+    for with_reciprocal in (False, True):
+        if with_reciprocal:
+            dup_data = [big, med, big, w_small, w_small, w_mid, w_hi, expected_sum, med]
+            dup_idx = [1, 4, 0, 3, 3, 3, 3, 2, 0]
+            dup_ptr = [0, 2, 3, 7, 8, 9]
+            ref_data = [big, med, big, expected_sum, expected_sum, med]
+            ref_idx = [1, 4, 0, 3, 2, 0]
+            ref_ptr = [0, 2, 3, 4, 5, 6]
+        else:
+            dup_data = [big, med, big, w_small, w_small, w_mid, w_hi, med]
+            dup_idx = [1, 4, 0, 3, 3, 3, 3, 0]
+            dup_ptr = [0, 2, 3, 7, 7, 8]
+            ref_data = [big, med, big, expected_sum, med]
+            ref_idx = [1, 4, 0, 3, 0]
+            ref_ptr = [0, 2, 3, 4, 4, 5]
+        dup_mat = sparse.csr_matrix(
+            (
+                np.array(dup_data, dtype=np.float64),
+                np.array(dup_idx, dtype=np.int32),
+                np.array(dup_ptr, dtype=np.int32),
+            ),
+            shape=(5, 5),
+        )
+        ref_mat = sparse.csr_matrix(
+            (
+                np.array(ref_data, dtype=np.float64),
+                np.array(ref_idx, dtype=np.int32),
+                np.array(ref_ptr, dtype=np.int32),
+            ),
+            shape=(5, 5),
+        )
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            labels_dup, q_dup = _run(dup_mat)
+            labels_ref, q_ref = _run(ref_mat)
+        assert not [w for w in record if "not symmetric" in str(w.message)]
+        assert np.array_equal(labels_dup, labels_ref)
+        assert float.hex(q_dup) == float.hex(q_ref)
+
+    # Asymmetric directed subnormal: 2->3 = s + s vs 2s, 3->2 = 3s must not warn or diverge.
+    asym_dup = sparse.csr_matrix(
+        (
+            np.array([big, med, big, s, s, 3.0 * s, med], dtype=np.float64),
+            np.array([1, 4, 0, 3, 3, 2, 0], dtype=np.int32),
+            np.array([0, 2, 3, 5, 6, 7], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+    asym_ref = sparse.csr_matrix(
+        (
+            np.array([big, med, big, 2.0 * s, 3.0 * s, med], dtype=np.float64),
+            np.array([1, 4, 0, 3, 2, 0], dtype=np.int32),
+            np.array([0, 2, 3, 4, 5, 6], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        labels_asym_dup, q_asym_dup = _run(asym_dup)
+        labels_asym_ref, q_asym_ref = _run(asym_ref)
+    assert not [w for w in record if "not symmetric" in str(w.message)]
+    assert np.array_equal(labels_asym_dup, labels_asym_ref)
+    assert float.hex(q_asym_dup) == float.hex(q_asym_ref)
+
+
+@needs_native
+@pytest.mark.parametrize("directed", [False, True])
+def test_resolution_negative_zero(directed):
+    """Public leiden accepts resolution=-0.0 identically to resolution=0.0."""
+    a = _graph("rings")
+    arcs = sparse.triu(a, k=1, format="csr") + sparse.tril(a, k=-1, format="csr").multiply(0.25)
+    arcs.sort_indices()
+    mat = arcs if directed else a
+
+    for csr in (mat, cpx_sparse.csr_matrix(mat)):
+        adata_pos = AnnData(shape=(mat.shape[0], 0))
+        adata_pos.obsp["connectivities"] = csr
+        rsc.tl.leiden(adata_pos, use="obsp.connectivities", resolution=0.0, directed=directed, random_state=42)
+
+        adata_neg = AnnData(shape=(mat.shape[0], 0))
+        adata_neg.obsp["connectivities"] = csr
+        rsc.tl.leiden(adata_neg, use="obsp.connectivities", resolution=-0.0, directed=directed, random_state=42)
+
+        assert np.array_equal(adata_neg.obs["leiden"].to_numpy(), adata_pos.obs["leiden"].to_numpy())
+        assert float.hex(adata_neg.uns["leiden"]["modularity"]) == float.hex(adata_pos.uns["leiden"]["modularity"])
+
+
+@needs_native
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("device", [False, True])
 def test_directed_complex_pack_fallback(dtype, device, monkeypatch):
