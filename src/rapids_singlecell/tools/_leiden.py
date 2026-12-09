@@ -428,14 +428,21 @@ def _validate_restrict_sparse(graph) -> None:
 
 
 def _restrict_graph(graph, indices):
+    expected_shape = (len(indices), len(indices))
+    if getattr(graph, "shape", None) != expected_shape:
+        msg = f"adjacency must have shape {expected_shape} to match adata.n_obs, got {getattr(graph, 'shape', None)}."
+        raise ValueError(msg)
     _validate_restrict_sparse(graph)
     if cpx_sparse.issparse(graph):
         with cp.cuda.Device(graph.data.device.id):
-            csr = graph if graph.format == "csr" else graph.tocsr()
+            csr = _as_contiguous_cupy_sparse(graph)
+            if csr.format != "csr":
+                csr = csr.tocsr()
             idx = cp.asarray(indices)
             return csr[idx, :][:, idx]
     if sparse.issparse(graph):
-        return graph[indices, :][:, indices]
+        csr = graph.tocsr() if graph.format == "csc" else graph
+        return csr[indices, :][:, indices]
     if isinstance(graph, cp.ndarray):
         with cp.cuda.Device(graph.device.id):
             idx = cp.asarray(indices)
@@ -535,10 +542,20 @@ def _leiden_layers(
 
     indices = None
     if restrict_to is not None:
+        expected_shape = (adata.n_obs, adata.n_obs)
+        if getattr(graphs[0], "shape", None) != expected_shape:
+            msg = f"adjacency must have shape {expected_shape} to match adata.n_obs, got {getattr(graphs[0], 'shape', None)}."
+            raise ValueError(msg)
         _validate_restrict_sparse(graphs[0])
         source = _input_device(graphs[0])
         with cp.cuda.Device(source) if source is not None else nullcontext():
-            g0 = graphs[0].tocsr() if cpx_sparse.issparse(graphs[0]) and graphs[0].format == "csc" else graphs[0]
+            g0 = graphs[0]
+            if cpx_sparse.issparse(g0):
+                g0 = _as_contiguous_cupy_sparse(g0)
+                if g0.format == "csc":
+                    g0 = g0.tocsr()
+            elif sparse.issparse(g0) and g0.format == "csc":
+                g0 = g0.tocsr()
             graphs[0], indices = _restrict_adjacency(
                 adata,
                 restrict_to[0],

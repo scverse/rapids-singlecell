@@ -335,16 +335,17 @@ def test_multiplex_strength_cancellation_preserves_residual():
 
 
 def test_multiplex_strength_cancellation_heavy_delta_path():
-    # Exercise mpx_apply_k_deltas_heavy_kernel (> kMpxHeavyRunLen = 4096 deltas
-    # on one community in ONE sub-round) WITH has_subfloor == True (K_f64 != nullptr)
-    # at level 1 using layer-1 bound pairs (weight 1.0, gamma_1 = 0.0) so
-    # single-vertex level-0 boundary polish cannot undo a false merge at level 1.
-    # 32768 (= 2**15) bound pairs U_i leave community 0 (~8192 > 4096 deltas/sub-round)
-    # at level 1 while V_stay (k_norm = 2**-58, exact in 128-bit K) remains.
-    # vol_0 == 8.0 bit-exact, so each U_i has k_norm = 2**-18 (sum = 0.125) and
-    # initial K[0] = 0.125 + 2**-58. Replacing the 128-bit update in
-    # mpx_apply_k_deltas_heavy_kernel with FP64 rounds K[0] to 0.0 after all
-    # U_i leave; deciding super-vertex V_dec (k_norm = 2**-58) would falsely merge!
+    # Exercise 128-bit strength cancellation under > kMpxHeavyRunLen (= 4096)
+    # concurrent departures from one community in ONE sub-round WITH
+    # has_subfloor == True (K_f64 != nullptr) at level 1 using layer-1 bound
+    # pairs (weight 1.0, gamma_1 = 0.0) so single-vertex level-0 boundary polish
+    # cannot undo a false merge at level 1. 32768 (= 2**15) bound pairs U_i
+    # leave community 0 (~8192 > 4096 departures/sub-round) at level 1 while
+    # V_stay (k_norm = 2**-58, exact in 128-bit K) remains. vol_0 == 8.0
+    # bit-exact, so each U_i has k_norm = 2**-18 (sum = 0.125) and initial
+    # K[0] = 0.125 + 2**-58. Replacing the 128-bit delta update with FP64 rounds
+    # K[0] to 0.0 after all U_i leave; deciding super-vertex V_dec
+    # (k_norm = 2**-58) would falsely merge!
     n_pairs = 1 << 15
     pair_u_a = np.arange(0, 3 * n_pairs, 3, dtype=np.int64)
     pair_u_b = pair_u_a + 1
@@ -1162,17 +1163,24 @@ def test_multiplex_contraction_preserves_subfloor_with_nonzero_kacc():
     # a false level-1 merge) has edge weight (17/4) * (2**-72)**2 to U with gamma_0 = 4.0:
     #   true gain = (17/4 - 4*(1 + 1/8)) * 2**-144 = -(1/4)*2**-144 = -2**-146 < 0
     #   dropped-k_sub gain = (17/4 - 4*1) * 2**-144 = +2**-146 > 0 (false merge!).
-    # Vertices: 0=a, 1=b, 2=v0, 3=v1, 4=h0, 5=h1.
+    # Unrelated pair {6, 7} linked by a 0.1 layer-1 edge gives an O(1) quality gain
+    # so Q_new > best_Q commits the level-1 result (without it, a ~2**-146 false
+    # merge would leave Q_new == best_Q in fp64 and fall back to init!).
+    # Vertices: 0=a, 1=b, 2=v0, 3=v1, 4=h0, 5=h1, 6=m0, 7=m1.
     a_k = 2.0**-72
     b_k = 2.0**-75
     w_av = 2.0 * (17.0 / 4.0) * (a_k * a_k)  # vol_0 == 2.0 -> e_t = (17/4)*a_k^2
     r0 = np.array([4, 5, 0, 4, 1, 4, 2, 5, 0, 2], dtype=np.int64)
     c0 = np.array([5, 4, 4, 0, 4, 1, 5, 2, 2, 0], dtype=np.int64)
     d0 = np.array([1.0, 1.0, 2.0 * a_k, 2.0 * a_k, 2.0 * b_k, 2.0 * b_k, 2.0 * a_k, 2.0 * a_k, w_av, w_av])
-    layer0 = sparse.csr_matrix((d0, (r0, c0)), shape=(6, 6), dtype=np.float64)
-    # Layer 1 binds {a, b} -> U and {v0, v1} -> V at level 1.
-    layer1 = sparse.csr_matrix(([1.0, 1.0, 1.0, 1.0], ([0, 1, 2, 3], [1, 0, 3, 2])), shape=(6, 6), dtype=np.float64)
-    init = np.array([0, 0, 1, 1, 2, 3], dtype=np.int32)
+    layer0 = sparse.csr_matrix((d0, (r0, c0)), shape=(8, 8), dtype=np.float64)
+    # Layer 1 binds {a, b} -> U and {v0, v1} -> V at level 1, and merges {6, 7} for O(1) dQ.
+    layer1 = sparse.csr_matrix(
+        ([1.0, 1.0, 1.0, 1.0, 0.1, 0.1], ([0, 1, 2, 3, 6, 7], [1, 0, 3, 2, 7, 6])),
+        shape=(8, 8),
+        dtype=np.float64,
+    )
+    init = np.array([0, 0, 1, 1, 2, 3, 4, 5], dtype=np.int32)
 
     for seed in range(4):
         res = leiden_multiplex(
@@ -1184,9 +1192,53 @@ def test_multiplex_contraction_preserves_subfloor_with_nonzero_kacc():
             rng=np.random.default_rng(seed),
             initial_membership=init,
         )
+        assert res.membership[6] == res.membership[7]
         assert res.membership[0] == res.membership[1]
         assert res.membership[2] == res.membership[3]
         assert res.membership[2] != res.membership[0]
+
+
+def test_multiplex_move_delta_subfloor_leave_gain_no_cancellation():
+    # Community 0 holds V1 (k_sub = 2**-80) and bound pair {V2 (k_sub = 2**-160), V3}.
+    # V1 has a layer-1 edge to bound target pair T = {t0, t1} with fused weight
+    # e_t = 2**-203 = 64 * DBL_EPSILON * pmag_0, so:
+    #   mag = 2**-157 * (1 + 2**-46), 64 * DBL_EPSILON * mag = 2**-203 + 2**-249.
+    # Naive rem_s_sub = max(ks_sub - kv_sub, 0) cancels 2**-80 - 2**-80 = 0.0,
+    # yielding d = 2**-203 < 2**-203 + 2**-249 so V1 misses the improving move.
+    # Exact top/rest K_rest_f64 preserves rem_s_sub = 2**-160, giving
+    # d = 2**-203 + 4 * 2**-240 = 2**-203 + 2**-238 > 2**-203 + 2**-249 so V1 joins T.
+    # Unrelated pair {7, 8} merges with O(1) dQ so Q_new > best_Q commits the result.
+    # Vertices: 0=V1, 1=V2, 2=V3, 3=t0, 4=t1, 5=h0, 6=h1, 7=m0, 8=m1.
+    k1 = 2.0**-80
+    k2 = 2.0**-160
+    w_tiny = 2.0**-500  # keeps init comm 0 union-connected
+    r0 = np.array([5, 6, 0, 5, 1, 5, 0, 1], dtype=np.int64)
+    c0 = np.array([6, 5, 5, 0, 5, 1, 1, 0], dtype=np.int64)
+    d0 = np.array([1.0, 1.0, 2.0 * k1, 2.0 * k1, 2.0 * k2, 2.0 * k2, w_tiny, w_tiny], dtype=np.float64)
+    layer0 = sparse.csr_matrix((d0, (r0, c0)), shape=(9, 9), dtype=np.float64)
+    # vol_1 == 4.0 bit-exact (2 * (0.75 + 0.75 + 0.5)), so w_1 = 4 * 2**-203 -> e_t = 2**-203.
+    w_v1_t0 = 4.0 * (2.0**-203)
+    r1 = np.array([1, 2, 3, 4, 7, 8, 0, 3], dtype=np.int64)
+    c1 = np.array([2, 1, 4, 3, 8, 7, 3, 0], dtype=np.int64)
+    d1 = np.array([0.75, 0.75, 0.75, 0.75, 0.5, 0.5, w_v1_t0, w_v1_t0], dtype=np.float64)
+    layer1 = sparse.csr_matrix((d1, (r1, c1)), shape=(9, 9), dtype=np.float64)
+    init = np.array([0, 0, 0, 1, 1, 2, 3, 4, 5], dtype=np.int32)
+
+    for seed in range(4):
+        res = leiden_multiplex(
+            [layer0, layer1],
+            [4.0, 0.0],
+            [1.0, 1.0],
+            use_weights=True,
+            n_iterations=1,
+            rng=np.random.default_rng(seed),
+            initial_membership=init,
+        )
+        assert res.membership[7] == res.membership[8]
+        assert res.membership[1] == res.membership[2]
+        assert res.membership[3] == res.membership[4]
+        assert res.membership[0] == res.membership[3]
+        assert res.membership[0] != res.membership[1]
 
 
 def test_multiplex_subfloor_removal_preserves_smaller_survivor():
@@ -1450,9 +1502,9 @@ def test_multiplex_restrict_to_validation_and_full_initial_membership(device):
 @pytest.mark.parametrize("device", [False, True])
 def test_multiplex_canonicalize_prescaled_fp64_layer(device):
     # Layer 0 has duplicate large FP64 entries (max_weight >= DBL_MAX / (4 * nnz))
-    # triggering _canonicalize()'s FP64 pre-scaling (both non-lossy and lossy split
-    # paths) paired with a normal-scale layer 1. Verify scale_exp is propagated so
-    # clustering and quality match the exact unscaled reference.
+    # triggering _canonicalize()'s FP64 pre-scaling (both lossy_threshold == 0 and
+    # lossy_threshold > 0 paths) paired with a normal-scale layer 1. Verify scale_exp
+    # is propagated so clustering and quality match the exact unscaled reference.
     big = float(np.ldexp(1.0, 1022))
     med = float(np.ldexp(1.0, 1021))
     # 5-vertex symmetric graph with duplicate (0, 1) and (1, 0) large weights.
@@ -1504,9 +1556,10 @@ def test_multiplex_canonicalize_prescaled_fp64_layer(device):
     np.testing.assert_allclose(got.modularity, ref.modularity, rtol=1e-12, atol=1e-12)
     assert got.quality == pytest.approx(ref.quality, rel=1e-12, abs=1e-12)
 
-    # Lossy split large/small path: place s_tiny (< lossy_threshold) as a duplicate on
-    # the (0, 1)/(1, 0) large edges so has_lossy=True exercises the split large/small
-    # _canonicalize branch while keeping the coalesced layer within float64 dynamic range.
+    # Lossy-threshold path: place s_tiny (< lossy_threshold) as a duplicate on
+    # the (0, 1)/(1, 0) large edges so lossy_threshold > 0 exercises the
+    # small_out symmetry check in _canonicalize while keeping the coalesced layer
+    # within float64 dynamic range.
     s_tiny = float(np.nextafter(0.0, 1.0))
     huge_lossy = sparse.csr_matrix(
         (
@@ -1561,7 +1614,7 @@ def test_multiplex_unit_star_2049_touched_slab_clearing():
     assert res_a.n_clusters >= 1
     assert np.isfinite(res_a.quality)
 
-    # Also exercise the sub-floor batch_k_f64 / incoming_k_f64 clearing path on the star.
+    # Also exercise the sub-floor batch_top_*/rest_f64 / incoming_top_*/rest_f64 clearing path on the star.
     vals_sub = vals.copy()
     vals_sub[0] = 2.0**-80
     vals_sub[n - 1] = 2.0**-80
@@ -1576,3 +1629,81 @@ def test_multiplex_unit_star_2049_touched_slab_clearing():
     )
     assert res_sub.n_clusters >= 1
     assert np.isfinite(res_sub.quality)
+
+
+def test_multiplex_fuse_heavy_explicit_stream_scratch_lifetime():
+    # 2 vertices with 17 one-edge layers (> kFuseMaxInlineLayers = 16) forces
+    # the heavy fusion path in run_multiplex_fuse_impl. Launching on an explicit
+    # non-blocking CuPy stream distinct from CuPy's current allocation stream
+    # verifies heavy-reduce scratch buffers are synchronized on stream `s` before
+    # being returned to CuPy's memory pool.
+    ip = cp.array([0, 1, 2], dtype=cp.int32)
+    ix = cp.array([1, 0], dtype=cp.int32)
+    da = cp.array([1.0, 1.0], dtype=cp.float64)
+    cp.cuda.runtime.deviceSynchronize()
+
+    layers = [(ip, ix, da, True, float(l + 1), 0) for l in range(17)]
+    expected_w = float(sum(range(1, 18)))
+    stream = cp.cuda.Stream(non_blocking=True)
+    for _ in range(8):
+        out_ip, out_ix, out_w = _leiden._ld.multiplex_fuse(layers, 2, stream.ptr)
+        # Immediately allocate and overwrite pooled memory on the default stream
+        # while the explicit stream may still be in flight if sync were missing.
+        clobber = cp.full(1024, -1, dtype=cp.int64)
+        stream.synchronize()
+        del clobber
+        np.testing.assert_array_equal(cp.asnumpy(out_ip), [0, 1, 2])
+        np.testing.assert_array_equal(cp.asnumpy(out_ix), [1, 0])
+        np.testing.assert_allclose(cp.asnumpy(out_w), [expected_w, expected_w], rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("device", [False, True])
+def test_multiplex_restrict_to_mismatched_shape_and_strided_cupy_csc(device):
+    adj4 = sparse.csr_matrix(
+        [
+            [0.0, 1.0, 5.0, 0.0],
+            [1.0, 0.0, 0.0, 2.0],
+            [5.0, 0.0, 0.0, 3.0],
+            [0.0, 2.0, 3.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    adj2 = sparse.csr_matrix([[0.0, 1.0], [1.0, 0.0]], dtype=np.float64)
+    sp = gpu_sparse if device else sparse
+
+    # Mismatched layer shape in layer 0 or layer 1 must raise ValueError before slicing.
+    for g0, g1 in ((sp.csr_matrix(adj2), sp.csr_matrix(adj4)), (sp.csr_matrix(adj4), sp.csr_matrix(adj2))):
+        adata_bad = AnnData(shape=(4, 0))
+        adata_bad.obsp._data["rna"] = g0
+        adata_bad.obsp._data["atac"] = g1
+        adata_bad.obs["g"] = pd.Categorical(["a", "b", "a", "b"])
+        with pytest.raises(ValueError, match=r"\(4, 4\).*\(2, 2\)"):
+            rsc.tl.leiden(adata_bad, use=["obsp.rna", "obsp.atac"], restrict_to=("g", ["a"]), out=True)
+
+    # Strided/reversed CuPy CSC layers work both with and without restrict_to.
+    if device:
+        adj4_csc = adj4.tocsc()
+        strided_csc = gpu_sparse.csc_matrix(adj4_csc)
+        strided_csc.data = cp.array(adj4_csc.data[::-1], dtype=np.float64)[::-1]
+        strided_csc.indices = cp.array(adj4_csc.indices[::-1], dtype=np.int32)[::-1]
+        strided_csc.indptr = cp.array(adj4_csc.indptr[::-1], dtype=np.int32)[::-1]
+        assert not strided_csc.data.flags.c_contiguous
+
+        adata_ref = AnnData(
+            shape=(4, 0),
+            obsp={"rna": gpu_sparse.csr_matrix(adj4), "atac": gpu_sparse.csr_matrix(adj4)},
+            obs=pd.DataFrame({"g": pd.Categorical(["a", "b", "a", "b"])}),
+        )
+        ref_full = rsc.tl.leiden(adata_ref, use=["obsp.rna", "obsp.atac"], out=True, rng=0)
+        ref_sub = rsc.tl.leiden(adata_ref, use=["obsp.rna", "obsp.atac"], restrict_to=("g", ["a"]), out=True, rng=0)
+
+        for g0, g1 in ((strided_csc, gpu_sparse.csr_matrix(adj4)), (gpu_sparse.csr_matrix(adj4), strided_csc)):
+            adata_s = AnnData(
+                shape=(4, 0),
+                obsp={"rna": g0, "atac": g1},
+                obs=pd.DataFrame({"g": pd.Categorical(["a", "b", "a", "b"])}),
+            )
+            got_full = rsc.tl.leiden(adata_s, use=["obsp.rna", "obsp.atac"], out=True, rng=0)
+            got_sub = rsc.tl.leiden(adata_s, use=["obsp.rna", "obsp.atac"], restrict_to=("g", ["a"]), out=True, rng=0)
+            np.testing.assert_array_equal(got_full.to_numpy(), ref_full.to_numpy())
+            np.testing.assert_array_equal(got_sub.to_numpy(), ref_sub.to_numpy())

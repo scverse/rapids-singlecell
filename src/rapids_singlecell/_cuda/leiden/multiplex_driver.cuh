@@ -1139,10 +1139,6 @@ inline MpxCoarseLevel mpx_aggregate(const i64* indptr, const int* indices,
 
     lvl.nnz = nnz_next;
     if (nnz_next == 0) {
-        if (!chunks.empty()) {
-            cuda_check(cudaStreamSynchronize(s),
-                       "mpx_aggregate: sync before freeing chunks");
-        }
         return lvl;
     }
 
@@ -1166,10 +1162,6 @@ inline MpxCoarseLevel mpx_aggregate(const i64* indptr, const int* indices,
                        "mpx_aggregate: copy chunk data");
             off += ch.n_uniq;
         }
-    }
-    if (!chunks.empty()) {
-        cuda_check(cudaStreamSynchronize(s),
-                   "mpx_aggregate: sync before freeing chunks");
     }
     return lvl;
 }

@@ -1258,6 +1258,8 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
                             d_lr.data(), h_n_uniq, d_rstart.data());
                         CUDA_CHECK_LAST_ERROR(
                             mpx_fuse_heavy_find_starts_kernel);
+                        cuda_check(cudaStreamSynchronize(s),
+                                   "multiplex_fuse: sync heavy reduce");
                     });
                 }
                 chunks.push_back(std::move(hc));
