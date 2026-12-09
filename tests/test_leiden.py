@@ -2396,6 +2396,64 @@ def test_directed_int64_indices_hub_and_determinism(monkeypatch):
 
 
 @needs_native
+def test_directed_misaligned_cupy_sparse_inputs():
+    """1-byte-offset misaligned CuPy CSR/CSC with a one-way edge and directed=True."""
+
+    def misaligned(arr: np.ndarray, *, offset: int = 1, reverse: bool = False) -> cp.ndarray:
+        src = np.ascontiguousarray(arr[::-1] if reverse else arr)
+        buf = cp.empty(src.nbytes + offset + 16, dtype=cp.uint8)
+        buf[offset : offset + src.nbytes] = cp.asarray(src.ravel().view(np.uint8))
+        view = buf[offset : offset + src.nbytes].view(src.dtype).reshape(src.shape)
+        if reverse:
+            view = view[::-1]
+        assert view.data.ptr % view.dtype.itemsize != 0
+        if src.size > 1:
+            assert view.flags.c_contiguous is (not reverse)
+        return view
+
+    # Directed graph with one-way edges (0 -> 1 and 2 -> 0) and asymmetric weights.
+    adj_csr = sparse.csr_matrix(
+        [
+            [0.0, 4.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 1.0],
+            [3.0, 1.0, 0.0, 5.0],
+            [0.0, 2.0, 1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    adj_csc = adj_csr.tocsc()
+    resolutions = [0.5, 1.0]
+    ref_parts = native(cpx_sparse.csr_matrix(adj_csr), resolutions, directed=True)
+    adata = AnnData(
+        np.zeros((4, 2), dtype=np.float32),
+        obs=pd.DataFrame({"g": pd.Categorical(["a", "a", "b", "b"])}),
+    )
+    ref_restricted = rsc.tl.leiden(
+        adata,
+        adjacency=cpx_sparse.csr_matrix(adj_csr),
+        directed=True,
+        restrict_to=("g", ["a"]),
+        out=True,
+    )
+
+    for reverse in (False, True):
+        for sp_cls, host_mat in ((cpx_sparse.csr_matrix, adj_csr), (cpx_sparse.csc_matrix, adj_csc)):
+            mat = sp_cls((4, 4), dtype=cp.float64)
+            mat.data = misaligned(host_mat.data.astype(np.float64), reverse=reverse)
+            mat.indices = misaligned(host_mat.indices.astype(np.int32), reverse=reverse)
+            mat.indptr = misaligned(host_mat.indptr.astype(np.int32), reverse=reverse)
+            assert_same(native(mat, resolutions, directed=True), ref_parts)
+            got_res = rsc.tl.leiden(
+                adata,
+                adjacency=mat,
+                directed=True,
+                restrict_to=("g", ["a"]),
+                out=True,
+            )
+            np.testing.assert_array_equal(got_res.to_numpy(), ref_restricted.to_numpy())
+
+
+@needs_native
 def test_explicit_zeros_self_loops_and_unweighted():
     """Stored zeros and the diagonal change nothing; use_weights=False equals
     weight 1 on every stored nonzero (explicit zeros stay uncounted)."""
