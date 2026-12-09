@@ -8,6 +8,7 @@ import numpy as np
 
 from rapids_singlecell._keys import _preset_obsm_names, _resolve_obsm_key
 from rapids_singlecell._utils import _create_category_index_mapping, parse_device_ids
+from rapids_singlecell.get import X_to_GPU
 from rapids_singlecell.squidpy_gpu._utils import _assert_categorical_obs
 
 if TYPE_CHECKING:
@@ -101,6 +102,8 @@ class BaseMetric(ABC):
         adata: AnnData,
         groupby: str,
         needed_groups: Sequence[str] | None,
+        *,
+        device: int | None = None,
     ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray, list[str]]:
         """Subset the embedding to ``groupby`` and build its category mapping.
 
@@ -119,10 +122,16 @@ class BaseMetric(ABC):
         """
         embedding_raw = self._get_embedding(adata)
         mask, cat_offsets, cell_indices, groups_list = self._subset_indices(adata, groupby, needed_groups)
-        if mask is not None:
-            embedding = cp.asarray(embedding_raw[mask])
+        if isinstance(embedding_raw, cp.ndarray):
+            if mask is not None and not mask.all():
+                with embedding_raw.device:
+                    selected = embedding_raw[cp.asarray(mask)]
+            else:
+                selected = embedding_raw
         else:
-            embedding = cp.asarray(embedding_raw)
+            selected = embedding_raw[mask] if mask is not None and not mask.all() else embedding_raw
+        target_device = cp.cuda.runtime.getDevice() if device is None else device
+        embedding = X_to_GPU(selected, device=target_device)
         return embedding, cat_offsets, cell_indices, groups_list
 
     def _subset_indices(
