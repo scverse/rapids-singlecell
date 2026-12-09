@@ -137,7 +137,7 @@ welford_from_strided(const T* __restrict__ Cb, int64_t size, int64_t k0,
             }
             const double md2 = c1 / cnt;
             const double var2 = fmax(0.0, c2 / cnt - md2 * md2);
-            return {cnt, md + md2, sqrt(var2)};
+            return {cnt, (ref2 - ref) + md2, sqrt(var2)};
         }
         return {cnt, md, sqrt(fmax(0.0, var_num / cnt))};
     }
@@ -158,7 +158,21 @@ welford_from_strided(const T* __restrict__ Cb, int64_t size, int64_t k0,
         ss2 = fma(ds, ds, ss2);
     }
     const double md_s = ss1 / cnt;
-    const double var_s = fmax(0.0, ss2 / cnt - md_s * md_s);
+    const double var_num_s = ss2 - ss1 * md_s;
+    if (ss2 > 0.0 && var_num_s < 1e-6 * ss2) {
+        double c1 = 0.0;
+        double c2 = 0.0;
+        for (int64_t k = k0; k < size; k += stride) {
+            const double ds2 =
+                (static_cast<double>(Cb[k]) - ref) * inv_scale - md_s;
+            c1 += ds2;
+            c2 = fma(ds2, ds2, c2);
+        }
+        const double md2_s = c1 / cnt;
+        const double var2_s = fmax(0.0, c2 / cnt - md2_s * md2_s);
+        return {cnt, (md_s + md2_s) * max_abs, max_abs * sqrt(var2_s)};
+    }
+    const double var_s = fmax(0.0, var_num_s / cnt);
     return {cnt, md_s * max_abs, max_abs * sqrt(var_s)};
 }
 
@@ -360,14 +374,15 @@ __device__ __forceinline__ T sk_exp_diff(T v, T ref) {
     return sk_exp<T>(v - ref);
 }
 
-// Update one running (max, sum) log-sum-exp state with a new term ``m``.
+// Update one running (max, sum) log-sum-exp state with a new term ``v``.
 template <typename T>
-__device__ __forceinline__ void lse_acc(T m, T& rmax, T& rsum) {
-    if (m > rmax) {
-        rsum = (rsum > T(0) ? rsum * sk_exp<T>(rmax - m) : rsum) + T(1);
-        rmax = m;
-    } else if (m != sk_neg<T>() || rmax != sk_neg<T>()) {
-        rsum += sk_exp<T>(m - rmax);
+__device__ __forceinline__ void lse_acc(T v, T& rmax, T& rsum) {
+    if (v == sk_neg<T>()) return;
+    if (v > rmax) {
+        rsum = rsum * sk_exp<T>(rmax - v) + T(1);
+        rmax = v;
+    } else {
+        rsum += sk_exp<T>(v - rmax);
     }
 }
 
@@ -375,18 +390,12 @@ __device__ __forceinline__ void lse_acc(T m, T& rmax, T& rsum) {
 template <typename T>
 __device__ __forceinline__ void lse_acc4(T v0, T v1, T v2, T v3, T& rmax,
                                          T& rsum) {
-    const T m4 = fmax(fmax(v0, v1), fmax(v2, v3));
-    if (m4 > rmax) {
-        if (rsum > T(0)) rsum *= sk_exp<T>(rmax - m4);
-        rmax = m4;
-    } else if (rmax == sk_neg<T>()) {
-        if (isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)) {
-            rsum = static_cast<T>(NAN);
-        }
-        return;
-    }
-    rsum += sk_exp<T>(v0 - rmax) + sk_exp<T>(v1 - rmax) + sk_exp<T>(v2 - rmax) +
-            sk_exp<T>(v3 - rmax);
+    const T nmax = fmax(fmax(rmax, fmax(v0, v1)), fmax(v2, v3));
+    const T shift = (nmax == sk_neg<T>()) ? T(0) : nmax;
+    rsum = rsum * sk_exp<T>(rmax - shift) + sk_exp<T>(v0 - shift) +
+           sk_exp<T>(v1 - shift) + sk_exp<T>(v2 - shift) +
+           sk_exp<T>(v3 - shift);
+    rmax = nmax;
 }
 
 // Normalize lane sums to the warp maximum, then sum into lane zero.

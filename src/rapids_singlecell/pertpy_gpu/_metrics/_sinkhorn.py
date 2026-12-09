@@ -30,8 +30,9 @@ BLOCK_FG_CHUNK_TARGET = 400
 AUTO_EPS_MULTI_MAX_B = 64
 AUTO_EPS_MULTI_MIN_COST = 2_000_000
 AUTO_EPS_MIN_BLOCKS_PER_PAIR = 2
-AUTO_EPS_MAX_BLOCKS_PER_PAIR = 64
+AUTO_EPS_MAX_BLOCKS_PER_PAIR = 256
 AUTO_EPS_TARGET_TOTAL_BLOCKS = 256
+AUTO_EPS_MIN_ELEMS_PER_BLOCK = 131_072
 AUTO_EPS_PARTIAL_FIELDS = 3
 
 # Tier-1 (L2-resident block-per-pair) dispatch thresholds and L2 budgeting.
@@ -77,7 +78,14 @@ def make_state(layout: dict, cost: cp.ndarray, *, epsilon_scale: float) -> dict:
     sp = cp.cuda.get_current_stream().ptr
     multi = 0 < B < AUTO_EPS_MULTI_MAX_B and cost.size >= AUTO_EPS_MULTI_MIN_COST
     blocks = (
-        min(AUTO_EPS_MAX_BLOCKS_PER_PAIR, max(AUTO_EPS_MIN_BLOCKS_PER_PAIR, AUTO_EPS_TARGET_TOTAL_BLOCKS // B))
+        max(
+            AUTO_EPS_MIN_BLOCKS_PER_PAIR,
+            min(
+                AUTO_EPS_MAX_BLOCKS_PER_PAIR,
+                AUTO_EPS_TARGET_TOTAL_BLOCKS // B,
+                cost.size // (B * AUTO_EPS_MIN_ELEMS_PER_BLOCK),
+            ),
+        )
         if multi
         else 1
     )

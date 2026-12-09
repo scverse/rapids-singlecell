@@ -1289,7 +1289,9 @@ cp.cuda.set_allocator(cp.cuda.malloc_async)
 with cp.cuda.Device(1):
     X_gpu1 = cp.zeros((4, 1), dtype=cp.float32)
     X_gpu1[2:, 0] = 1.0
-    busy = cp.ones((2048, 2048), dtype=cp.float32)
+    busy = cp.ones((4096, 4096), dtype=cp.float32)
+    scratch = cp.empty_like(busy)
+    cp.matmul(busy, busy, out=scratch)
     cp.cuda.get_current_stream().synchronize()
 obs = pd.DataFrame({"group": pd.Categorical(["g0", "g0", "g1", "g1"])}).rename(str)
 adata = AnnData(np.zeros((4, 1), dtype=np.float32), obs=obs)
@@ -1297,9 +1299,15 @@ adata.obsm["X_pca"] = X_gpu1
 
 with cp.cuda.Device(0):
     dist = Distance(metric="wasserstein")
+    pw_warm = dist.pairwise(adata, "group", multi_gpu=[1])
+    np.testing.assert_allclose(pw_warm.loc["g0", "g1"], 1.0, rtol=1e-5)
     with cp.cuda.Device(1):
-        _ = busy @ busy
+        for _ in range(32):
+            cp.matmul(busy, busy, out=scratch)
         X_gpu1[2:, 0] = 4.0
+        prod_ev = cp.cuda.Event(disable_timing=True)
+        prod_ev.record(cp.cuda.get_current_stream())
+    assert not prod_ev.done
     pw = dist.pairwise(adata, "group", multi_gpu=[1])
 np.testing.assert_allclose(pw.loc["g0", "g1"], 16.0, rtol=1e-5)
 """
@@ -1410,14 +1418,97 @@ def test_auto_eps_scaled_std_avoids_intermediate_var_overflow(
     np.testing.assert_allclose(float(out[0]), expected_dist, rtol=1e-10)
 
 
+@pytest.mark.parametrize("n_rows", [2, 128])
 @pytest.mark.parametrize("tier1", [False, True])
-def test_lse_preserves_neg_inf_identity_fixed_small_eps(tier1: bool) -> None:
+def test_lse_preserves_neg_inf_identity_fixed_small_eps(tier1: bool, n_rows: int) -> None:
     """Fixed small eps with -inf off-diagonal terms converges cleanly in Tier 1 & Tier 2."""
     n_pairs = max(96, _sk.device_limits(0)[0] // 2) if tier1 else 1
-    x = np.array([[0.0], [1e15]], dtype=np.float32)
+    x = np.tile(np.array([[0.0], [1e15]], dtype=np.float32), (n_rows // 2, 1))
     out, st = _ragged_solve([(x, x)] * n_pairs, eps=1e-12, max_iter=200, tol=1e-4)
     assert bool(st["conv"].all().get())
     np.testing.assert_allclose(out.get(), np.log(2.0) * 1e-12, rtol=1e-4)
+
+
+@pytest.mark.parametrize("blocks_per_pair", [1, 4])
+def test_auto_eps_compensated_partial_mean_center(blocks_per_pair: int) -> None:
+    """Compensated second pass uses the rounded ref2 center so cross-warp merges stay exact."""
+    i = np.arange(2**20)
+    d = np.where((i % 256 >= 128) & ((i // 256) % 2 == 1), 2050.0, 2048.0)
+    d[0] = 0.0
+    costs = cp.asarray(1e16 + d, dtype=cp.float64)
+    expected_eps = 0.05 * float(np.std(d))
+    cost_off = cp.asarray([0], dtype=cp.int64)
+    n_d = cp.asarray([1], dtype=cp.int32)
+    m_d = cp.asarray([len(d)], dtype=cp.int32)
+    eps_d = cp.empty(1, dtype=cp.float64)
+    la_d = cp.empty(1, dtype=cp.float64)
+    lb_d = cp.empty(1, dtype=cp.float64)
+    conv_d = cp.empty(1, dtype=cp.int32)
+    partials = cp.empty(3 * blocks_per_pair, dtype=cp.float64) if blocks_per_pair > 1 else None
+    _sk.auto_eps(
+        costs,
+        cost_off,
+        n_d,
+        m_d,
+        0.05,
+        1e-12,
+        eps_d,
+        la_d,
+        lb_d,
+        conv_d,
+        partials=partials,
+        blocks_per_pair=blocks_per_pair,
+    )
+    np.testing.assert_allclose(float(eps_d[0]), expected_eps, rtol=1e-10)
+
+
+@pytest.mark.parametrize("blocks_per_pair", [1, 4])
+def test_auto_eps_scaled_fallback_cancellation(blocks_per_pair: int) -> None:
+    """Scaled overflow fallback runs a centered second pass to avoid variance cancellation."""
+    n_elem = 1024 * 256
+    high = 1.10175e200
+    idx = np.arange(n_elem)
+    base = np.where((idx // 256) % 2 == 0, high, high * (1.0 - 1.6e-5))
+    scaled = base / high
+    scaled[0] = 0.0
+    expected_eps = 0.05 * high * float(np.std(scaled))
+    cost_off = cp.asarray([0], dtype=cp.int64)
+    n_d = cp.asarray([1], dtype=cp.int32)
+    m_d = cp.asarray([n_elem], dtype=cp.int32)
+    eps_d = cp.empty(1, dtype=cp.float64)
+    la_d = cp.empty(1, dtype=cp.float64)
+    lb_d = cp.empty(1, dtype=cp.float64)
+    conv_d = cp.empty(1, dtype=cp.int32)
+    partials = cp.empty(3 * blocks_per_pair, dtype=cp.float64) if blocks_per_pair > 1 else None
+
+    for zero_pos in (0, 1):
+        arr = base.copy()
+        arr[zero_pos] = 0.0
+        c = cp.asarray(arr, dtype=cp.float64)
+        _sk.auto_eps(
+            c,
+            cost_off,
+            n_d,
+            m_d,
+            0.05,
+            1e-12,
+            eps_d,
+            la_d,
+            lb_d,
+            conv_d,
+            partials=partials,
+            blocks_per_pair=blocks_per_pair,
+        )
+        np.testing.assert_allclose(float(eps_d[0]), expected_eps, rtol=1e-10)
+
+
+def test_two_array_mixed_host_gpu_dtype_memory_limit(cupy_pool) -> None:
+    """Host float32 + GPU float64 uploads without an extra float64 staging buffer."""
+    X = np.zeros((1, 200_000), dtype=np.float32)
+    Y = cp.ones((1, 200_000), dtype=cp.float64)
+    cupy_pool.set_limit(size=6_000_000)
+    val = Distance(metric="wasserstein")(X, Y)
+    np.testing.assert_allclose(val, 200_000.0, rtol=1e-5)
 
 
 def test_two_array_longdouble() -> None:

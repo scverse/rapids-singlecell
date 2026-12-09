@@ -122,9 +122,15 @@ def _two_array_embedding(X, Y):
     dtype = np.promote_types(_result_dtype(x_arr.dtype), _result_dtype(y_arr.dtype))
     dev = cp.cuda.runtime.getDevice()
     n_x, n_y = len(x_arr), len(y_arr)
+
+    def _upload(arr):
+        if isinstance(arr, np.ndarray) and arr.dtype.kind == "f" and arr.dtype.itemsize > 8:
+            arr = np.asarray(arr, dtype=dtype)
+        return X_to_GPU(arr, device=dev)
+
     out = cp.empty((n_x + n_y, *x_arr.shape[1:]), dtype=dtype)
-    out[:n_x] = X_to_GPU(x_arr if isinstance(x_arr, cp.ndarray) else np.asarray(x_arr, dtype=dtype), device=dev)
-    out[n_x:] = X_to_GPU(y_arr if isinstance(y_arr, cp.ndarray) else np.asarray(y_arr, dtype=dtype), device=dev)
+    out[:n_x] = _upload(x_arr)
+    out[n_x:] = _upload(y_arr)
     return out, n_x, n_y
 
 
