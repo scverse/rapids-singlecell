@@ -241,7 +241,7 @@ def test_invalid_empty_csr(device, stored, indptr):
         ([1, 1, 2, 2], [1, 0], [1.0, 1.0], "indptr"),
         ([0, 1, 2, 3], [1, 0], [1.0, 1.0], "indptr"),
         ([0, 2, 1, 2], [1, 0], [1.0, 1.0], "indptr"),
-        ([0, 1, 2], [1, 0], [1.0, 1.0], "indptr"),
+        ([0, 1, 2], [1, 0], [1.0, 1.0], r"n \+ 1"),
         ([0, 1, 2, 2], [-1, 0], [1.0, 1.0], "out of range"),
         ([0, 1, 2, 2], [3, 0], [1.0, 1.0], "out of range"),
         ([0, 1, 2, 2], [1, 0], [1.0], "equal length"),
@@ -286,6 +286,21 @@ def test_malformed_csr_with_restrict_to_rejected(device, indptr, indices, data, 
 
 
 @needs_native
+@pytest.mark.parametrize("device", [False, True])
+def test_restrict_to_mismatched_adjacency_shape_raises(device):
+    """restrict_to validates adjacency.shape == (n_obs, n_obs) before slicing."""
+    adj = sparse.csr_matrix([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32)
+    if device:
+        adj = cpx_sparse.csr_matrix(adj)
+    adata = AnnData(
+        np.zeros((4, 2), dtype=np.float32),
+        obs=pd.DataFrame({"g": pd.Categorical(["a", "b", "a", "b"])}),
+    )
+    with pytest.raises(ValueError, match=r"\(4, 4\).*\(2, 2\)"):
+        rsc.tl.leiden(adata, adjacency=adj, restrict_to=("g", ["a"]))
+
+
+@needs_native
 @pytest.mark.parametrize("layout", ["strided", "mixed"])
 def test_device_csr_layout(layout):
     a = _graph("rings")
@@ -297,6 +312,62 @@ def test_device_csr_layout(layout):
             with cp.cuda.using_allocator(cp.cuda.malloc_managed):
                 dev.data = dev.data.copy()
         assert_same(native(dev), native(a))
+
+
+@needs_native
+def test_strided_cupy_sparse_inputs():
+    """Reversed/strided CuPy CSC and CSR backing arrays normalize safely before cuSPARSE/slicing."""
+    ref2 = sparse.csc_matrix(
+        (
+            np.array([1.0, 1.0], dtype=np.float64),
+            np.array([1, 0], dtype=np.int32),
+            np.array([0, 1, 2], dtype=np.int32),
+        ),
+        shape=(2, 2),
+    )
+    csc_rev_data = cpx_sparse.csc_matrix((2, 2), dtype=np.float64)
+    csc_rev_data.indptr = cp.array([0, 1, 2], dtype=cp.int32)
+    csc_rev_data.indices = cp.array([1, 0], dtype=cp.int32)
+    csc_rev_data.data = cp.array([1.0, 1.0], dtype=cp.float64)[::-1]
+    assert_same(native(csc_rev_data), native(ref2))
+
+    csc_all_rev = cpx_sparse.csc_matrix((2, 2), dtype=np.float64)
+    csc_all_rev.indptr = cp.array([2, 1, 0], dtype=cp.int32)[::-1]
+    csc_all_rev.indices = cp.array([0, 1], dtype=cp.int32)[::-1]
+    csc_all_rev.data = cp.array([1.0, 1.0], dtype=cp.float64)[::-1]
+    assert_same(native(csc_all_rev), native(ref2))
+
+    adj4 = sparse.csr_matrix(
+        [
+            [0.0, 1.0, 5.0, 0.0],
+            [1.0, 0.0, 0.0, 2.0],
+            [5.0, 0.0, 0.0, 3.0],
+            [0.0, 2.0, 3.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    adata = AnnData(
+        np.zeros((4, 2), dtype=np.float32),
+        obs=pd.DataFrame({"g": pd.Categorical(["a", "b", "a", "b"])}),
+    )
+    ref_labels = rsc.tl.leiden(adata, adjacency=cpx_sparse.csr_matrix(adj4), restrict_to=("g", ["a"]), out=True)
+
+    strided_csr = cpx_sparse.csr_matrix(adj4)
+    strided_csr.data = cp.array(adj4.data[::-1], dtype=cp.float64)[::-1]
+    strided_csr.indices = cp.array(adj4.indices[::-1], dtype=cp.int32)[::-1]
+    strided_csr.indptr = cp.array(adj4.indptr[::-1], dtype=cp.int32)[::-1]
+    assert not strided_csr.data.flags.c_contiguous
+    got_csr = rsc.tl.leiden(adata, adjacency=strided_csr, restrict_to=("g", ["a"]), out=True)
+    np.testing.assert_array_equal(got_csr.to_numpy(), ref_labels.to_numpy())
+
+    adj4_csc = adj4.tocsc()
+    strided_csc = cpx_sparse.csc_matrix(adj4_csc)
+    strided_csc.data = cp.array(adj4_csc.data[::-1], dtype=cp.float64)[::-1]
+    strided_csc.indices = cp.array(adj4_csc.indices[::-1], dtype=cp.int32)[::-1]
+    strided_csc.indptr = cp.array(adj4_csc.indptr[::-1], dtype=cp.int32)[::-1]
+    assert not strided_csc.data.flags.c_contiguous
+    got_csc = rsc.tl.leiden(adata, adjacency=strided_csc, restrict_to=("g", ["a"]), out=True)
+    np.testing.assert_array_equal(got_csc.to_numpy(), ref_labels.to_numpy())
 
 
 @needs_native
@@ -1152,6 +1223,76 @@ def test_prescaled_duplicate_subnormals_summed_before_clamp(device):
 
 
 @needs_native
+@pytest.mark.parametrize("device", [False, True])
+def test_prescaled_stored_order_duplicate_sum_across_cutoff(device):
+    """Prescaled duplicates sum in exact stored order without splitting at an arbitrary cutoff."""
+    big = float(np.ldexp(1.0, 1023))
+    med = float(2.5 * np.ldexp(1.0, 970))
+    w_small = float(np.ldexp(1.0, -801))
+    w_mid = float(np.ldexp(1.0, -800))
+    w_hi = float(np.ldexp(1.0, -747))
+    expected_sum = float(np.nextafter(w_hi, np.inf))
+    tiny = float(np.nextafter(0.0, 1.0))
+
+    # Case 1: exact Round 7 reproducer (5-vertex symmetric graph with 2->3 as 4 duplicates
+    # crossing 2^-800, 3->2 as single nextafter(2^-747, +inf)).
+    # Case 2: same graph plus symmetric subnormal 1-4 = DBL_TRUE_MIN (exercises small_out tracking).
+    for with_subnormal in (False, True):
+        if with_subnormal:
+            dup_data = [big, med, big, tiny, w_small, w_small, w_mid, w_hi, expected_sum, med, tiny]
+            dup_idx = [1, 4, 0, 4, 3, 3, 3, 3, 2, 0, 1]
+            dup_ptr = [0, 2, 4, 8, 9, 11]
+            ref_data = [big, med, big, tiny, expected_sum, expected_sum, med, tiny]
+            ref_idx = [1, 4, 0, 4, 3, 2, 0, 1]
+            ref_ptr = [0, 2, 4, 5, 6, 8]
+        else:
+            dup_data = [big, med, big, w_small, w_small, w_mid, w_hi, expected_sum, med]
+            dup_idx = [1, 4, 0, 3, 3, 3, 3, 2, 0]
+            dup_ptr = [0, 2, 3, 7, 8, 9]
+            ref_data = [big, med, big, expected_sum, expected_sum, med]
+            ref_idx = [1, 4, 0, 3, 2, 0]
+            ref_ptr = [0, 2, 3, 4, 5, 6]
+        dup_mat = sparse.csr_matrix(
+            (
+                np.array(dup_data, dtype=np.float64),
+                np.array(dup_idx, dtype=np.int32),
+                np.array(dup_ptr, dtype=np.int32),
+            ),
+            shape=(5, 5),
+        )
+        ref_mat = sparse.csr_matrix(
+            (
+                np.array(ref_data, dtype=np.float64),
+                np.array(ref_idx, dtype=np.int32),
+                np.array(ref_ptr, dtype=np.int32),
+            ),
+            shape=(5, 5),
+        )
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            parts_dup = native(cpx_sparse.csr_matrix(dup_mat) if device else dup_mat, [1.0])
+        assert not [w for w in record if "not symmetric" in str(w.message)]
+        parts_ref = native(cpx_sparse.csr_matrix(ref_mat) if device else ref_mat, [1.0])
+        assert_same(parts_dup, parts_ref)
+
+    # Case 3: overflowing duplicate group [2**1023, 2**1023] alongside a subnormal edge
+    # exercises the !isfinite(sum) scaled fallback branch with small_out tracking.
+    overflow_mat = sparse.csr_matrix(
+        (
+            np.array([big, big, big, big, tiny, tiny], dtype=np.float64),
+            np.array([1, 1, 0, 0, 3, 2], dtype=np.int32),
+            np.array([0, 2, 4, 5, 6], dtype=np.int32),
+        ),
+        shape=(4, 4),
+    )
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        parts_ov = native(cpx_sparse.csr_matrix(overflow_mat) if device else overflow_mat, [1.0])
+    assert not [w for w in record if "not symmetric" in str(w.message)]
+    assert np.isfinite(parts_ov[0].modularity)
+
+
+@needs_native
 @pytest.mark.parametrize("host", [True, False])
 def test_drop_ignored_entries_sparse_rows(host):
     """Run-length row counting handles huge row gaps without O(n) bincount scratch."""
@@ -1411,19 +1552,20 @@ def test_initial_membership_with_restrict_to():
     """With restrict_to, initial_membership accepts either full n_obs or subset length."""
     adj = sparse.csr_matrix(
         [
-            [0.0, 1.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
             [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
         ],
         dtype=np.float32,
     )
     adata = AnnData(
         np.zeros((4, 2), dtype=np.float32),
-        obs=pd.DataFrame({"g": pd.Categorical(["a", "a", "b", "b"])}),
+        obs=pd.DataFrame({"g": pd.Categorical(["a", "b", "a", "b"])}),
         obsp={"connectivities": adj},
     )
-    full_init = np.array([0, 1, 5, 6], dtype=np.int32)
+    # Invalid sentinels (-1) in excluded cells prove the exact restricted indices are sliced.
+    full_init = np.array([0, -1, 1, -1], dtype=np.int32)
     sub_init = np.array([0, 1], dtype=np.int32)
     full_labels = rsc.tl.leiden(
         adata, use="obsp.connectivities", restrict_to=("g", ["a"]), initial_membership=full_init, out=True

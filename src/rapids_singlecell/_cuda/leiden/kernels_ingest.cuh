@@ -544,13 +544,29 @@ __global__ void canon_order_kernel(IdxPtr indptr, i64 r0, i64 rows, i64 e0,
 // With no duplicates, replace the permutation in place by column indices.
 template <typename WI>
 __global__ void canon_gather_kernel(IdxPtr indices, const WI* data, int* order,
-                                    WI* data_out, i64 nnz) {
+                                    WI* data_out, i64 nnz, double scale = 1.0,
+                                    double small_limit = 0.0,
+                                    double* small_out = nullptr) {
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 j = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
          j < nnz; j += stride) {
         const i64 src = j + order[j];
         order[j] = static_cast<int>(indices[src]);
-        data_out[j] = data[src];
+        if constexpr (std::is_same_v<WI, double>) {
+            const double v = data[src];
+            if (scale < 1.0) {
+                double scaled = __dmul_rn(v, scale);
+                if (v > 0.0 && scaled == 0.0)
+                    scaled = __longlong_as_double(1ll);
+                data_out[j] = scaled;
+                if (small_out != nullptr)
+                    small_out[j] = (v < small_limit) ? v : 0.0;
+            } else {
+                data_out[j] = v;
+            }
+        } else {
+            data_out[j] = data[src];
+        }
     }
 }
 
@@ -559,7 +575,9 @@ __global__ void canon_gather_kernel(IdxPtr indices, const WI* data, int* order,
 template <typename WI, typename WO>
 __global__ void canon_sum_kernel(IdxPtr indptr, IdxPtr indices, const WI* data,
                                  const int* order, const i64* offsets,
-                                 int* indices_out, WO* data_out, i64 n) {
+                                 int* indices_out, WO* data_out, i64 n,
+                                 double scale = 1.0, double small_limit = 0.0,
+                                 double* small_out = nullptr) {
     constexpr int mask = (1u << kColumnBits) - 1;
     const int lane = threadIdx.x & (kWarp - 1);
     const i64 warp0 =
@@ -580,15 +598,42 @@ __global__ void canon_sum_kernel(IdxPtr indptr, IdxPtr indices, const WI* data,
             const u32 heads = __ballot_sync(kFullMask, first);
             if (first) {
                 double sum = data[j + order[j]];
-                for (i64 t = j + 1;
-                     t < e &&
-                     col == (static_cast<int>(indices[t + order[t]]) & mask);
-                     ++t)
-                    sum =
-                        __dadd_rn(sum, static_cast<double>(data[t + order[t]]));
+                i64 end = j + 1;
+                for (; end < e &&
+                       col ==
+                           (static_cast<int>(indices[end + order[end]]) & mask);
+                     ++end) {
+                    sum = __dadd_rn(
+                        sum, static_cast<double>(data[end + order[end]]));
+                }
                 const i64 dst = out + __popc(heads & ((1u << lane) - 1));
                 indices_out[dst] = col;
-                data_out[dst] = static_cast<WO>(sum);
+                if constexpr (std::is_same_v<WI, double> &&
+                              std::is_same_v<WO, double>) {
+                    if (scale < 1.0) {
+                        if (isfinite(sum)) {
+                            double scaled = __dmul_rn(sum, scale);
+                            if (sum > 0.0 && scaled == 0.0)
+                                scaled = __longlong_as_double(1ll);
+                            data_out[dst] = scaled;
+                            if (small_out != nullptr)
+                                small_out[dst] =
+                                    (sum < small_limit) ? sum : 0.0;
+                        } else {
+                            double ssum = __dmul_rn(data[j + order[j]], scale);
+                            for (i64 t = j + 1; t < end; ++t) {
+                                ssum = __dadd_rn(
+                                    ssum, __dmul_rn(data[t + order[t]], scale));
+                            }
+                            data_out[dst] = ssum;
+                            if (small_out != nullptr) small_out[dst] = 0.0;
+                        }
+                    } else {
+                        data_out[dst] = sum;
+                    }
+                } else {
+                    data_out[dst] = static_cast<WO>(sum);
+                }
             }
             out += __popc(heads);
         }
@@ -1110,6 +1155,7 @@ inline bool check_csr_devices(const any_ro_array& indptr,
 template <typename WI>
 nb::tuple canonicalize_impl(IdxPtr ip, const std::vector<i64>& raw, IdxPtr ix,
                             const WI* wdata, i64 n, i64 nnz, i64 cap,
+                            double scale, double lossy_threshold,
                             cudaStream_t s) {
     // The active CuPy allocator may differ from the input (CUDA or CUDA
     // managed). Its output pointers are GPU-accessible.
@@ -1135,13 +1181,23 @@ nb::tuple canonicalize_impl(IdxPtr ip, const std::vector<i64>& raw, IdxPtr ix,
                 cap, wide, s);
         });
     }
+    const bool track_small =
+        std::is_same_v<WI, double> && scale < 1.0 && lossy_threshold > 0.0;
+    const double small_limit = track_small ? 2.0 * lossy_threshold : 0.0;
     nb::object indices_out = order;
     nb::object data_out = empty(unique, wide ? "float64" : "float32");
+    nb::object small_out = track_small ? empty(unique, "float64") : nb::none();
     if (unique == nnz) {
         if (nnz) {
             auto values = nb::cast<nb::ndarray<WI, nb::c_contig>>(data_out);
+            double* small_ptr =
+                track_small
+                    ? nb::cast<nb::ndarray<double, nb::c_contig>>(small_out)
+                          .data()
+                    : nullptr;
             canon_gather_kernel<WI><<<grid_items(nnz), kBlock, 0, s>>>(
-                ix, wdata, permutation.data(), values.data(), nnz);
+                ix, wdata, permutation.data(), values.data(), nnz, scale,
+                small_limit, small_ptr);
             CUDA_CHECK_LAST_ERROR(canon_gather_kernel);
         }
     } else {
@@ -1149,9 +1205,14 @@ nb::tuple canonicalize_impl(IdxPtr ip, const std::vector<i64>& raw, IdxPtr ix,
         auto cols = nb::cast<nb::ndarray<int, nb::c_contig>>(indices_out);
         if constexpr (std::is_same_v<WI, double>) {
             auto values = nb::cast<nb::ndarray<double, nb::c_contig>>(data_out);
+            double* small_ptr =
+                track_small
+                    ? nb::cast<nb::ndarray<double, nb::c_contig>>(small_out)
+                          .data()
+                    : nullptr;
             canon_sum_kernel<double, double><<<grid_rows(n), kBlock, 0, s>>>(
                 ip, ix, wdata, permutation.data(), offsets.data(), cols.data(),
-                values.data(), n);
+                values.data(), n, scale, small_limit, small_ptr);
         } else if (wide) {
             auto values = nb::cast<nb::ndarray<double, nb::c_contig>>(data_out);
             canon_sum_kernel<float, double><<<grid_rows(n), kBlock, 0, s>>>(
@@ -1169,6 +1230,8 @@ nb::tuple canonicalize_impl(IdxPtr ip, const std::vector<i64>& raw, IdxPtr ix,
         nb::gil_scoped_release release;
         cuda_check(cudaStreamSynchronize(s), "leiden: canonicalize sync");
     }
+    if (track_small)
+        return nb::make_tuple(indptr_out, indices_out, data_out, small_out);
     return nb::make_tuple(indptr_out, indices_out, data_out);
 }
 
@@ -1218,7 +1281,8 @@ inline void register_ingest_api(nb::module_& m) {
     m.def(
         "canonicalize",
         [](any_ro_array indptr, any_ro_array indices, any_ro_array data,
-           long long chunk_entries, std::uintptr_t stream) {
+           long long chunk_entries, double scale, double lossy_threshold,
+           std::uintptr_t stream) {
             if (indptr.ndim() != 1 || indptr.size() < 1)
                 throw std::invalid_argument(
                     "indptr must be 1-D with n + 1 entries");
@@ -1230,10 +1294,19 @@ inline void register_ingest_api(nb::module_& m) {
             if (chunk_entries < 1 || chunk_entries > kCanonChunk)
                 throw std::invalid_argument(
                     "chunk_entries must be in [1, 2^26]");
+            if (!std::isfinite(scale) || !(scale > 0.0 && scale <= 1.0))
+                throw std::invalid_argument(
+                    "leiden: scale must be finite and in (0, 1]");
+            if (!std::isfinite(lossy_threshold) || lossy_threshold < 0.0)
+                throw std::invalid_argument(
+                    "leiden: lossy_threshold must be finite and >= 0");
             check_csr_devices(indptr, indices, data, /*allow_host=*/false);
             const IdxPtr ip = check_idx_array(indptr, "indptr");
             const IdxPtr ix = check_idx_array(indices, "indices");
             const bool f32 = check_data_is_f32(data);
+            if (f32 && (scale < 1.0 || lossy_threshold > 0.0))
+                throw std::invalid_argument(
+                    "leiden: prescaling in canonicalize requires float64 data");
             const auto s = (cudaStream_t)stream;
             std::vector<i64> raw(n + 1);
             {
@@ -1271,13 +1344,14 @@ inline void register_ingest_api(nb::module_& m) {
             if (f32)
                 return canonicalize_impl<float>(
                     ip, raw, ix, static_cast<const float*>(data.data()), n, nnz,
-                    cap, s);
+                    cap, 1.0, 0.0, s);
             return canonicalize_impl<double>(
                 ip, raw, ix, static_cast<const double*>(data.data()), n, nnz,
-                cap, s);
+                cap, scale, lossy_threshold, s);
         },
         "indptr"_a.noconvert(), nb::kw_only(), "indices"_a.noconvert(),
-        "data"_a.noconvert(), "chunk_entries"_a = kCanonChunk, "stream"_a = 0);
+        "data"_a.noconvert(), "chunk_entries"_a = kCanonChunk, "scale"_a = 1.0,
+        "lossy_threshold"_a = 0.0, "stream"_a = 0);
 }
 
 // int64 column indices -> int32; out-of-range values -> -1, which ingest_check
