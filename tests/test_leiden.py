@@ -2205,8 +2205,8 @@ def test_directed_prescaled_duplicate_subnormals_parity(device):
 
 @needs_native
 @pytest.mark.parametrize("device", [False, True])
-def test_directed_prescaled_stored_order_duplicate_sum_parity(device):
-    """Prescaled directed duplicates sum in stored order and handle asymmetric subnormals without warnings."""
+def test_directed_prescaled_stored_order_duplicate_sum_parity(device, monkeypatch):
+    """Prescaled directed duplicates sum in stored order with lossy tracking active and no warnings."""
     big = float(np.ldexp(1.0, 1023))
     med = float(2.5 * np.ldexp(1.0, 970))
     w_small = float(np.ldexp(1.0, -801))
@@ -2216,7 +2216,7 @@ def test_directed_prescaled_stored_order_duplicate_sum_parity(device):
     s = float(np.nextafter(0.0, 1.0))
 
     def _run(mat):
-        adata = AnnData(shape=(5, 0))
+        adata = AnnData(shape=(mat.shape[0], 0))
         adata.obsp["connectivities"] = cpx_sparse.csr_matrix(mat) if device else mat
         rsc.tl.leiden(
             adata,
@@ -2227,30 +2227,40 @@ def test_directed_prescaled_stored_order_duplicate_sum_parity(device):
         )
         return adata.obs["leiden"].to_numpy(), adata.uns["leiden"]["modularity"]
 
-    # Round 7 reproducer: 2->3 as 4 duplicates crossing 2^-800 vs single nextafter(2^-747, +inf),
-    # tested both with and without the reciprocal 3->2 arc.
+    # Round 7/8 reproducer: 2->3 as 4 duplicates crossing 2^-800 vs single nextafter(2^-747, +inf),
+    # paired with a reciprocal subnormal edge (5, 6)/(6, 5) = DBL_TRUE_MIN so lossy_threshold > 0
+    # is genuinely active during _canonicalize, tested both with and without the reciprocal 3->2 arc.
+    orig_canonicalize = _leiden._ld.canonicalize
+    seen_lossy: list[float] = []
+
+    def _spy_canonicalize(*args, **kwargs):
+        seen_lossy.append(float(kwargs.get("lossy_threshold", 0.0)))
+        return orig_canonicalize(*args, **kwargs)
+
+    monkeypatch.setattr(_leiden._ld, "canonicalize", _spy_canonicalize)
+
     for with_reciprocal in (False, True):
         if with_reciprocal:
-            dup_data = [big, med, big, w_small, w_small, w_mid, w_hi, expected_sum, med]
-            dup_idx = [1, 4, 0, 3, 3, 3, 3, 2, 0]
-            dup_ptr = [0, 2, 3, 7, 8, 9]
-            ref_data = [big, med, big, expected_sum, expected_sum, med]
-            ref_idx = [1, 4, 0, 3, 2, 0]
-            ref_ptr = [0, 2, 3, 4, 5, 6]
+            dup_data = [big, med, big, w_small, w_small, w_mid, w_hi, expected_sum, med, s, s]
+            dup_idx = [1, 4, 0, 3, 3, 3, 3, 2, 0, 6, 5]
+            dup_ptr = [0, 2, 3, 7, 8, 9, 10, 11]
+            ref_data = [big, med, big, expected_sum, expected_sum, med, s, s]
+            ref_idx = [1, 4, 0, 3, 2, 0, 6, 5]
+            ref_ptr = [0, 2, 3, 4, 5, 6, 7, 8]
         else:
-            dup_data = [big, med, big, w_small, w_small, w_mid, w_hi, med]
-            dup_idx = [1, 4, 0, 3, 3, 3, 3, 0]
-            dup_ptr = [0, 2, 3, 7, 7, 8]
-            ref_data = [big, med, big, expected_sum, med]
-            ref_idx = [1, 4, 0, 3, 0]
-            ref_ptr = [0, 2, 3, 4, 4, 5]
+            dup_data = [big, med, big, w_small, w_small, w_mid, w_hi, med, s, s]
+            dup_idx = [1, 4, 0, 3, 3, 3, 3, 0, 6, 5]
+            dup_ptr = [0, 2, 3, 7, 7, 8, 9, 10]
+            ref_data = [big, med, big, expected_sum, med, s, s]
+            ref_idx = [1, 4, 0, 3, 0, 6, 5]
+            ref_ptr = [0, 2, 3, 4, 4, 5, 6, 7]
         dup_mat = sparse.csr_matrix(
             (
                 np.array(dup_data, dtype=np.float64),
                 np.array(dup_idx, dtype=np.int32),
                 np.array(dup_ptr, dtype=np.int32),
             ),
-            shape=(5, 5),
+            shape=(7, 7),
         )
         ref_mat = sparse.csr_matrix(
             (
@@ -2258,12 +2268,38 @@ def test_directed_prescaled_stored_order_duplicate_sum_parity(device):
                 np.array(ref_idx, dtype=np.int32),
                 np.array(ref_ptr, dtype=np.int32),
             ),
-            shape=(5, 5),
+            shape=(7, 7),
         )
+        seen_lossy.clear()
+        csr_dup = cpx_sparse.csr_matrix(dup_mat) if device else dup_mat
+        graph, info, _ = _leiden._ingest(csr_dup, use_weights=True, host_input=False, directed=True)
+        assert seen_lossy and all(t > 0.0 for t in seen_lossy)
+        shift = int(dup_mat.nnz).bit_length() + 2
+        expected_scaled = float(np.ldexp(expected_sum, -shift))
+        indptr = cp.asnumpy(graph.indptr)
+        indices = cp.asnumpy(graph.indices)
+        data = cp.asnumpy(graph.data)
+        row2 = slice(int(indptr[2]), int(indptr[3]))
+        pos_23 = int(indptr[2]) + int(np.flatnonzero(indices[row2] == 3)[0])
+        assert float.hex(float(data[pos_23])) == float.hex(expected_scaled)
+        if with_reciprocal:
+            assert getattr(graph, "incoming", None) is None
+            assert info["nnz_counted"] == ref_mat.nnz
+            row3 = slice(int(indptr[3]), int(indptr[4]))
+            pos_32 = int(indptr[3]) + int(np.flatnonzero(indices[row3] == 2)[0])
+            assert float.hex(float(data[pos_32])) == float.hex(expected_scaled)
+        else:
+            assert getattr(graph, "incoming", None) is not None
+            assert info["nnz_counted"] == 2 * ref_mat.nnz
+            incoming = cp.asnumpy(graph.incoming)
+            assert float(incoming[pos_23]) == 0.0
+
+        seen_lossy.clear()
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
             labels_dup, q_dup = _run(dup_mat)
             labels_ref, q_ref = _run(ref_mat)
+        assert seen_lossy and all(t > 0.0 for t in seen_lossy)
         assert not [w for w in record if "not symmetric" in str(w.message)]
         assert np.array_equal(labels_dup, labels_ref)
         assert float.hex(q_dup) == float.hex(q_ref)

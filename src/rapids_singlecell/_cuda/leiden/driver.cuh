@@ -761,7 +761,8 @@ inline DriverResult run_leiden(const DriverInput& in, const DriverParams& dp,
     if (in.info.flags & (kFlagNegative | kFlagNonFinite))
         throw std::invalid_argument(
             "leiden: adjacency weights must be finite and non-negative");
-    if (in.info.flags & (kFlagNonCanonical | kFlagAsymmetric))
+    if ((in.info.flags & kFlagNonCanonical) ||
+        (!in.directed && (in.info.flags & kFlagAsymmetric)))
         throw std::invalid_argument(
             "leiden: input must be canonical and symmetric (run canonicalize / "
             "A + A.T first)");
