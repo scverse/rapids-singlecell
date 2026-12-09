@@ -2159,6 +2159,51 @@ def test_directed_reciprocal_weights_at_float64_limit():
 
 
 @needs_native
+@pytest.mark.parametrize("device", [False, True])
+def test_directed_prescaled_duplicate_subnormals_parity(device):
+    """Splitting a subnormal edge into duplicates preserves directed partition parity."""
+    big = float(np.ldexp(1.0, 1023))
+    med = float(2.5 * np.ldexp(1.0, 970))
+    s = float(np.nextafter(0.0, 1.0))
+
+    canonical = sparse.csr_matrix(
+        (
+            np.array([big, med, big, 2.0 * s, 2.0 * s, med], dtype=np.float64),
+            np.array([1, 4, 0, 3, 2, 0], dtype=np.int32),
+            np.array([0, 2, 3, 4, 5, 6], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+    split = sparse.csr_matrix(
+        (
+            np.array([big, med, big, s, s, 2.0 * s, med], dtype=np.float64),
+            np.array([1, 4, 0, 3, 3, 2, 0], dtype=np.int32),
+            np.array([0, 2, 3, 5, 6, 7], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+
+    def _run(mat):
+        adata = AnnData(shape=(5, 0))
+        adata.obsp["connectivities"] = cpx_sparse.csr_matrix(mat) if device else mat
+        return rsc.tl.leiden(
+            adata,
+            use="obsp.connectivities",
+            resolution=2,
+            directed=True,
+            random_state=42,
+            out=True,
+        )
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        labels_canonical = _run(canonical)
+        labels_split = _run(split)
+    assert not [w for w in record if "not symmetric" in str(w.message)]
+    assert np.array_equal(labels_split.to_numpy(), labels_canonical.to_numpy())
+
+
+@needs_native
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("device", [False, True])
 def test_directed_complex_pack_fallback(dtype, device, monkeypatch):
