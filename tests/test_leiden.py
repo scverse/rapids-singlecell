@@ -234,6 +234,58 @@ def test_invalid_empty_csr(device, stored, indptr):
 
 
 @needs_native
+@pytest.mark.parametrize("device", [False, True])
+@pytest.mark.parametrize(
+    ("indptr", "indices", "data", "match"),
+    [
+        ([1, 1, 2, 2], [1, 0], [1.0, 1.0], "indptr"),
+        ([0, 1, 2, 3], [1, 0], [1.0, 1.0], "indptr"),
+        ([0, 2, 1, 2], [1, 0], [1.0, 1.0], "indptr"),
+        ([0, 1, 2], [1, 0], [1.0, 1.0], "indptr"),
+        ([0, 1, 2, 2], [-1, 0], [1.0, 1.0], "out of range"),
+        ([0, 1, 2, 2], [3, 0], [1.0, 1.0], "out of range"),
+        ([0, 1, 2, 2], [1, 0], [1.0], "equal length"),
+    ],
+)
+def test_malformed_csc_rejected_before_tocsr(device, indptr, indices, data, match):
+    xp = cp if device else np
+    base = sparse.csc_matrix((3, 3), dtype=np.float32)
+    mat = cpx_sparse.csc_matrix(base) if device else base
+    mat.indptr = xp.asarray(indptr, dtype=np.int32)
+    mat.indices = xp.asarray(indices, dtype=np.int32)
+    mat.data = xp.asarray(data, dtype=np.float32)
+    with pytest.raises(ValueError, match=match):
+        native(mat)
+
+
+@needs_native
+@pytest.mark.parametrize("device", [False, True])
+@pytest.mark.parametrize(
+    ("indptr", "indices", "data", "match"),
+    [
+        ([0, 1, 2, 2, 3], [1, 0], [1.0, 1.0], "indptr"),
+        ([0, 2, 1, 2, 2], [1, 0], [1.0, 1.0], "indptr"),
+        ([0, 1, 2, 2, 2], [-1, 0], [1.0, 1.0], "out of range"),
+        ([0, 1, 2, 2, 2], [4, 0], [1.0, 1.0], "out of range"),
+        ([0, 1, 2, 2, 2], [1, 0], [1.0], "equal length"),
+    ],
+)
+def test_malformed_csr_with_restrict_to_rejected(device, indptr, indices, data, match):
+    xp = cp if device else np
+    base = sparse.csr_matrix((4, 4), dtype=np.float32)
+    mat = cpx_sparse.csr_matrix(base) if device else base
+    mat.indptr = xp.asarray(indptr, dtype=np.int32)
+    mat.indices = xp.asarray(indices, dtype=np.int32)
+    mat.data = xp.asarray(data, dtype=np.float32)
+    adata = AnnData(
+        np.zeros((4, 2), dtype=np.float32),
+        obs=pd.DataFrame({"g": pd.Categorical(["a", "a", "b", "b"])}),
+    )
+    with pytest.raises(ValueError, match=match):
+        rsc.tl.leiden(adata, adjacency=mat, restrict_to=("g", ["a"]))
+
+
+@needs_native
 @pytest.mark.parametrize("layout", ["strided", "mixed"])
 def test_device_csr_layout(layout):
     a = _graph("rings")
@@ -1054,6 +1106,52 @@ def test_prescaled_subnormal_asymmetry_warns(device):
 
 
 @needs_native
+@pytest.mark.parametrize("device", [False, True])
+def test_prescaled_duplicate_subnormals_summed_before_clamp(device):
+    """Tiny duplicate entries are summed unscaled before prescaling/clamping."""
+    big = float(np.ldexp(1.0, 1023))
+    med = float(2.5 * np.ldexp(1.0, 970))
+    s = float(np.nextafter(0.0, 1.0))
+
+    # Symmetric 5-vertex graph with 2->3 split into s + s and 3->2 = 2*s.
+    split_sym = sparse.csr_matrix(
+        (
+            np.array([big, med, big, s, s, 2.0 * s, med], dtype=np.float64),
+            np.array([1, 4, 0, 3, 3, 2, 0], dtype=np.int32),
+            np.array([0, 2, 3, 5, 6, 7], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+    unsplit_sym = sparse.csr_matrix(
+        (
+            np.array([big, med, big, 2.0 * s, 2.0 * s, med], dtype=np.float64),
+            np.array([1, 4, 0, 3, 2, 0], dtype=np.int32),
+            np.array([0, 2, 3, 4, 5, 6], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        parts_split = native(cpx_sparse.csr_matrix(split_sym) if device else split_sym, [1.0])
+    assert not [w for w in record if "not symmetric" in str(w.message)]
+    parts_unsplit = native(cpx_sparse.csr_matrix(unsplit_sym) if device else unsplit_sym, [1.0])
+    assert_same(parts_split, parts_unsplit)
+
+    # Asymmetric variant: 2->3 = s + s (= 2*s) vs 3->2 = 3*s must still warn.
+    split_asym = sparse.csr_matrix(
+        (
+            np.array([big, med, big, s, s, 3.0 * s, med], dtype=np.float64),
+            np.array([1, 4, 0, 3, 3, 2, 0], dtype=np.int32),
+            np.array([0, 2, 3, 5, 6, 7], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+    with pytest.warns(UserWarning, match="not symmetric"):
+        parts_asym = native(cpx_sparse.csr_matrix(split_asym) if device else split_asym, [1.0])
+    assert np.isfinite(parts_asym[0].modularity)
+
+
+@needs_native
 @pytest.mark.parametrize("host", [True, False])
 def test_drop_ignored_entries_sparse_rows(host):
     """Run-length row counting handles huge row gaps without O(n) bincount scratch."""
@@ -1306,6 +1404,50 @@ def test_initial_membership(adata_neighbors):
     assert warm(codes)[0].modularity >= start.modularity
     assert_same(warm(codes), warm(start.membership))
     assert_same(warm(codes), warm(cp.asarray(start.membership)))
+
+
+@needs_native
+def test_initial_membership_with_restrict_to():
+    """With restrict_to, initial_membership accepts either full n_obs or subset length."""
+    adj = sparse.csr_matrix(
+        [
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    adata = AnnData(
+        np.zeros((4, 2), dtype=np.float32),
+        obs=pd.DataFrame({"g": pd.Categorical(["a", "a", "b", "b"])}),
+        obsp={"connectivities": adj},
+    )
+    full_init = np.array([0, 1, 5, 6], dtype=np.int32)
+    sub_init = np.array([0, 1], dtype=np.int32)
+    full_labels = rsc.tl.leiden(
+        adata, use="obsp.connectivities", restrict_to=("g", ["a"]), initial_membership=full_init, out=True
+    )
+    sub_labels = rsc.tl.leiden(
+        adata, use="obsp.connectivities", restrict_to=("g", ["a"]), initial_membership=sub_init, out=True
+    )
+    gpu_labels = rsc.tl.leiden(
+        adata,
+        use="obsp.connectivities",
+        restrict_to=("g", ["a"]),
+        initial_membership=cp.asarray(full_init),
+        out=True,
+    )
+    np.testing.assert_array_equal(full_labels.to_numpy(), sub_labels.to_numpy())
+    np.testing.assert_array_equal(gpu_labels.to_numpy(), sub_labels.to_numpy())
+    with pytest.raises(ValueError, match="initial_membership"):
+        rsc.tl.leiden(
+            adata,
+            use="obsp.connectivities",
+            restrict_to=("g", ["a"]),
+            initial_membership=np.array([0, 1, 2], dtype=np.int32),
+            out=True,
+        )
 
 
 @needs_native

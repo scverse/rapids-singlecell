@@ -4,7 +4,7 @@ import atexit
 import math
 import traceback
 import warnings
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from numbers import Integral, Real
 from pathlib import Path
 from threading import Lock
@@ -199,8 +199,9 @@ def leiden(
         Further arguments for the clustering. ``flavor='rsc'`` accepts
         ``beta`` (randomness of the refinement, theta in :cite:t:`Traag2019`;
         only the default 0, which merges along the best edge, is supported),
-        ``initial_membership`` (1-D integer ids of length ``n_obs``, or the
-        restricted subset length when ``restrict_to`` is set) and
+        ``initial_membership`` (1-D integer ids of length ``n_obs``; when
+        ``restrict_to`` is set, either length ``n_obs`` or the restricted
+        subset length) and
         ``objective_function='modularity'``.
         ``flavor='cugraph'`` accepts ``max_iter`` (maximum number of levels,
         default 100) and ``objective_function='modularity'``.
@@ -254,6 +255,8 @@ def leiden(
     adjacency = _use_graph(adata, use, adjacency=adjacency, obsp=obsp, neighbors_key=neighbors_key)
     if restrict_to is not None:
         restrict_key, restrict_categories = restrict_to
+        if (cpx_sparse.issparse(adjacency) or sparse.issparse(adjacency)) and adjacency.format in ("csr", "csc"):
+            _validate_compressed_sparse(adjacency)
         adjacency, restrict_indices = _restrict_adjacency(
             adata,
             restrict_key,
@@ -262,6 +265,14 @@ def leiden(
         )
     try:
         if flavor == "rsc":
+            if restrict_to is not None and (init := clustering_args.get("initial_membership")) is not None:
+                init_arr = init if isinstance(init, cp.ndarray) else np.asarray(init)
+                if init_arr.ndim == 1 and init_arr.shape[0] == adata.n_obs and adjacency.shape[0] != adata.n_obs:
+                    if isinstance(init_arr, cp.ndarray):
+                        with cp.cuda.Device(init_arr.device.id):
+                            clustering_args["initial_membership"] = init_arr[cp.asarray(restrict_indices)]
+                    else:
+                        clustering_args["initial_membership"] = init_arr[restrict_indices]
             parts = _leiden_rsc(
                 adjacency,
                 resolutions,
@@ -579,6 +590,49 @@ def _check_csr_storage(csr):
         raise ValueError(msg)
 
 
+def _validate_compressed_sparse(mat) -> None:
+    """Validate CSR/CSC backing arrays before SciPy/CuPy conversion or slicing."""
+    if len(mat.shape) != 2 or mat.shape[0] != mat.shape[1] or mat.shape[0] < 0:
+        msg = f"adjacency must be square, but has shape {mat.shape}."
+        raise ValueError(msg)
+    major, minor = (mat.shape[0], mat.shape[1]) if mat.format == "csr" else (mat.shape[1], mat.shape[0])
+    indptr, indices, data = mat.indptr, mat.indices, mat.data
+    if indptr.ndim != 1 or indices.ndim != 1 or data.ndim != 1:
+        msg = "leiden: sparse indptr, indices, and data must be 1-D"
+        raise ValueError(msg)
+    if indptr.shape != (major + 1,):
+        msg = "leiden: indptr must end at nnz and have n + 1 entries"
+        raise ValueError(msg)
+    if data.size != indices.size:
+        msg = "data and indices must have equal length"
+        raise ValueError(msg)
+    if indptr.dtype.kind not in "iu" or indices.dtype.kind not in "iu":
+        msg = "leiden: indptr and indices must have integer dtype"
+        raise ValueError(msg)
+    is_gpu = cpx_sparse.issparse(mat)
+    if is_gpu:
+        if not all(isinstance(a, cp.ndarray) for a in (indptr, indices, data)):
+            msg = "leiden: GPU sparse arrays must be CuPy arrays"
+            raise ValueError(msg)
+        dev = data.device.id
+        if indptr.device.id != dev or indices.device.id != dev:
+            msg = "leiden: sparse matrix arrays must reside on the same device"
+            raise ValueError(msg)
+    xp = cp if is_gpu else np
+    ctx = cp.cuda.Device(data.device.id) if is_gpu else nullcontext()
+    nnz = int(indices.size)
+    with ctx:
+        if int(indptr[0]) != 0 or int(indptr[-1]) != nnz:
+            msg = "leiden: indptr must start at 0, be non-decreasing and end at nnz"
+            raise ValueError(msg)
+        if indptr.size > 1 and bool(xp.any(indptr[1:] < indptr[:-1])):
+            msg = "leiden: indptr must start at 0, be non-decreasing and end at nnz"
+            raise ValueError(msg)
+        if nnz > 0 and (minor == 0 or int(indices.min()) < 0 or int(indices.max()) >= minor):
+            msg = "leiden: index out of range [0, n)"
+            raise ValueError(msg)
+
+
 def _as_csr(adjacency):
     """CSR with float weights, kept on the host or device it lives on."""
     if isinstance(adjacency, DaskArray):
@@ -588,7 +642,11 @@ def _as_csr(adjacency):
         if adjacency.format not in ("csr", "csc"):
             msg = f"flavor='rsc' only supports CSR and CSC sparse matrices, got '{adjacency.format}'."
             raise ValueError(msg)
-        csr = adjacency if adjacency.format == "csr" else adjacency.tocsr()
+        if adjacency.format == "csc":
+            _validate_compressed_sparse(adjacency)
+            csr = adjacency.tocsr()
+        else:
+            csr = adjacency
     elif isinstance(adjacency, cp.ndarray):
         csr = cpx_sparse.csr_matrix(adjacency if adjacency.dtype.kind in "fc" else adjacency.astype(cp.float32))
     else:
@@ -806,18 +864,13 @@ def _copy_to_device(src: np.ndarray, dst: cp.ndarray, *, narrow_n=None) -> None:
         stream.synchronize()
 
 
-def _canonicalize(
-    graph: SimpleNamespace, max_weight: float = 0.0, *, pinned_ptr: int = 0
-) -> tuple[SimpleNamespace, bool]:
+def _canonicalize(graph: SimpleNamespace, max_weight: float = 0.0, *, pinned_ptr: int) -> tuple[SimpleNamespace, bool]:
     """Sort rows and sum duplicates (fp64, stored order) on the device."""
     stream = cp.cuda.get_current_stream().ptr
     indptr_in = cp.asarray(graph.indptr)
     indices_in = cp.asarray(graph.indices)
     raw_data = cp.asarray(graph.data)
-    data = raw_data
-    scale = 1.0
-    has_lossy = False
-    if data.dtype == np.float64 and graph.nnz > 1 and max_weight >= np.finfo(np.float64).max / (4.0 * graph.nnz):
+    if raw_data.dtype == np.float64 and graph.nnz > 1 and max_weight >= np.finfo(np.float64).max / (4.0 * graph.nnz):
         # Power-of-two scaling with conservative headroom keeps counted FP64
         # duplicate sums finite under sequential rounding without altering
         # modularity or fixed-point quantization.
@@ -825,38 +878,58 @@ def _canonicalize(
         scale = float(np.ldexp(1.0, -shift))
         lossy_threshold = float(np.ldexp(np.finfo(np.float64).tiny, shift))
         has_lossy = bool(cp.any((raw_data > 0.0) & (raw_data < lossy_threshold)))
-        min_pos = float(np.nextafter(0.0, 1.0))
-        data = cp.maximum(raw_data * scale, min_pos)
+        if has_lossy:
+            # Split at 2^-800 so tiny duplicates are summed unscaled before
+            # scaling/clamping, avoiding both overflow and premature clamping.
+            cutoff = float(np.ldexp(1.0, -800))
+            min_pos = float(np.nextafter(0.0, 1.0))
+            large_data = cp.where(raw_data >= cutoff, raw_data * scale, 0.0)
+            small_data = cp.where(raw_data < cutoff, raw_data, 0.0)
+            indptr, indices, large_vals = _ld.canonicalize(
+                indptr_in,
+                indices=indices_in,
+                data=large_data,
+                stream=stream,
+            )
+            _, _, small_vals = _ld.canonicalize(
+                indptr_in,
+                indices=indices_in,
+                data=small_data,
+                stream=stream,
+            )
+            small_scaled = cp.where(
+                (large_vals == 0.0) & (small_vals > 0.0),
+                cp.maximum(small_vals * scale, min_pos),
+                small_vals * scale,
+            )
+            out_data = large_vals + small_scaled
+            # Check unscaled symmetry for edges in the lossy scaling range.
+            s_vals = cp.where(
+                (large_vals == 0.0) & (small_vals < 2.0 * lossy_threshold),
+                small_vals,
+                0.0,
+            )
+            small_info = _ld.ingest_check(
+                indptr,
+                indices=indices,
+                data=s_vals,
+                use_weights=True,
+                pinned=pinned_ptr,
+                stream=stream,
+            )
+            return SimpleNamespace(indptr=indptr, indices=indices, data=out_data, host=False), not small_info[
+                "symmetric"
+            ]
+        data = raw_data * scale
+    else:
+        data = raw_data
     indptr, indices, out_data = _ld.canonicalize(
         indptr_in,
         indices=indices_in,
         data=data,
         stream=stream,
     )
-    asymmetric_underflow = False
-    if has_lossy:
-        # Lossy scaling/clamping can collapse distinct positive subnormals onto
-        # equal weights and hide asymmetry. Check unscaled symmetry on edges
-        # whose unscaled sum cannot absorb those tiny entries.
-        cutoff = float(np.ldexp(1.0, -800))
-        small_data = cp.where(raw_data < cutoff, raw_data, 0.0)
-        s_indptr, s_indices, s_vals = _ld.canonicalize(
-            indptr_in,
-            indices=indices_in,
-            data=small_data,
-            stream=stream,
-        )
-        s_vals = cp.where(out_data >= cutoff * scale, 0.0, s_vals)
-        small_info = _ld.ingest_check(
-            s_indptr,
-            indices=s_indices,
-            data=s_vals,
-            use_weights=True,
-            pinned=pinned_ptr,
-            stream=stream,
-        )
-        asymmetric_underflow = not small_info["symmetric"]
-    return SimpleNamespace(indptr=indptr, indices=indices, data=out_data, host=False), asymmetric_underflow
+    return SimpleNamespace(indptr=indptr, indices=indices, data=out_data, host=False), False
 
 
 def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> SimpleNamespace:

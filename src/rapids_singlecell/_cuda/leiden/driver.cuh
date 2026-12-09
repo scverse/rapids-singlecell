@@ -421,10 +421,9 @@ class LeidenDriver {
         g.with_w([&](auto w) {
             constexpr WKind KW = MoveWKindOf<decltype(w)>::value;
             ml_.graph = &graphs_[static_cast<int>(KW)];
-            ml_.loop = graph_loop_supported();
             if (phase == kPhaseTop) {
                 // replays would run no-op sweeps after the certifying one
-                prm.first_chunk = ml_.graph && ml_.loop ? kSweepChunk : 1;
+                prm.first_chunk = 1;
                 prm.defer_rest = true;
             }
             mr = run_local_move(g.indptr, g.indices, w, g.khat, P, g.n, g.cls,

@@ -11,13 +11,6 @@
 
 #include "numerics.cuh"
 
-// Conditional WHILE graph nodes are disabled: in-place parameter/enable
-// updates on WHILE child-graph nodes trigger memcheck / misaligned-address
-// faults on CUDA 13.5+ and require draining the stream before each phase,
-// whereas replaying the flat sweep graph per sweep is bitwise equal and
-// faster.
-#define LEIDEN_GRAPH_LOOP 0
-
 namespace leiden {
 
 constexpr int kCallMaxArgs = 24;
@@ -42,14 +35,6 @@ class KernelCall {
         std::size_t off = 0;
         (put<std::remove_cv_t<P>>(off, a), ...);
         used_ = static_cast<unsigned short>(off);
-    }
-
-    // Overwrites the last argument (same type as the kernel's parameter).
-    template <typename T>
-    void set_last(const T& v) {
-        if (nargs_ < 1 || off_[nargs_ - 1] + sizeof(T) != used_)
-            throw std::logic_error("KernelCall: last argument size mismatch");
-        std::memcpy(store_ + off_[nargs_ - 1], &v, sizeof(T));
     }
 
     // Same launch (function, geometry and argument bytes).
@@ -118,51 +103,8 @@ inline void launch_calls(const KernelCall* calls, int count, cudaStream_t s) {
 // deps[i]: the earlier calls that call i waits for (stream order satisfies it).
 using GraphDeps = std::vector<std::vector<int>>;
 
-#if LEIDEN_GRAPH_LOOP
-// Whether this device and driver run WHILE nodes (probed once per device).
-inline bool graph_loop_supported() {
-    static thread_local std::vector<signed char> known;
-    const int dev = device_info().device;
-    if (static_cast<int>(known.size()) <= dev) known.resize(dev + 1, -1);
-    if (known[dev] >= 0) return known[dev] != 0;
-    bool ok = false;
-    cudaGraph_t g = nullptr;
-    cudaGraphExec_t e = nullptr;
-    if (cudaGraphCreate(&g, 0) == cudaSuccess) {
-        cudaGraphConditionalHandle h;
-        cudaGraphNodeParams cp{};
-        cudaGraphNode_t cn;
-        ok = cudaGraphConditionalHandleCreate(
-                 &h, g, 0, cudaGraphCondAssignDefault) == cudaSuccess;
-        if (ok) {
-            cp.type = cudaGraphNodeTypeConditional;
-            cp.conditional.handle = h;
-            cp.conditional.type = cudaGraphCondTypeWhile;
-            cp.conditional.size = 1;
-#if CUDART_VERSION >= 13000
-            ok = cudaGraphAddNode(&cn, g, nullptr, nullptr, 0, &cp) ==
-                 cudaSuccess;
-#else
-            ok = cudaGraphAddNode(&cn, g, nullptr, 0, &cp) == cudaSuccess;
-#endif
-        }
-        ok = ok && cudaGraphInstantiate(&e, g, 0) == cudaSuccess;
-    }
-    if (e) cudaGraphExecDestroy(e);
-    if (g) cudaGraphDestroy(g);
-    cudaGetLastError();  // a failed probe leaves no sticky error
-    known[dev] = ok ? 1 : 0;
-    return ok;
-}
-#else
-inline bool graph_loop_supported() {
-    return false;
-}
-#endif
-
 // A DAG of kernel nodes, built on the first launch (or a new topology), then
-// replayed with updated arguments and enabled flags. With `loop`, the nodes are
-// a WHILE node's body; its handle is the last call's last argument.
+// replayed with updated arguments and enabled flags.
 class GraphChain {
    public:
     GraphChain() = default;
@@ -173,24 +115,13 @@ class GraphChain {
     }
 
     void launch(const KernelCall* calls, int count, const GraphDeps& deps,
-                cudaStream_t s, bool loop = false) {
+                cudaStream_t s) {
         in_.assign(calls, calls + count);
-        const bool rebuild = !exec_ ||
-                             static_cast<int>(nodes_.size()) != count ||
-                             deps_ != deps || loop_ != loop;
-#if LEIDEN_GRAPH_LOOP
-        // Updating or (re)building a WHILE conditional graph mutates
-        // device-launchable child-graph state; drain `s` first so no prior
-        // launch or preceding kernel overlaps the host-side mutation.
-        if (loop || loop_) {
-            cuda_check(cudaStreamSynchronize(s),
-                       "leiden: graph pre-update sync");
-        }
-#endif
+        const bool rebuild =
+            !exec_ || static_cast<int>(nodes_.size()) != count || deps_ != deps;
         if (rebuild) {
-            build(count, deps, loop);
+            build(count, deps);
         } else {
-            if (loop_) patch_handle();
             update(count);
         }
         cuda_check(cudaGraphLaunch(exec_, s), "leiden: graph launch");
@@ -206,48 +137,15 @@ class GraphChain {
         on_.clear();
         cur_.clear();
         deps_.clear();
-        loop_ = false;
     }
 
    private:
-    void patch_handle() {
-#if LEIDEN_GRAPH_LOOP
-        in_.back().set_last(handle_);
-#endif
-    }
-
-    void build(int count, const GraphDeps& deps, bool loop) {
+    void build(int count, const GraphDeps& deps) {
         reset();
         if (static_cast<int>(deps.size()) != count)
             throw std::logic_error("GraphChain: one dependency list per call");
         try {
             cuda_check(cudaGraphCreate(&graph_, 0), "leiden: graph create");
-            cudaGraph_t body = graph_;
-            if (loop) {
-#if LEIDEN_GRAPH_LOOP
-                cuda_check(cudaGraphConditionalHandleCreate(
-                               &handle_, graph_, 1, cudaGraphCondAssignDefault),
-                           "leiden: graph condition");
-                cudaGraphNodeParams cp{};
-                cp.type = cudaGraphNodeTypeConditional;
-                cp.conditional.handle = handle_;
-                cp.conditional.type = cudaGraphCondTypeWhile;
-                cp.conditional.size = 1;
-                cudaGraphNode_t cn;
-#if CUDART_VERSION >= 13000
-                cuda_check(
-                    cudaGraphAddNode(&cn, graph_, nullptr, nullptr, 0, &cp),
-                    "leiden: graph while node");
-#else
-                cuda_check(cudaGraphAddNode(&cn, graph_, nullptr, 0, &cp),
-                           "leiden: graph while node");
-#endif
-                body = cp.conditional.phGraph_out[0];
-                patch_handle();
-#else
-                throw std::logic_error("GraphChain: no conditional nodes");
-#endif
-            }
             nodes_.assign(static_cast<std::size_t>(count), nullptr);
             on_.assign(static_cast<std::size_t>(count), 1);
             void* args[kCallMaxArgs];
@@ -260,15 +158,14 @@ class GraphChain {
                         throw std::logic_error("GraphChain: bad dependency");
                     dep.push_back(nodes_[d]);
                 }
-                cuda_check(cudaGraphAddKernelNode(&nodes_[i], body, dep.data(),
-                                                  dep.size(), &p),
+                cuda_check(cudaGraphAddKernelNode(&nodes_[i], graph_,
+                                                  dep.data(), dep.size(), &p),
                            "leiden: graph kernel node");
             }
             cuda_check(cudaGraphInstantiate(&exec_, graph_, 0),
                        "leiden: graph instantiate");
             cur_ = in_;
             deps_ = deps;
-            loop_ = loop;
             for (int i = 0; i < count; ++i) {
                 if (!in_[i].enabled()) {
                     cuda_check(cudaGraphNodeSetEnabled(exec_, nodes_[i], 0),
@@ -314,10 +211,6 @@ class GraphChain {
     std::vector<KernelCall> in_;   // the launch being replayed
     std::vector<KernelCall> cur_;  // what the nodes hold
     GraphDeps deps_;
-    bool loop_ = false;
-#if LEIDEN_GRAPH_LOOP
-    cudaGraphConditionalHandle handle_ = 0;
-#endif
 };
 
 inline GraphDeps chain_deps(int count) {  // call i waits for i - 1

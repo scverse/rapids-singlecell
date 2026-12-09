@@ -1661,22 +1661,6 @@ __global__ void move_sweep_end_kernel(MoveState* __restrict__ st) {
     if (threadIdx.x == 0) st->k += 1;
 }
 
-#if LEIDEN_GRAPH_LOOP
-// Sweep end in a WHILE node: loop while the sweep moved and the chunk has more.
-__global__ void move_sweep_end_loop_kernel(MoveState* __restrict__ st,
-                                           const Control* __restrict__ ctl,
-                                           int S,
-                                           cudaGraphConditionalHandle h) {
-    if (threadIdx.x != 0) return;
-    const int k = st->k;
-    const int* row = ctl->sweep_movers[k - st->chunk0];
-    int moved = 0;
-    for (int r = 0; r < S; ++r) moved |= row[r];
-    st->k = k + 1;
-    cudaGraphSetConditional(h, (moved && k + 1 < st->chunk_end) ? 1u : 0u);
-}
-#endif
-
 __global__ void move_project_kernel(const int* __restrict__ Pc,
                                     const int* __restrict__ cmap, i64 n_fine,
                                     int* __restrict__ Pf) {
@@ -1733,7 +1717,6 @@ struct MoveRun {
 
 struct MoveLaunch {
     GraphChain* graph = nullptr;
-    bool loop = false;  // sweeps of a chunk in one WHILE graph launch
     std::vector<KernelCall> calls;  // the sweep's calls
     GraphDeps deps;                 // their graph dependencies
 };
@@ -1907,7 +1890,6 @@ inline void move_launch_chunks(MoveRun& mr, MoveLaunch& ml, int first,
                                cudaStream_t s) {
     const KernelCall* c = ml.calls.data();
     const int ncalls = static_cast<int>(ml.calls.size());
-    const bool loop = ml.graph && ml.loop;
     for (bool lead = true; mr.next < mr.cap; lead = false) {
         if (!lead) {  // long phases (TOP): one readback between chunks
             if (!rest) return;
@@ -1919,15 +1901,11 @@ inline void move_launch_chunks(MoveRun& mr, MoveLaunch& ml, int first,
         const int len = std::min(lead ? first : kSweepChunk, mr.cap - c0);
         move_chunk_kernel<<<1, kBlock, 0, s>>>(mr.state, c0, c0 + len, ctl);
         CUDA_CHECK_LAST_ERROR(move_chunk_kernel);
-        if (loop) {
-            ml.graph->launch(c, ncalls, ml.deps, s, true);
-        } else {
-            for (int k = 0; k < len; ++k) {
-                if (ml.graph) {
-                    ml.graph->launch(c, ncalls, ml.deps, s);
-                } else {
-                    launch_calls(c, ncalls, s);
-                }
+        for (int k = 0; k < len; ++k) {
+            if (ml.graph) {
+                ml.graph->launch(c, ncalls, ml.deps, s);
+            } else {
+                launch_calls(c, ncalls, s);
             }
         }
         mr.len = len;
@@ -2004,15 +1982,7 @@ MoveRun run_local_move(const i64* indptr, const int* indices, EdgeW<K> w,
                         khat, P, mb.K, mb.csize, mb.dest, mb.movers, t,
                         static_cast<int>(n));
     }
-#if LEIDEN_GRAPH_LOOP
-    if (ml.graph && ml.loop)
-        c[ncalls - 1].set(true, move_sweep_end_loop_kernel, dim3(1),
-                          dim3(kWarp), 0, st, ctl, S,
-                          cudaGraphConditionalHandle{0});
-    else
-#endif
-        c[ncalls - 1].set(true, move_sweep_end_kernel, dim3(1), dim3(kWarp), 0,
-                          st);
+    c[ncalls - 1].set(true, move_sweep_end_kernel, dim3(1), dim3(kWarp), 0, st);
     if (ml.graph && ml.deps.size() != static_cast<std::size_t>(ncalls))
         ml.deps = move_sweep_deps(S, has_hub);
     mr.state = st;
