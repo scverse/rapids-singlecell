@@ -151,29 +151,21 @@ welford_from_strided(const T* __restrict__ Cb, int64_t size, int64_t k0,
     if (max_abs == 0.0) return {cnt, 0.0, 0.0};
     const double inv_scale = 1.0 / max_abs;
     double ss1 = 0.0;
-    double ss2 = 0.0;
     for (int64_t k = k0; k < size; k += stride) {
-        const double ds = (static_cast<double>(Cb[k]) - ref) * inv_scale;
-        ss1 += ds;
-        ss2 = fma(ds, ds, ss2);
+        ss1 += (static_cast<double>(Cb[k]) - ref) * inv_scale;
     }
     const double md_s = ss1 / cnt;
-    const double var_num_s = ss2 - ss1 * md_s;
-    if (ss2 > 0.0 && var_num_s < 1e-6 * ss2) {
-        double c1 = 0.0;
-        double c2 = 0.0;
-        for (int64_t k = k0; k < size; k += stride) {
-            const double ds2 =
-                (static_cast<double>(Cb[k]) - ref) * inv_scale - md_s;
-            c1 += ds2;
-            c2 = fma(ds2, ds2, c2);
-        }
-        const double md2_s = c1 / cnt;
-        const double var2_s = fmax(0.0, c2 / cnt - md2_s * md2_s);
-        return {cnt, (md_s + md2_s) * max_abs, max_abs * sqrt(var2_s)};
+    double c1 = 0.0;
+    double c2 = 0.0;
+    for (int64_t k = k0; k < size; k += stride) {
+        const double ds2 =
+            (static_cast<double>(Cb[k]) - ref) * inv_scale - md_s;
+        c1 += ds2;
+        c2 = fma(ds2, ds2, c2);
     }
-    const double var_s = fmax(0.0, var_num_s / cnt);
-    return {cnt, md_s * max_abs, max_abs * sqrt(var_s)};
+    const double md2_s = c1 / cnt;
+    const double var2_s = fmax(0.0, c2 / cnt - md2_s * md2_s);
+    return {cnt, (md_s + md2_s) * max_abs, max_abs * sqrt(var2_s)};
 }
 
 __device__ __forceinline__ Welford welford_merge(Welford a, Welford b) {
@@ -392,10 +384,19 @@ __device__ __forceinline__ void lse_acc4(T v0, T v1, T v2, T v3, T& rmax,
                                          T& rsum) {
     const T nmax = fmax(fmax(rmax, fmax(v0, v1)), fmax(v2, v3));
     const T shift = (nmax == sk_neg<T>()) ? T(0) : nmax;
-    rsum = rsum * sk_exp<T>(rmax - shift) + sk_exp<T>(v0 - shift) +
-           sk_exp<T>(v1 - shift) + sk_exp<T>(v2 - shift) +
-           sk_exp<T>(v3 - shift);
-    rmax = nmax;
+    if constexpr (std::is_same_v<T, float>) {
+        rsum = rsum * sk_exp<T>(rmax - shift) + sk_exp<T>(v0 - shift) +
+               sk_exp<T>(v1 - shift) + sk_exp<T>(v2 - shift) +
+               sk_exp<T>(v3 - shift);
+        rmax = nmax;
+    } else {
+        if (nmax > rmax) {
+            if (rsum > T(0)) rsum *= sk_exp<T>(rmax - shift);
+            rmax = nmax;
+        }
+        rsum += sk_exp<T>(v0 - shift) + sk_exp<T>(v1 - shift) +
+                sk_exp<T>(v2 - shift) + sk_exp<T>(v3 - shift);
+    }
 }
 
 // Normalize lane sums to the warp maximum, then sum into lane zero.

@@ -1432,8 +1432,9 @@ def test_lse_preserves_neg_inf_identity_fixed_small_eps(tier1: bool, n_rows: int
 @pytest.mark.parametrize("blocks_per_pair", [1, 4])
 def test_auto_eps_compensated_partial_mean_center(blocks_per_pair: int) -> None:
     """Compensated second pass uses the rounded ref2 center so cross-warp merges stay exact."""
-    i = np.arange(2**20)
-    d = np.where((i % 256 >= 128) & ((i // 256) % 2 == 1), 2050.0, 2048.0)
+    stripe = 256 * blocks_per_pair
+    i = np.arange(2**20 * blocks_per_pair)
+    d = np.where((i % 256 >= 128) & ((i // stripe) % 2 == 1), 2050.0, 2048.0)
     d[0] = 0.0
     costs = cp.asarray(1e16 + d, dtype=cp.float64)
     expected_eps = 0.05 * float(np.std(d))
@@ -1463,12 +1464,14 @@ def test_auto_eps_compensated_partial_mean_center(blocks_per_pair: int) -> None:
 
 
 @pytest.mark.parametrize("blocks_per_pair", [1, 4])
-def test_auto_eps_scaled_fallback_cancellation(blocks_per_pair: int) -> None:
+@pytest.mark.parametrize("delta", [1.6e-5, 3.4e-5])
+def test_auto_eps_scaled_fallback_cancellation(blocks_per_pair: int, delta: float) -> None:
     """Scaled overflow fallback runs a centered second pass to avoid variance cancellation."""
-    n_elem = 1024 * 256
+    stripe = 256 * blocks_per_pair
+    n_elem = 1024 * stripe
     high = 1.10175e200
     idx = np.arange(n_elem)
-    base = np.where((idx // 256) % 2 == 0, high, high * (1.0 - 1.6e-5))
+    base = np.where((idx // stripe) % 2 == 0, high, high * (1.0 - delta))
     scaled = base / high
     scaled[0] = 0.0
     expected_eps = 0.05 * high * float(np.std(scaled))

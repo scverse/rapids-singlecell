@@ -30,6 +30,7 @@ BLOCK_FG_CHUNK_TARGET = 400
 AUTO_EPS_MULTI_MAX_B = 64
 AUTO_EPS_MULTI_MIN_COST = 2_000_000
 AUTO_EPS_MIN_BLOCKS_PER_PAIR = 2
+AUTO_EPS_BASE_BLOCKS_PER_PAIR = 64
 AUTO_EPS_MAX_BLOCKS_PER_PAIR = 256
 AUTO_EPS_TARGET_TOTAL_BLOCKS = 256
 AUTO_EPS_MIN_ELEMS_PER_BLOCK = 131_072
@@ -77,18 +78,20 @@ def make_state(layout: dict, cost: cp.ndarray, *, epsilon_scale: float) -> dict:
     conv = cp.empty(B, dtype=cp.int32)
     sp = cp.cuda.get_current_stream().ptr
     multi = 0 < B < AUTO_EPS_MULTI_MAX_B and cost.size >= AUTO_EPS_MULTI_MIN_COST
-    blocks = (
-        max(
-            AUTO_EPS_MIN_BLOCKS_PER_PAIR,
-            min(
-                AUTO_EPS_MAX_BLOCKS_PER_PAIR,
-                AUTO_EPS_TARGET_TOTAL_BLOCKS // B,
-                cost.size // (B * AUTO_EPS_MIN_ELEMS_PER_BLOCK),
-            ),
+    if multi:
+        target_blocks = AUTO_EPS_TARGET_TOTAL_BLOCKS // B
+        base_blocks = min(
+            AUTO_EPS_BASE_BLOCKS_PER_PAIR,
+            max(AUTO_EPS_MIN_BLOCKS_PER_PAIR, target_blocks),
         )
-        if multi
-        else 1
-    )
+        work_blocks = min(
+            AUTO_EPS_MAX_BLOCKS_PER_PAIR,
+            target_blocks,
+            cost.size // (B * AUTO_EPS_MIN_ELEMS_PER_BLOCK),
+        )
+        blocks = max(base_blocks, work_blocks)
+    else:
+        blocks = 1
     partials = cp.empty(AUTO_EPS_PARTIAL_FIELDS * B * blocks, dtype=cp.float64) if multi else None
     _sk.auto_eps(
         cost,
