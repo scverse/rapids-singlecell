@@ -757,6 +757,8 @@ def _as_contiguous_cupy_sparse(mat, *, match_index_dtype: bool = False):
     """Ensure a CuPy CSR/CSC matrix has aligned, C-contiguous backing arrays on its owning device."""
     with cp.cuda.Device(mat.data.device.id):
         data = _as_aligned_contiguous_cupy(mat.data)
+        if data.dtype == cp.bool_:
+            data = data.astype(cp.float32)
         indices = _as_aligned_contiguous_cupy(mat.indices)
         indptr = _as_aligned_contiguous_cupy(mat.indptr)
         if match_index_dtype and indptr.dtype != indices.dtype:
@@ -1016,7 +1018,6 @@ def _canonicalize(
     max_weight: float = 0.0,
     *,
     pinned_ptr: int,
-    check_symmetry: bool = True,
 ) -> tuple[SimpleNamespace, bool]:
     """Sort rows and sum duplicates (fp64, stored order) on the device."""
     stream = cp.cuda.get_current_stream().ptr
@@ -1032,7 +1033,7 @@ def _canonicalize(
         shift = int(graph.nnz).bit_length() + 2
         scale = float(np.ldexp(1.0, -shift))
         candidate = float(np.ldexp(np.finfo(np.float64).tiny, shift))
-        if check_symmetry and bool(cp.any((raw_data > 0.0) & (raw_data < candidate))):
+        if bool(cp.any((raw_data > 0.0) & (raw_data < candidate))):
             lossy_threshold = candidate
     res = _ld.canonicalize(
         indptr_in,

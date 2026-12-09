@@ -708,6 +708,16 @@ struct DriverInput {
 // The layout follows from the input; a call without a workspace sizes it.
 inline DriverResult run_leiden(const DriverInput& in, const DriverParams& dp,
                                cudaStream_t s) {
+    throw_structure_errors(in.info.flags);
+    if (in.info.flags & (kFlagNegative | kFlagNonFinite))
+        throw std::invalid_argument(
+            "leiden: adjacency weights must be finite and non-negative");
+    if (in.info.flags & (kFlagNonCanonical | kFlagAsymmetric))
+        throw std::invalid_argument(
+            "leiden: input must be canonical and symmetric (run canonicalize / "
+            "A + A.T first)");
+    if (in.info.n_counted < 0 || in.info.n_counted >= kMaxCountedEntries)
+        throw std::invalid_argument("leiden: nnz_counted out of range");
     DriverResult out;
     LayoutParams p;
     p.n = in.n;

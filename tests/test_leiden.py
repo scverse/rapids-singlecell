@@ -528,6 +528,41 @@ def test_cupy_csc_mixed_index_widths_and_invalid_index_dtypes():
 
 
 @needs_native
+def test_boolean_cupy_sparse_csc_and_restrict_to():
+    """Boolean CuPy CSC/CSR widen to float32 before .tocsr() and restrict_to slicing."""
+    adj_f32 = sparse.csr_matrix(
+        np.array(
+            [
+                [0, 1, 0, 0],
+                [1, 0, 0, 0],
+                [0, 0, 0, 1],
+                [0, 0, 1, 0],
+            ],
+            dtype=np.float32,
+        )
+    )
+    adj_bool = adj_f32.astype(np.bool_)
+    gpu_csc_bool = cpx_sparse.csc_matrix(adj_bool.tocsc())
+    gpu_csr_bool = cpx_sparse.csr_matrix(adj_bool)
+    assert gpu_csc_bool.data.dtype == cp.bool_
+    assert gpu_csr_bool.data.dtype == cp.bool_
+    assert _leiden._as_contiguous_cupy_sparse(gpu_csc_bool, match_index_dtype=True).data.dtype == cp.float32
+    assert _leiden._as_contiguous_cupy_sparse(gpu_csr_bool, match_index_dtype=True).data.dtype == cp.float32
+
+    ref_parts = native(cpx_sparse.csr_matrix(adj_f32), [0.5, 1.0])
+    assert_same(native(gpu_csc_bool, [0.5, 1.0]), ref_parts)
+
+    adata = AnnData(
+        np.zeros((4, 2), dtype=np.float32),
+        obs=pd.DataFrame({"g": pd.Categorical(["a", "a", "b", "b"])}),
+    )
+    ref_restricted = rsc.tl.leiden(adata, adjacency=cpx_sparse.csr_matrix(adj_f32), restrict_to=("g", ["a"]), out=True)
+    for mat in (gpu_csc_bool, gpu_csr_bool):
+        got = rsc.tl.leiden(adata, adjacency=mat, restrict_to=("g", ["a"]), out=True)
+        np.testing.assert_array_equal(got.to_numpy(), ref_restricted.to_numpy())
+
+
+@needs_native
 @pytest.mark.two_gpus
 def test_device_input_on_another_gpu(peer):
     a = _graph("rings")
@@ -1583,6 +1618,60 @@ def test_ingest_check_empty_bad_indptr(dtype):
     assert ok["nnz_counted"] == 0
     assert ok["canonical"]
     assert ok["symmetric"]
+
+
+@needs_native
+@pytest.mark.parametrize("bad_val", [-1.0, np.nan, -np.inf])
+@pytest.mark.parametrize("dtype", [cp.float32, cp.float64])
+def test_native_leiden_rejects_bad_weights_when_zero_counted(bad_val, dtype):
+    """Direct _ld.leiden rejects negative/nonfinite flags before the nnz_counted == 0 shortcut."""
+    indptr = cp.array([0, 1, 2], dtype=cp.int32)
+    indices = cp.array([1, 0], dtype=cp.int32)
+    data = cp.array([bad_val, bad_val], dtype=dtype)
+    stream = cp.cuda.get_current_stream().ptr
+    info = _leiden._ld.ingest_check(
+        indptr,
+        indices=indices,
+        data=data,
+        use_weights=True,
+        stream=stream,
+    )
+    assert info["nnz_counted"] == 0
+    assert info["neg"] or info["nonfinite"]
+
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        _leiden._ld.leiden(
+            indptr,
+            indices=indices,
+            data=data,
+            use_weights=True,
+            check=info,
+            resolutions=[1.0],
+            seeds=[0],
+            n_iterations=2,
+            stream=stream,
+        )
+
+    ws = cp.empty(1 << 20, dtype=cp.uint8)
+    labels = np.empty((1, 2), dtype=np.int32)
+    with _leiden._lease_pinned(cp.cuda.Device().id) as pinned, _leiden._ArenaBlocks() as arena:
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            _leiden._ld.leiden(
+                indptr,
+                indices=indices,
+                data=data,
+                use_weights=True,
+                check=info,
+                workspace=ws,
+                pinned=pinned.ptr,
+                labels_out=labels,
+                resolutions=[1.0],
+                seeds=[0],
+                n_iterations=2,
+                stream=stream,
+                arena_alloc=arena.alloc,
+                arena_free=arena.free,
+            )
 
 
 @needs_native
