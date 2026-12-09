@@ -383,19 +383,25 @@ template <typename T>
 __device__ __forceinline__ void lse_acc4(T v0, T v1, T v2, T v3, T& rmax,
                                          T& rsum) {
     const T nmax = fmax(fmax(rmax, fmax(v0, v1)), fmax(v2, v3));
-    const T shift = (nmax == sk_neg<T>()) ? T(0) : nmax;
     if constexpr (std::is_same_v<T, float>) {
+        const T shift = (nmax == sk_neg<T>()) ? T(0) : nmax;
         rsum = rsum * sk_exp<T>(rmax - shift) + sk_exp<T>(v0 - shift) +
                sk_exp<T>(v1 - shift) + sk_exp<T>(v2 - shift) +
                sk_exp<T>(v3 - shift);
         rmax = nmax;
     } else {
+        if (nmax == sk_neg<T>()) {
+            if (isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)) {
+                rsum = NAN;
+            }
+            return;
+        }
         if (nmax > rmax) {
-            if (rsum > T(0)) rsum *= sk_exp<T>(rmax - shift);
+            rsum *= sk_exp<T>(rmax - nmax);
             rmax = nmax;
         }
-        rsum += sk_exp<T>(v0 - shift) + sk_exp<T>(v1 - shift) +
-                sk_exp<T>(v2 - shift) + sk_exp<T>(v3 - shift);
+        rsum += sk_exp<T>(v0 - rmax) + sk_exp<T>(v1 - rmax) +
+                sk_exp<T>(v2 - rmax) + sk_exp<T>(v3 - rmax);
     }
 }
 

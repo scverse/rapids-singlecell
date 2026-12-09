@@ -1464,7 +1464,7 @@ def test_auto_eps_compensated_partial_mean_center(blocks_per_pair: int) -> None:
 
 
 @pytest.mark.parametrize("blocks_per_pair", [1, 4])
-@pytest.mark.parametrize("delta", [1.6e-5, 3.4e-5])
+@pytest.mark.parametrize("delta", [1.6e-5, 3.4e-5, 0.0025])
 def test_auto_eps_scaled_fallback_cancellation(blocks_per_pair: int, delta: float) -> None:
     """Scaled overflow fallback runs a centered second pass to avoid variance cancellation."""
     stripe = 256 * blocks_per_pair
