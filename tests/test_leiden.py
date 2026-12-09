@@ -3,6 +3,7 @@ from __future__ import annotations
 import _warnings
 import sys
 import warnings
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 from types import SimpleNamespace
@@ -368,6 +369,70 @@ def test_strided_cupy_sparse_inputs():
     assert not strided_csc.data.flags.c_contiguous
     got_csc = rsc.tl.leiden(adata, adjacency=strided_csc, restrict_to=("g", ["a"]), out=True)
     np.testing.assert_array_equal(got_csc.to_numpy(), ref_labels.to_numpy())
+
+
+@needs_native
+def test_cupy_csc_mixed_index_widths_and_invalid_index_dtypes():
+    """Mixed int64/int32 CuPy CSC/CSR normalize losslessly; int16 index dtypes are rejected."""
+    ref = sparse.csc_matrix(
+        (
+            np.array([1.0, 1.0], dtype=np.float64),
+            np.array([1, 0], dtype=np.int32),
+            np.array([0, 1, 2], dtype=np.int32),
+        ),
+        shape=(2, 2),
+    )
+    expected = native(ref, [1.0])
+    assert expected[0].membership.tolist() == [0, 0]
+
+    for ip_dtype, ix_dtype in ((cp.int64, cp.int32), (cp.int32, cp.int64)):
+        mixed_csc = cpx_sparse.csc_matrix((2, 2), dtype=cp.float64)
+        mixed_csc.indptr = cp.array([0, 1, 2], dtype=ip_dtype)
+        mixed_csc.indices = cp.array([1, 0], dtype=ix_dtype)
+        mixed_csc.data = cp.array([1.0, 1.0], dtype=cp.float64)
+        got = native(mixed_csc, [1.0])
+        assert got[0].membership.tolist() == [0, 0]
+        assert_same(got, expected)
+
+        mixed_csr = cpx_sparse.csr_matrix((2, 2), dtype=cp.float64)
+        mixed_csr.indptr = cp.array([0, 1, 2], dtype=ip_dtype)
+        mixed_csr.indices = cp.array([1, 0], dtype=ix_dtype)
+        mixed_csr.data = cp.array([1.0, 1.0], dtype=cp.float64)
+        assert_same(native(mixed_csr, [1.0]), expected)
+
+    adata = AnnData(
+        np.zeros((2, 2), dtype=np.float32),
+        obs=pd.DataFrame({"g": pd.Categorical(["a", "a"])}),
+    )
+    ref_labels = rsc.tl.leiden(adata, adjacency=cpx_sparse.csr_matrix(ref.tocsr()), restrict_to=("g", ["a"]), out=True)
+    for cls in (cpx_sparse.csc_matrix, cpx_sparse.csr_matrix):
+        mixed = cls((2, 2), dtype=cp.float64)
+        mixed.indptr = cp.array([0, 1, 2], dtype=cp.int64)
+        mixed.indices = cp.array([1, 0], dtype=cp.int32)
+        mixed.data = cp.array([1.0, 1.0], dtype=cp.float64)
+        got_restricted = rsc.tl.leiden(adata, adjacency=mixed, restrict_to=("g", ["a"]), out=True)
+        np.testing.assert_array_equal(got_restricted.to_numpy(), ref_labels.to_numpy())
+
+    for device in (False, True):
+        xp = cp if device else np
+        sp = cpx_sparse if device else sparse
+        for cls in (sp.csc_matrix, sp.csr_matrix):
+            for ip_dtype, ix_dtype in ((xp.int16, xp.int32), (xp.int32, xp.int16)):
+                bad = cls((2, 2), dtype=xp.float32)
+                bad.indptr = xp.array([0, 1, 2], dtype=ip_dtype)
+                bad.indices = xp.array([1, 0], dtype=ix_dtype)
+                bad.data = xp.array([1.0, 1.0], dtype=xp.float32)
+                with pytest.raises(ValueError, match="int32 or int64"):
+                    native(bad, [1.0])
+                with pytest.raises(ValueError, match="int32 or int64"):
+                    rsc.tl.leiden(adata, adjacency=bad, restrict_to=("g", ["a"]), out=True)
+
+    bad_host_data = cpx_sparse.csr_matrix((2, 2), dtype=cp.float32)
+    bad_host_data.data = np.array([1.0, 1.0], dtype=np.float32)
+    bad_host_data.indices = cp.array([1, 0], dtype=cp.int32)
+    bad_host_data.indptr = cp.array([0, 1, 2], dtype=cp.int32)
+    with pytest.raises(ValueError, match="CuPy arrays"):
+        native(bad_host_data, [1.0])
 
 
 @needs_native
@@ -1040,11 +1105,42 @@ def test_unsupported_sparse_formats_rejected(device):
 
 
 @needs_native
+def test_restrict_to_unsupported_sparse_formats_rejected():
+    """Unsupported sparse formats (COO/LIL) raise ValueError before restrict_to slicing."""
+    adata = AnnData(
+        np.zeros((4, 2), dtype=np.float32),
+        obs=pd.DataFrame({"g": pd.Categorical(["a", "a", "b", "b"])}),
+    )
+    dense = np.array(
+        [
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    for mat in (
+        sparse.coo_matrix(dense),
+        cpx_sparse.coo_matrix(cp.asarray(dense)),
+        sparse.lil_matrix(dense),
+    ):
+        with pytest.raises(ValueError, match="CSR and CSC"):
+            rsc.tl.leiden(adata, adjacency=mat, restrict_to=("g", ["a"]))
+
+
+@needs_native
 def test_dask_array_rejected():
     da = pytest.importorskip("dask.array")
     a = da.from_array(np.eye(4, dtype=np.float32), chunks=(2, 2))
     with pytest.raises(TypeError, match="Dask"):
         native(a)
+    adata = AnnData(
+        np.zeros((4, 2), dtype=np.float32),
+        obs=pd.DataFrame({"g": pd.Categorical(["a", "a", "b", "b"])}),
+    )
+    with pytest.raises(TypeError, match="Dask"):
+        rsc.tl.leiden(adata, adjacency=a, restrict_to=("g", ["a"]))
 
 
 @needs_native
@@ -1777,6 +1873,51 @@ def test_arena_blocks(monkeypatch, request):
         assert pool.used_bytes() == 0, info
     monkeypatch.setattr(_leiden._ArenaBlocks, "alloc", tracked)
     assert_same(native(a, [0.5, 1.0]), expected)
+
+
+@needs_native
+@pytest.mark.parametrize("site", ["resize", "fresh"])
+def test_workspace_oom_evicts_idle_arena_and_retries(monkeypatch, site):
+    """Workspace OOM drops idle arena blocks and retries once at both allocation sites."""
+    device = cp.cuda.Device().id
+    a = _graph("pbmc3k")
+    adata = AnnData(np.zeros((a.shape[0], 1), dtype=np.float32), obsp={"connectivities": a})
+    monkeypatch.setattr(_leiden, "_workspace_cache_applies", lambda: True)
+    _leiden._clear_device_caches()
+    try:
+        ref = rsc.tl.leiden(adata, use="obsp.connectivities", out=True)
+        assert device in _leiden._ARENA_CACHE
+        assert _leiden._ARENA_CACHE[device]
+        arena_refs = list(map(weakref.ref, _leiden._ARENA_CACHE[device]))
+        ws_ref = None
+        if site == "resize":
+            small_ws = cp.empty(1, dtype=cp.uint8)
+            ws_ref = weakref.ref(small_ws)
+            _leiden._WORKSPACE_CACHE[device] = small_ws
+            del small_ws
+        else:
+            _leiden._WORKSPACE_CACHE.pop(device, None)
+
+        orig_empty = cp.empty
+        oom_count = 0
+
+        def oom_while_arena_held(shape, dtype=float, *args, **kwargs):
+            nonlocal oom_count
+            if np.dtype(dtype) == np.uint8 and any(r() is not None for r in arena_refs):
+                oom_count += 1
+                nbytes = int(shape) if isinstance(shape, int) else int(np.prod(shape))
+                raise cp.cuda.memory.OutOfMemoryError(nbytes, 0)
+            return orig_empty(shape, dtype, *args, **kwargs)
+
+        monkeypatch.setattr(cp, "empty", oom_while_arena_held)
+        got = rsc.tl.leiden(adata, use="obsp.connectivities", out=True)
+        assert oom_count == 1
+        assert all(r() is None for r in arena_refs)
+        if ws_ref is not None:
+            assert ws_ref() is None
+        pd.testing.assert_extension_array_equal(got, ref)
+    finally:
+        _leiden._clear_device_caches()
 
 
 @needs_native

@@ -255,15 +255,22 @@ def leiden(
     adjacency = _use_graph(adata, use, adjacency=adjacency, obsp=obsp, neighbors_key=neighbors_key)
     if restrict_to is not None:
         restrict_key, restrict_categories = restrict_to
+        if flavor == "rsc" and isinstance(adjacency, DaskArray):
+            msg = "flavor='rsc' does not support Dask arrays as adjacency input."
+            raise TypeError(msg)
+        is_sparse = cpx_sparse.issparse(adjacency) or sparse.issparse(adjacency)
+        if flavor == "rsc" and is_sparse and adjacency.format not in ("csr", "csc"):
+            msg = f"flavor='rsc' only supports CSR and CSC sparse matrices, got '{adjacency.format}'."
+            raise ValueError(msg)
         expected_shape = (adata.n_obs, adata.n_obs)
         if getattr(adjacency, "shape", None) != expected_shape:
             msg = f"adjacency must have shape {expected_shape} to match adata.n_obs, got {getattr(adjacency, 'shape', None)}."
             raise ValueError(msg)
-        if (cpx_sparse.issparse(adjacency) or sparse.issparse(adjacency)) and adjacency.format in ("csr", "csc"):
+        if is_sparse and adjacency.format in ("csr", "csc"):
             _validate_compressed_sparse(adjacency)
             if cpx_sparse.issparse(adjacency):
                 with cp.cuda.Device(adjacency.data.device.id):
-                    adjacency = _as_contiguous_cupy_sparse(adjacency)
+                    adjacency = _as_contiguous_cupy_sparse(adjacency, match_index_dtype=True)
                     if adjacency.format == "csc":
                         adjacency = adjacency.tocsr()
             elif adjacency.format == "csc":
@@ -476,6 +483,11 @@ def _cuda_memory_errors():
         raise MemoryError(str(err)) from err
 
 
+def _is_oom_error(exc: BaseException) -> bool:
+    """True for memory allocation errors that may recover after cache eviction."""
+    return isinstance(exc, MemoryError) or (isinstance(exc, cp.cuda.runtime.CUDARuntimeError) and exc.status == 2)
+
+
 class _ArenaBlocks:
     """Device blocks of the native engine's level arena, allocated as levels need them and freed as they end.
 
@@ -486,7 +498,7 @@ class _ArenaBlocks:
 
     def __init__(self, cached: list[cp.ndarray] | None = None) -> None:
         self.live: dict[int, cp.ndarray] = {}
-        self.free_list: list[cp.ndarray] = list(cached) if cached is not None else []
+        self.free_list: list[cp.ndarray] = cached if cached is not None else []
 
     def __enter__(self) -> _ArenaBlocks:
         return self
@@ -515,11 +527,14 @@ class _ArenaBlocks:
             try:
                 block = cp.empty(nbytes, dtype=cp.uint8)
             except (MemoryError, cp.cuda.runtime.CUDARuntimeError) as err:
-                is_oom = isinstance(err, MemoryError) or err.status == 2
-                if not is_oom or (not self.free_list and device not in _ARENA_CACHE):
+                if not _is_oom_error(err):
                     raise
+                had_blocks = bool(self.free_list)
                 self.free_list.clear()
-                _ARENA_CACHE.pop(device, None)
+                evicted = _evict_device_caches(device)
+                if not (had_blocks or evicted):
+                    raise
+                cp.get_default_memory_pool().free_all_blocks()
                 block = cp.empty(nbytes, dtype=cp.uint8)
         self.live[block.data.ptr] = block
         return block.data.ptr
@@ -534,6 +549,23 @@ class _ArenaBlocks:
         return blocks
 
 
+def _alloc_workspace(nbytes: int, device: int, blocks: _ArenaBlocks) -> cp.ndarray:
+    """Allocate a workspace buffer, dropping idle arena blocks and caches once on OOM."""
+    with cp.cuda.Device(device):
+        try:
+            return cp.empty(nbytes, dtype=cp.uint8)
+        except (MemoryError, cp.cuda.runtime.CUDARuntimeError) as err:
+            if not _is_oom_error(err):
+                raise
+            had_blocks = bool(blocks.free_list)
+            blocks.free_list.clear()
+            evicted = _evict_device_caches(device)
+            if not (had_blocks or evicted):
+                raise
+            cp.get_default_memory_pool().free_all_blocks()
+            return cp.empty(nbytes, dtype=cp.uint8)
+
+
 @_cuda_memory_errors()
 def _leiden_single(graph: SimpleNamespace, args: dict, n: int) -> list[SimpleNamespace]:
     """One GPU: size the workspace and run; the level arena grows by blocks of exactly what a level needs."""
@@ -543,9 +575,8 @@ def _leiden_single(graph: SimpleNamespace, args: dict, n: int) -> list[SimpleNam
     kind = next((_memory_kind(a) for a in arrays if isinstance(a, cp.ndarray)), None)
     eff_kind = _current_memory_kind() if kind is None else kind
     codes = _host_labels((len(args["resolutions"]), n))
-    cached_arena = _pop_cached_arena(device, eff_kind)
     workspace = _pop_cached_workspace(device, eff_kind)
-    with _lease_pinned(device) as pinned, _ArenaBlocks(cached_arena) as blocks:
+    with _lease_pinned(device) as pinned, _ArenaBlocks(_pop_cached_arena(device, eff_kind)) as blocks:
         out = None
         if workspace is not None:
             out = _ld.leiden(
@@ -561,12 +592,12 @@ def _leiden_single(graph: SimpleNamespace, args: dict, n: int) -> list[SimpleNam
             if out["status"] == "size":
                 nbytes = out["required_bytes"]
                 workspace = None  # free the undersized cached buffer first
-                workspace = cp.empty(nbytes, dtype=cp.uint8)
+                workspace = _alloc_workspace(nbytes, device, blocks)
                 out = None
         if out is None:
             if workspace is None:
                 nbytes = _ld.leiden(graph.indptr, **args)["required_bytes"]
-                workspace = cp.empty(nbytes, dtype=cp.uint8)
+                workspace = _alloc_workspace(nbytes, device, blocks)
             out = _ld.leiden(
                 graph.indptr,
                 **args,
@@ -590,17 +621,42 @@ def _input_device(adjacency) -> int | None:
     if isinstance(adjacency, cp.ndarray):
         return adjacency.device.id
     if cpx_sparse.issparse(adjacency):
-        return adjacency.data.device.id
+        data = getattr(adjacency, "data", None)
+        return data.device.id if isinstance(data, cp.ndarray) else None
     return None
 
 
 def _check_csr_storage(csr):
-    if csr.data.ndim != 1 or csr.indices.ndim != 1 or csr.data.size != csr.indices.size:
+    indptr, indices, data = csr.indptr, csr.indices, csr.data
+    is_gpu = cpx_sparse.issparse(csr)
+    if is_gpu:
+        if not all(isinstance(a, cp.ndarray) for a in (indptr, indices, data)):
+            msg = "leiden: GPU sparse arrays must be CuPy arrays"
+            raise ValueError(msg)
+        dev = data.device.id
+        if indptr.device.id != dev or indices.device.id != dev:
+            msg = "leiden: sparse matrix arrays must reside on the same device"
+            raise ValueError(msg)
+    if indptr.ndim != 1 or indices.ndim != 1 or data.ndim != 1:
+        msg = "leiden: sparse indptr, indices, and data must be 1-D"
+        raise ValueError(msg)
+    if data.size != indices.size:
         msg = "data and indices must have equal length"
         raise ValueError(msg)
-    if csr.indptr.shape != (csr.shape[0] + 1,) or int(csr.indptr[-1]) != csr.indices.size:
-        msg = "leiden: indptr must end at nnz"
+    if indptr.dtype not in (np.int32, np.int64) or indices.dtype not in (np.int32, np.int64):
+        msg = "leiden: indptr and indices must have int32 or int64 dtype"
         raise ValueError(msg)
+    if data.dtype.kind not in "biuf":
+        msg = "leiden: sparse data must have real numeric or boolean dtype"
+        raise ValueError(msg)
+    if indptr.shape != (csr.shape[0] + 1,):
+        msg = "leiden: indptr must end at nnz and have n + 1 entries"
+        raise ValueError(msg)
+    ctx = cp.cuda.Device(data.device.id) if is_gpu else nullcontext()
+    with ctx:
+        if int(indptr[-1]) != indices.size:
+            msg = "leiden: indptr must end at nnz"
+            raise ValueError(msg)
 
 
 def _validate_compressed_sparse(mat) -> None:
@@ -610,18 +666,6 @@ def _validate_compressed_sparse(mat) -> None:
         raise ValueError(msg)
     major, minor = (mat.shape[0], mat.shape[1]) if mat.format == "csr" else (mat.shape[1], mat.shape[0])
     indptr, indices, data = mat.indptr, mat.indices, mat.data
-    if indptr.ndim != 1 or indices.ndim != 1 or data.ndim != 1:
-        msg = "leiden: sparse indptr, indices, and data must be 1-D"
-        raise ValueError(msg)
-    if indptr.shape != (major + 1,):
-        msg = "leiden: indptr must end at nnz and have n + 1 entries"
-        raise ValueError(msg)
-    if data.size != indices.size:
-        msg = "data and indices must have equal length"
-        raise ValueError(msg)
-    if indptr.dtype.kind not in "iu" or indices.dtype.kind not in "iu":
-        msg = "leiden: indptr and indices must have integer dtype"
-        raise ValueError(msg)
     is_gpu = cpx_sparse.issparse(mat)
     if is_gpu:
         if not all(isinstance(a, cp.ndarray) for a in (indptr, indices, data)):
@@ -631,6 +675,21 @@ def _validate_compressed_sparse(mat) -> None:
         if indptr.device.id != dev or indices.device.id != dev:
             msg = "leiden: sparse matrix arrays must reside on the same device"
             raise ValueError(msg)
+    if indptr.ndim != 1 or indices.ndim != 1 or data.ndim != 1:
+        msg = "leiden: sparse indptr, indices, and data must be 1-D"
+        raise ValueError(msg)
+    if indptr.shape != (major + 1,):
+        msg = "leiden: indptr must end at nnz and have n + 1 entries"
+        raise ValueError(msg)
+    if data.size != indices.size:
+        msg = "data and indices must have equal length"
+        raise ValueError(msg)
+    if indptr.dtype not in (np.int32, np.int64) or indices.dtype not in (np.int32, np.int64):
+        msg = "leiden: indptr and indices must have int32 or int64 dtype"
+        raise ValueError(msg)
+    if data.dtype.kind not in "biuf":
+        msg = "leiden: sparse data must have real numeric or boolean dtype"
+        raise ValueError(msg)
     xp = cp if is_gpu else np
     ctx = cp.cuda.Device(data.device.id) if is_gpu else nullcontext()
     nnz = int(indices.size)
@@ -646,19 +705,25 @@ def _validate_compressed_sparse(mat) -> None:
             raise ValueError(msg)
 
 
-def _as_contiguous_cupy_sparse(mat):
+def _as_contiguous_cupy_sparse(mat, *, match_index_dtype: bool = False):
     """Ensure a CuPy CSR/CSC matrix has C-contiguous backing arrays on its owning device."""
     with cp.cuda.Device(mat.data.device.id):
-        if mat.indptr.flags.c_contiguous and mat.indices.flags.c_contiguous and mat.data.flags.c_contiguous:
+        data = cp.ascontiguousarray(mat.data)
+        indices = cp.ascontiguousarray(mat.indices)
+        indptr = cp.ascontiguousarray(mat.indptr)
+        if match_index_dtype and indptr.dtype != indices.dtype:
+            indices = cp.ascontiguousarray(indices, dtype=cp.int64)
+            indptr = cp.ascontiguousarray(indptr, dtype=cp.int64)
+        if data is mat.data and indices is mat.indices and indptr is mat.indptr:
             return mat
-        return type(mat)(
-            (
-                cp.ascontiguousarray(mat.data),
-                cp.ascontiguousarray(mat.indices),
-                cp.ascontiguousarray(mat.indptr),
-            ),
-            shape=mat.shape,
-        )
+        cls = type(mat)
+        if hasattr(cls, "_from_parts") and indptr.dtype == indices.dtype:
+            return cls._from_parts(data, indices, indptr, mat.shape)
+        out = cls((data, indices, indptr), shape=mat.shape)
+        if out.indptr.dtype != indptr.dtype or out.indices.dtype != indices.dtype:
+            out.indptr = indptr
+            out.indices = indices
+        return out
 
 
 def _as_csr(adjacency):
@@ -674,7 +739,7 @@ def _as_csr(adjacency):
             _validate_compressed_sparse(adjacency)
             if cpx_sparse.issparse(adjacency):
                 with cp.cuda.Device(adjacency.data.device.id):
-                    csr = _as_contiguous_cupy_sparse(adjacency).tocsr()
+                    csr = _as_contiguous_cupy_sparse(adjacency, match_index_dtype=True).tocsr()
             else:
                 csr = adjacency.tocsr()
         else:
@@ -683,30 +748,19 @@ def _as_csr(adjacency):
         csr = cpx_sparse.csr_matrix(adjacency if adjacency.dtype.kind in "fc" else adjacency.astype(cp.float32))
     else:
         csr = sparse.csr_matrix(np.asarray(adjacency))
-    if csr.shape[0] != csr.shape[1]:
+    if len(csr.shape) != 2 or csr.shape[0] != csr.shape[1]:
         msg = f"adjacency must be square, but has shape {csr.shape}."
         raise ValueError(msg)
-    # SciPy takes nnz from the last row pointer, even if the backing arrays disagree.
-    if csr.indptr.shape != (csr.shape[0] + 1,) or csr.nnz != csr.indices.size:
-        msg = "leiden: indptr must end at nnz and have n + 1 entries"
-        raise ValueError(msg)
+    _check_csr_storage(csr)
     if not csr.indices.size and (csr.data.size or csr.indptr.any()):
         msg = "leiden: an empty CSR must have no stored entries and an all-zero indptr"
         raise ValueError(msg)
     if csr.dtype not in (np.float32, np.float64):
         # Sparse astype may coalesce duplicates before we validate or count them.
-        _check_csr_storage(csr)
         csr = type(csr)((csr.data.astype(np.float32), csr.indices, csr.indptr), shape=csr.shape)
-    # the bindings take int32 / int64 offsets and indices
-    if not all(a.dtype in (np.int32, np.int64) for a in (csr.indptr, csr.indices)):
-        _check_csr_storage(csr)
-        csr = csr.copy()
-        csr.indptr = csr.indptr.astype(np.int64)
-        csr.indices = csr.indices.astype(np.int64)
     if cpx_sparse.issparse(csr) and not (
         csr.indptr.flags.c_contiguous and csr.indices.flags.c_contiguous and csr.data.flags.c_contiguous
     ):
-        _check_csr_storage(csr)
         csr = _as_contiguous_cupy_sparse(csr)
     return csr
 
@@ -993,6 +1047,12 @@ _PINNED_LOCK = Lock()
 _TOTAL_MEM: dict[int, int] = {}
 _READS_HOST_MEM: dict[int, bool] = {}
 _MAX_ARENA_CACHE_BLOCKS = 16
+
+
+def _evict_device_caches(device: int) -> bool:
+    ws = _WORKSPACE_CACHE.pop(device, None)
+    arena = _ARENA_CACHE.pop(device, None)
+    return ws is not None or bool(arena)
 
 
 def _clear_device_caches() -> None:
