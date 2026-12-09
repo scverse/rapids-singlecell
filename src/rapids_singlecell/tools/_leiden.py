@@ -516,12 +516,16 @@ def _py_cached_bytes_on(device: int) -> int:
         return total
 
 
+def _mg_cache_bytes_on(device: int) -> int:
+    """Estimated bytes currently held in idle native MG resource pools on ``device``."""
+    if _ld is not None and hasattr(_ld, "mg_cache_bytes"):
+        return int(_ld.mg_cache_bytes(device))
+    return 0
+
+
 def _cached_bytes_on(device: int) -> int:
     """Bytes currently held in our caches (Python + idle native MG pool) on ``device``."""
-    total = _py_cached_bytes_on(device)
-    if _ld is not None and hasattr(_ld, "mg_cache_bytes"):
-        total += int(_ld.mg_cache_bytes(device))
-    return total
+    return _py_cached_bytes_on(device) + _mg_cache_bytes_on(device)
 
 
 def _cupy_pool_free_bytes(device: int) -> int:
@@ -533,12 +537,18 @@ def _cupy_pool_free_bytes(device: int) -> int:
 def _exceeds_single_gpu_vram(n: int, nnz: int, device: int) -> bool:
     """True when the estimated 1-GPU peak working set (16*E + 110*N) exceeds 80% of free VRAM."""
     est_bytes = 16 * nnz + 110 * n
-    free_mem = cp.cuda.Device(device).mem_info[0] + _cached_bytes_on(device) + _cupy_pool_free_bytes(device)
-    if est_bytes <= _SINGLE_GPU_VRAM_FRACTION * free_mem:
+    free_bytes = int(cp.cuda.Device(device).mem_info[0])
+    py_cached = _py_cached_bytes_on(device)
+    cupy_free = _cupy_pool_free_bytes(device)
+    mg_cached = _mg_cache_bytes_on(device)
+    avail_no_mg = free_bytes + py_cached + cupy_free
+    if est_bytes <= _SINGLE_GPU_VRAM_FRACTION * avail_no_mg:
         return False
+    if mg_cached <= 0 or est_bytes > _SINGLE_GPU_VRAM_FRACTION * (avail_no_mg + mg_cached):
+        return True
     if _ld is not None and hasattr(_ld, "clear_idle_mg_cache") and _ld.clear_idle_mg_cache(device):
-        free_mem = cp.cuda.Device(device).mem_info[0] + _cached_bytes_on(device) + _cupy_pool_free_bytes(device)
-        return est_bytes > _SINGLE_GPU_VRAM_FRACTION * free_mem
+        free_bytes = int(cp.cuda.Device(device).mem_info[0])
+        return est_bytes > _SINGLE_GPU_VRAM_FRACTION * (free_bytes + py_cached + cupy_free)
     return True
 
 
@@ -803,6 +813,7 @@ class _ArenaBlocks:
         self.ready = ready
         self.tight = tight
         self.evict_mg_pool = evict_mg_pool
+        self._allocator = cp.cuda.get_allocator()
         self._lock = Lock()
         self._evict_gen = 0
 
@@ -836,7 +847,7 @@ class _ArenaBlocks:
                 self.live[block.data.ptr] = block
                 return block.data.ptr
             gen = self._evict_gen
-        with cp.cuda.Device(device):
+        with cp.cuda.using_allocator(self._allocator), cp.cuda.Device(device):
             try:
                 block = cp.empty(nbytes, dtype=cp.uint8)
             except (MemoryError, cp.cuda.runtime.CUDARuntimeError) as err:
@@ -983,9 +994,11 @@ def _split_rows(
         by_device.setdefault(device, []).append(p)
     parallel = host and len(by_device) > 1
 
+    caller_alloc = cp.cuda.get_allocator()
+
     def upload_device(device: int, part_ids: list[int]):
         out = []
-        with cp.cuda.Device(device):
+        with cp.cuda.using_allocator(caller_alloc), cp.cuda.Device(device):
             for p in part_ids:
                 r0, r1 = bounds[p], bounds[p + 1]
                 e0, e1 = int(indptr[r0]), int(indptr[r1])
@@ -1757,7 +1770,7 @@ def _canonicalize_host(
     raw_data = graph.data[order]
     if scale is not None and raw_data.dtype == np.float64:
         a = sparse.csr_matrix(
-            (raw_data.copy(), cols_sorted, graph.indptr.copy()),
+            (raw_data.copy(), cols_sorted.copy(), graph.indptr.copy()),
             shape=(n_rows, n_cols),
         )
         a.has_sorted_indices = True

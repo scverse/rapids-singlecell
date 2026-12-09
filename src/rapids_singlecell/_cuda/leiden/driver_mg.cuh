@@ -351,6 +351,12 @@ struct NcclApi {
                contains_icase(msg, "failed to malloc") ||
                contains_icase(msg, "failed to allocate") ||
                contains_icase(msg, "failed to cuda malloc") ||
+               contains_icase(msg, "failed to cuda host alloc") ||
+               contains_icase(msg, "failed to cuda calloc") ||
+               contains_icase(msg, "failed to calloc") ||
+               contains_icase(msg, "failed to realloc") ||
+               contains_icase(msg, "cuda host alloc") ||
+               contains_icase(msg, "cuda calloc") ||
                contains_icase(msg, "failed to mmap") ||
                contains_icase(msg, "cannot allocate") ||
                contains_icase(msg, "enomem") ||
@@ -651,6 +657,7 @@ struct PartResources {
         }
         std::vector<NcclApi::Comm> comms(dev.size(), nullptr);
         std::vector<std::size_t> free_before(dev.size(), 0);
+        nccl_vram.assign(dev.size(), 0);
         int res = NcclApi::kSuccess;
         {
             RestoreDevice restore(/*strict=*/false);
@@ -685,13 +692,20 @@ struct PartResources {
                 }
             }
             comms.clear();
+            nccl_vram.clear();
             if (required) {
                 api.throw_error(res, "leiden_mg: ncclCommInitAll", oom, detail);
             }
             cudaGetLastError();
             return false;
         }
-        nccl_vram.assign(dev.size(), 0);
+        // Adopt communicators immediately via noexcept move (zero throwing
+        // allocations after ncclCommInitAll succeeds).
+        nccl_comms = std::move(comms);
+        peer_faulted.store(false, std::memory_order_release);
+        nccl_aborted_err.store(NcclApi::kSuccess, std::memory_order_relaxed);
+        nccl_aborted_oom.store(false, std::memory_order_relaxed);
+        nccl_aborted_detail.clear();
         {
             RestoreDevice restore(/*strict=*/false);
             for (std::size_t i = 0; i < dev.size(); ++i) {
@@ -703,11 +717,6 @@ struct PartResources {
                 }
             }
         }
-        nccl_comms = std::move(comms);
-        peer_faulted.store(false, std::memory_order_release);
-        nccl_aborted_err.store(NcclApi::kSuccess, std::memory_order_relaxed);
-        nccl_aborted_oom.store(false, std::memory_order_relaxed);
-        nccl_aborted_detail.clear();
         return true;
     }
 
@@ -2958,35 +2967,191 @@ inline void register_mg(nb::module_& m) {
     m.def("_test_nccl_msg_indicates_oom", [](const std::string& msg) {
         return NcclApi::msg_indicates_oom(msg.c_str());
     });
+    m.def("_test_nccl_throw_error", [](const std::string& detail) {
+        NcclApi::instance().throw_error(2, "leiden_mg: ncclCommInitAll",
+                                        /*oom=*/false, detail);
+    });
     m.def(
         "_test_plan_seg_slabs",
-        [](nb::ndarray<const i64, nb::c_contig> edge_prefix,
-           nb::ndarray<const i64, nb::c_contig> seg_a,
-           nb::ndarray<const i64, nb::c_contig> seg_b, int P,
-           long long cost_cap, nb::ndarray<int, nb::c_contig> seg_cnt,
-           nb::ndarray<const int, nb::c_contig> seg_off,
-           nb::ndarray<i64, nb::c_contig> out_s0,
-           nb::ndarray<i64, nb::c_contig> out_s1) {
-            const int n_segs = static_cast<int>(seg_a.size());
-            if (n_segs <= 0) return;
-            nb::gil_scoped_release rel;
-            const unsigned g = grid_items(n_segs);
-            part_count_seg_slabs_kernel<<<g, kBlock, 0, nullptr>>>(
-                edge_prefix.data(), seg_a.data(), seg_b.data(), n_segs, P,
-                static_cast<i64>(cost_cap), seg_cnt.data());
-            CUDA_CHECK_LAST_ERROR(part_count_seg_slabs_kernel);
-            part_fill_seg_slabs_kernel<<<g, kBlock, 0, nullptr>>>(
-                edge_prefix.data(), seg_a.data(), seg_b.data(), seg_off.data(),
-                n_segs, P, static_cast<i64>(cost_cap), out_s0.data(),
-                out_s1.data());
-            CUDA_CHECK_LAST_ERROR(part_fill_seg_slabs_kernel);
-            cuda_check(cudaStreamSynchronize(nullptr),
-                       "leiden: test plan seg slabs sync");
+        [](nb::ndarray<const i64, nb::c_contig> seg_lens, long long max_entries,
+           int device) -> nb::tuple {
+            if (seg_lens.ndim() != 1) {
+                throw std::invalid_argument(
+                    "leiden: seg_lens must be a 1-D int64 array");
+            }
+            if (max_entries < 1) {
+                throw std::invalid_argument("leiden: max_entries must be >= 1");
+            }
+            const int P = 2;
+            const i64 cost_per_row = 8ll * static_cast<i64>(P) + 12ll;
+            if (max_entries > std::numeric_limits<i64>::max() / cost_per_row) {
+                throw std::invalid_argument("leiden: max_entries overflows");
+            }
+            const i64 cost_cap = static_cast<i64>(max_entries) * cost_per_row;
+            int ndev = 0;
+            cuda_check(cudaGetDeviceCount(&ndev), "leiden: cudaGetDeviceCount");
+            if (device < 0 || device >= ndev) {
+                throw std::invalid_argument("leiden: invalid CUDA device");
+            }
+            const std::size_t n_segs_sz = seg_lens.size();
+            if (n_segs_sz >
+                static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+                throw std::invalid_argument(
+                    "leiden: seg_lens length exceeds int32 range");
+            }
+            const int n_segs = static_cast<int>(n_segs_sz);
+            const bool is_gpu = is_gpu_device_type(seg_lens.device_type());
+            if (!is_gpu && seg_lens.device_type() != nb::device::cpu::value) {
+                throw std::invalid_argument(
+                    "leiden: seg_lens must be a CPU or CUDA int64 array");
+            }
+            if (is_gpu) {
+                check_gpu_array_device(seg_lens, device, "seg_lens");
+            }
+
+            RestoreDevice restore;
+            cuda_check(cudaSetDevice(device), "leiden: test plan set device");
+            auto cupy = nb::module_::import_("cupy");
+            auto empty = cupy.attr("empty");
+            cudaStream_t stream =
+                reinterpret_cast<cudaStream_t>(nb::cast<std::uintptr_t>(
+                    cupy.attr("cuda").attr("get_current_stream")().attr(
+                        "ptr")));
+
+            if (n_segs == 0) {
+                return nb::make_tuple(empty(0, "int32"), empty(0, "int32"),
+                                      empty(0, "int64"), empty(0, "int64"));
+            }
+
+            std::vector<i64> h_lens(n_segs_sz);
+            if (is_gpu) {
+                nb::gil_scoped_release rel;
+                cuda_check(cudaMemcpyAsync(h_lens.data(), seg_lens.data(),
+                                           n_segs_sz * sizeof(i64),
+                                           cudaMemcpyDeviceToHost, stream),
+                           "leiden: test plan seg_lens d2h");
+                cuda_check(cudaStreamSynchronize(stream),
+                           "leiden: test plan seg_lens sync");
+            } else {
+                std::memcpy(h_lens.data(), seg_lens.data(),
+                            n_segs_sz * sizeof(i64));
+            }
+
+            std::vector<i64> h_sa(n_segs_sz);
+            std::vector<i64> h_sb(n_segs_sz);
+            const i64 max_rows =
+                (std::numeric_limits<i64>::max() - cost_cap) / cost_per_row;
+            i64 total_rows = 0;
+            i64 max_total_slabs = 0;
+            for (std::size_t j = 0; j < n_segs_sz; ++j) {
+                const i64 len = h_lens[j];
+                if (len < 0) {
+                    throw std::invalid_argument(
+                        "leiden: seg_lens entries must be non-negative");
+                }
+                if (len > max_rows - total_rows) {
+                    throw std::invalid_argument(
+                        "leiden: total segment length overflows cost budget");
+                }
+                h_sa[j] = total_rows;
+                total_rows += len;
+                h_sb[j] = total_rows;
+                if (len > 0) {
+                    const i64 slabs_j =
+                        (len - 1) / static_cast<i64>(max_entries) + 1;
+                    if (slabs_j >
+                        static_cast<i64>(std::numeric_limits<int>::max()) -
+                            max_total_slabs) {
+                        throw std::invalid_argument(
+                            "leiden: total slabs exceed int32 range");
+                    }
+                    max_total_slabs += slabs_j;
+                }
+            }
+
+            nb::object ep_obj =
+                cupy.attr("arange")(total_rows + 1, "dtype"_a = "int64");
+            nb::object sa_obj = empty(n_segs, "int64");
+            nb::object sb_obj = empty(n_segs, "int64");
+            nb::object seg_cnt_obj = empty(n_segs, "int32");
+            nb::object offs_obj = empty(n_segs, "int32");
+            auto ep_arr =
+                nb::cast<nb::ndarray<const i64, nb::c_contig>>(ep_obj);
+            auto sa_arr = nb::cast<nb::ndarray<i64, nb::c_contig>>(sa_obj);
+            auto sb_arr = nb::cast<nb::ndarray<i64, nb::c_contig>>(sb_obj);
+            auto cnt_arr =
+                nb::cast<nb::ndarray<int, nb::c_contig>>(seg_cnt_obj);
+            auto off_arr = nb::cast<nb::ndarray<int, nb::c_contig>>(offs_obj);
+
+            std::size_t scan_bytes = 0;
+            cuda_check(cub::DeviceScan::ExclusiveSum(
+                           nullptr, scan_bytes, cnt_arr.data(), off_arr.data(),
+                           n_segs, stream),
+                       "leiden: test plan scan temp");
+            nb::object tmp_obj =
+                empty(scan_bytes > 0 ? scan_bytes : 1, "uint8");
+            auto tmp_arr =
+                nb::cast<nb::ndarray<std::uint8_t, nb::c_contig>>(tmp_obj);
+
+            int last_off = 0;
+            int last_cnt = 0;
+            {
+                nb::gil_scoped_release rel;
+                cuda_check(cudaMemcpyAsync(sa_arr.data(), h_sa.data(),
+                                           n_segs_sz * sizeof(i64),
+                                           cudaMemcpyHostToDevice, stream),
+                           "leiden: test plan seg_a h2d");
+                cuda_check(cudaMemcpyAsync(sb_arr.data(), h_sb.data(),
+                                           n_segs_sz * sizeof(i64),
+                                           cudaMemcpyHostToDevice, stream),
+                           "leiden: test plan seg_b h2d");
+                const unsigned g = grid_items(n_segs);
+                part_count_seg_slabs_kernel<<<g, kBlock, 0, stream>>>(
+                    ep_arr.data(), sa_arr.data(), sb_arr.data(), n_segs, P,
+                    cost_cap, cnt_arr.data());
+                CUDA_CHECK_LAST_ERROR(part_count_seg_slabs_kernel);
+                cuda_check(cub::DeviceScan::ExclusiveSum(
+                               tmp_arr.data(), scan_bytes, cnt_arr.data(),
+                               off_arr.data(), n_segs, stream),
+                           "leiden: test plan exclusive sum");
+                cuda_check(cudaMemcpyAsync(
+                               &last_off, off_arr.data() + (n_segs - 1),
+                               sizeof(int), cudaMemcpyDeviceToHost, stream),
+                           "leiden: test plan last off d2h");
+                cuda_check(cudaMemcpyAsync(
+                               &last_cnt, cnt_arr.data() + (n_segs - 1),
+                               sizeof(int), cudaMemcpyDeviceToHost, stream),
+                           "leiden: test plan last cnt d2h");
+                cuda_check(cudaStreamSynchronize(stream),
+                           "leiden: test plan count sync");
+            }
+
+            const i64 total_slabs =
+                static_cast<i64>(last_off) + static_cast<i64>(last_cnt);
+            if (total_slabs < 0 || total_slabs > max_total_slabs) {
+                throw std::runtime_error(
+                    "leiden: test plan unexpected slab count");
+            }
+            nb::object out_s0_obj = empty(total_slabs, "int64");
+            nb::object out_s1_obj = empty(total_slabs, "int64");
+            if (total_slabs > 0) {
+                auto s0_arr =
+                    nb::cast<nb::ndarray<i64, nb::c_contig>>(out_s0_obj);
+                auto s1_arr =
+                    nb::cast<nb::ndarray<i64, nb::c_contig>>(out_s1_obj);
+                nb::gil_scoped_release rel;
+                const unsigned g = grid_items(n_segs);
+                part_fill_seg_slabs_kernel<<<g, kBlock, 0, stream>>>(
+                    ep_arr.data(), sa_arr.data(), sb_arr.data(), off_arr.data(),
+                    n_segs, P, cost_cap, s0_arr.data(), s1_arr.data());
+                CUDA_CHECK_LAST_ERROR(part_fill_seg_slabs_kernel);
+                cuda_check(cudaStreamSynchronize(stream),
+                           "leiden: test plan fill sync");
+            }
+            return nb::make_tuple(seg_cnt_obj, offs_obj, out_s0_obj,
+                                  out_s1_obj);
         },
-        "edge_prefix"_a.noconvert(), "seg_a"_a.noconvert(),
-        "seg_b"_a.noconvert(), "P"_a, "cost_cap"_a, "seg_cnt"_a.noconvert(),
-        "seg_off"_a.noconvert(), "out_s0"_a.noconvert(),
-        "out_s1"_a.noconvert());
+        "seg_lens"_a.noconvert(), "max_entries"_a, "device"_a = 0);
     m.def("_test_grid_items_threads", [](long long n) {
         return static_cast<long long>(grid_items(static_cast<i64>(n))) *
                static_cast<long long>(kBlock);

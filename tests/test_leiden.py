@@ -4015,25 +4015,37 @@ def test_slab_planner_grid_stride():
     n_threads = int(_leiden._ld._test_grid_items_threads(1 << 22))
     n_segs = n_threads + 1
     with cp.cuda.Device(0):
-        # Each segment covers 2 rows [2*j, 2*j + 2) with 1 edge per row; cost_cap allows 1 row per slab -> 2 slabs/seg.
-        edge_prefix = cp.arange(2 * n_segs + 1, dtype=cp.int64)
-        seg_a = cp.arange(0, 2 * n_segs, 2, dtype=cp.int64)
-        seg_b = seg_a + 2
-        seg_cnt = cp.full(n_segs, -1, dtype=cp.int32)
-        seg_off = cp.arange(0, 2 * n_segs, 2, dtype=cp.int32)
-        out_s0 = cp.full(2 * n_segs, -1, dtype=cp.int64)
-        out_s1 = cp.full(2 * n_segs, -1, dtype=cp.int64)
-        P = 2
-        # Single row cost = 8*P + 12 = 28; two rows = 56 -> cost_cap = 40 splits every segment into 2 slabs.
-        _leiden._ld._test_plan_seg_slabs(edge_prefix, seg_a, seg_b, P, 40, seg_cnt, seg_off, out_s0, out_s1)
+        # Each segment covers 2 rows with max_entries=1 -> 2 slabs per segment.
+        seg_lens = cp.full(n_segs, 2, dtype=cp.int64)
+        seg_cnt, offs, out_s0, out_s1 = _leiden._ld._test_plan_seg_slabs(seg_lens, max_entries=1, device=0)
+        assert seg_cnt.shape == (n_segs,)
+        assert offs.shape == (n_segs,)
+        assert out_s0.shape == (2 * n_segs,)
+        assert out_s1.shape == (2 * n_segs,)
         assert int(seg_cnt[-1]) == 2
         assert bool(cp.all(seg_cnt == 2))
+        assert int(offs[-1]) == 2 * (n_segs - 1)
         assert int(out_s0[-2]) == 2 * (n_segs - 1)
         assert int(out_s1[-2]) == 2 * (n_segs - 1) + 1
         assert int(out_s0[-1]) == 2 * (n_segs - 1) + 1
         assert int(out_s1[-1]) == 2 * n_segs
         assert bool(cp.all(out_s0 >= 0))
         assert bool(cp.all(out_s1 > out_s0))
+
+        # Mixed segment lengths (including zero) and validation of malformed inputs.
+        mixed = np.array([0, 1, 5, 2], dtype=np.int64)
+        cnt_m, off_m, s0_m, s1_m = _leiden._ld._test_plan_seg_slabs(mixed, max_entries=2, device=0)
+        np.testing.assert_array_equal(cp.asnumpy(cnt_m), [0, 1, 3, 1])
+        np.testing.assert_array_equal(cp.asnumpy(off_m), [0, 0, 1, 4])
+        np.testing.assert_array_equal(cp.asnumpy(s0_m), [0, 1, 3, 5, 6])
+        np.testing.assert_array_equal(cp.asnumpy(s1_m), [1, 3, 5, 6, 8])
+
+        with pytest.raises(ValueError, match="non-negative"):
+            _leiden._ld._test_plan_seg_slabs(np.array([1, -1], dtype=np.int64), max_entries=1, device=0)
+        with pytest.raises(ValueError, match="1-D"):
+            _leiden._ld._test_plan_seg_slabs(np.ones((2, 2), dtype=np.int64), max_entries=1, device=0)
+        with pytest.raises(ValueError, match="max_entries"):
+            _leiden._ld._test_plan_seg_slabs(np.array([1], dtype=np.int64), max_entries=0, device=0)
 
 
 @needs_native
@@ -4102,11 +4114,16 @@ def test_mg_arena_cleanup_preserves_original_error_and_frees_all_blocks():
 
 @needs_native
 def test_nccl_malloc_oom_detection_and_retry(partitions, monkeypatch):
-    """NCCL allocator diagnostics ('Failed to malloc ...') map to OOM -> MemoryError -> low_memory retry."""
+    """NCCL alloc.h diagnostics map via C++ throw_error to OOM -> MemoryError -> low_memory retry."""
     for msg in (
         "Failed to malloc 8 bytes",
         "Failed to allocate 1048576 bytes",
         "Failed to cuda malloc 65536 bytes",
+        "Failed to CUDA host alloc 8 bytes",
+        "Failed to CUDA calloc 8 bytes",
+        "Failed to CUDA calloc async 8 bytes",
+        "Failed to calloc 8 bytes",
+        "Failed to realloc 8 bytes",
         "Failed to mmap shared memory",
         "Cannot allocate memory",
         "NCCL OOM error",
@@ -4120,7 +4137,35 @@ def test_nccl_malloc_oom_detection_and_retry(partitions, monkeypatch):
     partitions(None)
     expected = native(a, 1.0, seed=0, n_iterations=2)
 
-    class FailFirstWithNcclMalloc(_SpyLd):
+    real_ld = _leiden._ld
+    for raw_diag in (
+        "Failed to malloc 8 bytes",
+        "Failed to CUDA host alloc 8 bytes",
+        "Failed to CUDA calloc async 8 bytes",
+    ):
+
+        class FailFirstWithNcclDiag(_SpyLd):
+            def __init__(self, inner, diag):
+                super().__init__(inner)
+                self.diag = diag
+                self.attempts = []
+
+            def leiden_mg(self, *args, **kwargs):
+                if kwargs["workspaces"]:
+                    self.attempts.append(kwargs["low_memory"])
+                    if len(self.attempts) == 1:
+                        real_ld._test_nccl_throw_error(self.diag)
+                return super().leiden_mg(*args, **kwargs)
+
+        spy = FailFirstWithNcclDiag(real_ld, raw_diag)
+        monkeypatch.setattr(_leiden, "_ld", spy)
+        partitions(2)
+        got = native(a, 1.0, seed=0, n_iterations=2)
+        assert spy.attempts == [False, True], raw_diag
+        assert_same(got, expected)
+
+    # Non-OOM NCCL error must propagate as RuntimeError without triggering low_memory retry.
+    class FailWithNonOomNcclDiag(_SpyLd):
         def __init__(self, inner):
             super().__init__(inner)
             self.attempts = []
@@ -4128,18 +4173,15 @@ def test_nccl_malloc_oom_detection_and_retry(partitions, monkeypatch):
         def leiden_mg(self, *args, **kwargs):
             if kwargs["workspaces"]:
                 self.attempts.append(kwargs["low_memory"])
-                if len(self.attempts) == 1:
-                    raise RuntimeError(
-                        "leiden_mg: ncclCommInitAll: system error: Failed to malloc 8 bytes (out of memory)"
-                    )
+                real_ld._test_nccl_throw_error("invalid usage")
             return super().leiden_mg(*args, **kwargs)
 
-    spy = FailFirstWithNcclMalloc(_leiden._ld)
-    monkeypatch.setattr(_leiden, "_ld", spy)
+    non_oom_spy = FailWithNonOomNcclDiag(real_ld)
+    monkeypatch.setattr(_leiden, "_ld", non_oom_spy)
     partitions(2)
-    got = native(a, 1.0, seed=0, n_iterations=2)
-    assert spy.attempts == [False, True]
-    assert_same(got, expected)
+    with pytest.raises(RuntimeError, match="invalid usage"):
+        native(a, 1.0, seed=0, n_iterations=2)
+    assert non_oom_spy.attempts == [False]
 
 
 @needs_native
@@ -4157,14 +4199,14 @@ def test_idle_mg_cache_evicted_on_oom_retry(monkeypatch):
         # Warm NCCL communicators on [0, 1].
         warm = native(a, 1.0, seed=0, n_iterations=2, multi_gpu=[0, 1])
         assert_same(warm, expected)
-        assert _leiden._ld.has_mg_cache(0)
-        assert _leiden._ld.has_mg_cache(1)
+        assert _leiden._ld.mg_cache_bytes(0) > 0
+        assert _leiden._ld.mg_cache_bytes(1) > 0
 
         orig_alloc = _leiden._ArenaBlocks.alloc
         faults = []
 
         def conditional_oom_alloc(self, nbytes: int, device: int) -> int:
-            if not self.tight and _leiden._ld.has_mg_cache(0):
+            if _leiden._ld.mg_cache_bytes(0) > 0 or _leiden._ld.mg_cache_bytes(1) > 0:
                 faults.append((device, self.tight))
                 raise MemoryError("synthetic OOM while [0, 1] native pool is cached")
             return orig_alloc(self, nbytes, device)
@@ -4305,40 +4347,215 @@ def test_canonicalize_host_sequential_matches_gpu(monkeypatch):
 
 
 @needs_native
+def test_canonicalize_host_overflow_preserves_cols_sorted(monkeypatch, partitions):
+    """Overflowing duplicates followed by another column stay intact in _canonicalize_host and public leiden."""
+    dbl_max = float(np.finfo(np.float64).max)
+    # 3-vertex graph: row 0 has columns [1, 1, 2] with weights [DBL_MAX, DBL_MAX, 1.0].
+    ip3 = np.array([0, 3, 3, 3], dtype=np.int64)
+    ix3 = np.array([1, 1, 2], dtype=np.int32)
+    da3 = np.array([dbl_max, dbl_max, 1.0], dtype=np.float64)
+    g3 = SimpleNamespace(indptr=ip3, indices=ix3, data=da3, nnz=3, host=True)
+    shift3 = int(g3.nnz).bit_length() + 2
+    scale3 = float(np.ldexp(1.0, -shift3))
+    host_res, _ = _leiden._canonicalize_host(g3, 3, scale=scale3)
+    with cp.cuda.Device(0):
+        g_ip, g_ix, g_da = _leiden._ld.canonicalize(
+            cp.asarray(ip3),
+            indices=cp.asarray(ix3),
+            data=cp.asarray(da3),
+            scale=scale3,
+            stream=cp.cuda.get_current_stream().ptr,
+        )
+        np.testing.assert_array_equal(host_res.indptr, cp.asnumpy(g_ip))
+        np.testing.assert_array_equal(host_res.indices, cp.asnumpy(g_ix))
+        np.testing.assert_array_equal(host_res.data.view(np.uint64), cp.asnumpy(g_da).view(np.uint64))
+
+    # 4-vertex symmetric graph with overflowing duplicate [2**1023, 2**1023] followed by another column.
+    half_ovf = float(np.ldexp(1.0, 1023))
+    ip4 = np.array([0, 3, 6, 7, 8], dtype=np.int64)
+    ix4 = np.array([1, 1, 2, 0, 0, 3, 0, 1], dtype=np.int32)
+    da4 = np.array([half_ovf, half_ovf, 1.0, half_ovf, half_ovf, 1.0, 1.0, 1.0], dtype=np.float64)
+    adj4 = sparse.csr_matrix((da4, ix4, ip4), shape=(4, 4))
+    adata = AnnData(np.zeros((4, 2), dtype=np.float32))
+
+    partitions(None)
+    ref_labels = rsc.tl.leiden(adata, adjacency=adj4, resolution=1.0, random_state=0, n_iterations=2, out=True)
+
+    class _OomAllCanon(_SpyLd):
+        def __init__(self, inner):
+            super().__init__(inner)
+            self.oom_calls = 0
+
+        def canonicalize(self, *args, **kwargs):
+            self.oom_calls += 1
+            raise MemoryError("forced GPU canonicalize OOM")
+
+    spy = _OomAllCanon(_leiden._ld)
+    monkeypatch.setattr(_leiden, "_ld", spy)
+    partitions(2)
+    got_labels = rsc.tl.leiden(adata, adjacency=adj4, resolution=1.0, random_state=0, n_iterations=2, out=True)
+    assert spy.oom_calls > 0
+    np.testing.assert_array_equal(got_labels.to_numpy(), ref_labels.to_numpy())
+
+
+@needs_native
 @pytest.mark.two_gpus
-def test_nccl_single_rank_failure_aborts_peer_promptly(monkeypatch):
+def test_multi_gpu_propagates_using_allocator_managed_memory(monkeypatch):
+    """Multi-GPU upload workers and native arena callbacks propagate caller's using_allocator override."""
+    _leiden._clear_device_caches()
+    monkeypatch.setattr(_leiden, "_MAX_REPLICAS", 1)
+    a = _graph("pbmc3k")
+    adata = AnnData(np.zeros((a.shape[0], 2), dtype=np.float32))
+    expected = rsc.tl.leiden(
+        adata, adjacency=a, resolution=1.0, random_state=0, n_iterations=2, multi_gpu=False, out=True
+    )
+
+    uploaded_types: list[int] = []
+    arena_types: list[int] = []
+    orig_leiden_mg = _leiden._ld.leiden_mg
+    orig_arena_alloc = _leiden._ArenaBlocks.alloc
+
+    class _InspectManaged(_SpyLd):
+        def leiden_mg(self, indptrs, *args, **kwargs):
+            if kwargs.get("workspaces"):
+                for arr in (*indptrs, *kwargs["indices"], *kwargs["data"]):
+                    if arr.size > 0:
+                        uploaded_types.append(cp.cuda.runtime.pointerGetAttributes(arr.data.ptr).type)
+            return orig_leiden_mg(indptrs, *args, **kwargs)
+
+    def inspect_arena_alloc(self, nbytes: int, device: int) -> int:
+        ptr = orig_arena_alloc(self, nbytes, device)
+        arena_types.append(cp.cuda.runtime.pointerGetAttributes(ptr).type)
+        return ptr
+
+    monkeypatch.setattr(_leiden, "_ld", _InspectManaged(_leiden._ld))
+    monkeypatch.setattr(_leiden._ArenaBlocks, "alloc", inspect_arena_alloc)
+    try:
+        with cp.cuda.using_allocator(cp.cuda.malloc_managed):
+            got = rsc.tl.leiden(
+                adata, adjacency=a, resolution=1.0, random_state=0, n_iterations=2, multi_gpu=[0, 1], out=True
+            )
+        assert uploaded_types, "Expected multi-GPU uploaded partition buffers to be inspected"
+        assert all(t == cp.cuda.runtime.memoryTypeManaged for t in uploaded_types), uploaded_types
+        assert arena_types, "Expected native worker arena allocations to be inspected"
+        assert all(t == cp.cuda.runtime.memoryTypeManaged for t in arena_types), arena_types
+        np.testing.assert_array_equal(got.to_numpy(), expected.to_numpy())
+    finally:
+        _leiden._clear_device_caches()
+
+
+@needs_native
+def test_exceeds_single_gpu_vram_borderline_eviction(monkeypatch):
+    """_exceeds_single_gpu_vram only evicts idle native MG cache in the borderline band."""
+    state = {"free": 1_000_000, "py": 0, "cupy": 0, "mg": 500_000, "reclaim": 0, "evictions": 0}
+
+    class FakeDevice:
+        def __init__(self, dev):
+            self.id = dev
+
+        @property
+        def mem_info(self):
+            return (state["free"], 4_000_000)
+
+    class FakeLd:
+        def mg_cache_bytes(self, dev):
+            return state["mg"]
+
+        def clear_idle_mg_cache(self, dev):
+            state["evictions"] += 1
+            if state["mg"] <= 0:
+                return False
+            state["free"] += state["reclaim"]
+            state["mg"] = 0
+            return True
+
+    monkeypatch.setattr(_leiden.cp.cuda, "Device", FakeDevice)
+    monkeypatch.setattr(_leiden, "_py_cached_bytes_on", lambda dev: state["py"])
+    monkeypatch.setattr(_leiden, "_cupy_pool_free_bytes", lambda dev: state["cupy"])
+    monkeypatch.setattr(_leiden, "_ld", FakeLd())
+
+    # 1. Clearly fits (est = 16*40_000 = 640_000 <= 0.8 * 1_000_000 = 800_000): no eviction.
+    assert not _leiden._exceeds_single_gpu_vram(0, 40_000, 0)
+    assert state["evictions"] == 0
+
+    # 2. Clearly exceeds even with all mg_cached reclaimed (est = 16*100_000 = 1_600_000 > 0.8 * 1_500_000 = 1_200_000): no eviction.
+    assert _leiden._exceeds_single_gpu_vram(0, 100_000, 0)
+    assert state["evictions"] == 0
+
+    # 3a. Borderline (est = 16*62_500 = 1_000_000 in (800_000, 1_200_000]) where mg_cached overestimated reclaimable VRAM.
+    state["reclaim"] = 100_000  # post-eviction free = 1_100_000 -> 0.8 * 1_100_000 = 880_000 < 1_000_000 -> exceeds!
+    assert _leiden._exceeds_single_gpu_vram(0, 62_500, 0)
+    assert state["evictions"] == 1
+
+    # 3b. Borderline where eviction genuinely frees enough VRAM -> fits!
+    state.update({"free": 1_000_000, "mg": 500_000, "reclaim": 400_000, "evictions": 0})
+    # post-eviction free = 1_400_000 -> 0.8 * 1_400_000 = 1_120_000 >= 1_000_000 -> fits!
+    assert not _leiden._exceeds_single_gpu_vram(0, 62_500, 0)
+    assert state["evictions"] == 1
+
+
+@needs_native
+@pytest.mark.two_gpus
+def test_nccl_single_rank_failure_aborts_peer_promptly(tmp_path):
     """A single-rank exception during NCCL execution aborts peers promptly without hanging."""
     if not _leiden._ld.nccl_available():
         pytest.skip("libnccl.so.2 unavailable")
-    _leiden._clear_device_caches()
-    monkeypatch.setenv("RSC_LEIDEN_MG_BACKEND", "nccl")
-    monkeypatch.setattr(_leiden, "_MAX_REPLICAS", 1)
-    a = _graph("pbmc3k")
-    expected = native(a, 1.0, seed=0, n_iterations=2, multi_gpu=False)
-    try:
-        orig_alloc = _leiden._ArenaBlocks.alloc
-        seen_dev0 = [0]
-
-        def fail_rank0(self, nbytes: int, device: int) -> int:
-            if device == 0:
-                seen_dev0[0] += 1
-                if seen_dev0[0] == 2:
-                    raise RuntimeError("injected rank-0 fault")
-            return orig_alloc(self, nbytes, device)
-
-        monkeypatch.setattr(_leiden._ArenaBlocks, "alloc", fail_rank0)
-        t0 = time.monotonic()
-        with pytest.raises(RuntimeError, match="injected rank-0 fault"):
-            native(a, 1.0, seed=0, n_iterations=2, multi_gpu=[0, 1])
-        elapsed = time.monotonic() - t0
-        assert elapsed < 15.0, f"Single-rank NCCL failure took too long ({elapsed:.1f}s)"
-
-        # Subsequent NCCL runs must still succeed cleanly after abort + discard.
-        monkeypatch.setattr(_leiden._ArenaBlocks, "alloc", orig_alloc)
-        got = native(a, 1.0, seed=0, n_iterations=2, multi_gpu=[0, 1])
-        assert_same(got, expected)
-    finally:
-        _leiden._clear_device_caches()
+    graph_path = tmp_path / "pbmc3k.npz"
+    sparse.save_npz(graph_path, _graph("pbmc3k"))
+    code = "\n".join(
+        [
+            "import time",
+            "import numpy as np",
+            "from scipy import sparse",
+            "from rapids_singlecell.tools import _leiden",
+            "_leiden._clear_device_caches()",
+            "_leiden._MAX_REPLICAS = 1",
+            f"a = sparse.load_npz({str(graph_path)!r}).tocsr()",
+            "expected = _leiden._leiden_rsc(a, [1.0], rng=np.random.default_rng(0), "
+            "n_iterations=2, use_weights=True, multi_gpu=False)",
+            "orig_alloc = _leiden._ArenaBlocks.alloc",
+            "seen_dev0 = [0]",
+            "def fail_rank0(self, nbytes, device):",
+            "    if device == 0:",
+            "        seen_dev0[0] += 1",
+            "        if seen_dev0[0] == 2:",
+            "            raise RuntimeError('injected rank-0 fault')",
+            "    return orig_alloc(self, nbytes, device)",
+            "_leiden._ArenaBlocks.alloc = fail_rank0",
+            "t0 = time.monotonic()",
+            "raised = False",
+            "try:",
+            "    _leiden._leiden_rsc(a, [1.0], rng=np.random.default_rng(0), "
+            "n_iterations=2, use_weights=True, multi_gpu=[0, 1])",
+            "except RuntimeError as exc:",
+            "    assert 'injected rank-0 fault' in str(exc), str(exc)",
+            "    raised = True",
+            "assert raised, 'Expected injected rank-0 fault'",
+            "elapsed = time.monotonic() - t0",
+            "assert elapsed < 15.0, f'Single-rank NCCL failure took too long ({elapsed:.1f}s)'",
+            "_leiden._ArenaBlocks.alloc = orig_alloc",
+            "got = _leiden._leiden_rsc(a, [1.0], rng=np.random.default_rng(0), "
+            "n_iterations=2, use_weights=True, multi_gpu=[0, 1])",
+            "for x, y in zip(got, expected, strict=True):",
+            "    assert np.array_equal(x.membership, y.membership)",
+            "    assert x.modularity == y.modularity",
+            "    assert x.n_clusters == y.n_clusters",
+            "_leiden._clear_device_caches()",
+            "print('OK')",
+        ]
+    )
+    env = os.environ.copy()
+    env["RSC_LEIDEN_MG_BACKEND"] = "nccl"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=25,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "OK" in proc.stdout
 
 
 # ---------- quality ----------
