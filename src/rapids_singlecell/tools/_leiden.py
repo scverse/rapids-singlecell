@@ -773,6 +773,7 @@ class _ArenaBlocks:
         *,
         ready: bool = False,
         tight: bool = False,
+        evict_mg_pool: bool = True,
     ) -> None:
         self.live: dict[int, cp.ndarray] = {}
         if cached is not None:
@@ -782,6 +783,7 @@ class _ArenaBlocks:
             self.free_list = []
         self.ready = ready
         self.tight = tight
+        self.evict_mg_pool = evict_mg_pool
         self._lock = Lock()
         self._evict_gen = 0
 
@@ -827,7 +829,7 @@ class _ArenaBlocks:
                         del to_free
                         self._evict_gen += 1
                         evicted = True
-                    if _evict_device_caches(device):
+                    if _evict_device_caches(device, mg_pool=self.evict_mg_pool):
                         evicted = True
                 if not evicted:
                     raise
@@ -1122,7 +1124,10 @@ def _leiden_partitioned(
             cp.cuda.get_current_stream().synchronize()
     for low_memory in (False, True):
         try:
-            with _cuda_memory_errors(), _ArenaBlocks(cached_arena, ready=True, tight=low_memory) as blocks:
+            with (
+                _cuda_memory_errors(),
+                _ArenaBlocks(cached_arena, ready=True, tight=low_memory, evict_mg_pool=False) as blocks,
+            ):
                 out = _ld.leiden_mg(
                     parts.indptrs,
                     **args,
@@ -1466,7 +1471,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool, split=None, read_only: 
                     if graph.nnz:
                         graph, asymmetric_underflow = _canonicalize(graph, info["wmax"], pinned_ptr=pinned.ptr)
                 else:
-                    graph = _canonicalize_host_parts(
+                    graph, asymmetric_underflow = _canonicalize_host_parts(
                         graph,
                         parts,
                         n,
@@ -1596,24 +1601,40 @@ def _copy_to_device(src: np.ndarray, dst: cp.ndarray, *, narrow_n=None) -> None:
         stream.synchronize()
 
 
-def _canonicalize_host_parts(graph, parts, n, *, units, drop_ignored: bool = False, max_weight: float = 0.0):
+def _canonicalize_host_parts(
+    graph, parts, n, *, units, drop_ignored: bool = False, max_weight: float = 0.0
+) -> tuple[SimpleNamespace, bool]:
     """Sort each owner's rows on its GPU and join them on the host for the next global check."""
     scale = None
+    lossy_threshold = 0.0
+    has_lossy = False
     if (
         not units
         and graph.data.dtype == np.float64
         and graph.nnz > 1
         and max_weight >= np.finfo(np.float64).max / (4.0 * graph.nnz)
     ):
-        scale = float(np.ldexp(1.0, -(int(graph.nnz).bit_length() + 2)))
+        shift = int(graph.nnz).bit_length() + 2
+        scale = float(np.ldexp(1.0, -shift))
+        lossy_threshold = float(np.ldexp(np.finfo(np.float64).tiny, shift))
+        for p, device in enumerate(parts.devices):
+            with cp.cuda.Device(device):
+                d = parts.data[p]
+                if d.size and bool(cp.any((d > 0.0) & (d < lossy_threshold))):
+                    has_lossy = True
+                    break
+    cutoff = float(np.ldexp(1.0, -800))
+    min_pos = float(np.nextafter(0.0, 1.0))
     ip = np.empty(n + 1, dtype=np.int64)
     indices = np.empty(graph.nnz, dtype=np.int32)
     data = np.empty(graph.nnz, dtype=graph.data.dtype)
+    s_data = np.empty(graph.nnz, dtype=np.float64) if has_lossy else None
     total = 0
     for p, device in enumerate(parts.devices):
         r0, r1 = parts.bounds[p : p + 2]
         e0, e1 = graph.indptr[[r0, r1]]
         local = SimpleNamespace(indptr=parts.indptrs[p], indices=parts.indices[p], nnz=e1 - e0, host=False)
+        s_vals = None
         with cp.cuda.Device(device):
             try:
                 with _cuda_memory_errors():
@@ -1621,11 +1642,43 @@ def _canonicalize_host_parts(graph, parts, n, *, units, drop_ignored: bool = Fal
                     if drop_ignored and local.nnz:
                         local = _drop_ignored_entries(local, parts.counted[p], row_offset=r0)
                         local.nnz = int(local.indices.shape[0])
-                    if scale is not None and local.data.dtype == np.float64 and local.nnz:
-                        min_pos = float(np.nextafter(0.0, 1.0))
-                        nz = _nonzero_mask(local.data)
-                        local.data = cp.where(nz, cp.maximum(local.data * scale, min_pos), local.data)
-                    result = _canonicalize(local)[0] if local.nnz else local
+                    if not local.nnz:
+                        result = local
+                        if has_lossy:
+                            s_vals = np.empty(0, dtype=np.float64)
+                    elif has_lossy and local.data.dtype == np.float64:
+                        raw_d = local.data
+                        large_data = cp.where(raw_d >= cutoff, raw_d * scale, 0.0)
+                        small_data = cp.where(raw_d < cutoff, raw_d, 0.0)
+                        stream = cp.cuda.get_current_stream().ptr
+                        indptr_p, indices_p, large_vals = _ld.canonicalize(
+                            local.indptr,
+                            indices=local.indices,
+                            data=large_data,
+                            stream=stream,
+                        )
+                        _, _, small_vals = _ld.canonicalize(
+                            local.indptr,
+                            indices=local.indices,
+                            data=small_data,
+                            stream=stream,
+                        )
+                        small_scaled = cp.where(
+                            (large_vals == 0.0) & (small_vals > 0.0),
+                            cp.maximum(small_vals * scale, min_pos),
+                            small_vals * scale,
+                        )
+                        out_data = large_vals + small_scaled
+                        s_vals = cp.where(
+                            (large_vals == 0.0) & (small_vals < 2.0 * lossy_threshold),
+                            small_vals,
+                            0.0,
+                        )
+                        result = SimpleNamespace(indptr=indptr_p, indices=indices_p, data=out_data, host=False)
+                    else:
+                        if scale is not None and local.data.dtype == np.float64:
+                            local.data = local.data * scale
+                        result = _canonicalize(local)[0]
             except MemoryError:
                 # A long row can require more sort scratch than the owner's free memory.
                 local = SimpleNamespace(
@@ -1638,7 +1691,14 @@ def _canonicalize_host_parts(graph, parts, n, *, units, drop_ignored: bool = Fal
                 if drop_ignored and local.nnz:
                     local = _drop_ignored_entries(local, parts.counted[p], row_offset=r0)
                     local.nnz = int(local.indices.shape[0])
-                result = _canonicalize_host(local, n, scale=scale) if local.nnz else local
+                if local.nnz:
+                    result, s_vals = _canonicalize_host(
+                        local, n, scale=scale, lossy_threshold=lossy_threshold, has_lossy=has_lossy
+                    )
+                else:
+                    result = local
+                    if has_lossy:
+                        s_vals = np.empty(0, dtype=np.float64)
             end = total + result.indices.size
             np.add(cp.asnumpy(result.indptr), total, dtype=np.int64, out=ip[r0 : r1 + 1])
             indices[total:end] = cp.asnumpy(result.indices)
@@ -1647,21 +1707,85 @@ def _canonicalize_host_parts(graph, parts, n, *, units, drop_ignored: bool = Fal
                 wide[:total] = data[:total]
                 data = wide
             data[total:end] = cp.asnumpy(result.data)
+            if s_data is not None:
+                s_data[total:end] = cp.asnumpy(s_vals)
             total = end
-            del result, local
-    return SimpleNamespace(indptr=ip, indices=indices[:total], data=data[:total], host=True)
+            del result, local, s_vals
+    out_graph = SimpleNamespace(indptr=ip, indices=indices[:total], data=data[:total], host=True)
+    asymmetric_underflow = False
+    if s_data is not None and total > 0:
+        small_graph = SimpleNamespace(
+            indptr=ip,
+            indices=indices[:total],
+            data=s_data[:total],
+            nnz=total,
+            host=True,
+        )
+        _, small_info = _ingest_host_parts(
+            small_graph,
+            n,
+            len(parts.devices),
+            parts.devices,
+            use_weights=True,
+        )
+        asymmetric_underflow = not small_info["symmetric"]
+    return out_graph, asymmetric_underflow
 
 
-def _canonicalize_host(graph, n_cols, *, scale: float | None = None):
+def _canonicalize_host(
+    graph,
+    n_cols,
+    *,
+    scale: float | None = None,
+    lossy_threshold: float = 0.0,
+    has_lossy: bool = False,
+) -> tuple[SimpleNamespace, np.ndarray | None]:
     """Stable column order and sequential fp64 duplicate sums without a whole-graph device allocation."""
     n_rows = len(graph.indptr) - 1
     rows = np.repeat(np.arange(n_rows, dtype=np.int32), np.diff(graph.indptr))
     order = np.lexsort((graph.indices, rows))
     raw_data = graph.data[order]
-    if scale is not None and raw_data.dtype == np.float64:
+    if scale is not None and has_lossy and raw_data.dtype == np.float64:
+        cols_sorted = graph.indices[order]
+        rows_sorted = rows[order]
+        n_entries = cols_sorted.shape[0]
+        if n_entries == 0:
+            return (
+                SimpleNamespace(
+                    indptr=np.zeros(n_rows + 1, dtype=np.int64),
+                    indices=cols_sorted,
+                    data=raw_data,
+                    host=True,
+                ),
+                np.empty(0, dtype=np.float64),
+            )
+        is_new = np.empty(n_entries, dtype=bool)
+        is_new[0] = True
+        is_new[1:] = (rows_sorted[1:] != rows_sorted[:-1]) | (cols_sorted[1:] != cols_sorted[:-1])
+        starts = np.flatnonzero(is_new)
+        uniq_rows = rows_sorted[starts]
+        uniq_cols = cols_sorted[starts]
+        out_indptr = np.zeros(n_rows + 1, dtype=np.int64)
+        np.add.at(out_indptr[1:], uniq_rows, 1)
+        np.cumsum(out_indptr, out=out_indptr)
+        cutoff = float(np.ldexp(1.0, -800))
         min_pos = float(np.nextafter(0.0, 1.0))
-        nz = _nonzero_mask(raw_data)
-        raw_data = np.where(nz, np.maximum(raw_data * scale, min_pos), raw_data)
+        large_vals = np.add.reduceat(np.where(raw_data >= cutoff, raw_data * scale, 0.0), starts)
+        small_vals = np.add.reduceat(np.where(raw_data < cutoff, raw_data, 0.0), starts)
+        small_scaled = np.where(
+            (large_vals == 0.0) & (small_vals > 0.0),
+            np.maximum(small_vals * scale, min_pos),
+            small_vals * scale,
+        )
+        out_data = large_vals + small_scaled
+        s_vals = np.where(
+            (large_vals == 0.0) & (small_vals < 2.0 * lossy_threshold),
+            small_vals,
+            0.0,
+        )
+        return SimpleNamespace(indptr=out_indptr, indices=uniq_cols, data=out_data, host=True), s_vals
+    if scale is not None and raw_data.dtype == np.float64:
+        raw_data = raw_data * scale
     a = sparse.csr_matrix(
         (raw_data, graph.indices[order], graph.indptr.copy()),
         shape=(n_rows, n_cols),
@@ -1675,7 +1799,7 @@ def _canonicalize_host(graph, n_cols, *, scale: float | None = None):
                 compact = a.data.astype(np.float32)
             if np.array_equal(compact, a.data):
                 a.data = compact
-    return SimpleNamespace(indptr=a.indptr, indices=a.indices, data=a.data, host=True)
+    return SimpleNamespace(indptr=a.indptr, indices=a.indices, data=a.data, host=True), None
 
 
 def _canonicalize(
@@ -1774,7 +1898,7 @@ _READS_HOST_MEM: dict[int, bool] = {}
 _MAX_ARENA_CACHE_BLOCKS = 16
 
 
-def _has_cached_device_mem(device: int) -> bool:
+def _has_cached_device_mem(device: int, *, mg_pool: bool = True) -> bool:
     with _CACHE_LOCK:
         has_py = (
             device in _WORKSPACE_CACHE
@@ -1782,10 +1906,10 @@ def _has_cached_device_mem(device: int) -> bool:
             or any(device in key for key in _MG_WORKSPACE_CACHE)
             or any(device in key for key in _MG_ARENA_CACHE)
         )
-    return has_py or (_ld is not None and hasattr(_ld, "has_mg_cache") and _ld.has_mg_cache(device))
+    return has_py or (mg_pool and _ld is not None and hasattr(_ld, "has_mg_cache") and _ld.has_mg_cache(device))
 
 
-def _evict_device_caches(device: int) -> bool:
+def _evict_device_caches(device: int, *, mg_pool: bool = True) -> bool:
     with _CACHE_LOCK:
         evicted = _WORKSPACE_CACHE.pop(device, None) is not None
         evicted = bool(_ARENA_CACHE.pop(device, None)) or evicted
@@ -1795,7 +1919,7 @@ def _evict_device_caches(device: int) -> bool:
         for key in [k for k in _MG_ARENA_CACHE if device in k]:
             if _MG_ARENA_CACHE.pop(key, None):
                 evicted = True
-    if _ld is not None and hasattr(_ld, "clear_mg_cache"):
+    if mg_pool and _ld is not None and hasattr(_ld, "clear_mg_cache"):
         if hasattr(_ld, "has_mg_cache") and _ld.has_mg_cache(device):
             evicted = True
         _ld.clear_mg_cache(device)

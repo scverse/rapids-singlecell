@@ -391,6 +391,36 @@ __global__ void part_filter_u32_window_kernel(
     }
 }
 
+__global__ void part_sorted_range_offs_kernel(const int* __restrict__ sorted_cu,
+                                              i64 count, i64 n1, i64 key_step,
+                                              int n_ranges,
+                                              i64* __restrict__ out_offs) {
+    const int stride = static_cast<int>(gridDim.x * blockDim.x);
+    for (int r = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+         r <= n_ranges; r += stride) {
+        if (r == 0) {
+            out_offs[0] = 0;
+            continue;
+        }
+        if (r == n_ranges) {
+            out_offs[r] = count;
+            continue;
+        }
+        const i64 tgt64 = static_cast<i64>(r) * key_step;
+        const int target = static_cast<int>(tgt64 < n1 ? tgt64 : n1);
+        i64 lo = 0, hi = count;
+        while (lo < hi) {
+            const i64 mid = lo + ((hi - lo) >> 1);
+            if (sorted_cu[mid] < target) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        out_offs[r] = lo;
+    }
+}
+
 __global__ void part_scatter_u32_chunk_kernel(const u32* __restrict__ uniq_keys,
                                               const i64* __restrict__ uniq_vals,
                                               int n_unique,
@@ -1242,6 +1272,14 @@ class PartitionedDriver {
         p.L.arena.release_top();
     }
 
+    void reset_arena(Part& p, const char* what) {
+        if (ex_.is_nccl() &&
+            (p.L.arena.has_bottom_spills(0) || p.L.arena.has_top_spills())) {
+            sync_stream(p, what);
+        }
+        p.L.arena.reset();
+    }
+
     Control read(Part& p) {
         use(p);
         Control c{};
@@ -1335,12 +1373,16 @@ class PartitionedDriver {
             iteration(C, it, vcycle, moved, Cb);
             // Phase 1 fix: free all iteration arena blocks BEFORE cc_split,
             // quality, and rank_labels.
-            each([](Part& p) { p.L.arena.reset(); });
+            each([this](Part& p) {
+                reset_arena(p, "leiden: iteration reset sync");
+            });
             DistFrame f0 = make_level0_frame();
             C = cc_split(f0, f0.P);
             ++it;
             if (!final && T == -1) {  // is the next iteration final?
-                each([](Part& p) { p.L.arena.reset(); });
+                each([this](Part& p) {
+                    reset_arena(p, "leiden: quality reset sync");
+                });
                 const double q = quality(C);
                 stop = until_stable_done(moved, q, q_prev, it,
                                          kMaxIterUntilStable);
@@ -1348,12 +1390,12 @@ class PartitionedDriver {
             }
             if (final) break;
         }
-        each([](Part& p) { p.L.arena.reset(); });
+        each([this](Part& p) { reset_arena(p, "leiden: final reset sync"); });
         out.modularity = quality(C);
         if (root_ && labels_out) {  // ranked in place, then to the host
             const auto tr0 = now();
             use(*root_);
-            root_->L.arena.reset();
+            reset_arena(*root_, "leiden: rank reset sync");
             const Layout& L = root_->L;
             run_rank_labels(L.persist.P0, n_, C, L.persist.P0, L.final_, L.cub,
                             L.cub_bytes, L.ctl, root_->s);
@@ -1396,8 +1438,8 @@ class PartitionedDriver {
     void iteration(i64 id_bound, int it, bool vcycle, bool& moved_out,
                    i64& C_out) {
         refresh_free_vram();
-        each([](Part& p) {
-            p.L.arena.reset();
+        each([this](Part& p) {
+            reset_arena(p, "leiden: iteration start sync");
             p.g0.hub = {};  // level 0's hub scratch, for the iteration
             if (p.g0.hub_ints > 0)
                 p.g0.hub =
@@ -1912,7 +1954,6 @@ class PartitionedDriver {
             }
             packed_send[i] = pk_ov ? pk_ov : p.L.move.packed_send;
             p.ml.graph = nullptr;
-            p.ml.loop = false;
             MoveParams pp = prm;
             pp.hub = f.g[i].hub;
             f.g[i].with_w([&](auto w) {
@@ -3260,15 +3301,55 @@ class PartitionedDriver {
         }
 
         // --- Phase 2: oversized single coarse rows received in bounded entry
-        // windows <= max_row_entries (<= target_bytes) and folded via bounded
-        // exact int64 CUB SortPairs + ReduceByKey ---
+        // windows (receive + merge scratch <= target_bytes) with sender-side
+        // sorting/filtering so every entry crosses alltoallv_batch once ---
         if (!over_rows.empty()) {
             int cu_bits = 1;
             while ((1ll << cu_bits) < std::max<i64>(2, n1)) ++cu_bits;
-            const i64 M_buf = std::min<i64>(
-                kAggGiantChunkWin, std::max<i64>(4096, target_bytes / 32));
+            auto query_mblk = [&](Part& qp, i64 m_buf, std::size_t& cub_out,
+                                  std::size_t& total_out) {
+                use(qp);
+                const int wi = cub_items(m_buf, "oversized row merge window");
+                cub_out = 0;
+                std::size_t tb = 0;
+                cub::DoubleBuffer<u32> dk(nullptr, nullptr);
+                cub::DoubleBuffer<i64> dv(nullptr, nullptr);
+                cuda_check(cub::DeviceRadixSort::SortPairs(
+                               nullptr, tb, dk, dv, wi, 0, cu_bits, qp.s),
+                           "leiden: over row sort query");
+                cub_out = std::max(cub_out, tb);
+                tb = 0;
+                cuda_check(
+                    cub::DeviceReduce::ReduceByKey(
+                        nullptr, tb, static_cast<u32*>(nullptr),
+                        static_cast<u32*>(nullptr), static_cast<i64*>(nullptr),
+                        static_cast<i64*>(nullptr), static_cast<int*>(nullptr),
+                        AggI64Sum{}, wi, qp.s),
+                    "leiden: over row reduce query");
+                cub_out = std::max(cub_out, tb);
+                Carver cv;
+                (void)cv.take<u32>(static_cast<std::size_t>(m_buf));
+                (void)cv.take<u32>(static_cast<std::size_t>(m_buf));
+                (void)cv.take<i64>(static_cast<std::size_t>(m_buf));
+                (void)cv.take<i64>(static_cast<std::size_t>(m_buf));
+                (void)cv.take<int>(2);
+                (void)cv.bytes(cub_out);
+                total_out = cv.used();
+            };
+
+            i64 M_buf = std::min<i64>(kAggGiantChunkWin,
+                                      std::max<i64>(4096, target_bytes / 64));
+            std::size_t cub_need = 0;
+            std::size_t mblk_need = 0;
+            query_mblk(parts_[0], M_buf, cub_need, mblk_need);
+            while (static_cast<i64>(mblk_need) > target_bytes / 2 &&
+                   M_buf > 4096) {
+                M_buf = std::max<i64>(4096, M_buf / 2);
+                query_mblk(parts_[0], M_buf, cub_need, mblk_need);
+            }
             const i64 key_step = M_buf / 2;
-            const int w_items = cub_items(M_buf, "oversized row merge window");
+            const int n_ranges =
+                n1 > 0 ? static_cast<int>((n1 + key_step - 1) / key_step) : 0;
 
             for (const OverRow& ov : over_rows) {
                 const int q_own = ov.owner;
@@ -3283,71 +3364,172 @@ class PartitionedDriver {
                         meta_E[static_cast<std::size_t>(p) * n_meta_tot +
                                ov.meta_idx];
 
-                // Allocate bounded merge scratch on owner GPU once for row ov.
+                // Sort each sender's slice of ov once by cu key (when scratch
+                // fits in target_bytes) and binary-search key-range boundaries
+                // BEFORE allocating mblk so peak memory stays <= target_bytes.
+                std::vector<char> sender_sorted(static_cast<std::size_t>(P), 1);
+                std::vector<std::vector<i64>> range_off(
+                    static_cast<std::size_t>(P));
+                if (n_ranges > 1) {
+                    const std::size_t offs_b = align_up(
+                        static_cast<std::size_t>(n_ranges + 1) * sizeof(i64));
+                    each_par([&](std::size_t i, Part& sp) {
+                        const int p_g = sp.global;
+                        const i64 c = cnt_p[static_cast<std::size_t>(p_g)];
+                        range_off[static_cast<std::size_t>(p_g)].assign(
+                            static_cast<std::size_t>(n_ranges + 1), 0);
+                        if (c <= 0) return;
+                        if (c > std::numeric_limits<int>::max()) {
+                            sender_sorted[static_cast<std::size_t>(p_g)] = 0;
+                            return;
+                        }
+                        const int c_items = static_cast<int>(c);
+                        std::size_t sort_tmp = 0;
+                        cub::DoubleBuffer<u32> dk_q(nullptr, nullptr);
+                        cub::DoubleBuffer<i64> dv_q(nullptr, nullptr);
+                        cuda_check(cub::DeviceRadixSort::SortPairs(
+                                       nullptr, sort_tmp, dk_q, dv_q, c_items,
+                                       0, cu_bits, sp.s),
+                                   "leiden: over row sender sort query");
+                        Carver scv;
+                        auto scarve = [&](Carver& sc) {
+                            struct SB {
+                                u32* ak;
+                                i64* av;
+                                char* tmp;
+                            } sb{};
+                            sb.ak = sc.take<u32>(static_cast<std::size_t>(c));
+                            sb.av = sc.take<i64>(static_cast<std::size_t>(c));
+                            sb.tmp = sc.bytes(sort_tmp);
+                            return sb;
+                        };
+                        scarve(scv);
+                        const std::size_t sblk_bytes =
+                            std::max(scv.used(), offs_b);
+                        if (static_cast<i64>(sblk_bytes) > target_bytes) {
+                            sender_sorted[static_cast<std::size_t>(p_g)] = 0;
+                            return;
+                        }
+                        const i64 o0 =
+                            local_o0[i][static_cast<std::size_t>(ov.meta_idx)];
+                        u32* base_k = reinterpret_cast<u32*>(sp.pidx + o0);
+                        i64* base_v = sp.pw + o0;
+                        GiantTempBlock sblk(sp.L.arena.grow, sblk_bytes, sp.s);
+                        Carver sc2{sblk.p, 0};
+                        auto sb = scarve(sc2);
+                        cub::DoubleBuffer<u32> d_k(base_k, sb.ak);
+                        cub::DoubleBuffer<i64> d_v(base_v, sb.av);
+                        std::size_t tb = sort_tmp;
+                        cuda_check(cub::DeviceRadixSort::SortPairs(
+                                       sb.tmp, tb, d_k, d_v, c_items, 0,
+                                       cu_bits, sp.s),
+                                   "leiden: over row sender sort");
+                        if (d_k.Current() != base_k) {
+                            cuda_check(
+                                cudaMemcpyAsync(
+                                    base_k, d_k.Current(),
+                                    static_cast<std::size_t>(c) * sizeof(u32),
+                                    cudaMemcpyDeviceToDevice, sp.s),
+                                "leiden: over row sender sort keys");
+                        }
+                        if (d_v.Current() != base_v) {
+                            cuda_check(
+                                cudaMemcpyAsync(
+                                    base_v, d_v.Current(),
+                                    static_cast<std::size_t>(c) * sizeof(i64),
+                                    cudaMemcpyDeviceToDevice, sp.s),
+                                "leiden: over row sender sort vals");
+                        }
+                        i64* d_offs = reinterpret_cast<i64*>(sblk.p);
+                        part_sorted_range_offs_kernel<<<
+                            grid_items(n_ranges + 1), kBlock, 0, sp.s>>>(
+                            sp.pidx + o0, c, n1, key_step, n_ranges, d_offs);
+                        CUDA_CHECK_LAST_ERROR(part_sorted_range_offs_kernel);
+                        cuda_check(
+                            cudaMemcpyAsync(
+                                range_off[static_cast<std::size_t>(p_g)].data(),
+                                d_offs,
+                                static_cast<std::size_t>(n_ranges + 1) *
+                                    sizeof(i64),
+                                cudaMemcpyDeviceToHost, sp.s),
+                            "leiden: over row range offs d2h");
+                        sync_stream(sp, "leiden: over row range offs sync");
+                        sblk.release();
+                    });
+                }
+
+                // Allocate bounded merge scratch on owner GPU once for row ov
+                // and account for mblk_bytes in the receive window budget.
                 std::unique_ptr<GiantTempBlock> mblk;
                 u32 *ka = nullptr, *kb = nullptr;
                 i64 *va = nullptr, *vb = nullptr;
                 int* d_kept = nullptr;
                 char* cub_tmp = nullptr;
-                std::size_t cub_need = 0;
+                std::size_t owner_cub_need = cub_need;
+                i64 mblk_bytes = static_cast<i64>(mblk_need);
                 if (owner_p) {
                     Part& op = *owner_p;
-                    use(op);
-                    std::size_t tb = 0;
-                    cub::DoubleBuffer<u32> dk(nullptr, nullptr);
-                    cub::DoubleBuffer<i64> dv(nullptr, nullptr);
-                    cuda_check(
-                        cub::DeviceRadixSort::SortPairs(
-                            nullptr, tb, dk, dv, w_items, 0, cu_bits, op.s),
-                        "leiden: over row sort query");
-                    cub_need = std::max(cub_need, tb);
-                    tb = 0;
-                    cuda_check(cub::DeviceReduce::ReduceByKey(
-                                   nullptr, tb, static_cast<u32*>(nullptr),
-                                   static_cast<u32*>(nullptr),
-                                   static_cast<i64*>(nullptr),
-                                   static_cast<i64*>(nullptr),
-                                   static_cast<int*>(nullptr), AggI64Sum{},
-                                   w_items, op.s),
-                               "leiden: over row reduce query");
-                    cub_need = std::max(cub_need, tb);
-                    Carver cv;
-                    auto carve = [&](Carver& c) {
-                        struct B {
-                            u32* ka;
-                            u32* kb;
-                            i64* va;
-                            i64* vb;
-                            int* kept;
-                            char* tmp;
-                        } b{};
-                        b.ka = c.take<u32>(static_cast<std::size_t>(M_buf));
-                        b.kb = c.take<u32>(static_cast<std::size_t>(M_buf));
-                        b.va = c.take<i64>(static_cast<std::size_t>(M_buf));
-                        b.vb = c.take<i64>(static_cast<std::size_t>(M_buf));
-                        b.kept = c.take<int>(2);
-                        b.tmp = c.bytes(cub_need);
-                        return b;
-                    };
-                    carve(cv);
+                    std::size_t owner_mblk = 0;
+                    query_mblk(op, M_buf, owner_cub_need, owner_mblk);
+                    mblk_bytes = static_cast<i64>(owner_mblk);
                     mblk = std::make_unique<GiantTempBlock>(op.L.arena.grow,
-                                                            cv.used(), op.s);
+                                                            owner_mblk, op.s);
                     Carver c2{mblk->p, 0};
-                    auto b = carve(c2);
-                    ka = b.ka;
-                    kb = b.kb;
-                    va = b.va;
-                    vb = b.vb;
-                    d_kept = b.kept;
-                    cub_tmp = b.tmp;
+                    ka = c2.take<u32>(static_cast<std::size_t>(M_buf));
+                    kb = c2.take<u32>(static_cast<std::size_t>(M_buf));
+                    va = c2.take<i64>(static_cast<std::size_t>(M_buf));
+                    vb = c2.take<i64>(static_cast<std::size_t>(M_buf));
+                    d_kept = c2.take<int>(2);
+                    cub_tmp = c2.bytes(owner_cub_need);
                 }
 
+                const bool owner_unsorted =
+                    n_ranges > 1 &&
+                    !sender_sorted[static_cast<std::size_t>(q_own)] &&
+                    cnt_p[static_cast<std::size_t>(q_own)] > 0;
+                i64 over_recv_budget =
+                    std::max<i64>(static_cast<i64>(recv_win_bytes(1)),
+                                  target_bytes - mblk_bytes);
+                if (owner_unsorted) {
+                    over_recv_budget = std::max<i64>(
+                        static_cast<i64>(recv_win_bytes(1)),
+                        (over_recv_budget -
+                         static_cast<i64>(align_up(sizeof(int)))) /
+                            2);
+                }
+                const i64 over_max_entries = std::max<i64>(
+                    1,
+                    std::min(max_row_entries,
+                             (over_recv_budget - static_cast<i64>(2 * kAlign)) /
+                                 12ll));
+
                 i64 row_nnz = 0;
-                for (i64 cu_lo_64 = 0; cu_lo_64 < n1; cu_lo_64 += key_step) {
+                for (int r = 0; r < n_ranges; ++r) {
+                    const i64 cu_lo_64 = static_cast<i64>(r) * key_step;
                     const int cu_lo = static_cast<int>(cu_lo_64);
                     const int cu_hi =
                         static_cast<int>(std::min(n1, cu_lo_64 + key_step));
-                    const bool all_match = (cu_lo == 0 && cu_hi == n1);
+
+                    std::vector<i64> r_lo(static_cast<std::size_t>(P), 0);
+                    std::vector<i64> r_hi(static_cast<std::size_t>(P), 0);
+                    bool any_work = false;
+                    for (int p = 0; p < P; ++p) {
+                        const std::size_t pu = static_cast<std::size_t>(p);
+                        if (n_ranges <= 1) {
+                            r_lo[pu] = 0;
+                            r_hi[pu] = cnt_p[pu];
+                        } else if (sender_sorted[pu]) {
+                            r_lo[pu] =
+                                range_off[pu][static_cast<std::size_t>(r)];
+                            r_hi[pu] =
+                                range_off[pu][static_cast<std::size_t>(r + 1)];
+                        } else {
+                            r_lo[pu] = 0;
+                            r_hi[pu] = cnt_p[pu];
+                        }
+                        if (r_hi[pu] > r_lo[pu]) any_work = true;
+                    }
+                    if (!any_work) continue;
 
                     int n_acc = 0;
                     u32* acc_k = ka;
@@ -3355,22 +3537,98 @@ class PartitionedDriver {
                     u32* alt_k = kb;
                     i64* alt_v = vb;
 
-                    std::vector<i64> cur_p(static_cast<std::size_t>(P), 0);
+                    std::vector<i64> cur_p = r_lo;
                     while (true) {
-                        i64 rem = max_row_entries;
+                        i64 rem = over_max_entries;
                         i64 win_tot = 0;
-                        std::vector<i64> w_cnt(static_cast<std::size_t>(P), 0);
-                        for (int p = 0; p < P && rem > 0; ++p) {
-                            const i64 avail =
-                                cnt_p[static_cast<std::size_t>(p)] -
-                                cur_p[static_cast<std::size_t>(p)];
+                        bool any_rem = false;
+                        std::vector<char> staged(static_cast<std::size_t>(P),
+                                                 0);
+                        std::size_t owner_stage_bytes = 0;
+                        std::fill(s_idx.begin(), s_idx.end(), nullptr);
+                        std::fill(s_w.begin(), s_w.end(), nullptr);
+                        std::fill(c_e.begin(), c_e.end(), 0);
+                        std::fill(r_idx.begin(), r_idx.end(), nullptr);
+                        std::fill(r_w.begin(), r_w.end(), nullptr);
+
+                        for (int p = 0; p < P; ++p) {
+                            const std::size_t pu = static_cast<std::size_t>(p);
+                            const i64 avail = r_hi[pu] - cur_p[pu];
                             if (avail <= 0) continue;
-                            const i64 take = std::min(rem, avail);
-                            w_cnt[static_cast<std::size_t>(p)] = take;
-                            rem -= take;
-                            win_tot += take;
+                            any_rem = true;
+                            if (rem <= 0) continue;
+                            const std::size_t pq = pu * P + q_own;
+                            const i64 o0 =
+                                local_o0[pu]
+                                        [static_cast<std::size_t>(ov.meta_idx)];
+                            if (n_ranges <= 1 || sender_sorted[pu]) {
+                                const i64 take = std::min(rem, avail);
+                                s_idx[pq] = parts_[pu].pidx + o0 + cur_p[pu];
+                                s_w[pq] = parts_[pu].pw + o0 + cur_p[pu];
+                                c_e[pq] = take;
+                                cur_p[pu] += take;
+                                rem -= take;
+                                win_tot += take;
+                            } else {
+                                // Bounded sender-side filter when slice sort
+                                // scratch exceeds target_bytes.
+                                const i64 chunk = std::min(rem, avail);
+                                Part& sp = parts_[pu];
+                                use(sp);
+                                const std::size_t sb = recv_win_bytes(chunk) +
+                                                       align_up(sizeof(int));
+                                sp.L.arena.reserve_top(sb);
+                                int* sk = sp.L.arena.push_top<int>(
+                                    static_cast<std::size_t>(chunk));
+                                i64* sw = sp.L.arena.push_top<i64>(
+                                    static_cast<std::size_t>(chunk));
+                                int* d_ks = sp.L.arena.push_top<int>(1);
+                                sp.L.arena.reserve_top(0);
+                                cuda_check(
+                                    cudaMemsetAsync(d_ks, 0, sizeof(int), sp.s),
+                                    "leiden: over row sender filter clear");
+                                part_filter_u32_window_kernel<<<
+                                    grid_items(chunk), kBlock, 0, sp.s>>>(
+                                    sp.pidx + o0 + cur_p[pu],
+                                    sp.pw + o0 + cur_p[pu], chunk, cu_lo, cu_hi,
+                                    false, reinterpret_cast<u32*>(sk), sw,
+                                    d_ks);
+                                CUDA_CHECK_LAST_ERROR(
+                                    part_filter_u32_window_kernel);
+                                int k_kept = 0;
+                                cuda_check(
+                                    cudaMemcpyAsync(
+                                        static_cast<char*>(sp.pinned) +
+                                            kScratchOffset,
+                                        d_ks, sizeof(int),
+                                        cudaMemcpyDeviceToHost, sp.s),
+                                    "leiden: over row sender filter read");
+                                sync_stream(
+                                    sp, "leiden: over row sender filter sync");
+                                std::memcpy(&k_kept,
+                                            static_cast<char*>(sp.pinned) +
+                                                kScratchOffset,
+                                            sizeof(int));
+                                cur_p[pu] += chunk;
+                                if (k_kept > 0) {
+                                    s_idx[pq] = sk;
+                                    s_w[pq] = sw;
+                                    c_e[pq] = k_kept;
+                                    rem -= k_kept;
+                                    win_tot += k_kept;
+                                    staged[pu] = 1;
+                                    if (p == q_own) owner_stage_bytes = sb;
+                                } else {
+                                    release_arena_top(
+                                        sp,
+                                        "leiden: over row empty filter sync");
+                                }
+                            }
                         }
-                        if (win_tot == 0) break;
+                        if (win_tot == 0) {
+                            if (!any_rem) break;
+                            continue;
+                        }
                         ++total_rounds;
 
                         const auto t_a3 = now();
@@ -3380,33 +3638,16 @@ class PartitionedDriver {
                             const std::size_t nt =
                                 static_cast<std::size_t>(win_tot);
                             const std::size_t rbytes = recv_win_bytes(win_tot);
-                            if (static_cast<i64>(rbytes) > max_recv_bytes_)
-                                max_recv_bytes_ = static_cast<i64>(rbytes);
+                            const i64 peak_b =
+                                static_cast<i64>(rbytes) +
+                                static_cast<i64>(owner_stage_bytes) +
+                                mblk_bytes;
+                            if (peak_b > max_recv_bytes_)
+                                max_recv_bytes_ = peak_b;
                             op.L.arena.reserve_top(rbytes);
                             op.ridx = op.L.arena.push_top<int>(nt);
                             op.rw = op.L.arena.push_top<i64>(nt);
                             op.L.arena.reserve_top(0);
-                        }
-                        std::fill(s_idx.begin(), s_idx.end(), nullptr);
-                        std::fill(s_w.begin(), s_w.end(), nullptr);
-                        std::fill(c_e.begin(), c_e.end(), 0);
-                        std::fill(r_idx.begin(), r_idx.end(), nullptr);
-                        std::fill(r_w.begin(), r_w.end(), nullptr);
-                        for (int p = 0; p < P; ++p) {
-                            const i64 wc = w_cnt[static_cast<std::size_t>(p)];
-                            if (wc <= 0) continue;
-                            const std::size_t pq =
-                                static_cast<std::size_t>(p) * P + q_own;
-                            const i64 o =
-                                local_o0[static_cast<std::size_t>(
-                                    p)][static_cast<std::size_t>(ov.meta_idx)] +
-                                cur_p[static_cast<std::size_t>(p)];
-                            s_idx[pq] =
-                                parts_[static_cast<std::size_t>(p)].pidx + o;
-                            s_w[pq] =
-                                parts_[static_cast<std::size_t>(p)].pw + o;
-                            c_e[pq] = wc;
-                            cur_p[static_cast<std::size_t>(p)] += wc;
                         }
                         r_idx[static_cast<std::size_t>(q_own)] =
                             owner_p ? owner_p->ridx : nullptr;
@@ -3419,6 +3660,15 @@ class PartitionedDriver {
                              static_cast<int>(sizeof(i64))},
                         };
                         ex_.alltoallv_batch(specs, 2);
+                        for (int p = 0; p < P; ++p) {
+                            const std::size_t pu = static_cast<std::size_t>(p);
+                            if (staged[pu] && p != q_own) {
+                                use(parts_[pu]);
+                                release_arena_top(
+                                    parts_[pu],
+                                    "leiden: over row stage top sync");
+                            }
+                        }
                         prof_.a3_ms += elapsed_ms(t_a3);
 
                         const auto t_a4 = now();
@@ -3429,47 +3679,24 @@ class PartitionedDriver {
                             while (e0 < win_tot) {
                                 const i64 space = M_buf - n_acc;
                                 const i64 sub = std::min(win_tot - e0, space);
-                                int k_kept = 0;
-                                if (!all_match) {
-                                    cuda_check(
-                                        cudaMemsetAsync(&d_kept[0], 0,
-                                                        sizeof(int), op.s),
-                                        "leiden: over row kept clear");
-                                }
                                 part_filter_u32_window_kernel<<<
                                     grid_items(sub), kBlock, 0, op.s>>>(
                                     op.ridx + e0, op.rw + e0, sub, cu_lo, cu_hi,
-                                    all_match, acc_k + n_acc, acc_v + n_acc,
+                                    true, acc_k + n_acc, acc_v + n_acc,
                                     &d_kept[0]);
                                 CUDA_CHECK_LAST_ERROR(
                                     part_filter_u32_window_kernel);
-                                if (all_match) {
-                                    k_kept = static_cast<int>(sub);
-                                } else {
-                                    cuda_check(
-                                        cudaMemcpyAsync(
-                                            static_cast<char*>(op.pinned) +
-                                                kScratchOffset,
-                                            &d_kept[0], sizeof(int),
-                                            cudaMemcpyDeviceToHost, op.s),
-                                        "leiden: over row kept read");
-                                    sync_stream(op,
-                                                "leiden: over row kept sync");
-                                    std::memcpy(&k_kept,
-                                                static_cast<char*>(op.pinned) +
-                                                    kScratchOffset,
-                                                sizeof(int));
-                                }
+                                const int k_kept = static_cast<int>(sub);
                                 if (k_kept > 0) {
                                     const int total = n_acc + k_kept;
                                     cub::DoubleBuffer<u32> d_keys(acc_k, alt_k);
                                     cub::DoubleBuffer<i64> d_vals(acc_v, alt_v);
-                                    std::size_t tb = cub_need;
+                                    std::size_t tb = owner_cub_need;
                                     cuda_check(cub::DeviceRadixSort::SortPairs(
                                                    cub_tmp, tb, d_keys, d_vals,
                                                    total, 0, cu_bits, op.s),
                                                "leiden: over row sort");
-                                    tb = cub_need;
+                                    tb = owner_cub_need;
                                     cuda_check(
                                         cub::DeviceReduce::ReduceByKey(
                                             cub_tmp, tb, d_keys.Current(),

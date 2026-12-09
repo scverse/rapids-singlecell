@@ -1546,6 +1546,57 @@ __global__ void __launch_bounds__(kBlock)
     if (warp_or(bad) && lane == 0) atomicOr(bad_flag, 1u);
 }
 
+__global__ void __launch_bounds__(kBlock)
+    validate_shard_strict_cols_kernel(const i64* __restrict__ ip,
+                                      const int* __restrict__ ix, i64 n_local,
+                                      i64 nnz_p, u32* bad_flag) {
+    __shared__ u32 s_bad;
+    __shared__ i64 s_r0;
+    __shared__ i64 s_r1;
+    const int tid = threadIdx.x;
+    const int lane = tid & (kWarp - 1);
+    if (tid == 0) s_bad = *bad_flag;
+    __syncthreads();
+    if (s_bad || n_local <= 0 || nnz_p <= 1) return;
+    const i64 ntiles = (nnz_p + kSymTile - 1) / kSymTile;
+    u32 bad = 0;
+    for (i64 t = blockIdx.x; t < ntiles; t += gridDim.x) {
+        const i64 e0 = t * kSymTile;
+        const i64 e1 = e0 + kSymTile < nnz_p ? e0 + kSymTile : nnz_p;
+        if (tid == 0) s_r0 = csr_find_row(IdxPtr{ip, true}, n_local, e0);
+        if (tid == 1) s_r1 = csr_find_row(IdxPtr{ip, true}, n_local, e1 - 1);
+        __syncthreads();
+        if (!bad) {
+            const i64 r0 = s_r0;
+            const i64 r1 = s_r1;
+            i64 cur_lv = r0;
+            for (i64 j = e0 + tid; j < e1; j += kBlock) {
+                if (j == 0) continue;
+                i64 lv = r0;
+                if (r0 != r1) {
+                    i64 lo = cur_lv, hi = r1 + 1;
+                    while (lo + 1 < hi) {
+                        const i64 mid = lo + ((hi - lo) >> 1);
+                        if (ip[mid] <= j) {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    lv = lo;
+                    cur_lv = lv;
+                }
+                if (j > ip[lv] && __ldcs(&ix[j - 1]) >= __ldcs(&ix[j])) {
+                    bad = 1;
+                    break;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (warp_or(bad) && lane == 0) atomicOr(bad_flag, 1u);
+}
+
 inline void validate_partition_csr(const std::vector<const i64*>& ip,
                                    const std::vector<const int*>& ix,
                                    const std::vector<int>& devices,
@@ -1588,6 +1639,15 @@ inline void validate_partition_csr(const std::vector<const i64*>& ip,
                                         streams[p]>>>(
                 ip[p], ix[p], n_local, nnz[p], n_total, d_bad[p]);
             CUDA_CHECK_LAST_ERROR(validate_shard_csr_kernel);
+            if (nnz[p] > 1) {
+                const i64 ntiles = (nnz[p] + kSymTile - 1) / kSymTile;
+                const int grid =
+                    static_cast<int>(std::min<i64>(ntiles, 65535ll));
+                validate_shard_strict_cols_kernel<<<grid, kBlock, 0,
+                                                    streams[p]>>>(
+                    ip[p], ix[p], n_local, nnz[p], d_bad[p]);
+                CUDA_CHECK_LAST_ERROR(validate_shard_strict_cols_kernel);
+            }
         }
         for (std::size_t p = 0; p < P; ++p) {
             cuda_check(cudaSetDevice(devices[p]), "leiden: validate_csr dev");
@@ -1608,7 +1668,8 @@ inline void validate_partition_csr(const std::vector<const i64*>& ip,
         throw std::invalid_argument(
             std::string(caller) +
             ": malformed partition CSR (indptr must start at 0, be "
-            "non-decreasing, end at nnz, and indices must be in [0, n))");
+            "non-decreasing, end at nnz, and indices must be strictly "
+            "increasing within each row and in [0, n))");
     }
 }
 

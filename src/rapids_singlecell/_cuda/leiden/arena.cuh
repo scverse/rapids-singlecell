@@ -775,7 +775,7 @@ struct Layout {
 inline void carve_phase(Layout& L, Carver& c, i64 n_u, int S, i64 n_owned = -1,
                         bool partitioned = false) {
     const std::size_t start = c.used();
-    L.phase_base = c.base + start;
+    L.phase_base = c.base ? c.base + start : nullptr;
     std::size_t phase = 0;
     auto group = [&](auto&& fn) {
         Carver g{c.base, start};

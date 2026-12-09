@@ -2920,7 +2920,7 @@ def test_host_shards_canonical_precision(monkeypatch, last_weight, cpu_fallback)
             raise MemoryError("sort scratch")
 
         monkeypatch.setattr(_leiden, "_canonicalize", no_scratch)
-    result = _leiden._canonicalize_host_parts(graph, parts, n, units=False)
+    result, _ = _leiden._canonicalize_host_parts(graph, parts, n, units=False)
     assert result.data.dtype == (np.float32 if last_weight == 1.0 else np.float64)
     np.testing.assert_array_equal(result.data, weights.reshape(-1, 2).sum(axis=1, dtype=np.float64))
 
@@ -3352,6 +3352,97 @@ def test_verify_sym_parts_rejects_lower_only():
 
 
 @needs_native
+@pytest.mark.parametrize("indices", [[1, 1, 0, 0], [2, 1, 0, 0]])
+def test_verify_sym_parts_rejects_duplicate_and_unsorted_columns(indices):
+    """Standalone verify_sym_parts(validated=False) rejects duplicate or unsorted columns."""
+    with cp.cuda.Device(0):
+        ip = cp.array([0, 2, 3, 4], dtype=cp.int64)
+        ix = cp.array(indices, dtype=cp.int32)
+        da = cp.array([1.0, 1.0, 1.0, 1.0], dtype=cp.float32)
+    with pytest.raises(ValueError, match="malformed partition CSR"):
+        _leiden._ld.verify_sym_parts(
+            [ip],
+            indices=[ix],
+            data=[da],
+            devices=[0],
+            bounds=[0, 3],
+            use_weights=True,
+            peer=False,
+            validated=False,
+        )
+
+
+@needs_native
+@pytest.mark.two_gpus
+@pytest.mark.parametrize("force_host_fallback", [False, True])
+def test_partitioned_host_prescaled_subnormal_symmetry_and_duplicates(partitions, monkeypatch, force_host_fallback):
+    """2-partition host ingest preserves post-sum clamping and subnormal asymmetry warnings."""
+    n = 64
+    big = float(np.ldexp(1.0, 1023))
+    med = float(2.5 * np.ldexp(1.0, 970))
+    s = float(np.nextafter(0.0, 1.0))
+
+    # Cross-shard edges: 2 <-> 34 (split s + s vs 2*s) and 0 <-> 1 (big), 0 <-> 33 (med).
+    def make_csr(w_2_34: list[float], w_34_2: float) -> sparse.csr_matrix:
+        indptr = np.zeros(n + 1, dtype=np.int32)
+        rows = [
+            (0, [1, 33], [big, med]),
+            (1, [0], [big]),
+            (2, [34] * len(w_2_34), w_2_34),
+            (33, [0], [med]),
+            (34, [2], [w_34_2]),
+        ]
+        by_row = {r: (c, v) for r, c, v in rows}
+        idx_list: list[int] = []
+        val_list: list[float] = []
+        for r in range(n):
+            if r in by_row:
+                c, v = by_row[r]
+                idx_list.extend(c)
+                val_list.extend(v)
+            indptr[r + 1] = len(idx_list)
+        return sparse.csr_matrix(
+            (np.array(val_list, dtype=np.float64), np.array(idx_list, dtype=np.int32), indptr),
+            shape=(n, n),
+        )
+
+    split_sym = make_csr([s, s], 2.0 * s)
+    unsplit_sym = make_csr([2.0 * s], 2.0 * s)
+    split_asym = make_csr([s, s], 3.0 * s)
+
+    partitions(None)
+    expected = native(unsplit_sym, [1.0])
+
+    if force_host_fallback:
+        orig_ld = _leiden._ld
+
+        class _OomCanon:
+            def __getattr__(self, name):
+                if name == "canonicalize":
+
+                    def _oom(*_a, **_kw):
+                        raise MemoryError("forced host canonicalize fallback")
+
+                    return _oom
+                return getattr(orig_ld, name)
+
+        monkeypatch.setattr(_leiden, "_ld", _OomCanon())
+
+    monkeypatch.setattr(_leiden, "_row_bounds", lambda indptr, n_parts: [0, 32, n])
+    partitions(2)
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        got_split = native(split_sym, [1.0], multi_gpu=[0, 1])
+    assert not [w for w in record if "not symmetric" in str(w.message)]
+    assert_same(got_split, expected)
+
+    with pytest.warns(UserWarning, match="not symmetric"):
+        got_asym = native(split_asym, [1.0], multi_gpu=[0, 1])
+    assert np.isfinite(got_asym[0].modularity)
+
+
+@needs_native
 @pytest.mark.two_gpus
 @pytest.mark.parametrize("peer", [True, False])
 def test_partitioned_host_ingest_asymmetric_hash_collision(partitions, monkeypatch, peer):
@@ -3779,6 +3870,8 @@ def test_concurrent_workspace_cache_eviction_stress(monkeypatch):
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
+    prev_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-5)
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
             futs = [pool.submit(worker, tid) for tid in range(8)]
@@ -3788,6 +3881,7 @@ def test_concurrent_workspace_cache_eviction_stress(monkeypatch):
         for d in range(3):
             assert _leiden._cached_bytes_on(d) <= limit
     finally:
+        sys.setswitchinterval(prev_interval)
         _leiden._clear_device_caches()
 
 
