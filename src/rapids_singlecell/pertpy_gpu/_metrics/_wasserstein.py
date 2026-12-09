@@ -56,7 +56,7 @@ def _result_dtype(dtype):
     return np.dtype(np.float64 if dt.kind == "f" and dt.itemsize == 8 else np.float32)
 
 
-def _cost_embedding(embedding, precision):
+def _cost_embedding(embedding, precision, *, sample_idx=None):
     dtype = _result_dtype(embedding.dtype)
     dev_ctx = embedding.device if isinstance(embedding, cp.ndarray) else cp.cuda.Device()
     with dev_ctx:
@@ -84,7 +84,11 @@ def _cost_embedding(embedding, precision):
         # Exclude it from the shared scaling statistics and range check.
         valid = cp.empty(n_rows, dtype=cp.bool_)
         _sk.row_valid(embedding, valid, stream_ptr)
-        valid_rows = cp.flatnonzero(valid)
+        if sample_idx is not None:
+            order = _copy_to_device(sample_idx, embedding.device.id)
+            valid_rows = order[valid[order]]
+        else:
+            valid_rows = cp.flatnonzero(valid)
         if not valid_rows.size:
             return (
                 cp.full(embedding.shape, cp.nan, dtype=cp.float32),
@@ -119,8 +123,8 @@ def _two_array_embedding(X, Y):
     dev = cp.cuda.runtime.getDevice()
     n_x, n_y = len(x_arr), len(y_arr)
     out = cp.empty((n_x + n_y, *x_arr.shape[1:]), dtype=dtype)
-    out[:n_x] = X_to_GPU(x_arr, device=dev)
-    out[n_x:] = X_to_GPU(y_arr, device=dev)
+    out[:n_x] = X_to_GPU(x_arr if isinstance(x_arr, cp.ndarray) else np.asarray(x_arr, dtype=dtype), device=dev)
+    out[n_x:] = X_to_GPU(y_arr if isinstance(y_arr, cp.ndarray) else np.asarray(y_arr, dtype=dtype), device=dev)
     return out, n_x, n_y
 
 
@@ -426,6 +430,7 @@ class WassersteinMetric(BaseMetric):
         pair_right: list[int],
         *,
         device_ids: list[int] | None = None,
+        sample_idx: cp.ndarray | None = None,
     ) -> cp.ndarray:
         """Solve all (i, j) Sinkhorn problems, returning a flat ``(n_pairs,)`` array.
 
@@ -443,7 +448,10 @@ class WassersteinMetric(BaseMetric):
         pl_host = np.asarray(pair_left, dtype=np.int32)
         pr_host = np.asarray(pair_right, dtype=np.int32)
         # Contiguous once on the source; the per-device copies then aren't temporaries.
-        embedding, exponent, emb_half, row_norms = _cost_embedding(embedding, self.precision)
+        embedding, exponent, emb_half, row_norms = _cost_embedding(embedding, self.precision, sample_idx=sample_idx)
+        with embedding.device:
+            emb_ready = cp.cuda.Event(disable_timing=True)
+            emb_ready.record(cp.cuda.get_current_stream())
         # Group sizes to host (one sync) -> all batch planning is host-only.
         sizes_h = np.diff(cat_offsets.get()).astype(np.int32, copy=False)
         n_left = sizes_h[pl_host]
@@ -473,7 +481,11 @@ class WassersteinMetric(BaseMetric):
                 continue
             max_cost = max(int(work[s:e].sum()) for s, e in plans[di])
             with cp.cuda.Device(dev):
+                stage_ready = cp.cuda.Event(disable_timing=True)
+                stage_ready.record(cp.cuda.get_current_stream())
                 streams[dev] = cp.cuda.Stream(non_blocking=True)
+                streams[dev].wait_event(emb_ready)
+                streams[dev].wait_event(stage_ready)
                 with streams[dev]:
                     inputs[dev] = _copy_inputs_to_device(
                         dev, embedding, cat_offsets, cell_indices, emb_half=emb_half, row_norms=row_norms
@@ -930,6 +942,7 @@ class WassersteinMetric(BaseMetric):
         if isinstance(embedding_raw, cp.ndarray) and len(flat_cell_idx) == len(embedding_raw):
             embedding = X_to_GPU(embedding_raw, device=device_ids[0])
             cell_indices = cp.asarray(flat_cell_idx, dtype=cp.int32)
+            sample_idx = cell_indices
         else:
             if isinstance(embedding_raw, cp.ndarray):
                 with embedding_raw.device:
@@ -938,6 +951,7 @@ class WassersteinMetric(BaseMetric):
                 selected = np.asarray(embedding_raw)[flat_cell_idx]
             embedding = X_to_GPU(selected, device=device_ids[0])
             cell_indices = cp.arange(len(embedding), dtype=cp.int32)
+            sample_idx = None
 
         # Deduplicate canonical pairs (i, j) with i < j
         canon_to_flat: dict[tuple[int, int], int] = {}
@@ -959,6 +973,7 @@ class WassersteinMetric(BaseMetric):
             pair_left,
             pair_right,
             device_ids=device_ids,
+            sample_idx=sample_idx,
         )
         flat_cpu = flat.get()
 

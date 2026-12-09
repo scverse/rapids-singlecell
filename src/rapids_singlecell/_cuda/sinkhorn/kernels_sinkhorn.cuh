@@ -105,7 +105,7 @@ __device__ __forceinline__ bool block_reduce_sum2(Acc& v1, Acc& v2) {
 struct Welford {
     double count;
     double mean;
-    double var;
+    double std;
 };
 
 template <typename T>
@@ -125,7 +125,21 @@ welford_from_strided(const T* __restrict__ Cb, int64_t size, int64_t k0,
     const double cnt = static_cast<double>(count);
     if (isfinite(s1) && isfinite(s2)) {
         const double md = s1 / cnt;
-        return {cnt, md, fmax(0.0, s2 / cnt - md * md)};
+        const double var_num = s2 - s1 * md;
+        if (s2 > 0.0 && var_num < 1e-6 * s2) {
+            const double ref2 = ref + md;
+            double c1 = 0.0;
+            double c2 = 0.0;
+            for (int64_t k = k0; k < size; k += stride) {
+                const double d2 = static_cast<double>(Cb[k]) - ref2;
+                c1 += d2;
+                c2 = fma(d2, d2, c2);
+            }
+            const double md2 = c1 / cnt;
+            const double var2 = fmax(0.0, c2 / cnt - md2 * md2);
+            return {cnt, md + md2, sqrt(var2)};
+        }
+        return {cnt, md, sqrt(fmax(0.0, var_num / cnt))};
     }
     double max_abs = 0.0;
     for (int64_t k = k0; k < size; k += stride) {
@@ -145,23 +159,33 @@ welford_from_strided(const T* __restrict__ Cb, int64_t size, int64_t k0,
     }
     const double md_s = ss1 / cnt;
     const double var_s = fmax(0.0, ss2 / cnt - md_s * md_s);
-    return {cnt, md_s * max_abs, (var_s * max_abs) * max_abs};
+    return {cnt, md_s * max_abs, max_abs * sqrt(var_s)};
 }
 
 __device__ __forceinline__ Welford welford_merge(Welford a, Welford b) {
     if (b.count == 0.0) return a;
     if (a.count == 0.0) return b;
     const double n = a.count + b.count;
-    if (!isfinite(a.mean) || !isfinite(a.var) || !isfinite(b.mean) ||
-        !isfinite(b.var)) {
+    if (!isfinite(a.mean) || !isfinite(a.std) || !isfinite(b.mean) ||
+        !isfinite(b.std)) {
         return {n, NAN, NAN};
     }
     const double wa = a.count / n;
     const double wb = b.count / n;
     const double d = b.mean - a.mean;
-    const double mean = a.mean + d * wb;
-    const double var = wa * a.var + wb * b.var + (d * wa) * (d * wb);
-    return {n, mean, var};
+    if (!isfinite(d)) return {n, NAN, NAN};
+    const double scale = fmax(fmax(a.std, b.std), fabs(d));
+    double out_std = 0.0;
+    if (scale > 0.0) {
+        const double inv = 1.0 / scale;
+        const double sa = a.std * inv;
+        const double sb = b.std * inv;
+        const double sd = d * inv;
+        out_std =
+            scale *
+            sqrt(fmax(0.0, wa * sa * sa + wb * sb * sb + (wa * wb) * sd * sd));
+    }
+    return {n, a.mean + d * wb, out_std};
 }
 
 __device__ __forceinline__ Welford warp_reduce_welford(Welford s) {
@@ -170,7 +194,7 @@ __device__ __forceinline__ Welford warp_reduce_welford(Welford s) {
         Welford other;
         other.count = __shfl_down_sync(0xffffffff, s.count, offset);
         other.mean = __shfl_down_sync(0xffffffff, s.mean, offset);
-        other.var = __shfl_down_sync(0xffffffff, s.var, offset);
+        other.std = __shfl_down_sync(0xffffffff, s.std, offset);
         s = welford_merge(s, other);
     }
     return s;
@@ -182,17 +206,17 @@ __device__ __forceinline__ bool block_reduce_welford(Welford& s) {
     s = warp_reduce_welford(s);
     __shared__ double sc[nwarps];
     __shared__ double sm[nwarps];
-    __shared__ double sv[nwarps];
+    __shared__ double ss[nwarps];
     if ((threadIdx.x & 31) == 0) {
         const int w = threadIdx.x >> 5;
         sc[w] = s.count;
         sm[w] = s.mean;
-        sv[w] = s.var;
+        ss[w] = s.std;
     }
     __syncthreads();
     if (threadIdx.x < 32) {
         if (threadIdx.x < nwarps) {
-            s = {sc[threadIdx.x], sm[threadIdx.x], sv[threadIdx.x]};
+            s = {sc[threadIdx.x], sm[threadIdx.x], ss[threadIdx.x]};
         } else {
             s = {0.0, 0.0, 0.0};
         }
@@ -209,14 +233,14 @@ __device__ __forceinline__ void sk_write_auto_eps(Welford s, double ref,
     // A non-finite ground cost makes only this pair's objective undefined.
     // Guard non-finite explicitly because CUDA fmax(NAN, floor) returns floor.
     T e;
-    if (!isfinite(s.mean) || !isfinite(s.var)) {
+    if (!isfinite(s.mean) || !isfinite(s.std)) {
         e = static_cast<T>(NAN);
     } else {
-        const double var = (s.count > 0.0) ? fmax(s.var, 0.0) : 0.0;
-        const T raw = static_cast<T>(static_cast<double>(scale) * sqrt(var));
+        const double std_val = (s.count > 0.0) ? fmax(s.std, 0.0) : 0.0;
+        const T raw = static_cast<T>(static_cast<double>(scale) * std_val);
         if (!isfinite(raw)) {
             e = static_cast<T>(NAN);
-        } else if (var == 0.0) {
+        } else if (std_val == 0.0) {
             // For a constant finite cost matrix C == c, the Sinkhorn solution
             // is independent of eps > 0. Scale the floor only when |c| / floor
             // would overflow before the LSE shift.
@@ -342,7 +366,7 @@ __device__ __forceinline__ void lse_acc(T m, T& rmax, T& rsum) {
     if (m > rmax) {
         rsum = (rsum > T(0) ? rsum * sk_exp<T>(rmax - m) : rsum) + T(1);
         rmax = m;
-    } else {
+    } else if (m != sk_neg<T>() || rmax != sk_neg<T>()) {
         rsum += sk_exp<T>(m - rmax);
     }
 }
@@ -355,6 +379,11 @@ __device__ __forceinline__ void lse_acc4(T v0, T v1, T v2, T v3, T& rmax,
     if (m4 > rmax) {
         if (rsum > T(0)) rsum *= sk_exp<T>(rmax - m4);
         rmax = m4;
+    } else if (rmax == sk_neg<T>()) {
+        if (isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)) {
+            rsum = static_cast<T>(NAN);
+        }
+        return;
     }
     rsum += sk_exp<T>(v0 - rmax) + sk_exp<T>(v1 - rmax) + sk_exp<T>(v2 - rmax) +
             sk_exp<T>(v3 - rmax);
@@ -592,7 +621,7 @@ __global__ void auto_eps_partial_kernel(const T* __restrict__ cost,
         const int64_t slot = ((int64_t)b * blocks_per_pair + sub) * 3;
         partials[slot] = s.count;
         partials[slot + 1] = s.mean;
-        partials[slot + 2] = s.var;
+        partials[slot + 2] = s.std;
     }
 }
 
@@ -985,16 +1014,18 @@ __global__ void finalize_kernel(
     const int n_b = n[b], m_b = m[b];
     const T* fb = f + f_off[b];
     const T* gb = g + g_off[b];
+    const double na = static_cast<double>(n_b > 0 ? n_b : 1);
+    const double nb = static_cast<double>(m_b > 0 ? m_b : 1);
+    const double inv_na = 1.0 / na;
+    const double inv_nb = 1.0 / nb;
     double sf = 0.0, sg = 0.0;
     for (int64_t i = threadIdx.x; i < n_b; i += BLOCK)
-        sf += static_cast<double>(fb[i]);
+        sf += static_cast<double>(fb[i]) * inv_na;
     for (int64_t j = threadIdx.x; j < m_b; j += BLOCK)
-        sg += static_cast<double>(gb[j]);
+        sg += static_cast<double>(gb[j]) * inv_nb;
     if (block_reduce_sum2<double, BLOCK>(sf, sg)) {
-        const double na = static_cast<double>(n_b > 0 ? n_b : 1);
-        const double nb = static_cast<double>(m_b > 0 ? m_b : 1);
         const double e = static_cast<double>(eps[b]);
-        reg[b] = static_cast<T>(sf / na + sg / nb + e * (log(na) + log(nb)));
+        reg[b] = static_cast<T>(sf + sg + e * (log(na) + log(nb)));
     }
 }
 

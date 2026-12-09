@@ -1257,13 +1257,172 @@ def test_solve_pairs_releases_layout_between_rounds(monkeypatch, cupy_pool) -> N
     [
         (np.float32, 1e14, 1e28, 1e-5),
         (np.float64, 1e150, 1e300, 1e-12),
+        (np.float64, 1e154, 1e308, 1e-12),
     ],
 )
-@pytest.mark.parametrize("n_cells", [1, 2])
-def test_constant_large_costs_converge(dtype, coord: float, expected: float, rtol: float, n_cells: int) -> None:
-    """Large constant finite costs scale the auto-eps floor so LSE stays finite."""
-    X = np.zeros((n_cells, 1), dtype=dtype)
-    Y = np.full((n_cells, 1), coord, dtype=dtype)
-    val = Distance(metric="wasserstein")(X, Y)
+@pytest.mark.parametrize("shape", [(1, 1), (1, 2), (2, 2)])
+def test_constant_large_costs_converge(
+    dtype, coord: float, expected: float, rtol: float, shape: tuple[int, int]
+) -> None:
+    """Large constant finite costs scale the auto-eps floor and finalize without overflow."""
+    n_x, n_y = shape
+    X = np.zeros((n_x, 1), dtype=dtype)
+    Y = np.full((n_y, 1), coord, dtype=dtype)
+    out, st = _ragged_solve([(X, Y)], max_iter=200, tol=1e-4)
+    assert bool(st["conv"].all().get())
+    val = float(out[0])
     assert np.isfinite(val)
     np.testing.assert_allclose(val, expected, rtol=rtol)
+
+
+@pytest.mark.two_gpus
+def test_remote_gpu_producer_stream_ordering_malloc_async() -> None:
+    """Private solver stream waits for pending producer writes on embedding's device."""
+    code = """
+import cupy as cp
+import numpy as np
+import pandas as pd
+from anndata import AnnData
+from rapids_singlecell.pertpy_gpu import Distance
+
+cp.cuda.set_allocator(cp.cuda.malloc_async)
+with cp.cuda.Device(1):
+    X_gpu1 = cp.zeros((4, 1), dtype=cp.float32)
+    X_gpu1[2:, 0] = 1.0
+    busy = cp.ones((2048, 2048), dtype=cp.float32)
+    cp.cuda.get_current_stream().synchronize()
+obs = pd.DataFrame({"group": pd.Categorical(["g0", "g0", "g1", "g1"])}).rename(str)
+adata = AnnData(np.zeros((4, 1), dtype=np.float32), obs=obs)
+adata.obsm["X_pca"] = X_gpu1
+
+with cp.cuda.Device(0):
+    dist = Distance(metric="wasserstein")
+    with cp.cuda.Device(1):
+        _ = busy @ busy
+        X_gpu1[2:, 0] = 4.0
+    pw = dist.pairwise(adata, "group", multi_gpu=[1])
+np.testing.assert_allclose(pw.loc["g0", "g1"], 16.0, rtol=1e-5)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_float16_contrast_alternating_rows_cupy_matches_numpy() -> None:
+    """Full-selection GPU FP16 contrast samples in flat_cell_idx order, matching NumPy."""
+    rng = np.random.default_rng(0)
+    n = 512
+    emb = np.empty((n, 1), dtype=np.float32)
+    emb[0::2, 0] = rng.uniform(-1.0, 1.0, size=n // 2)
+    emb[1::2, 0] = rng.choice([-1000.0, 1000.0], size=n // 2)
+    obs = pd.DataFrame({"group": pd.Categorical(["A" if i % 2 == 0 else "B" for i in range(n)])}).rename(str)
+    contrasts = pd.DataFrame({"group": ["B"], "reference": ["A"]})
+    dist = Distance(metric="wasserstein", precision="float16")
+
+    adata_np = AnnData(np.zeros((n, 1), dtype=np.float32), obs=obs)
+    adata_np.obsm["X_pca"] = emb
+    res_np = dist.contrast_distances(adata_np, contrasts, multi_gpu=False)
+
+    adata_cp = AnnData(np.zeros((n, 1), dtype=np.float32), obs=obs)
+    adata_cp.obsm["X_pca"] = cp.asarray(emb)
+    res_cp = dist.contrast_distances(adata_cp, contrasts, multi_gpu=False)
+
+    np.testing.assert_allclose(res_cp["wasserstein"].iloc[0], res_np["wasserstein"].iloc[0], rtol=1e-6)
+
+
+@pytest.mark.parametrize("blocks_per_pair", [1, 4])
+def test_auto_eps_outlier_first_invariance(blocks_per_pair: int) -> None:
+    """Outlier at index 0 gives the same auto_eps as at index 1 on long shifted sums."""
+    n_elem = 4_194_304
+    const_val = 1.10175
+    expected_eps = 0.05 * const_val * np.sqrt(n_elem - 1) / n_elem
+    cost_off = cp.asarray([0], dtype=cp.int64)
+    n_d = cp.asarray([1], dtype=cp.int32)
+    m_d = cp.asarray([n_elem], dtype=cp.int32)
+    eps_d = cp.empty(1, dtype=cp.float64)
+    la_d = cp.empty(1, dtype=cp.float64)
+    lb_d = cp.empty(1, dtype=cp.float64)
+    conv_d = cp.empty(1, dtype=cp.int32)
+    partials = cp.empty(3 * blocks_per_pair, dtype=cp.float64) if blocks_per_pair > 1 else None
+
+    results = []
+    for zero_pos in (0, 1):
+        c = cp.full(n_elem, const_val, dtype=cp.float64)
+        c[zero_pos] = 0.0
+        _sk.auto_eps(
+            c,
+            cost_off,
+            n_d,
+            m_d,
+            0.05,
+            1e-12,
+            eps_d,
+            la_d,
+            lb_d,
+            conv_d,
+            partials=partials,
+            blocks_per_pair=blocks_per_pair,
+        )
+        results.append(float(eps_d[0]))
+    np.testing.assert_allclose(results[0], expected_eps, rtol=1e-8)
+    np.testing.assert_allclose(results[1], expected_eps, rtol=1e-8)
+
+
+@pytest.mark.parametrize(
+    ("y_coords", "expected_eps", "expected_dist"),
+    [
+        ([0.0] * 31 + [2e77], 0.05 * 4e154 * np.sqrt(31.0) / 32.0, 1.25e153),
+        ([0.0, 1e100], 2.5e198, 5e199),
+    ],
+)
+def test_auto_eps_scaled_std_avoids_intermediate_var_overflow(
+    y_coords: list[float], expected_eps: float, expected_dist: float
+) -> None:
+    """Scaled-std Welford summaries keep intermediate variances finite through 1e200."""
+    X = np.array([[0.0]], dtype=np.float64)
+    Y = np.array([[v] for v in y_coords], dtype=np.float64)
+    costs = cp.asarray([v * v for v in y_coords], dtype=cp.float64)
+    cost_off = cp.asarray([0], dtype=cp.int64)
+    n_d = cp.asarray([1], dtype=cp.int32)
+    m_d = cp.asarray([len(y_coords)], dtype=cp.int32)
+    eps_d = cp.empty(1, dtype=cp.float64)
+    la_d = cp.empty(1, dtype=cp.float64)
+    lb_d = cp.empty(1, dtype=cp.float64)
+    conv_d = cp.empty(1, dtype=cp.int32)
+    for blocks_per_pair in (1, 4):
+        partials = cp.empty(3 * blocks_per_pair, dtype=cp.float64) if blocks_per_pair > 1 else None
+        _sk.auto_eps(
+            costs,
+            cost_off,
+            n_d,
+            m_d,
+            0.05,
+            1e-12,
+            eps_d,
+            la_d,
+            lb_d,
+            conv_d,
+            partials=partials,
+            blocks_per_pair=blocks_per_pair,
+        )
+        np.testing.assert_allclose(float(eps_d[0]), expected_eps, rtol=1e-12)
+
+    out, st = _ragged_solve([(X, Y)], max_iter=200, tol=1e-4)
+    assert bool(st["conv"].all().get())
+    np.testing.assert_allclose(float(out[0]), expected_dist, rtol=1e-10)
+
+
+@pytest.mark.parametrize("tier1", [False, True])
+def test_lse_preserves_neg_inf_identity_fixed_small_eps(tier1: bool) -> None:
+    """Fixed small eps with -inf off-diagonal terms converges cleanly in Tier 1 & Tier 2."""
+    n_pairs = max(96, _sk.device_limits(0)[0] // 2) if tier1 else 1
+    x = np.array([[0.0], [1e15]], dtype=np.float32)
+    out, st = _ragged_solve([(x, x)] * n_pairs, eps=1e-12, max_iter=200, tol=1e-4)
+    assert bool(st["conv"].all().get())
+    np.testing.assert_allclose(out.get(), np.log(2.0) * 1e-12, rtol=1e-4)
+
+
+def test_two_array_longdouble() -> None:
+    """NumPy longdouble inputs cast on host before GPU upload."""
+    X = np.zeros((2, 2), dtype=np.longdouble)
+    Y = np.ones((2, 2), dtype=np.longdouble)
+    val = Distance(metric="wasserstein")(X, Y)
+    np.testing.assert_allclose(val, 2.0, rtol=1e-5)
