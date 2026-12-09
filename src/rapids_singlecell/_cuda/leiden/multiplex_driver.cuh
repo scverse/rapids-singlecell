@@ -335,7 +335,7 @@ __global__ void mpx_comm_pen_kernel(const MpxKAcc* __restrict__ K,
 
 inline double mpx_compute_quality(const i64* indptr, const int* indices,
                                   const double* data, const MpxKAcc* k_acc,
-                                  const double* k_norm, bool has_subfloor,
+                                  const double* k_sub, bool has_subfloor,
                                   const double* alpha, i64 n, i64 nnz, int L,
                                   const int* P, i64 C, MpxWorkspace& ws,
                                   cudaStream_t s) {
@@ -376,7 +376,8 @@ inline double mpx_compute_quality(const i64* indptr, const int* indices,
     }
 
     mpx_compute_K_from_P(n, L, C, P, k_acc, K, nullptr, ws, s, nullptr, nullptr,
-                         nullptr, has_subfloor ? k_norm : nullptr, K_f64, true);
+                         nullptr, has_subfloor ? k_sub : nullptr, K_f64,
+                         nullptr, false);
     mpx_comm_pen_kernel<<<grid_items(C), kBlock, 0, s>>>(K, K_f64, alpha, C, L,
                                                          pen_c);
     CUDA_CHECK_LAST_ERROR(mpx_comm_pen_kernel);
@@ -403,8 +404,13 @@ struct MpxCoarseLevel {
     MpxDevBuf indices;
     MpxDevBuf data;
     MpxDevBuf k_acc;
+    MpxDevBuf k_sub;
     MpxDevBuf k_norm;
     MpxDevBuf P;
+
+    explicit MpxCoarseLevel(cudaStream_t s = nullptr)
+        : indptr(s), indices(s), data(s), k_acc(s), k_sub(s), k_norm(s), P(s) {
+    }
 };
 
 __global__ void mpx_agg_project_p_kernel(const u64* __restrict__ sorted_rv,
@@ -582,6 +588,10 @@ struct MpxAggChunkOut {
     MpxDevBuf h_buf;
     MpxDevBuf w_buf;
     i64 n_uniq = 0;
+
+    explicit MpxAggChunkOut(cudaStream_t s = nullptr)
+        : g_buf(s), h_buf(s), w_buf(s) {
+    }
 };
 
 // Sort+reduce (ka[0..count), va[0..count)) into chunk output (g, h, w).
@@ -589,7 +599,7 @@ inline MpxAggChunkOut mpx_agg_sort_reduce_chunk(u64* ka, u64* kb, double* va,
                                                 double* vb, i64 count,
                                                 MpxWorkspace& ws,
                                                 cudaStream_t s) {
-    MpxAggChunkOut out;
+    MpxAggChunkOut out(s);
     if (count <= 0) return out;
 
     int* d_flg = ws.i32_a.as<int>(static_cast<std::size_t>(count + 1));
@@ -737,7 +747,7 @@ inline void mpx_merge_giant_partials(std::vector<MpxAggChunkOut>& partials,
         }
         if (slices.empty()) continue;
 
-        MpxAggChunkOut acc;
+        MpxAggChunkOut acc(s);
         std::size_t si = 0;
         while (si < slices.size()) {
             if (acc.n_uniq == 0 && slices.size() - si == 1 &&
@@ -801,30 +811,36 @@ inline void mpx_merge_giant_partials(std::vector<MpxAggChunkOut>& partials,
 
 inline MpxCoarseLevel mpx_aggregate(const i64* indptr, const int* indices,
                                     const double* data, const MpxKAcc* k_acc,
-                                    const double* k_norm, bool has_subfloor,
+                                    const double* k_sub, bool has_subfloor,
                                     const int* P_fine, const int* R, i64 n,
                                     i64 nnz, int L, i64 n_next, i64 C_fine,
                                     MpxWorkspace& ws, cudaStream_t s) {
-    MpxCoarseLevel lvl;
+    MpxCoarseLevel lvl(s);
     lvl.n = n_next;
     lvl.C = C_fine;
 
     MpxKAcc* k_next =
         lvl.k_acc.as<MpxKAcc>(static_cast<std::size_t>(n_next) * L);
+    double* ksub_next =
+        has_subfloor
+            ? lvl.k_sub.as<double>(static_cast<std::size_t>(n_next) * L)
+            : nullptr;
     double* kn_next =
         lvl.k_norm.as<double>(static_cast<std::size_t>(n_next) * L);
     int* p_next = lvl.P.as<int>(static_cast<std::size_t>(n_next));
     i64* ip_next = lvl.indptr.as<i64>(static_cast<std::size_t>(n_next + 1));
 
-    // Step 1: contract k_acc[n, L] -> k_next[n_next, L] and preserve grouping.
+    // Step 1: contract (k_acc, k_sub) -> (k_next, ksub_next, kn_next) and
+    // preserve grouping.
     u64* tmp_sorted = nullptr;
     i64* tmp_cstart = nullptr;
     i64* tmp_cend = nullptr;
     mpx_compute_K_from_P(n, L, n_next, R, k_acc, k_next, nullptr, ws, s,
                          &tmp_sorted, &tmp_cstart, &tmp_cend,
-                         has_subfloor ? k_norm : nullptr, kn_next);
+                         has_subfloor ? k_sub : nullptr, ksub_next, kn_next,
+                         has_subfloor);
 
-    MpxDevBuf mem_sorted_buf, mem_cstart_buf, mem_cend_buf;
+    MpxDevBuf mem_sorted_buf(s), mem_cstart_buf(s), mem_cend_buf(s);
     u64* mem_sorted = mem_sorted_buf.as<u64>(static_cast<std::size_t>(n));
     i64* mem_cstart = mem_cstart_buf.as<i64>(static_cast<std::size_t>(n_next));
     i64* mem_cend = mem_cend_buf.as<i64>(static_cast<std::size_t>(n_next));
@@ -1445,7 +1461,8 @@ inline nb::tuple run_multiplex_leiden(
     int* d_labels_out = labels_out.data();
 
     MpxWorkspace ws(s);
-    MpxDevBuf P_cur_buf(s), P_best_buf(s), P_cand_buf(s), k_acc0_buf(s);
+    MpxDevBuf P_cur_buf(s), P_best_buf(s), P_cand_buf(s), k_acc0_buf(s),
+        k_sub0_buf(s);
     int* P_cur =
         (n > 0) ? P_cur_buf.as<int>(static_cast<std::size_t>(n)) : nullptr;
     int* P_best =
@@ -1455,6 +1472,7 @@ inline nb::tuple run_multiplex_leiden(
     MpxKAcc* d_kacc0 =
         (n > 0) ? k_acc0_buf.as<MpxKAcc>(static_cast<std::size_t>(n) * L)
                 : nullptr;
+    double* d_ksub0 = nullptr;
 
     i64 best_C = n;
     double best_Q = 0.0;
@@ -1488,6 +1506,13 @@ inline nb::tuple run_multiplex_leiden(
             mpx_throw_validation_error(h_flags[1], "multiplex_leiden");
             if (n == 0) return;
             const bool has_subfloor = (h_flags[0] != 0u);
+            if (has_subfloor) {
+                d_ksub0 =
+                    k_sub0_buf.as<double>(static_cast<std::size_t>(n) * L);
+                mpx_init_k_sub_kernel<<<grid_items(n * L), kBlock, 0, s>>>(
+                    d_knorm, d_kacc0, n * L, d_ksub0);
+                CUDA_CHECK_LAST_ERROR(mpx_init_k_sub_kernel);
+            }
 
             // Isolated graph (nnz == 0): every vertex is its own community.
             if (nnz == 0) {
@@ -1496,7 +1521,7 @@ inline nb::tuple run_multiplex_leiden(
                 CUDA_CHECK_LAST_ERROR(mpx_iota_kernel);
                 best_C = n;
                 best_Q = mpx_compute_quality(
-                    d_indptr, d_indices, d_data, d_kacc0, d_knorm, has_subfloor,
+                    d_indptr, d_indices, d_data, d_kacc0, d_ksub0, has_subfloor,
                     d_alpha, n, 0, L, d_labels_out, n, ws, s);
                 cuda_check(cudaStreamSynchronize(s),
                            "multiplex_leiden: sync empty");
@@ -1520,7 +1545,7 @@ inline nb::tuple run_multiplex_leiden(
                     "multiplex_leiden: copy init P_best");
                 best_C = C_cur;
                 best_Q = mpx_compute_quality(
-                    d_indptr, d_indices, d_data, d_kacc0, d_knorm, has_subfloor,
+                    d_indptr, d_indices, d_data, d_kacc0, d_ksub0, has_subfloor,
                     d_alpha, n, nnz, L, P_best, best_C, ws, s);
                 has_best = true;
             } else {
@@ -1535,7 +1560,7 @@ inline nb::tuple run_multiplex_leiden(
                     mpx_rank_labels(P_cur, n, C_cur, P_best, ws, s);
                     best_C = C_cur;
                     best_Q = mpx_compute_quality(d_indptr, d_indices, d_data,
-                                                 d_kacc0, d_knorm, has_subfloor,
+                                                 d_kacc0, d_ksub0, has_subfloor,
                                                  d_alpha, n, nnz, L, P_best,
                                                  best_C, ws, s);
                 }
@@ -1567,7 +1592,7 @@ inline nb::tuple run_multiplex_leiden(
                 // Coarsening hierarchy: move -> refine -> aggregate.
                 std::vector<MpxDevBuf> level_maps;
                 std::vector<i64> level_ns;
-                MpxCoarseLevel coarse;
+                MpxCoarseLevel coarse(s);
                 bool on_coarse = false;
 
                 const i64* cur_ip = d_indptr;
@@ -1575,6 +1600,7 @@ inline nb::tuple run_multiplex_leiden(
                 const double* cur_da = d_data;
                 const MpxKAcc* cur_kn = d_kacc0;
                 const double* cur_kn_f64 = d_knorm;
+                const double* cur_ksub = d_ksub0;
                 int* cur_P = P_work;
                 i64 cur_n = n;
                 i64 cur_nnz = nnz;
@@ -1583,7 +1609,7 @@ inline nb::tuple run_multiplex_leiden(
                 for (int lvl = 0; lvl < kMaxLevels; ++lvl) {
                     const int move_sweeps = (lvl == 0) ? 4 : 16;
                     auto [C_after, moves] = mpx_local_move(
-                        cur_ip, cur_ix, cur_da, cur_kn, cur_kn_f64,
+                        cur_ip, cur_ix, cur_da, cur_kn, cur_kn_f64, cur_ksub,
                         has_subfloor, d_alpha, cur_n, L, cur_P, cur_C, s64,
                         static_cast<u32>(it), static_cast<u32>(lvl), kPhaseDown,
                         move_sweeps, ws, s);
@@ -1592,11 +1618,11 @@ inline nb::tuple run_multiplex_leiden(
 
                     MpxDevBuf R_buf(s);
                     int* R_lvl = R_buf.as<int>(static_cast<std::size_t>(cur_n));
-                    i64 n_next =
-                        mpx_refine(cur_ip, cur_ix, cur_da, cur_kn, cur_kn_f64,
-                                   has_subfloor, d_alpha, cur_n, L, cur_P,
-                                   cur_C, R_lvl, s64, static_cast<u32>(it),
-                                   static_cast<u32>(lvl), ws, s);
+                    i64 n_next = mpx_refine(cur_ip, cur_ix, cur_da, cur_kn,
+                                            cur_kn_f64, cur_ksub, has_subfloor,
+                                            d_alpha, cur_n, L, cur_P, cur_C,
+                                            R_lvl, s64, static_cast<u32>(it),
+                                            static_cast<u32>(lvl), ws, s);
 
                     if (n_next >= cur_n) {
                         // Fallback: connected components of cur_P.
@@ -1611,10 +1637,9 @@ inline nb::tuple run_multiplex_leiden(
                         if (n_next >= cur_n) break;
                     }
 
-                    MpxCoarseLevel next_lvl =
-                        mpx_aggregate(cur_ip, cur_ix, cur_da, cur_kn,
-                                      cur_kn_f64, has_subfloor, cur_P, R_lvl,
-                                      cur_n, cur_nnz, L, n_next, cur_C, ws, s);
+                    MpxCoarseLevel next_lvl = mpx_aggregate(
+                        cur_ip, cur_ix, cur_da, cur_kn, cur_ksub, has_subfloor,
+                        cur_P, R_lvl, cur_n, cur_nnz, L, n_next, cur_C, ws, s);
 
                     level_maps.push_back(std::move(R_buf));
                     level_ns.push_back(cur_n);
@@ -1626,6 +1651,8 @@ inline nb::tuple run_multiplex_leiden(
                     cur_da = coarse.data.data<double>();
                     cur_kn = coarse.k_acc.data<MpxKAcc>();
                     cur_kn_f64 = coarse.k_norm.data<double>();
+                    cur_ksub =
+                        has_subfloor ? coarse.k_sub.data<double>() : nullptr;
                     cur_P = coarse.P.data<int>();
                     cur_n = coarse.n;
                     cur_nnz = coarse.nnz;
@@ -1656,12 +1683,12 @@ inline nb::tuple run_multiplex_leiden(
                         src_p = dst_p;
                     }
                     // Free coarse level and maps before level-0 polish.
-                    coarse = MpxCoarseLevel{};
+                    coarse = MpxCoarseLevel(s);
                     level_maps.clear();
 
                     // Level-0 boundary polish.
                     auto [C_pol, pol_moves] = mpx_local_move(
-                        d_indptr, d_indices, d_data, d_kacc0, d_knorm,
+                        d_indptr, d_indices, d_data, d_kacc0, d_knorm, d_ksub0,
                         has_subfloor, d_alpha, n, L, P_work, cur_C, s64,
                         static_cast<u32>(it), 0u, kPhaseUp, 4, ws, s);
                     cur_C = C_pol;
@@ -1672,7 +1699,7 @@ inline nb::tuple run_multiplex_leiden(
                                                nnz, P_work, ws, s);
                 mpx_rank_labels(P_work, n, C_new, P_cand, ws, s);
                 const double Q_new = mpx_compute_quality(
-                    d_indptr, d_indices, d_data, d_kacc0, d_knorm, has_subfloor,
+                    d_indptr, d_indices, d_data, d_kacc0, d_ksub0, has_subfloor,
                     d_alpha, n, nnz, L, P_cand, C_new, ws, s);
 
                 const double tol_q = 1e-6 * std::max(std::abs(best_Q), 1e-12);

@@ -337,34 +337,51 @@ def test_multiplex_strength_cancellation_preserves_residual():
 def test_multiplex_strength_cancellation_heavy_delta_path():
     # Exercise mpx_apply_k_deltas_heavy_kernel (> kMpxHeavyRunLen = 4096 deltas
     # on one community in ONE sub-round) WITH has_subfloor == True (K_f64 != nullptr):
-    # 20000 movers leaving connected community 0 puts ~5000 > 4096 deltas on
-    # community 0 per sub-round while a ~2**-61-strength vertex (v_weak, in K)
-    # remains, and a separate community {v_sub_big, v_sub} leaves a sub-floor
-    # ~2**-82-strength vertex (v_sub, < 2**-73, in K_f64) behind.
-    n_pairs = 20000
-    v_weak = 2 * n_pairs
-    v_partner = v_weak + 1
-    v_sub_anchor = v_partner + 1
+    # 32768 (= 2**15) movers leave community 0 (~8192 > 4096 deltas/sub-round)
+    # while v_stay (k_norm = 2**-58, exact in 128-bit K) remains. vol_0 == 8.0
+    # bit-exact, so each pair_u has k_norm = 2**-18 (sum = 0.125) and initial
+    # K[0] = 0.125 + 2**-58. Replacing the 128-bit update in
+    # mpx_apply_k_deltas_heavy_kernel with FP64 rounds K[0] to 0.0 after all
+    # pair_u leave; deciding vertex v_dec has small own strength k_norm = 2**-58
+    # so under FP64 K[0]=0 its gain/mag = 1.0 >> 64*DBL_EPSILON would wrongly merge!
+    n_pairs = 1 << 15
+    v_stay = 2 * n_pairs
+    v_dec = v_stay + 1
+    v_hub0 = v_dec + 1
+    v_hub1 = v_hub0 + 1
+    v_sub_anchor = v_hub1 + 1
     v_sub_big = v_sub_anchor + 1
     v_sub = v_sub_big + 1
     v_sub_partner = v_sub + 1
     n = v_sub_partner + 1
     pair_u = np.arange(0, 2 * n_pairs, 2, dtype=np.int64)
     pair_v = pair_u + 1
-    w_pair = 1.0 / n_pairs  # total weight across pairs = 1.0 (vol contribution = 2.0)
-    # vol_0 ~= 8.0: k_norm[v_partner] ~= 0.125, k_norm[v_weak] ~= 2**-61 (in K),
-    # k_norm[v_sub_partner] ~= 0.125, k_norm[v_sub] ~= 2**-82 < 2**-73 (in K_f64).
-    eps = 2.0**-58
-    eps_chain = 2.0**-65
+    w_pair = 2.0**-15  # 32768 pairs -> vol contribution 2.0
+    # vol_0 == 8.0 bit-exact (2.0 from pairs + 6.0 from three unit edges; tiny
+    # edges are <= 2**-55 < 0.5*ULP(8.0)). k_norm[v_stay] = k_norm[v_dec] =
+    # 2**-58, k_norm[v_sub] = 2**-82 < 2**-73 (sub-floor).
+    # For v_dec -> {v_stay} with gamma_0 = 10.0:
+    #   true pen = 10 * 2**-58 * 2**-58 = 10 * 2**-116,
+    #   e_t = 5 * 2**-116 -> exact gain = -5 * 2**-116 (rejected),
+    #   FP64 K[0]=0 -> gain = +5 * 2**-116, gain/mag = 1.0 (false merge!).
+    w_stay_hub = 2.0**-55
+    w_sd = 40.0 * (2.0**-116)
+    w_tiny = 2.0**-200  # connects community 0 & re-activates v_dec in sweep 1
     eps_sub = 2.0**-80
     chain_u = np.concatenate([pair_u[:-1], [pair_u[-1]]])
-    chain_v = np.concatenate([pair_u[1:], [v_weak]])
+    chain_v = np.concatenate([pair_u[1:], [v_stay]])
+    trig_u = np.full(64, v_dec, dtype=np.int64)
+    trig_v = pair_u[:64]
     extra_r = np.array(
         [
-            0,
-            v_partner,
-            v_weak,
-            v_partner,
+            v_hub0,
+            v_hub1,
+            v_stay,
+            v_hub0,
+            v_dec,
+            v_hub1,
+            v_stay,
+            v_dec,
             v_sub_anchor,
             v_sub_big,
             v_sub_big,
@@ -378,10 +395,14 @@ def test_multiplex_strength_cancellation_heavy_delta_path():
     )
     extra_c = np.array(
         [
-            v_partner,
-            0,
-            v_partner,
-            v_weak,
+            v_hub1,
+            v_hub0,
+            v_hub0,
+            v_stay,
+            v_hub1,
+            v_dec,
+            v_dec,
+            v_stay,
             v_sub_big,
             v_sub_anchor,
             v_sub_partner,
@@ -394,12 +415,36 @@ def test_multiplex_strength_cancellation_heavy_delta_path():
         dtype=np.int64,
     )
     extra_d = np.array(
-        [1.0, 1.0, eps, eps, 1.0, 1.0, 1.0, 1.0, eps_sub, eps_sub, eps_sub, eps_sub],
+        [
+            1.0,
+            1.0,
+            w_stay_hub,
+            w_stay_hub,
+            w_stay_hub,
+            w_stay_hub,
+            w_sd,
+            w_sd,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            eps_sub,
+            eps_sub,
+            eps_sub,
+            eps_sub,
+        ],
         dtype=np.float64,
     )
-    r0 = np.concatenate([pair_u, pair_v, chain_u, chain_v, extra_r])
-    c0 = np.concatenate([pair_v, pair_u, chain_v, chain_u, extra_c])
-    d0 = np.concatenate([np.full(2 * n_pairs, w_pair), np.full(2 * chain_u.size, eps_chain), extra_d])
+    r0 = np.concatenate([pair_u, pair_v, chain_u, chain_v, trig_u, trig_v, extra_r])
+    c0 = np.concatenate([pair_v, pair_u, chain_v, chain_u, trig_v, trig_u, extra_c])
+    d0 = np.concatenate(
+        [
+            np.full(2 * n_pairs, w_pair),
+            np.full(2 * chain_u.size, w_tiny),
+            np.full(2 * trig_u.size, w_tiny),
+            extra_d,
+        ]
+    )
     layer0 = sparse.csr_matrix((d0, (r0, c0)), shape=(n, n), dtype=np.float64)
 
     r1 = np.concatenate([pair_u, pair_v, [v_sub_anchor, v_sub_big]])
@@ -409,13 +454,15 @@ def test_multiplex_strength_cancellation_heavy_delta_path():
 
     init = np.empty(n, dtype=np.int32)
     init[pair_u] = 0
-    init[v_weak] = 0
+    init[v_stay] = 0
     init[pair_v] = np.arange(1, n_pairs + 1, dtype=np.int32)
-    init[v_partner] = n_pairs + 1
-    init[v_sub_anchor] = n_pairs + 2
-    init[v_sub_big] = n_pairs + 3
-    init[v_sub] = n_pairs + 3
-    init[v_sub_partner] = n_pairs + 4
+    init[v_dec] = n_pairs + 1
+    init[v_hub0] = n_pairs + 2
+    init[v_hub1] = n_pairs + 3
+    init[v_sub_anchor] = n_pairs + 4
+    init[v_sub_big] = n_pairs + 5
+    init[v_sub] = n_pairs + 5
+    init[v_sub_partner] = n_pairs + 6
 
     result = leiden_multiplex(
         [layer0, layer1],
@@ -427,8 +474,8 @@ def test_multiplex_strength_cancellation_heavy_delta_path():
         initial_membership=init,
     )
     labels = result.membership
-    # Cancellation residual (K) prevents false merge of v_weak with v_partner.
-    assert labels[v_weak] != labels[v_partner]
+    # Exact 128-bit heavy-delta residual K[0]=2**-58 prevents false merge of v_dec with v_stay.
+    assert labels[v_dec] != labels[v_stay]
     # Sub-floor residual (K_f64) prevents false merge of v_sub with v_sub_partner.
     assert labels[v_sub_anchor] == labels[v_sub_big]
     assert labels[v_sub] != labels[v_sub_partner]
@@ -790,6 +837,24 @@ def test_multiplex_asymmetric_fp64_halving_scale_propagation():
     assert res4.membership[0] != res4.membership[2]
     assert res4.quality == pytest.approx(1.0)
 
+    # Mirrored case with layer_weight=2.0 on other4 (mass 8.0 > 6.0):
+    # With exact scale_exp=1: {{0,2},{1,3}} wins uniquely with Q=+1.0.
+    # If scale_exp were doubled (mass 12.0 > 8.0), {{0,1},{2,3}} would wrongly win.
+    with pytest.warns(UserWarning, match="not symmetric"):
+        res4_mirror = leiden_multiplex(
+            [arc4, other4],
+            [1.0, 1.0],
+            [2.0**-1023, 2.0],
+            use_weights=True,
+            n_iterations=2,
+            rng=np.random.default_rng(0),
+        )
+    assert res4_mirror.n_clusters == 2
+    assert res4_mirror.membership[0] == res4_mirror.membership[2]
+    assert res4_mirror.membership[1] == res4_mirror.membership[3]
+    assert res4_mirror.membership[0] != res4_mirror.membership[1]
+    assert res4_mirror.quality == pytest.approx(1.0)
+
 
 def test_multiplex_cancelling_huge_layer_qualities():
     # Two identical symmetric 1e308 layers (vol = 2e308 > DBL_MAX) with
@@ -1071,3 +1136,137 @@ def test_multiplex_native_bindings_reject_wrong_gpu():
             _leiden._ld.multiplex_layer_modularity(ip0, ix0, da0, True, lbl1, 1, k_out0, 1.0, 1.0, stream)
         with pytest.raises(ValueError, match="device"):
             _leiden._ld.multiplex_layer_modularity(ip0, ix0, da0, True, lbl0, 1, k_out1, 1.0, 1.0, stream)
+
+
+def test_multiplex_contraction_preserves_subfloor_with_nonzero_kacc():
+    # Contracting a (k_norm = 2**-72, k_acc != 0) with b (k_norm = 2**-75,
+    # sub-floor k_sub != 0) creates super-vertex U with both k_acc[U] = 2**-72
+    # and k_sub[U] = 2**-75. At the next level, vertex v (k_norm = 2**-72) has
+    # edge weight (17/4) * (2**-72)**2 to U with gamma_0 = 4.0:
+    #   true gain = (17/4 - 4*(1 + 1/8)) * 2**-144 = -(1/4)*2**-144 = -2**-146 < 0
+    #   dropped-k_sub gain = (17/4 - 4*1) * 2**-144 = +2**-146 > 0 (false merge!).
+    # Vertices: 0=a, 1=b, 2=v, 3=h0, 4=h1.
+    a_k = 2.0**-72
+    b_k = 2.0**-75
+    w_av = 2.0 * (17.0 / 4.0) * (a_k * a_k)  # vol_0 == 2.0 -> e_t = (17/4)*a_k^2
+    r0 = np.array([3, 4, 0, 3, 1, 3, 2, 4, 0, 2], dtype=np.int64)
+    c0 = np.array([4, 3, 3, 0, 3, 1, 4, 2, 2, 0], dtype=np.int64)
+    d0 = np.array([1.0, 1.0, 2.0 * a_k, 2.0 * a_k, 2.0 * b_k, 2.0 * b_k, 2.0 * a_k, 2.0 * a_k, w_av, w_av])
+    layer0 = sparse.csr_matrix((d0, (r0, c0)), shape=(5, 5), dtype=np.float64)
+    # Layer 1 binds {a, b} so they contract into one super-vertex U at level 1.
+    layer1 = sparse.csr_matrix(([1.0, 1.0], ([0, 1], [1, 0])), shape=(5, 5), dtype=np.float64)
+    init = np.array([0, 0, 1, 2, 3], dtype=np.int32)
+
+    for seed in range(4):
+        res = leiden_multiplex(
+            [layer0, layer1],
+            [4.0, 0.0],
+            [1.0, 1.0],
+            use_weights=True,
+            n_iterations=2,
+            rng=np.random.default_rng(seed),
+            initial_membership=init,
+        )
+        assert res.membership[0] == res.membership[1]
+        assert res.membership[2] != res.membership[0]
+
+
+def test_multiplex_subfloor_removal_preserves_smaller_survivor():
+    # Community 0 starts with {big_sub (2**-80), small_sub (2**-160)}. When
+    # big_sub leaves to join anchor (via layer 1), incremental K_f64 subtraction
+    # would compute 2**-80 - 2**-80 = 0.0 and erase small_sub's 2**-160 mass.
+    # Subsequent move of dec (k_norm = 2**-160) into community 0 has e_t =
+    # 2 * 2**-320 vs true penalty 4 * 2**-320 -> gain = -2 * 2**-320 < 0
+    # (rejected), whereas K_f64 = 0 would give gain/mag = 0.20 (false merge!).
+    # Vertices: 0=big_sub, 1=small_sub, 2=anchor, 3=dec, 4=h0, 5=h1.
+    k_big = 2.0**-80
+    k_small = 2.0**-160
+    w_ds = 2.0 * (2.0 * k_small * k_small)  # vol_0 == 2.0 -> e_t = 2 * 2**-320
+    w_tiny = 2.0**-500  # connects {big_sub, small_sub} & activates dec
+    r0 = np.array([4, 5, 0, 4, 1, 4, 3, 5, 1, 3, 0, 1, 0, 3], dtype=np.int64)
+    c0 = np.array([5, 4, 4, 0, 4, 1, 5, 3, 3, 1, 1, 0, 3, 0], dtype=np.int64)
+    d0 = np.array(
+        [
+            1.0,
+            1.0,
+            2.0 * k_big,
+            2.0 * k_big,
+            2.0 * k_small,
+            2.0 * k_small,
+            2.0 * k_small,
+            2.0 * k_small,
+            w_ds,
+            w_ds,
+            w_tiny,
+            w_tiny,
+            w_tiny,
+            w_tiny,
+        ],
+        dtype=np.float64,
+    )
+    layer0 = sparse.csr_matrix((d0, (r0, c0)), shape=(6, 6), dtype=np.float64)
+    layer1 = sparse.csr_matrix(([1.0, 1.0], ([0, 2], [2, 0])), shape=(6, 6), dtype=np.float64)
+    init = np.array([0, 0, 1, 2, 3, 4], dtype=np.int32)
+
+    for seed in range(4):
+        res = leiden_multiplex(
+            [layer0, layer1],
+            [4.0, 0.0],
+            [1.0, 1.0],
+            use_weights=True,
+            n_iterations=1,
+            rng=np.random.default_rng(seed),
+            initial_membership=init,
+        )
+        assert res.membership[0] == res.membership[2]
+        assert res.membership[1] != res.membership[0]
+        assert res.membership[3] != res.membership[1]
+
+
+def test_multiplex_unit_star_2049_touched_slab_clearing():
+    # 2,049-vertex unit star stresses multi-block concurrent touched-community
+    # clearing in both mpx_clear_touched_comm_slab_kernel and
+    # mpx_refine_clear_touched_slab_kernel (checked under compute-sanitizer racecheck).
+    n = 2049
+    leaves = np.arange(1, n, dtype=np.int64)
+    hub = np.zeros(n - 1, dtype=np.int64)
+    rows = np.concatenate([hub, leaves])
+    cols = np.concatenate([leaves, hub])
+    vals = np.ones(rows.size, dtype=np.float64)
+    star = sparse.csr_matrix((vals, (rows, cols)), shape=(n, n), dtype=np.float64)
+
+    res_a = leiden_multiplex(
+        [star, star],
+        [1.0, 1.0],
+        [1.0, 1.0],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+    )
+    res_b = leiden_multiplex(
+        [star, star],
+        [1.0, 1.0],
+        [1.0, 1.0],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+    )
+    np.testing.assert_array_equal(res_a.membership, res_b.membership)
+    assert res_a.n_clusters >= 1
+    assert np.isfinite(res_a.quality)
+
+    # Also exercise the sub-floor batch_k_f64 / incoming_k_f64 clearing path on the star.
+    vals_sub = vals.copy()
+    vals_sub[0] = 2.0**-80
+    vals_sub[n - 1] = 2.0**-80
+    star_sub = sparse.csr_matrix((vals_sub, (rows, cols)), shape=(n, n), dtype=np.float64)
+    res_sub = leiden_multiplex(
+        [star_sub, star],
+        [1.0, 1.0],
+        [1.0, 1.0],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+    )
+    assert res_sub.n_clusters >= 1
+    assert np.isfinite(res_sub.quality)
