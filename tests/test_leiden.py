@@ -897,6 +897,26 @@ def test_sparse_input_formats(fmt):
 
 
 @needs_native
+@pytest.mark.parametrize("device", [False, True])
+def test_unsupported_sparse_formats_rejected(device):
+    """Non-CSR/CSC sparse formats (e.g. COO with canceling -1/+2 duplicates) are rejected."""
+    sp = cpx_sparse if device else sparse
+    xp = cp if device else np
+    coo = sp.coo_matrix(
+        (
+            xp.array([-1.0, 2.0, 1.0], dtype=xp.float32),
+            (xp.array([0, 0, 1], dtype=xp.int32), xp.array([1, 1, 0], dtype=xp.int32)),
+        ),
+        shape=(2, 2),
+    )
+    with pytest.raises(ValueError, match="CSR and CSC"):
+        native(coo)
+    if not device:
+        with pytest.raises(ValueError, match="CSR and CSC"):
+            native(sparse.lil_matrix(np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32)))
+
+
+@needs_native
 def test_dask_array_rejected():
     da = pytest.importorskip("dask.array")
     a = da.from_array(np.eye(4, dtype=np.float32), chunks=(2, 2))
@@ -967,6 +987,94 @@ def test_duplicate_large_fp64_edges(device):
     for part in parts:
         assert np.isfinite(part.modularity)
     assert_same(parts, native(clean))
+
+
+@needs_native
+@pytest.mark.parametrize("device", [False, True])
+@pytest.mark.parametrize("symmetric", [False, True])
+def test_duplicate_fp64_boundary_headroom(device, symmetric):
+    """17 copies of nextafter(DBL_MAX / 17, 0) scale cleanly without FP64 sum overflow."""
+    w = float(np.nextafter(np.finfo(np.float64).max / 17, 0.0))
+    if symmetric:
+        a = sparse.csr_matrix(
+            (
+                np.full(34, w, dtype=np.float64),
+                np.array([1] * 17 + [0] * 17, dtype=np.int32),
+                np.array([0, 17, 34], dtype=np.int32),
+            ),
+            shape=(2, 2),
+        )
+        parts = native(cpx_sparse.csr_matrix(a) if device else a, [1.0])
+    else:
+        a = sparse.csr_matrix(
+            (
+                np.full(17, w, dtype=np.float64),
+                np.array([1] * 17, dtype=np.int32),
+                np.array([0, 17, 17], dtype=np.int32),
+            ),
+            shape=(2, 2),
+        )
+        with pytest.warns(UserWarning, match="not symmetric"):
+            parts = native(cpx_sparse.csr_matrix(a) if device else a, [1.0])
+    assert parts[0].membership.tolist() == [0, 0]
+    assert np.isfinite(parts[0].modularity)
+
+
+@needs_native
+@pytest.mark.parametrize("device", [False, True])
+def test_prescaled_subnormal_asymmetry_warns(device):
+    """Pre-scaling huge duplicates does not suppress asymmetry on distinct positive subnormals."""
+    big = float(np.ldexp(1.0, 1023))
+    sub1 = float(np.nextafter(0.0, 1.0))
+    sub2 = float(2.0 * sub1)
+    asym = sparse.csr_matrix(
+        (
+            np.array([big, big, sub1, big, big, sub2], dtype=np.float64),
+            np.array([1, 1, 2, 0, 0, 0], dtype=np.int32),
+            np.array([0, 3, 5, 6], dtype=np.int32),
+        ),
+        shape=(3, 3),
+    )
+    with pytest.warns(UserWarning, match="not symmetric"):
+        parts = native(cpx_sparse.csr_matrix(asym) if device else asym, [1.0])
+    assert np.isfinite(parts[0].modularity)
+
+    sym = sparse.csr_matrix(
+        (
+            np.array([big, big, sub1, big, big, sub1], dtype=np.float64),
+            np.array([1, 1, 2, 0, 0, 0], dtype=np.int32),
+            np.array([0, 3, 5, 6], dtype=np.int32),
+        ),
+        shape=(3, 3),
+    )
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        native(cpx_sparse.csr_matrix(sym) if device else sym, [1.0])
+    assert not [w for w in record if "not symmetric" in str(w.message)]
+
+
+@needs_native
+@pytest.mark.parametrize("host", [True, False])
+def test_drop_ignored_entries_sparse_rows(host):
+    """Run-length row counting handles huge row gaps without O(n) bincount scratch."""
+    xp = np if host else cp
+    n = 1_000_000
+    indptr = xp.zeros(n + 1, dtype=xp.int64)
+    indptr[1:] = 2
+    indptr[n] = 4
+    indices = xp.array([0, n - 1, n - 1, 0], dtype=xp.int32)
+    data = xp.array([5.0, 2.0, 0.0, 2.0], dtype=xp.float32)
+    graph = SimpleNamespace(indptr=indptr, indices=indices, data=data, nnz=4, host=host)
+    out = _leiden._drop_ignored_entries(graph, counted=2)
+    out_ip = out.indptr if host else out.indptr.get()
+    out_ix = out.indices if host else out.indices.get()
+    out_d = out.data if host else out.data.get()
+    assert int(out_ip[0]) == 0
+    assert int(out_ip[1]) == 1
+    assert int(out_ip[n - 1]) == 1
+    assert int(out_ip[n]) == 2
+    np.testing.assert_array_equal(out_ix, [n - 1, 0])
+    np.testing.assert_array_equal(out_d, [2.0, 2.0])
 
 
 @needs_native

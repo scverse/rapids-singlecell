@@ -3,7 +3,7 @@
 // Explicit CUDA graphs for the per-level phases. A list of KernelCalls runs as
 // stream launches or as a GraphChain, a DAG of kernel nodes (stream capture
 // fails on rsc's legacy NULL stream) instantiated once per call and replayed
-// with updated nodes; with CUDA >= 12.4 a sweep is the body of a WHILE node.
+// with updated nodes.
 // Replays start kernels ~0.6 us apart instead of ~2 us (GB10), bitwise equal.
 
 #include <cstring>
@@ -11,12 +11,12 @@
 
 #include "numerics.cuh"
 
-// WHILE nodes need CUDA 12.4 (older toolkits replay the sweep graph per sweep).
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
-#define LEIDEN_GRAPH_LOOP 1
-#else
+// Conditional WHILE graph nodes are disabled: in-place parameter/enable
+// updates on WHILE child-graph nodes trigger memcheck / misaligned-address
+// faults on CUDA 13.5+ and require draining the stream before each phase,
+// whereas replaying the flat sweep graph per sweep is bitwise equal and
+// faster.
 #define LEIDEN_GRAPH_LOOP 0
-#endif
 
 namespace leiden {
 
@@ -178,6 +178,7 @@ class GraphChain {
         const bool rebuild = !exec_ ||
                              static_cast<int>(nodes_.size()) != count ||
                              deps_ != deps || loop_ != loop;
+#if LEIDEN_GRAPH_LOOP
         // Updating or (re)building a WHILE conditional graph mutates
         // device-launchable child-graph state; drain `s` first so no prior
         // launch or preceding kernel overlaps the host-side mutation.
@@ -185,6 +186,7 @@ class GraphChain {
             cuda_check(cudaStreamSynchronize(s),
                        "leiden: graph pre-update sync");
         }
+#endif
         if (rebuild) {
             build(count, deps, loop);
         } else {

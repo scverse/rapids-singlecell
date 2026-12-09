@@ -585,7 +585,10 @@ def _as_csr(adjacency):
         msg = "flavor='rsc' does not support Dask arrays as adjacency input."
         raise TypeError(msg)
     if cpx_sparse.issparse(adjacency) or sparse.issparse(adjacency):
-        csr = adjacency.tocsr()
+        if adjacency.format not in ("csr", "csc"):
+            msg = f"flavor='rsc' only supports CSR and CSC sparse matrices, got '{adjacency.format}'."
+            raise ValueError(msg)
+        csr = adjacency if adjacency.format == "csr" else adjacency.tocsr()
     elif isinstance(adjacency, cp.ndarray):
         csr = cpx_sparse.csr_matrix(adjacency if adjacency.dtype.kind in "fc" else adjacency.astype(cp.float32))
     else:
@@ -642,6 +645,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
         graph = _to_device(csr)
     with _lease_pinned(cp.cuda.Device().id) as pinned:
         fixed = set()
+        asymmetric_underflow = False
         while True:
             graph.nnz = int(graph.indices.shape[0])
             info = _ld.ingest_check(
@@ -656,6 +660,8 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                 msg = "adjacency weights must be finite and non-negative."
                 raise ValueError(msg)
             problem = next((p for p in ("canonical", "symmetric") if not info[p]), None)
+            if problem is None and asymmetric_underflow:
+                problem = "symmetric"
             if problem is None:
                 counted = info["nnz_counted"]
                 if 0 < counted < graph.nnz and _ld.n_replicas(graph.nnz, n) < _ld.n_replicas(counted, n):
@@ -678,8 +684,9 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                     graph = _drop_ignored_entries(graph, info["nnz_counted"])
                     graph.nnz = int(graph.indices.shape[0])
                 if graph.nnz:
-                    graph = _canonicalize(graph, info["wmax"])
+                    graph, asymmetric_underflow = _canonicalize(graph, info["wmax"], pinned_ptr=pinned.ptr)
             else:
+                asymmetric_underflow = False
                 msg = "adjacency is not symmetric; clustering A + A.T instead."
                 warnings.warn(msg, UserWarning, skip_file_prefixes=_SKIP)
                 # Strip ignored diagonal/zero entries after validation so large
@@ -727,11 +734,20 @@ def _drop_ignored_entries(graph: SimpleNamespace, counted: int) -> SimpleNamespa
                     k = int(kept_cols.size)
                     indices[pos : pos + k] = kept_cols
                     data[pos : pos + k] = data_chunk[nz[mask]]
-                    r0 = int(kept_rows[0])
-                    r1 = int(kept_rows[-1]) + 1
-                    counts = xp.bincount(kept_rows - r0, minlength=r1 - r0)
-                    indptr[r0 + 1 : r1 + 1] += counts.astype(indptr.dtype, copy=False)
+                    # `kept_rows` is monotonically non-decreasing; count occupied runs
+                    # in O(k) scratch without allocating an O(n) bincount buffer.
+                    change = xp.flatnonzero(kept_rows[1:] != kept_rows[:-1]) + 1
+                    starts = xp.empty(change.size + 1, dtype=xp.int64)
+                    starts[0] = 0
+                    starts[1:] = change
+                    ends = xp.empty_like(starts)
+                    ends[:-1] = change
+                    ends[-1] = k
+                    indptr[kept_rows[starts] + 1] += (ends - starts).astype(indptr.dtype, copy=False)
                     pos += k
+        if pos != counted:
+            msg = f"leiden: expected {counted} counted entries, got {pos}"
+            raise RuntimeError(msg)
         xp.cumsum(indptr, out=indptr)
     return SimpleNamespace(
         indptr=indptr,
@@ -790,22 +806,57 @@ def _copy_to_device(src: np.ndarray, dst: cp.ndarray, *, narrow_n=None) -> None:
         stream.synchronize()
 
 
-def _canonicalize(graph: SimpleNamespace, max_weight: float = 0.0) -> SimpleNamespace:
+def _canonicalize(
+    graph: SimpleNamespace, max_weight: float = 0.0, *, pinned_ptr: int = 0
+) -> tuple[SimpleNamespace, bool]:
     """Sort rows and sum duplicates (fp64, stored order) on the device."""
-    data = cp.asarray(graph.data)
-    if data.dtype == np.float64 and graph.nnz > 1 and max_weight > np.finfo(np.float64).max / graph.nnz:
-        # Power-of-two scaling keeps counted FP64 duplicate sums finite without
-        # altering modularity or fixed-point quantization.
-        scale = np.ldexp(1.0, -(int(graph.nnz).bit_length() + 1))
+    stream = cp.cuda.get_current_stream().ptr
+    indptr_in = cp.asarray(graph.indptr)
+    indices_in = cp.asarray(graph.indices)
+    raw_data = cp.asarray(graph.data)
+    data = raw_data
+    scale = 1.0
+    has_lossy = False
+    if data.dtype == np.float64 and graph.nnz > 1 and max_weight >= np.finfo(np.float64).max / (4.0 * graph.nnz):
+        # Power-of-two scaling with conservative headroom keeps counted FP64
+        # duplicate sums finite under sequential rounding without altering
+        # modularity or fixed-point quantization.
+        shift = int(graph.nnz).bit_length() + 2
+        scale = float(np.ldexp(1.0, -shift))
+        lossy_threshold = float(np.ldexp(np.finfo(np.float64).tiny, shift))
+        has_lossy = bool(cp.any((raw_data > 0.0) & (raw_data < lossy_threshold)))
         min_pos = float(np.nextafter(0.0, 1.0))
-        data = cp.maximum(data * scale, min_pos)
-    indptr, indices, data = _ld.canonicalize(
-        cp.asarray(graph.indptr),
-        indices=cp.asarray(graph.indices),
+        data = cp.maximum(raw_data * scale, min_pos)
+    indptr, indices, out_data = _ld.canonicalize(
+        indptr_in,
+        indices=indices_in,
         data=data,
-        stream=cp.cuda.get_current_stream().ptr,
+        stream=stream,
     )
-    return SimpleNamespace(indptr=indptr, indices=indices, data=data, host=False)
+    asymmetric_underflow = False
+    if has_lossy:
+        # Lossy scaling/clamping can collapse distinct positive subnormals onto
+        # equal weights and hide asymmetry. Check unscaled symmetry on edges
+        # whose unscaled sum cannot absorb those tiny entries.
+        cutoff = float(np.ldexp(1.0, -800))
+        small_data = cp.where(raw_data < cutoff, raw_data, 0.0)
+        s_indptr, s_indices, s_vals = _ld.canonicalize(
+            indptr_in,
+            indices=indices_in,
+            data=small_data,
+            stream=stream,
+        )
+        s_vals = cp.where(out_data >= cutoff * scale, 0.0, s_vals)
+        small_info = _ld.ingest_check(
+            s_indptr,
+            indices=s_indices,
+            data=s_vals,
+            use_weights=True,
+            pinned=pinned_ptr,
+            stream=stream,
+        )
+        asymmetric_underflow = not small_info["symmetric"]
+    return SimpleNamespace(indptr=indptr, indices=indices, data=out_data, host=False), asymmetric_underflow
 
 
 def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> SimpleNamespace:

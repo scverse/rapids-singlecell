@@ -400,8 +400,9 @@ class LeidenDriver {
         return g;
     }
 
-    // LOCAL_MOVE + COMPACT on level l, launch only; a TOP phase launches its
-    // first chunk and a gated COMPACT (continue_move runs the rest).
+    // Launches LOCAL_MOVE on level l and appends COMPACT calls to `compact`
+    // (without reading back Control); a TOP phase launches its first chunk and
+    // queues a gated COMPACT (continue_move runs the rest).
     MoveRun launch_move(const LevelGraph& g, int* P, int l, u32 phase, int cap,
                         u32 sweep0, i64 id_bound, u32 it,
                         std::vector<KernelCall>& compact) {
