@@ -117,16 +117,16 @@ rsc.tl.rank_genes_groups(adata, "leiden_1.0", method="wilcoxon", pts=True)
   Start with Harmony and move to scVI/scANVI for complex or cross-system batches.
 - Verify integration kept biology with known markers or scib-metrics, not UMAP inspection.
 - Leiden partitions change with the seed.
-  Sweep resolutions across 3–5 `rng` values; keep resolutions with high cross-seed ARI and distinct cluster markers.
+  Sweep resolutions with 3 to 5 `rng` values; keep those whose labels agree across seeds (ARI) and whose clusters have distinct markers.
 - GPU PCA on sparse input is not bitwise reproducible across reruns and can shift cluster boundaries.
   Save final labels in the AnnData instead of rerunning.
 - Marker p-values after clustering are only for ranking because the same data defined the clusters.
   Filter markers by `pts` detection fractions and effect size.
-- Annotate from positive and negative markers (score sets with `rsc.dcg.ulm` and compare means) or reference transfer (CellTypist, scANVI).
-  Use `unknown` for weak/tied evidence; treat LLM labels as hypotheses.
+- Annotate clusters from positive and negative markers (score marker sets with `rsc.dcg.ulm` and compare cluster means) or reference transfer (CellTypist, scANVI).
+  Use `unknown` for weak or tied evidence and treat LLM-proposed labels as hypotheses.
 - UMAP is display only, so never infer distances, relatedness or trajectories from it.
 - Comparing conditions needs biological replicates and pseudobulk, so read [references/conditions.md](references/conditions.md) first.
-- Use foundation-model embeddings only when requested, alongside a PCA, Harmony or scVI baseline they rarely beat.
+- Use foundation-model embeddings only on request and next to a PCA, Harmony or scVI baseline, which they usually do not beat.
 
 ## Fast paths
 
