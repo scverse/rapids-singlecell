@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import cupy as cp
 import dask
+import dask.array as da
+import numpy as np
 import pytest
 import scanpy as sc
 from cupyx.scipy import sparse as cusparse
 from scanpy.datasets import pbmc3k
+from scipy.sparse import csc_matrix, csr_matrix
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
@@ -244,3 +247,146 @@ def test_normalize_total_exclude_dask_not_implemented(client, to_dask):
 
     with pytest.raises(NotImplementedError, match="`exclude_highly_expressed`"):
         rsc.pp.normalize_total(adata, exclude_highly_expressed=True)
+
+
+def test_normalize_total_csc_distributed_and_persisted(dist_client):
+    rng = cp.random.default_rng(42)
+    dense = (rng.random((64, 40), dtype=cp.float32) * 5.0).astype(cp.float32)
+    dense[rng.random(dense.shape) < 0.35] = 0.0
+    dense[5] = 0.0
+
+    eager = sc.AnnData(cusparse.csr_matrix(dense))
+    rsc.pp.normalize_total(eager, target_sum=1e4)
+
+    raw = as_csc_cupy_dask_array(dense, chunks=((64,), (8, 8, 8, 8, 8)))
+    lazy = sc.AnnData(raw)
+    rsc.pp.normalize_total(lazy, target_sum=1e4)
+    cp.testing.assert_allclose(lazy.X.compute().toarray(), eager.X.toarray(), rtol=1e-6, atol=1e-6)
+
+    persisted = raw.persist()
+    persisted_adata = sc.AnnData(persisted)
+    rsc.pp.normalize_total(persisted_adata, target_sum=1e4)
+    cp.testing.assert_allclose(persisted_adata.X.compute().toarray(), eager.X.toarray(), rtol=1e-6, atol=1e-6)
+    cp.testing.assert_array_equal(persisted.compute().toarray(), dense)
+
+
+def _make_dask_input(X: np.ndarray, kind: str) -> da.Array:
+    if kind == "csr":
+        return da.from_array(csr_matrix(X), chunks=((2, 2), (3,))).map_blocks(
+            cusparse.csr_matrix, meta=cusparse.csr_matrix((0, 0), dtype=np.float32)
+        )
+    if kind == "csc":
+        return da.from_array(csc_matrix(X), chunks=((4,), (2, 1))).map_blocks(
+            cusparse.csc_matrix, meta=cusparse.csc_matrix((0, 0), dtype=np.float32)
+        )
+    return da.from_array(X, chunks=((2, 2), (3,))).map_blocks(cp.asarray, meta=cp.empty((0, 0), np.float32))
+
+
+def _to_numpy(arr, kind: str) -> np.ndarray:
+    return arr.toarray().get() if kind != "dense" else arr.get()
+
+
+_IMMUTABILITY_X = np.array([[0.0, 1.0, 2.0], [3.0, 0.0, 4.0], [0.0, 0.0, 0.0], [0.0, 7.0, 8.0]], dtype=np.float32)
+
+
+def _expected_normalize_total(X: np.ndarray, target_sum: float | None) -> np.ndarray:
+    eager = sc.AnnData(cp.asarray(X.copy()))
+    rsc.pp.normalize_total(eager, target_sum=target_sum)
+    return eager.X.get()
+
+
+@pytest.mark.parametrize("kind", ["dense", "csr", "csc"])
+def test_log1p_dask_persisted_does_not_mutate_input(dist_client, *, kind):
+    persisted = _make_dask_input(_IMMUTABILITY_X, kind).persist()
+    adata = sc.AnnData(persisted)
+    rsc.pp.log1p(adata)
+
+    got = _to_numpy(adata.X.compute(), kind)
+    orig = _to_numpy(persisted.compute(), kind)
+    np.testing.assert_allclose(got, np.log1p(_IMMUTABILITY_X), rtol=1e-6)
+    np.testing.assert_array_equal(orig, _IMMUTABILITY_X)
+
+
+@pytest.mark.parametrize("kind", ["dense", "csr", "csc"])
+def test_log1p_dask_locally_persisted_does_not_mutate_input(client, kind):
+    persisted = _make_dask_input(_IMMUTABILITY_X, kind).persist()
+    adata = sc.AnnData(persisted)
+    rsc.pp.log1p(adata)
+
+    first = _to_numpy(adata.X.compute(), kind)
+    second = _to_numpy(adata.X.compute(), kind)
+    orig = _to_numpy(persisted.compute(), kind)
+    np.testing.assert_allclose(first, np.log1p(_IMMUTABILITY_X), rtol=1e-6)
+    np.testing.assert_array_equal(second, first)
+    np.testing.assert_array_equal(orig, _IMMUTABILITY_X)
+
+    if kind != "dense":
+        b_raw, b_log = dask.compute(persisted.to_delayed()[0, 0], adata.X.to_delayed()[0, 0])
+        assert cp.may_share_memory(b_raw.indices, b_log.indices)
+        assert cp.may_share_memory(b_raw.indptr, b_log.indptr)
+        assert not cp.may_share_memory(b_raw.data, b_log.data)
+
+
+@pytest.mark.parametrize("kind", ["dense", "csr", "csc"])
+def test_log1p_dask_shared_graph_does_not_mutate_input(client, kind):
+    raw, reads = count_block_reads(_make_dask_input(_IMMUTABILITY_X, kind))
+    adata = sc.AnnData(raw)
+    rsc.pp.log1p(adata)
+
+    r_raw, r_log = dask.compute(raw, adata.X)
+    assert len(reads) == raw.npartitions
+    np.testing.assert_array_equal(_to_numpy(r_raw, kind), _IMMUTABILITY_X)
+    np.testing.assert_allclose(_to_numpy(r_log, kind), np.log1p(_IMMUTABILITY_X), rtol=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["dense", "csr", "csc"])
+@pytest.mark.parametrize("target_sum", [None, 1e4])
+def test_normalize_total_dask_persisted_does_not_mutate_input(dist_client, *, kind, target_sum):
+    expected = _expected_normalize_total(_IMMUTABILITY_X, target_sum)
+    persisted = _make_dask_input(_IMMUTABILITY_X, kind).persist()
+    adata = sc.AnnData(persisted)
+    rsc.pp.normalize_total(adata, target_sum=target_sum)
+
+    first = _to_numpy(adata.X.compute(), kind)
+    second = _to_numpy(adata.X.compute(), kind)
+    orig = _to_numpy(persisted.compute(), kind)
+    np.testing.assert_allclose(first, expected, rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(second, first)
+    np.testing.assert_array_equal(orig, _IMMUTABILITY_X)
+
+
+@pytest.mark.parametrize("kind", ["dense", "csr", "csc"])
+@pytest.mark.parametrize("target_sum", [None, 1e4])
+def test_normalize_total_dask_locally_persisted_does_not_mutate_input(client, kind, target_sum):
+    expected = _expected_normalize_total(_IMMUTABILITY_X, target_sum)
+    persisted = _make_dask_input(_IMMUTABILITY_X, kind).persist()
+    adata = sc.AnnData(persisted)
+    rsc.pp.normalize_total(adata, target_sum=target_sum)
+
+    first = _to_numpy(adata.X.compute(), kind)
+    second = _to_numpy(adata.X.compute(), kind)
+    orig = _to_numpy(persisted.compute(), kind)
+    np.testing.assert_allclose(first, expected, rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(second, first)
+    np.testing.assert_array_equal(orig, _IMMUTABILITY_X)
+
+    if kind != "dense":
+        b_raw, b_norm = dask.compute(persisted.to_delayed()[0, 0], adata.X.to_delayed()[0, 0])
+        assert cp.may_share_memory(b_raw.indices, b_norm.indices)
+        assert cp.may_share_memory(b_raw.indptr, b_norm.indptr)
+        assert not cp.may_share_memory(b_raw.data, b_norm.data)
+
+
+@pytest.mark.parametrize("kind", ["dense", "csr", "csc"])
+@pytest.mark.parametrize("target_sum", [None, 1e4])
+def test_normalize_total_dask_shared_graph_does_not_mutate_input(client, kind, target_sum):
+    expected = _expected_normalize_total(_IMMUTABILITY_X, target_sum)
+    raw, reads = count_block_reads(_make_dask_input(_IMMUTABILITY_X, kind))
+    adata = sc.AnnData(raw)
+    rsc.pp.normalize_total(adata, target_sum=target_sum)
+
+    reads.clear()
+    r_raw, r_norm = dask.compute(raw, adata.X)
+    assert len(reads) == raw.npartitions
+    np.testing.assert_array_equal(_to_numpy(r_raw, kind), _IMMUTABILITY_X)
+    np.testing.assert_allclose(_to_numpy(r_norm, kind), expected, rtol=1e-6, atol=1e-6)
