@@ -1358,10 +1358,11 @@ inline void refine_large_part(i64 n, i64 v0, i64 n_local, const i64* khat,
                               const int* large_list, const int* tree_offset,
                               void* cub, std::size_t cub_bytes, Control* ctl,
                               cudaStream_t s, const ArenaGrower* grow = nullptr,
-                              void* pinned = nullptr) {
+                              void* pinned = nullptr,
+                              const Control* pre_ctl = nullptr) {
     const TreeClasses& tc = rp.trees;
     if (n <= tc.warp || n_local <= 0) return;
-    const Control h = read_control(ctl, s, pinned);
+    const Control h = pre_ctl ? *pre_ctl : read_control(ctl, s, pinned);
     const int n_large = h.tree_list_count[kTreeLarge];
     const int n_giant = h.tree_list_count[kTreeGiant];
     const int large_members = h.refine_large_members;

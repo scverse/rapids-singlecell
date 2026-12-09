@@ -2672,10 +2672,11 @@ def partitions(monkeypatch):
 
 
 class _SpyLd:
-    """The native module, recording the status, root GPU, backend and max_slabs of every `leiden_mg` run."""
+    """The native module, recording the status, root GPU, backend, max_slabs and max_recv_bytes of every `leiden_mg` run."""
 
     def __init__(self, module):
-        self.module, self.runs, self.roots, self.backends, self.max_slabs = module, [], [], [], []
+        self.module = module
+        self.runs, self.roots, self.backends, self.max_slabs, self.max_recv_bytes = [], [], [], [], []
 
     def __getattr__(self, name):
         return getattr(self.module, name)
@@ -2687,6 +2688,7 @@ class _SpyLd:
             self.roots.append(kwargs["devices"][0])
             self.backends.append(out["backend"])
             self.max_slabs.append(out["max_slabs"])
+            self.max_recv_bytes.append(out["max_recv_bytes"])
         return out
 
 
@@ -2727,7 +2729,7 @@ def test_partitions_distributed_multilevel(partitions, monkeypatch):
 def test_partitions_options(partitions, monkeypatch):
     """2, 3 and 4 partitions with use_weights=False (n_iterations=-1),
     initial_membership (n_iterations=1), a re-quantisation (gamma = 20),
-    device input (CSR and COO), and the exchange through the host (no peer
+    device input (CSR and CSC), and the exchange through the host (no peer
     copies, also between partitions on one GPU)."""
     a = _graph("pbmc68k")
     start = native(a, 1.0, seed=1)[0].membership
@@ -2735,7 +2737,7 @@ def test_partitions_options(partitions, monkeypatch):
         ({"use_weights": False, "n_iterations": -1}, a),
         ({"initial_membership": start, "n_iterations": 1}, a),
         ({}, cpx_sparse.csr_matrix(a)),
-        ({}, cpx_sparse.coo_matrix(a)),
+        ({}, cpx_sparse.csc_matrix(a)),
     ]
     for kwargs, adjacency in cases:
         partitions(None)
@@ -2926,11 +2928,11 @@ def test_host_shards_canonical_precision(monkeypatch, last_weight, cpu_fallback)
 @needs_native
 def test_host_shards_fix_and_validate(partitions, monkeypatch):
     """A cross-partition transpose, duplicate sums and invalid int64 columns are checked before narrowing."""
-    a = sparse.triu(_graph("pbmc3k"), k=1, format="coo")
-    data = np.tile(a.data, 2)
-    col = np.tile(a.col, 2)
-    row = np.tile(a.row, 2)
-    messy = sparse.coo_matrix((data, (row, col)), shape=a.shape)
+    a = sparse.triu(_graph("pbmc3k"), k=1, format="csr")
+    messy = sparse.csr_matrix(
+        (np.repeat(a.data, 2), np.repeat(a.indices, 2), a.indptr * 2),
+        shape=a.shape,
+    )
     partitions(None)
     with pytest.warns(UserWarning, match="not symmetric"):
         expected = native(messy, use_weights=False)
@@ -3259,34 +3261,138 @@ def test_partitions_multisender_block_overflow_and_lowmem_giants(partitions, mon
 
 
 @needs_native
+def test_partitions_oversized_coarse_row_low_memory(partitions, monkeypatch):
+    """A single oversized coarse row (> 4 MiB partial entries) is received in bounded
+    windows under low_memory=True and matches 1-GPU bitwise."""
+    n_cliques = 200_000
+    n = 2 * n_cliques + 2
+    hub0 = np.int32(0)
+    hub1 = np.int32(n - 1)
+    c0 = 1 + 2 * np.arange(n_cliques, dtype=np.int32)
+    c1 = c0 + 1
+
+    # Strong hub pair (0 <-> n-1) spanning both partitions, strong 2-cliques in the middle,
+    # and weak edges from both hub endpoints to every 2-clique -> one coarse hub row has
+    # 400,000 partial entries (> 4 MiB / 12 = 349,438).
+    rows = np.concatenate(
+        [
+            np.array([hub0, hub1], dtype=np.int32),
+            c0,
+            c1,
+            np.full(n_cliques, hub0, dtype=np.int32),
+            c0,
+            np.full(n_cliques, hub1, dtype=np.int32),
+            c1,
+        ]
+    )
+    cols = np.concatenate(
+        [
+            np.array([hub1, hub0], dtype=np.int32),
+            c1,
+            c0,
+            c0,
+            np.full(n_cliques, hub0, dtype=np.int32),
+            c1,
+            np.full(n_cliques, hub1, dtype=np.int32),
+        ]
+    )
+    vals = np.concatenate(
+        [
+            np.array([1e6, 1e6], dtype=np.float32),
+            np.full(2 * n_cliques, 100.0, dtype=np.float32),
+            np.full(4 * n_cliques, 0.001, dtype=np.float32),
+        ]
+    )
+    a = sparse.csr_matrix((vals, (rows, cols)), shape=(n, n))
+    a.sum_duplicates()
+    a.sort_indices()
+
+    partitions(None)
+    expected = native(a, 10.0, seed=0, n_iterations=2)
+
+    class ForceLowMem(_SpyLd):
+        def leiden_mg(self, *args, **kwargs):
+            if kwargs["workspaces"]:
+                kwargs["low_memory"] = True
+                kwargs["handoff_edges"] = 0
+            return super().leiden_mg(*args, **kwargs)
+
+    spy = ForceLowMem(_leiden._ld)
+    monkeypatch.setattr(_leiden, "_ld", spy)
+    mid = (n // 2) & ~31
+    monkeypatch.setattr(_leiden, "_row_bounds", lambda indptr, n_parts: [0, mid, n])
+    partitions(2)
+    got = native(a, 10.0, seed=0, n_iterations=2)
+    assert max(spy.max_slabs) > 1
+    assert max(spy.max_recv_bytes) <= 4 * 1024 * 1024
+    assert_same(got, expected)
+    assert _disconnected(a, got[0].membership) == 0
+
+
+@needs_native
+def test_verify_sym_parts_rejects_lower_only():
+    """Standalone verify_sym_parts(validated=False) rejects graphs with only lower-triangle edges (1->0)."""
+    with cp.cuda.Device(0):
+        ip = cp.array([0, 0, 1], dtype=cp.int64)
+        ix = cp.array([0], dtype=cp.int32)
+        da = cp.array([1.0], dtype=cp.float32)
+    assert (
+        _leiden._ld.verify_sym_parts(
+            [ip],
+            indices=[ix],
+            data=[da],
+            devices=[0],
+            bounds=[0, 2],
+            use_weights=True,
+            peer=False,
+            validated=False,
+        )
+        is False
+    )
+
+
+@needs_native
 @pytest.mark.two_gpus
 @pytest.mark.parametrize("peer", [True, False])
 def test_partitioned_host_ingest_asymmetric_hash_collision(partitions, monkeypatch, peer):
     """Partitioned host ingest catches hash-colliding asymmetric graphs across physical GPUs
     under both P2P peer and non-peer host-staged paths."""
-    # Directed edges (0->1, w=158.0) and (2->3, w=16097.704445220581) have h_fwd == h_rev;
-    # symmetric cross-partition edge (0<->32) keeps both partitions non-empty while preserving h_fwd == h_rev.
+    # Balanced directed edges (0->33, w=158.0) and (34->3, w=16097.704445220581) satisfy
+    # BOTH n_upper == n_lower == 1 AND h_fwd == h_rev, passing both prefilters and exercising
+    # ingest_verify_cross_batch_kernel across physical GPUs [0, 1].
     n = 64
-    rows = np.array([0, 0, 2, 32], dtype=np.int32)
-    cols = np.array([1, 32, 3, 0], dtype=np.int32)
-    data = np.array([158.0, 1.0, 16097.704445220581, 1.0], dtype=np.float64)
+    rows = np.array([0, 34], dtype=np.int32)
+    cols = np.array([33, 3], dtype=np.int32)
+    data = np.array([158.0, 16097.704445220581], dtype=np.float64)
     a = sparse.csr_matrix((data, (rows, cols)), shape=(n, n))
     a.sort_indices()
     partitions(None)
     expected = native((a + a.T).tocsr(), 1.0, seed=0)
 
+    verify_results: list[bool] = []
+
+    class VerifySpy(_SpyLd):
+        def verify_sym_parts(self, *args, **kwargs):
+            res = self.module.verify_sym_parts(*args, **kwargs)
+            verify_results.append(bool(res))
+            return res
+
+    monkeypatch.setattr(_leiden, "_ld", VerifySpy(_leiden._ld))
     monkeypatch.setattr(_leiden, "_row_bounds", lambda ip, n_parts: [0, 32, n])
     monkeypatch.setattr(_leiden, "_peer_copies_work", lambda devices: peer)
     partitions(2)
     with pytest.warns(UserWarning, match="not symmetric"):
         got = native(a, 1.0, seed=0, multi_gpu=[0, 1])
+    assert False in verify_results
     assert_same(got, expected)
 
-    # Also exercise the single-pass multi-target bucketing path (P=3 across [0, 1, 0]).
+    # Also exercise the single-pass multi-target bucketing path (P=3 across [0, 1, 0])
+    # while keeping n_upper == n_lower == 2 and h_fwd == h_rev.
+    verify_results.clear()
     n3 = 96
-    rows3 = np.array([0, 0, 2, 32, 64, 0], dtype=np.int32)
-    cols3 = np.array([1, 32, 3, 0, 0, 64], dtype=np.int32)
-    data3 = np.array([158.0, 1.0, 16097.704445220581, 1.0, 2.0, 2.0], dtype=np.float64)
+    rows3 = np.array([0, 0, 34, 64], dtype=np.int32)
+    cols3 = np.array([33, 64, 3, 0], dtype=np.int32)
+    data3 = np.array([158.0, 2.0, 16097.704445220581, 2.0], dtype=np.float64)
     a3 = sparse.csr_matrix((data3, (rows3, cols3)), shape=(n3, n3))
     a3.sort_indices()
     partitions(None)
@@ -3295,6 +3401,7 @@ def test_partitioned_host_ingest_asymmetric_hash_collision(partitions, monkeypat
     partitions(3)
     with pytest.warns(UserWarning, match="not symmetric"):
         got3 = native(a3, 1.0, seed=0, multi_gpu=[0, 1])
+    assert False in verify_results
     assert_same(got3, expected3)
 
 
@@ -3577,6 +3684,111 @@ def test_native_mg_boundary_validation_and_forced_backend_errors(monkeypatch):
             arena_free=lambda p: None,
             validated=True,
         )
+
+    # Forced RSC_LEIDEN_MG_BACKEND=peer with peer=False on repeated multi-GPU
+    # devices [0, 1, 0] (distinct_devices() is False, but cross-GPU transfer is
+    # still required) also raises RuntimeError.
+    with cp.cuda.Device(0):
+        ip2 = cp.zeros(33, dtype=cp.int64)
+        ix2 = cp.empty(0, dtype=cp.int32)
+        da2 = cp.empty(0, dtype=cp.float32)
+    sizes3 = _leiden._ld.leiden_mg(
+        [ip0, ip1, ip2],
+        indices=[ix0, ix1, ix2],
+        data=[da0, da1, da2],
+        devices=[0, 1, 0],
+        bounds=[0, 32, 64, 96],
+        use_weights=True,
+        check=check,
+        workspaces=[],
+        peer=False,
+        resolutions=[1.0],
+        seeds=[0],
+        n_iterations=2,
+    )["required_bytes"]
+    with cp.cuda.Device(0):
+        ws3_0 = cp.empty(sizes3[0], dtype=cp.uint8)
+        ws3_2 = cp.empty(sizes3[2], dtype=cp.uint8)
+    with cp.cuda.Device(1):
+        ws3_1 = cp.empty(sizes3[1], dtype=cp.uint8)
+    with pytest.raises(RuntimeError, match="P2P peer access is unavailable"):
+        _leiden._ld.leiden_mg(
+            [ip0, ip1, ip2],
+            indices=[ix0, ix1, ix2],
+            data=[da0, da1, da2],
+            devices=[0, 1, 0],
+            bounds=[0, 32, 64, 96],
+            use_weights=True,
+            check=check,
+            workspaces=[ws3_0, ws3_1, ws3_2],
+            peer=False,
+            labels_out=np.empty((1, 96), dtype=np.int32),
+            resolutions=[1.0],
+            seeds=[0],
+            n_iterations=2,
+            arena_alloc=lambda n, d: 0,
+            arena_free=lambda p: None,
+            validated=True,
+        )
+
+
+def test_concurrent_workspace_cache_eviction_stress(monkeypatch):
+    """Concurrent eviction/insertion across overlapping single- and multi-GPU cache keys
+    raises no KeyError and keeps every device within its cache budget."""
+    _leiden._clear_device_caches()
+    limit = 4096
+    monkeypatch.setattr(_leiden, "_workspace_cache_applies", lambda: True)
+    monkeypatch.setattr(_leiden, "_WORKSPACE_CACHE_BYTES", limit)
+    monkeypatch.setattr(_leiden, "_device_total_mem", lambda dev: limit * 32)
+
+    def fake_buf(dev: int, nbytes: int):
+        return SimpleNamespace(device=SimpleNamespace(id=dev), nbytes=nbytes, __dlpack_device__=lambda: (2, dev))
+
+    keys = [(0, 1), (1, 2), (0, 2), (0, 1, 2)]
+    errors: list[BaseException] = []
+    barrier = Barrier(8)
+
+    def worker(tid: int) -> None:
+        rng = np.random.default_rng(1000 + tid)
+        try:
+            barrier.wait()
+            for _ in range(400):
+                op = int(rng.integers(0, 9))
+                dev = int(rng.integers(0, 3))
+                key = keys[int(rng.integers(0, len(keys)))]
+                if op == 0:
+                    _leiden._cache_workspace(fake_buf(dev, int(rng.integers(512, 3072))))
+                elif op == 1:
+                    _leiden._cache_arena(dev, [fake_buf(dev, int(rng.integers(256, 1536))) for _ in range(2)])
+                elif op == 2:
+                    _leiden._cache_mg_workspaces(key, [fake_buf(d, int(rng.integers(512, 3072))) for d in key])
+                elif op == 3:
+                    _leiden._cache_mg_arena(key, [fake_buf(d, int(rng.integers(256, 1536))) for d in key])
+                elif op == 4:
+                    _leiden._pop_cached_workspace(dev, 2)
+                elif op == 5:
+                    _leiden._pop_cached_arena(dev, 2)
+                elif op == 6:
+                    _leiden._pop_cached_mg_arena(key, 2)
+                elif op == 7:
+                    _leiden._evict_device_caches(dev)
+                else:
+                    assert _leiden._cached_bytes_on(dev) <= limit
+                for d in range(3):
+                    assert _leiden._cached_bytes_on(d) <= limit
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(worker, tid) for tid in range(8)]
+            for f in futs:
+                f.result()
+        assert not errors, f"concurrent cache errors: {errors!r}"
+        for d in range(3):
+            assert _leiden._cached_bytes_on(d) <= limit
+    finally:
+        _leiden._clear_device_caches()
 
 
 @needs_native

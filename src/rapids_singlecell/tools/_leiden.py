@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, suppress
 from numbers import Integral, Real
 from pathlib import Path
-from threading import Lock
+from threading import Lock, RLock
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 
@@ -498,21 +498,22 @@ def _estimate_graph_size(adjacency) -> tuple[int, int] | None:
 
 def _cached_bytes_on(device: int) -> int:
     """Bytes currently held in our caches on ``device`` that can be reused or freed."""
-    total = 0
-    ws = _WORKSPACE_CACHE.get(device)
-    if ws is not None:
-        total += ws.nbytes
-    for blk in _ARENA_CACHE.get(device, ()):
-        total += blk.nbytes
-    for blocks in _MG_WORKSPACE_CACHE.values():
-        for blk in blocks:
-            if blk.device.id == device:
-                total += blk.nbytes
-    for blocks in _MG_ARENA_CACHE.values():
-        for blk in blocks:
-            if blk.device.id == device:
-                total += blk.nbytes
-    return total
+    with _CACHE_LOCK:
+        total = 0
+        ws = _WORKSPACE_CACHE.get(device)
+        if ws is not None:
+            total += ws.nbytes
+        for blk in _ARENA_CACHE.get(device, ()):
+            total += blk.nbytes
+        for blocks in _MG_WORKSPACE_CACHE.values():
+            for blk in blocks:
+                if blk.device.id == device:
+                    total += blk.nbytes
+        for blocks in _MG_ARENA_CACHE.values():
+            for blk in blocks:
+                if blk.device.id == device:
+                    total += blk.nbytes
+        return total
 
 
 def _exceeds_single_gpu_vram(n: int, nnz: int, device: int) -> bool:
@@ -1765,6 +1766,7 @@ _WORKSPACE_CACHE: dict[int, cp.ndarray] = {}
 _ARENA_CACHE: dict[int, list[cp.ndarray]] = {}
 _MG_WORKSPACE_CACHE: dict[tuple[int, ...], list[cp.ndarray]] = {}
 _MG_ARENA_CACHE: dict[tuple[int, ...], list[cp.ndarray]] = {}
+_CACHE_LOCK = RLock()
 _PINNED_CACHE: dict[int, list[cp.cuda.PinnedMemoryPointer]] = {}
 _PINNED_LOCK = Lock()
 _TOTAL_MEM: dict[int, int] = {}
@@ -1773,24 +1775,26 @@ _MAX_ARENA_CACHE_BLOCKS = 16
 
 
 def _has_cached_device_mem(device: int) -> bool:
-    return (
-        device in _WORKSPACE_CACHE
-        or device in _ARENA_CACHE
-        or any(device in key for key in _MG_WORKSPACE_CACHE)
-        or any(device in key for key in _MG_ARENA_CACHE)
-        or (_ld is not None and hasattr(_ld, "has_mg_cache") and _ld.has_mg_cache(device))
-    )
+    with _CACHE_LOCK:
+        has_py = (
+            device in _WORKSPACE_CACHE
+            or device in _ARENA_CACHE
+            or any(device in key for key in _MG_WORKSPACE_CACHE)
+            or any(device in key for key in _MG_ARENA_CACHE)
+        )
+    return has_py or (_ld is not None and hasattr(_ld, "has_mg_cache") and _ld.has_mg_cache(device))
 
 
 def _evict_device_caches(device: int) -> bool:
-    evicted = _WORKSPACE_CACHE.pop(device, None) is not None
-    evicted = bool(_ARENA_CACHE.pop(device, None)) or evicted
-    for key in [k for k in _MG_WORKSPACE_CACHE if device in k]:
-        if _MG_WORKSPACE_CACHE.pop(key, None) is not None:
-            evicted = True
-    for key in [k for k in _MG_ARENA_CACHE if device in k]:
-        if _MG_ARENA_CACHE.pop(key, None):
-            evicted = True
+    with _CACHE_LOCK:
+        evicted = _WORKSPACE_CACHE.pop(device, None) is not None
+        evicted = bool(_ARENA_CACHE.pop(device, None)) or evicted
+        for key in [k for k in _MG_WORKSPACE_CACHE if device in k]:
+            if _MG_WORKSPACE_CACHE.pop(key, None) is not None:
+                evicted = True
+        for key in [k for k in _MG_ARENA_CACHE if device in k]:
+            if _MG_ARENA_CACHE.pop(key, None):
+                evicted = True
     if _ld is not None and hasattr(_ld, "clear_mg_cache"):
         if hasattr(_ld, "has_mg_cache") and _ld.has_mg_cache(device):
             evicted = True
@@ -1799,10 +1803,11 @@ def _evict_device_caches(device: int) -> bool:
 
 
 def _clear_device_caches() -> None:
-    _WORKSPACE_CACHE.clear()
-    _ARENA_CACHE.clear()
-    _MG_WORKSPACE_CACHE.clear()
-    _MG_ARENA_CACHE.clear()
+    with _CACHE_LOCK:
+        _WORKSPACE_CACHE.clear()
+        _ARENA_CACHE.clear()
+        _MG_WORKSPACE_CACHE.clear()
+        _MG_ARENA_CACHE.clear()
     if _ld is not None and hasattr(_ld, "clear_mg_cache"):
         _ld.clear_mg_cache()
 
@@ -1871,14 +1876,16 @@ def _current_memory_kind() -> int | None:
 
 
 def _pop_cached_workspace(device: int, kind: int | None) -> cp.ndarray | None:
-    buffer = _WORKSPACE_CACHE.pop(device, None)
+    with _CACHE_LOCK:
+        buffer = _WORKSPACE_CACHE.pop(device, None)
     if buffer is not None and _workspace_cache_applies() and kind in (None, _memory_kind(buffer)):
         return buffer
     return None
 
 
 def _pop_cached_arena(device: int, kind: int | None) -> list[cp.ndarray]:
-    blocks = _ARENA_CACHE.pop(device, None)
+    with _CACHE_LOCK:
+        blocks = _ARENA_CACHE.pop(device, None)
     if not blocks or not _workspace_cache_applies():
         return []
     return [b for b in blocks if kind in (None, _memory_kind(b))]
@@ -1896,70 +1903,73 @@ def _make_cache_room(
     keep_mg_arena: tuple[int, ...] | None = None,
 ) -> int:
     """Evict other-key cache entries touching ``device`` (arenas first) until ``used + needed <= limit``."""
-    used = _cached_bytes_on(device) - replacing_bytes
-    if needed > limit or used + needed <= limit:
+    with _CACHE_LOCK:
+        used = _cached_bytes_on(device) - replacing_bytes
+        if needed > limit or used + needed <= limit:
+            return used
+        if not keep_single_arena and device in _ARENA_CACHE:
+            used -= sum(b.nbytes for b in _ARENA_CACHE.pop(device))
+            if used + needed <= limit:
+                return used
+        for k in [k for k in _MG_ARENA_CACHE if device in k and k != keep_mg_arena]:
+            used -= sum(b.nbytes for b in _MG_ARENA_CACHE.pop(k) if b.device.id == device)
+            if used + needed <= limit:
+                return used
+        if not keep_single_ws and device in _WORKSPACE_CACHE:
+            used -= _WORKSPACE_CACHE.pop(device).nbytes
+            if used + needed <= limit:
+                return used
+        for k in [k for k in _MG_WORKSPACE_CACHE if device in k and k != keep_mg_ws]:
+            used -= sum(b.nbytes for b in _MG_WORKSPACE_CACHE.pop(k) if b.device.id == device)
+            if used + needed <= limit:
+                return used
         return used
-    if not keep_single_arena and device in _ARENA_CACHE:
-        used -= sum(b.nbytes for b in _ARENA_CACHE.pop(device))
-        if used + needed <= limit:
-            return used
-    for k in [k for k in _MG_ARENA_CACHE if device in k and k != keep_mg_arena]:
-        used -= sum(b.nbytes for b in _MG_ARENA_CACHE.pop(k) if b.device.id == device)
-        if used + needed <= limit:
-            return used
-    if not keep_single_ws and device in _WORKSPACE_CACHE:
-        used -= _WORKSPACE_CACHE.pop(device).nbytes
-        if used + needed <= limit:
-            return used
-    for k in [k for k in _MG_WORKSPACE_CACHE if device in k and k != keep_mg_ws]:
-        used -= sum(b.nbytes for b in _MG_WORKSPACE_CACHE.pop(k) if b.device.id == device)
-        if used + needed <= limit:
-            return used
-    return used
 
 
 def _cache_workspace(buffer: cp.ndarray) -> None:
     if not _workspace_cache_applies():
         return
-    device = cp.cuda.Device().id
+    device = buffer.device.id
     limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(device) // 16)
     if buffer.nbytes > limit:
         return
-    existing = _WORKSPACE_CACHE.get(device)
-    replacing = existing.nbytes if existing is not None else 0
-    used = _make_cache_room(device, buffer.nbytes, limit, replacing_bytes=replacing, keep_single_ws=True)
-    if used + buffer.nbytes <= limit:
-        _WORKSPACE_CACHE[device] = buffer
+    with _CACHE_LOCK:
+        existing = _WORKSPACE_CACHE.get(device)
+        replacing = existing.nbytes if existing is not None else 0
+        used = _make_cache_room(device, buffer.nbytes, limit, replacing_bytes=replacing, keep_single_ws=True)
+        if used + buffer.nbytes <= limit:
+            _WORKSPACE_CACHE[device] = buffer
 
 
 def _cache_arena(device: int, blocks: list[cp.ndarray]) -> None:
     if not blocks or not _workspace_cache_applies():
         return
     limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(device) // 16)
-    ws_bytes = _WORKSPACE_CACHE[device].nbytes if device in _WORKSPACE_CACHE else 0
-    kept: list[cp.ndarray] = []
-    kept_bytes = 0
-    for blk in sorted(blocks, key=lambda b: b.nbytes, reverse=True):
-        if (
-            blk.device.id == device
-            and ws_bytes + kept_bytes + blk.nbytes <= limit
-            and len(kept) < _MAX_ARENA_CACHE_BLOCKS
-        ):
-            kept.append(blk)
-            kept_bytes += blk.nbytes
-    if not kept:
-        return
-    existing = sum(blk.nbytes for blk in _ARENA_CACHE.get(device, ()))
-    used = _make_cache_room(
-        device,
-        kept_bytes,
-        limit,
-        replacing_bytes=existing,
-        keep_single_ws=True,
-        keep_single_arena=True,
-    )
-    if used + kept_bytes <= limit:
-        _ARENA_CACHE[device] = kept
+    with _CACHE_LOCK:
+        ws_bytes = _WORKSPACE_CACHE[device].nbytes if device in _WORKSPACE_CACHE else 0
+        kept: list[cp.ndarray] = []
+        kept_bytes = 0
+        for blk in sorted(blocks, key=lambda b: b.nbytes, reverse=True):
+            if (
+                blk.device.id == device
+                and ws_bytes + kept_bytes + blk.nbytes <= limit
+                and len(kept) < _MAX_ARENA_CACHE_BLOCKS
+            ):
+                kept.append(blk)
+                kept_bytes += blk.nbytes
+        if not kept:
+            return
+        existing = sum(blk.nbytes for blk in _ARENA_CACHE.get(device, ()))
+        used = _make_cache_room(
+            device,
+            kept_bytes,
+            limit,
+            replacing_bytes=existing,
+            keep_single_ws=True,
+            keep_single_arena=True,
+        )
+        if used + kept_bytes <= limit:
+            _ARENA_CACHE[device] = kept
 
 
 def _allocate_mg_workspaces(
@@ -1969,7 +1979,8 @@ def _allocate_mg_workspaces(
     kind: int,
 ) -> list[cp.ndarray]:
     """Allocate (or reuse cached) per-partition workspaces for a multi-GPU run."""
-    cached = _MG_WORKSPACE_CACHE.pop(key, None)
+    with _CACHE_LOCK:
+        cached = _MG_WORKSPACE_CACHE.pop(key, None)
     if (
         cached is not None
         and _workspace_cache_applies()
@@ -1996,7 +2007,8 @@ def _allocate_mg_workspaces(
 
 
 def _pop_cached_mg_arena(key: tuple[int, ...], kind: int) -> list[cp.ndarray]:
-    blocks = _MG_ARENA_CACHE.pop(key, None)
+    with _CACHE_LOCK:
+        blocks = _MG_ARENA_CACHE.pop(key, None)
     if not blocks or not _workspace_cache_applies():
         return []
     return [b for b in blocks if _memory_kind(b) == kind]
@@ -2013,54 +2025,52 @@ def _cache_mg_workspaces(key: tuple[int, ...], workspaces: list[cp.ndarray]) -> 
     limits = {dev: min(_WORKSPACE_CACHE_BYTES, _device_total_mem(dev) // 16) for dev in per_dev}
     if any(nbytes > limits[dev] for dev, nbytes in per_dev.items()):
         return
-    old_dev: dict[int, int] = {}
-    for ws in _MG_WORKSPACE_CACHE.get(key, ()):
-        dev = ws.device.id
-        old_dev[dev] = old_dev.get(dev, 0) + ws.nbytes
-    for dev, nbytes in per_dev.items():
-        _make_cache_room(dev, nbytes, limits[dev], replacing_bytes=old_dev.get(dev, 0), keep_mg_ws=key)
-    if all(_cached_bytes_on(dev) - old_dev.get(dev, 0) + nbytes <= limits[dev] for dev, nbytes in per_dev.items()):
-        _MG_WORKSPACE_CACHE[key] = workspaces
+    with _CACHE_LOCK:
+        old_dev: dict[int, int] = {}
+        for ws in _MG_WORKSPACE_CACHE.get(key, ()):
+            dev = ws.device.id
+            old_dev[dev] = old_dev.get(dev, 0) + ws.nbytes
+        for dev, nbytes in per_dev.items():
+            _make_cache_room(dev, nbytes, limits[dev], replacing_bytes=old_dev.get(dev, 0), keep_mg_ws=key)
+        if all(_cached_bytes_on(dev) - old_dev.get(dev, 0) + nbytes <= limits[dev] for dev, nbytes in per_dev.items()):
+            _MG_WORKSPACE_CACHE[key] = workspaces
 
 
 def _cache_mg_arena(key: tuple[int, ...], blocks: list[cp.ndarray]) -> None:
     if not blocks or not _workspace_cache_applies():
         return
-    ws_dev: dict[int, int] = {}
-    for ws in _MG_WORKSPACE_CACHE.get(key, ()):
-        dev = ws.device.id
-        ws_dev[dev] = ws_dev.get(dev, 0) + ws.nbytes
-    kept: list[cp.ndarray] = []
-    kept_dev: dict[int, int] = {}
-    max_blocks = _MAX_ARENA_CACHE_BLOCKS * len(set(key))
-    for blk in sorted(blocks, key=lambda b: b.nbytes, reverse=True):
-        dev = blk.device.id
-        limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(dev) // 16)
-        if ws_dev.get(dev, 0) + kept_dev.get(dev, 0) + blk.nbytes <= limit and len(kept) < max_blocks:
-            kept.append(blk)
-            kept_dev[dev] = kept_dev.get(dev, 0) + blk.nbytes
-    if not kept:
-        return
-    old_dev: dict[int, int] = {}
-    for blk in _MG_ARENA_CACHE.get(key, ()):
-        dev = blk.device.id
-        old_dev[dev] = old_dev.get(dev, 0) + blk.nbytes
-    for dev, nbytes in kept_dev.items():
-        limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(dev) // 16)
-        _make_cache_room(
-            dev,
-            nbytes,
-            limit,
-            replacing_bytes=old_dev.get(dev, 0),
-            keep_mg_ws=key,
-            keep_mg_arena=key,
-        )
-    if all(
-        _cached_bytes_on(dev) - old_dev.get(dev, 0) + nbytes
-        <= min(_WORKSPACE_CACHE_BYTES, _device_total_mem(dev) // 16)
-        for dev, nbytes in kept_dev.items()
-    ):
-        _MG_ARENA_CACHE[key] = kept
+    limits = {blk.device.id: min(_WORKSPACE_CACHE_BYTES, _device_total_mem(blk.device.id) // 16) for blk in blocks}
+    with _CACHE_LOCK:
+        ws_dev: dict[int, int] = {}
+        for ws in _MG_WORKSPACE_CACHE.get(key, ()):
+            dev = ws.device.id
+            ws_dev[dev] = ws_dev.get(dev, 0) + ws.nbytes
+        kept: list[cp.ndarray] = []
+        kept_dev: dict[int, int] = {}
+        max_blocks = _MAX_ARENA_CACHE_BLOCKS * len(set(key))
+        for blk in sorted(blocks, key=lambda b: b.nbytes, reverse=True):
+            dev = blk.device.id
+            limit = limits[dev]
+            if ws_dev.get(dev, 0) + kept_dev.get(dev, 0) + blk.nbytes <= limit and len(kept) < max_blocks:
+                kept.append(blk)
+                kept_dev[dev] = kept_dev.get(dev, 0) + blk.nbytes
+        if not kept:
+            return
+        old_dev: dict[int, int] = {}
+        for blk in _MG_ARENA_CACHE.get(key, ()):
+            dev = blk.device.id
+            old_dev[dev] = old_dev.get(dev, 0) + blk.nbytes
+        for dev, nbytes in kept_dev.items():
+            _make_cache_room(
+                dev,
+                nbytes,
+                limits[dev],
+                replacing_bytes=old_dev.get(dev, 0),
+                keep_mg_ws=key,
+                keep_mg_arena=key,
+            )
+        if all(_cached_bytes_on(dev) - old_dev.get(dev, 0) + nbytes <= limits[dev] for dev, nbytes in kept_dev.items()):
+            _MG_ARENA_CACHE[key] = kept
 
 
 def _memory_kind(array: cp.ndarray) -> int:

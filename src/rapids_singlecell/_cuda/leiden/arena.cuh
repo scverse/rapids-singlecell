@@ -677,6 +677,12 @@ struct LevelArena {
         restore(0);
         release_top();
     }
+    bool has_bottom_spills(std::size_t mark) const noexcept {
+        return !bblocks.empty() && bblocks.back().at >= mark;
+    }
+    bool has_top_spills() const noexcept {
+        return !tblocks.empty();
+    }
     void restore(std::size_t mark) {
         bottom = mark;
         while (!bblocks.empty() && bblocks.back().at >= mark) {

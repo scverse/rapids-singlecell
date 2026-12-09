@@ -574,6 +574,12 @@ struct PartResources {
         return uniq.size() == dev.size();
     }
 
+    bool has_multiple_physical_devices() const {
+        for (std::size_t i = 1; i < dev.size(); ++i)
+            if (dev[i] != dev[0]) return true;
+        return false;
+    }
+
     bool ensure_nccl(bool required = false) {
         if (!nccl_comms.empty()) return true;
         if (dev.size() < 2 || !distinct_devices()) return false;
@@ -929,20 +935,32 @@ class MgResourcePool {
         return r;
     }
 
-    void release(std::unique_ptr<PartResources> r) {
+    void release(std::unique_ptr<PartResources> r) noexcept {
         if (!r) return;
         std::unique_ptr<PartResources> overflow;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            for (int d : r->dev) active_devices_.erase(d);
-            auto& vec = pool_[r->dev];
-            if (vec.size() < 4) {
-                vec.push_back(std::move(r));
-            } else {
+            const PartResources* raw = r.get();
+            try {
+                auto& vec = pool_[raw->dev];
+                if (vec.size() < 4) {
+                    vec.push_back(std::move(r));
+                } else {
+                    overflow = std::move(r);
+                }
+            } catch (...) {
+                // Allocation failure while returning to pool: drop the
+                // resource outside the lock while still releasing
+                // active_devices_ exactly once below.
                 overflow = std::move(r);
             }
+            for (int d : raw->dev) active_devices_.erase(d);
         }
         cv_.notify_all();
+        if (overflow) {
+            overflow->release(/*aborted=*/false);
+            overflow.reset();
+        }
     }
 
     void finish_active(const std::vector<int>& devices) noexcept {
@@ -1022,20 +1040,15 @@ struct PartResourcesLease {
         if (active) {
             active = false;
             mg_resource_pool().finish_active(devices);
+            devices.clear();
         }
     }
     ~PartResourcesLease() noexcept {
         if (ptr) {
             if (healthy) {
-                try {
-                    mg_resource_pool().release(std::move(ptr));
-                    active = false;
-                } catch (...) {
-                    if (ptr) {
-                        ptr->release(/*aborted=*/false);
-                        ptr.reset();
-                    }
-                }
+                active = false;
+                devices.clear();
+                mg_resource_pool().release(std::move(ptr));
             } else {
                 ptr->release(/*aborted=*/true);
                 ptr.reset();
@@ -1044,6 +1057,7 @@ struct PartResourcesLease {
         if (active) {
             active = false;
             mg_resource_pool().finish_active(devices);
+            devices.clear();
         }
     }
     PartResources& operator*() const {
@@ -2182,7 +2196,7 @@ inline std::unique_ptr<Exchange> make_mg_exchange(PartResources& res,
         return std::make_unique<PeerRingExchange>(res, /*peer=*/false);
     }
     if (mode == "peer") {
-        if (!peer && res.dev.size() >= 2 && res.distinct_devices()) {
+        if (!peer && res.has_multiple_physical_devices()) {
             throw std::runtime_error(
                 "leiden_mg: RSC_LEIDEN_MG_BACKEND=peer requested, but P2P "
                 "peer access is unavailable");
@@ -2372,6 +2386,7 @@ inline nb::dict call_leiden_mg(
     DriverResult out;
     const char* backend_used = "";
     int max_slabs = 0;
+    i64 max_recv_bytes = 0;
     {
         nb::gil_scoped_release release;
         PartResourcesLease res(devices);
@@ -2415,6 +2430,7 @@ inline nb::dict call_leiden_mg(
                 PartitionedDriver drv(parts, *ex, dp, n, bounds);
                 drv.run(in, quantize, out);
                 max_slabs = drv.max_slabs();
+                max_recv_bytes = drv.max_recv_bytes();
             }
             int nccl_err = NcclApi::kSuccess;
             bool nccl_oom = false;
@@ -2447,6 +2463,7 @@ inline nb::dict call_leiden_mg(
     d["status"] = "ok";
     d["backend"] = backend_used;
     d["max_slabs"] = max_slabs;
+    d["max_recv_bytes"] = max_recv_bytes;
     nb::list q, k;
     for (const ResolutionResult& x : out.res) {
         q.append(x.modularity);
@@ -2462,6 +2479,11 @@ inline nb::dict call_leiden_mg(
 // int64 offsets of length (bounds[p + 1] - bounds[p] + 1) starting at 0 and
 // ending at len(indices[p]), indices[p] / data[p] its entries. `check`: merged
 // ingest_check of the whole graph. Without workspaces the call only sizes them.
+//
+// Stream readiness precondition: `leiden_mg` executes on its own internal
+// non-blocking CUDA streams per partition, so all caller-supplied GPU inputs
+// (`indptrs`, `indices`, `data`, `initial_membership`) and `workspaces` must
+// already be ready (producer streams synchronized) before invoking `leiden_mg`.
 inline void register_mg(nb::module_& m) {
     m.def(
         "leiden_mg",
@@ -2489,8 +2511,11 @@ inline void register_mg(nb::module_& m) {
         "seeds"_a, "n_iterations"_a,
         "initial_membership"_a.noconvert().none() = nb::none(),
         "arena_alloc"_a = nb::none(), "arena_free"_a = nb::none(),
-        "low_memory"_a = false, "handoff_edges"_a = -1ll,
-        "validated"_a = false);
+        "low_memory"_a = false, "handoff_edges"_a = -1ll, "validated"_a = false,
+        "Run partitioned multi-GPU Leiden on internal non-blocking streams. "
+        "All caller-supplied GPU inputs (indptrs, indices, data, "
+        "initial_membership) and workspaces must be ready (producer streams "
+        "synchronized) before calling leiden_mg.");
     m.def(
         "clear_mg_cache",
         [](int device) {
