@@ -1,304 +1,276 @@
 #include <cuda_runtime.h>
+#include <algorithm>
+#include <climits>
+#include <cstdint>
+#include <initializer_list>
 #include "../nb_types.h"
-#include <nanobind/stl/tuple.h>
 
 #include "kernels_cooc.cuh"
 
-using namespace nb::literals;
+constexpr size_t COOC_MIN_GRID_Y = 4;
+constexpr size_t COOC_MAX_GRID_Y = 128;
+constexpr size_t COOC_TARGET_BLOCKS = 65536;
+constexpr size_t COOC_MAX_FULL_HIST_BINS = 768;
 
-// Size constants
-static constexpr int WARP_SIZE = 32;
-static constexpr int FLOAT32_SIZE = 4;
-
-// Cell tile sizes for B-tile caching (2 floats per cell = 8 bytes)
-// Larger tiles reduce iterations but increase shared memory usage
-// Ordered largest to smallest - we prefer larger tiles when memory permits
-static constexpr int CELL_TILE_SIZES[] = {1024, 512, 256, 128, 64, 32, 16};
-static constexpr int NUM_CELL_TILE_SIZES = 7;
-
-// Block sizes to try, ordered by general preference based on benchmarking
-// Smaller block sizes generally perform better (more grid parallelism)
-// 1024 threads is rarely optimal due to register pressure
-static constexpr int BLOCK_SIZES[] = {128, 256, 512, 1024};
-static constexpr int NUM_BLOCK_SIZES = 4;
-
-// Block size thresholds based on cells per category
-// Larger cells/cat benefits from more threads per block for better parallelism
-// Smaller cells/cat benefits from smaller blocks for more grid parallelism
-static constexpr int CELLS_PER_CAT_THRESHOLDS[][2] = {
-    {10000, 1024},  // >= 10k cells/cat: use block_size=1024
-    {5000, 512},    // >= 5k cells/cat: use block_size=512
-    {2500, 256},    // >= 2.5k cells/cat: use block_size=256
-    {0, 128},       // < 2.5k cells/cat: use block_size=128
-};
-static constexpr int NUM_THRESHOLDS = 4;
-
-// Compute total shared memory needed for given configuration
-static size_t compute_shared_mem(int cell_tile, int l_pad,
-                                 int warps_per_block) {
-    size_t b_tile_bytes = static_cast<size_t>(cell_tile) * 2 * FLOAT32_SIZE;
-    size_t warp_hist_bytes =
-        static_cast<size_t>(warps_per_block) * l_pad * sizeof(cooc_count_t);
-    return b_tile_bytes + warp_hist_bytes;
+static constexpr size_t ceil_div(size_t a, size_t b) {
+    return (a + b - 1) / b;
 }
 
-// Choose optimal block size based on cells per category
-static int choose_block_size(int n_cells, int k) {
-    int cells_per_cat = n_cells / k;
-    for (int i = 0; i < NUM_THRESHOLDS; ++i) {
-        if (cells_per_cat >= CELLS_PER_CAT_THRESHOLDS[i][0]) {
-            return CELLS_PER_CAT_THRESHOLDS[i][1];
-        }
-    }
-    return 128;  // fallback
+static constexpr bool fits_int(size_t value) {
+    return value <= static_cast<size_t>(INT_MAX);
 }
 
-// Get kernel configuration for given parameters
-// Returns (cell_tile, l_pad, block_size, shared_mem_bytes) or None if
-// insufficient memory Strategy: Find the best block_size first, then find the
-// largest cell_tile that fits
-static nb::object get_kernel_config(int l_val, int n_cells, int k) {
+template <typename T>
+static bool is_aligned(const void* ptr) {
+    return (reinterpret_cast<uintptr_t>(ptr) % alignof(T)) == 0;
+}
+
+template <typename Array>
+static bool has_shape(const Array& array, std::initializer_list<size_t> shape) {
+    return array.ndim() == shape.size() &&
+           std::equal(shape.begin(), shape.end(), array.shape_ptr());
+}
+
+static size_t max_shared_memory_per_block() {
+    static thread_local int cached_dev = -1;
+    static thread_local size_t cached_smem = 0;
     int device = 0;
-    cudaGetDevice(&device);
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, device);
-
-    size_t max_shared = prop.sharedMemPerBlock;
-    int l_pad = ((l_val + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
-
-    // Choose optimal block size based on cells per category heuristic
-    int target_block_size = choose_block_size(n_cells, k);
-
-    // Try target block size first, then fall back to other sizes in preference
-    // order Preference order: target, then other sizes from BLOCK_SIZES array
-    int block_sizes_to_try[NUM_BLOCK_SIZES + 1];
-    int num_to_try = 0;
-
-    // Add target first
-    block_sizes_to_try[num_to_try++] = target_block_size;
-
-    // Add remaining block sizes in preference order (skip if same as target)
-    for (int i = 0; i < NUM_BLOCK_SIZES; ++i) {
-        if (BLOCK_SIZES[i] != target_block_size) {
-            block_sizes_to_try[num_to_try++] = BLOCK_SIZES[i];
-        }
+    cuda_check(cudaGetDevice(&device), "cudaGetDevice");
+    if (device != cached_dev) {
+        cached_smem = static_cast<size_t>(
+            device_attribute(cudaDevAttrMaxSharedMemoryPerBlock));
+        cached_dev = device;
     }
-
-    // Try each block size, finding the largest cell_tile that fits
-    for (int bi = 0; bi < num_to_try; ++bi) {
-        int block_size = block_sizes_to_try[bi];
-        int warps_per_block = block_size / WARP_SIZE;
-
-        // Try cell tiles from largest to smallest
-        for (int ti = 0; ti < NUM_CELL_TILE_SIZES; ++ti) {
-            int cell_tile = CELL_TILE_SIZES[ti];
-            size_t total_shared =
-                compute_shared_mem(cell_tile, l_pad, warps_per_block);
-
-            if (total_shared <= max_shared) {
-                // Found a valid configuration
-                return nb::make_tuple(cell_tile, l_pad, block_size,
-                                      static_cast<int>(total_shared));
-            }
-        }
-        // No cell_tile fits with this block_size, try smaller block_size
-    }
-
-    // No valid configuration found
-    return nb::none();
-}
-
-// Launch templated kernel with specific cell_tile
-template <int CELL_TILE>
-static void launch_csr_catpairs_kernel(
-    const float* spatial, const float* thresholds, const int* cat_offsets,
-    const int* cell_indices, const int* pair_left, const int* pair_right,
-    cooc_count_t* counts, int num_pairs, int k, int l_val, int blocks_per_pair,
-    int l_pad, int block_size, size_t shared_mem, cudaStream_t stream) {
-    dim3 grid(num_pairs, blocks_per_pair);
-    dim3 block(block_size);
-    occur_count_kernel_csr_catpairs_tiled<CELL_TILE>
-        <<<grid, block, shared_mem, stream>>>(
-            spatial, thresholds, cat_offsets, cell_indices, pair_left,
-            pair_right, counts, k, l_val, blocks_per_pair, l_pad);
-    CUDA_CHECK_LAST_ERROR(occur_count_kernel_csr_catpairs_tiled);
-}
-
-// Dispatch to correct template specialization based on cell_tile
-// l_pad is passed to the kernel as a runtime parameter
-static void dispatch_csr_catpairs(
-    const float* spatial, const float* thresholds, const int* cat_offsets,
-    const int* cell_indices, const int* pair_left, const int* pair_right,
-    cooc_count_t* counts, int num_pairs, int k, int l_val, int blocks_per_pair,
-    int cell_tile, int block_size, size_t shared_mem, cudaStream_t stream) {
-    // Compute l_pad (padded to multiple of 32)
-    int l_pad = ((l_val + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
-
-    // Dispatch based on cell_tile only - l_pad is a runtime parameter
-    switch (cell_tile) {
-        case 1024:
-            launch_csr_catpairs_kernel<1024>(
-                spatial, thresholds, cat_offsets, cell_indices, pair_left,
-                pair_right, counts, num_pairs, k, l_val, blocks_per_pair, l_pad,
-                block_size, shared_mem, stream);
-            break;
-        case 512:
-            launch_csr_catpairs_kernel<512>(
-                spatial, thresholds, cat_offsets, cell_indices, pair_left,
-                pair_right, counts, num_pairs, k, l_val, blocks_per_pair, l_pad,
-                block_size, shared_mem, stream);
-            break;
-        case 256:
-            launch_csr_catpairs_kernel<256>(
-                spatial, thresholds, cat_offsets, cell_indices, pair_left,
-                pair_right, counts, num_pairs, k, l_val, blocks_per_pair, l_pad,
-                block_size, shared_mem, stream);
-            break;
-        case 128:
-            launch_csr_catpairs_kernel<128>(
-                spatial, thresholds, cat_offsets, cell_indices, pair_left,
-                pair_right, counts, num_pairs, k, l_val, blocks_per_pair, l_pad,
-                block_size, shared_mem, stream);
-            break;
-        case 64:
-            launch_csr_catpairs_kernel<64>(
-                spatial, thresholds, cat_offsets, cell_indices, pair_left,
-                pair_right, counts, num_pairs, k, l_val, blocks_per_pair, l_pad,
-                block_size, shared_mem, stream);
-            break;
-        case 32:
-            launch_csr_catpairs_kernel<32>(
-                spatial, thresholds, cat_offsets, cell_indices, pair_left,
-                pair_right, counts, num_pairs, k, l_val, blocks_per_pair, l_pad,
-                block_size, shared_mem, stream);
-            break;
-        case 16:
-        default:
-            launch_csr_catpairs_kernel<16>(
-                spatial, thresholds, cat_offsets, cell_indices, pair_left,
-                pair_right, counts, num_pairs, k, l_val, blocks_per_pair, l_pad,
-                block_size, shared_mem, stream);
-            break;
-    }
-}
-
-// Pairwise kernel launch
-static inline void launch_count_pairwise(const float* spatial,
-                                         const float* thresholds,
-                                         const int* labels,
-                                         cooc_count_t* result, int n, int k,
-                                         int l_val, cudaStream_t stream) {
-    dim3 grid(n);
-    dim3 block(32);
-    occur_count_kernel_pairwise<<<grid, block, 0, stream>>>(
-        spatial, thresholds, labels, result, n, k, l_val);
-    CUDA_CHECK_LAST_ERROR(occur_count_kernel_pairwise);
-}
-
-// Shared memory reduction launch
-static inline bool launch_reduce_shared(const cooc_count_t* result, float* out,
-                                        int k, int l_val, int format,
-                                        cudaStream_t stream) {
-    int device = 0;
-    cudaGetDevice(&device);
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, device);
-    if (prop.sharedMemPerBlock <
-        static_cast<size_t>(k) * static_cast<size_t>(k + 1) * sizeof(float)) {
-        return false;
-    }
-
-    dim3 grid(l_val);
-    dim3 block(32);
-    size_t smem =
-        static_cast<size_t>(k) * static_cast<size_t>(k + 1) * sizeof(float);
-    occur_reduction_kernel_shared<<<grid, block, smem, stream>>>(result, out, k,
-                                                                 l_val, format);
-    CUDA_CHECK_LAST_ERROR(occur_reduction_kernel_shared);
-    return true;
-}
-
-// Global memory reduction launch
-static inline void launch_reduce_global(const cooc_count_t* result,
-                                        float* inter_out, float* out, int k,
-                                        int l_val, int format,
-                                        cudaStream_t stream) {
-    dim3 grid(l_val);
-    dim3 block(32);
-    size_t smem = static_cast<size_t>(k) * sizeof(float);
-    occur_reduction_kernel_global<<<grid, block, smem, stream>>>(
-        result, inter_out, out, k, l_val, format);
-    CUDA_CHECK_LAST_ERROR(occur_reduction_kernel_global);
+    return cached_smem;
 }
 
 template <typename Device>
 void register_bindings(nb::module_& m) {
     m.def(
-        "count_csr_catpairs",
+        "spatial_bounds",
         [](gpu_array_c<const float, Device> spatial,
-           gpu_array_c<const float, Device> thresholds,
-           gpu_array_c<const int, Device> cat_offsets,
-           gpu_array_c<const int, Device> cell_indices,
-           gpu_array_c<const int, Device> pair_left,
-           gpu_array_c<const int, Device> pair_right,
-           gpu_array_c<cooc_count_t, Device> counts, int num_pairs, int k,
-           int l_val, int blocks_per_pair, int cell_tile, int block_size,
-           int shared_mem, std::uintptr_t stream) {
-            dispatch_csr_catpairs(
-                spatial.data(), thresholds.data(), cat_offsets.data(),
-                cell_indices.data(), pair_left.data(), pair_right.data(),
-                counts.data(), num_pairs, k, l_val, blocks_per_pair, cell_tile,
-                block_size, static_cast<size_t>(shared_mem),
-                reinterpret_cast<cudaStream_t>(stream));
+           gpu_array_c<float, Device> lower, gpu_array_c<float, Device> upper,
+           std::uintptr_t stream) {
+            nb_require(spatial.ndim() == 2 && spatial.shape(0) > 0 &&
+                           spatial.shape(1) == COOC_DIMS &&
+                           fits_int(spatial.shape(0)) &&
+                           has_shape(lower, {COOC_DIMS}) &&
+                           has_shape(upper, {COOC_DIMS}),
+                       "spatial_bounds: expected nonempty (cells, 2) "
+                       "coordinates and bounds of shape (2,)");
+            cooc_spatial_bounds<<<COOC_DIMS, COOC_KEY_THREADS, 0,
+                                  reinterpret_cast<cudaStream_t>(stream)>>>(
+                spatial.data(), spatial.shape(0), lower.data(), upper.data());
+            CUDA_CHECK_LAST_ERROR(cooc_spatial_bounds);
         },
-        "spatial"_a, nb::kw_only(), "thresholds"_a, "cat_offsets"_a,
-        "cell_indices"_a, "pair_left"_a, "pair_right"_a, "counts"_a,
-        "num_pairs"_a, "k"_a, "l_val"_a, "blocks_per_pair"_a, "cell_tile"_a,
-        "block_size"_a, "shared_mem"_a, "stream"_a = 0);
-
+        nb::arg("spatial"), nb::arg("lower").noconvert(),
+        nb::arg("upper").noconvert(), nb::arg("stream"));
     m.def(
-        "count_pairwise",
+        "spatial_keys",
         [](gpu_array_c<const float, Device> spatial,
-           gpu_array_c<const float, Device> thresholds,
            gpu_array_c<const int, Device> labels,
-           gpu_array_c<cooc_count_t, Device> result, int n, int k, int l_val,
+           gpu_array_c<const float, Device> lower,
+           gpu_array_c<const float, Device> upper,
+           gpu_array_c<unsigned long long, Device> keys,
            std::uintptr_t stream) {
-            launch_count_pairwise(spatial.data(), thresholds.data(),
-                                  labels.data(), result.data(), n, k, l_val,
-                                  (cudaStream_t)stream);
+            nb_require(spatial.ndim() == 2 && spatial.shape(0) > 0 &&
+                           spatial.shape(1) == COOC_DIMS &&
+                           fits_int(spatial.shape(0)) &&
+                           has_shape(labels, {spatial.shape(0)}) &&
+                           has_shape(keys, {spatial.shape(0)}) &&
+                           has_shape(lower, {COOC_DIMS}) &&
+                           has_shape(upper, {COOC_DIMS}),
+                       "spatial_keys: expected nonempty (cells, 2) "
+                       "coordinates, one label and key per cell, and bounds "
+                       "of shape (2,)");
+            int n = keys.size();
+            cooc_spatial_keys<<<ceil_div(keys.size(), COOC_KEY_THREADS),
+                                COOC_KEY_THREADS, 0,
+                                reinterpret_cast<cudaStream_t>(stream)>>>(
+                spatial.data(), labels.data(), lower.data(), upper.data(),
+                keys.data(), n);
+            CUDA_CHECK_LAST_ERROR(cooc_spatial_keys);
         },
-        "spatial"_a, nb::kw_only(), "thresholds"_a, "labels"_a, "result"_a,
-        "n"_a, "k"_a, "l_val"_a, "stream"_a = 0);
-
+        nb::arg("spatial"), nb::arg("labels"), nb::arg("lower"),
+        nb::arg("upper"), nb::arg("keys").noconvert(), nb::arg("stream"));
     m.def(
-        "reduce_shared",
-        [](gpu_array_c<const cooc_count_t, Device> result,
-           gpu_array_c<float, Device> out, int k, int l_val, int format,
+        "build_tiles",
+        [](gpu_array_c<const float, Device> spatial,
+           gpu_array_c<const int, Device> offsets,
+           gpu_array_c<const int, Device> tile_offsets,
+           gpu_array_c<unsigned char, Device> tiles,
+           gpu_array_c<float, Device> bounds, std::uintptr_t stream) {
+            nb_require(
+                spatial.ndim() == 2 && spatial.shape(0) > 0 &&
+                    spatial.shape(1) == COOC_DIMS &&
+                    fits_int(spatial.shape(0)) && offsets.ndim() == 1 &&
+                    offsets.size() >= 2 && fits_int(offsets.size() - 1) &&
+                    has_shape(tile_offsets, {offsets.size()}) &&
+                    tiles.ndim() == 2 && tiles.shape(0) > 0 &&
+                    fits_int(tiles.shape(0)) &&
+                    tiles.shape(1) == sizeof(CoocSpatialTile) &&
+                    has_shape(bounds, {tiles.shape(0), COOC_DIMS, 2}) &&
+                    is_aligned<CoocSpatialTile>(tiles.data()) &&
+                    is_aligned<float2>(bounds.data()),
+                "build_tiles: expected nonempty (cells, 2) coordinates, "
+                "aligned tiles (n_tiles, TILE_BYTES), bounds (n_tiles, 2, 2), "
+                "and matching offsets");
+            cooc_build_tiles<<<tiles.shape(0), COOC_TILE_WIDTH, 0,
+                               reinterpret_cast<cudaStream_t>(stream)>>>(
+                spatial.data(), offsets.data(), tile_offsets.data(),
+                offsets.size() - 1,
+                reinterpret_cast<CoocSpatialTile*>(tiles.data()),
+                reinterpret_cast<float2*>(bounds.data()));
+            CUDA_CHECK_LAST_ERROR(cooc_build_tiles);
+        },
+        nb::arg("spatial"), nb::arg("offsets"), nb::arg("tile_offsets"),
+        nb::arg("tiles").noconvert(), nb::arg("bounds").noconvert(),
+        nb::arg("stream"));
+    m.def(
+        "build_super_bounds",
+        [](gpu_array_c<const unsigned char, Device> tiles,
+           gpu_array_c<const float, Device> bounds,
+           gpu_array_c<float, Device> super_bounds, std::uintptr_t stream) {
+            nb_require(
+                bounds.ndim() == 3 && bounds.shape(0) > 0 &&
+                    fits_int(bounds.shape(0)) && bounds.shape(1) == COOC_DIMS &&
+                    bounds.shape(2) == 2 &&
+                    has_shape(tiles,
+                              {bounds.shape(0), sizeof(CoocSpatialTile)}) &&
+                    is_aligned<CoocSpatialTile>(tiles.data()) &&
+                    is_aligned<float2>(bounds.data()),
+                "build_super_bounds: expected aligned tiles (n_tiles, "
+                "TILE_BYTES) and bounds (n_tiles, 2, 2)");
+            const size_t n_tiles = bounds.shape(0);
+            const size_t n_super = ceil_div(n_tiles, COOC_SUPER_SIZE);
+            nb_require(has_shape(super_bounds, {n_super, COOC_DIMS, 2}) &&
+                           is_aligned<float2>(super_bounds.data()),
+                       "build_super_bounds: expected aligned super_bounds "
+                       "(n_super, 2, 2)");
+            cooc_build_super_bounds<<<n_super, COOC_SUPER_SIZE, 0,
+                                      reinterpret_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const CoocSpatialTile*>(tiles.data()),
+                reinterpret_cast<const float2*>(bounds.data()), n_tiles,
+                reinterpret_cast<float2*>(super_bounds.data()));
+            CUDA_CHECK_LAST_ERROR(cooc_build_super_bounds);
+        },
+        nb::arg("tiles"), nb::arg("bounds"),
+        nb::arg("super_bounds").noconvert(), nb::arg("stream"));
+    m.def(
+        "count_tiles",
+        [](gpu_array_c<const float, Device> spatial,
+           gpu_array_c<const unsigned char, Device> tiles,
+           gpu_array_c<const float, Device> bounds,
+           gpu_array_c<const float, Device> super_bounds,
+           gpu_array_c<const float, Device> thresholds,
+           gpu_array_c<cooc_count_t, Device> counts, int rank, int n_devices,
+           std::uintptr_t stream, int max_cat_tiles) {
+            const bool within = counts.ndim() == 2;
+            nb_require(
+                spatial.ndim() == 2 && spatial.shape(0) > 0 &&
+                    spatial.shape(1) == COOC_DIMS &&
+                    fits_int(spatial.shape(0)) && tiles.ndim() == 2 &&
+                    tiles.shape(0) > 0 && fits_int(tiles.shape(0)) &&
+                    tiles.shape(1) == sizeof(CoocSpatialTile) &&
+                    has_shape(bounds, {tiles.shape(0), COOC_DIMS, 2}) &&
+                    is_aligned<CoocSpatialTile>(tiles.data()) &&
+                    is_aligned<float2>(bounds.data()) &&
+                    thresholds.ndim() == 1 && thresholds.size() > 0 &&
+                    fits_int(thresholds.size()) &&
+                    (within || counts.ndim() == 3) && counts.shape(0) > 0 &&
+                    fits_int(counts.shape(0)) &&
+                    counts.shape(counts.ndim() - 1) == thresholds.size() &&
+                    (within || counts.shape(0) == counts.shape(1)) &&
+                    n_devices > 0 && rank >= 0 && rank < n_devices,
+                "count_tiles: expected nonempty (cells, 2) coordinates, "
+                "aligned tiles and bounds, nonempty thresholds, device rank, "
+                "and counts shaped (k, bins) or (k, k, bins)");
+            const size_t n_tiles = tiles.shape(0);
+            const size_t bins = thresholds.size();
+            const size_t n_super = ceil_div(n_tiles, COOC_SUPER_SIZE);
+            nb_require(has_shape(super_bounds, {n_super, COOC_DIMS, 2}) &&
+                           is_aligned<float2>(super_bounds.data()),
+                       "count_tiles: expected aligned super_bounds "
+                       "(n_super, 2, 2)");
+
+            const size_t n_rows =
+                ceil_div(n_tiles, static_cast<size_t>(n_devices));
+            const size_t max_cols =
+                (within && max_cat_tiles > 0)
+                    ? std::min(n_tiles, static_cast<size_t>(max_cat_tiles))
+                    : n_tiles;
+            const size_t max_supers = ceil_div(max_cols, COOC_SUPER_SIZE);
+            const size_t max_super_blocks =
+                ceil_div(max_supers, COOC_COUNT_WARPS);
+            const size_t target_gy =
+                std::max(COOC_MIN_GRID_Y, ceil_div(COOC_TARGET_BLOCKS, n_rows));
+            const size_t grid_y =
+                std::min({COOC_MAX_GRID_Y, max_super_blocks, target_gy});
+            dim3 grid(static_cast<unsigned int>(n_rows),
+                      static_cast<unsigned int>(grid_y));
+
+            constexpr size_t sb_bytes =
+                COOC_COUNT_WARPS * COOC_TILE_WIDTH * sizeof(float2);
+            const size_t thresh_words = (bins + 3) & ~size_t(3);
+            const size_t full_smem =
+                thresh_words * sizeof(float) + sb_bytes +
+                COOC_COUNT_WARPS * bins * sizeof(unsigned int);
+            const size_t window_smem = sb_bytes + COOC_COUNT_WARPS *
+                                                      COOC_WINDOW_HIST_SIZE *
+                                                      sizeof(unsigned int);
+            const size_t max_smem = max_shared_memory_per_block();
+            const bool use_full_hist =
+                (bins <= COOC_MAX_FULL_HIST_BINS && full_smem <= max_smem);
+            const size_t smem_bytes = use_full_hist ? full_smem : window_smem;
+            nb_require(smem_bytes <= max_smem,
+                       "count_tiles: insufficient shared memory on device");
+
+            auto kernel = use_full_hist ? cooc_count_tiles<true>
+                                        : cooc_count_tiles<false>;
+            kernel<<<grid, COOC_COUNT_THREADS, smem_bytes,
+                     reinterpret_cast<cudaStream_t>(stream)>>>(
+                spatial.data(),
+                reinterpret_cast<const CoocSpatialTile*>(tiles.data()),
+                reinterpret_cast<const float2*>(bounds.data()),
+                reinterpret_cast<const float2*>(super_bounds.data()), n_tiles,
+                thresholds.data(), bins, counts.shape(0), within, counts.data(),
+                rank, n_devices);
+            CUDA_CHECK_LAST_ERROR(cooc_count_tiles);
+        },
+        nb::arg("spatial"), nb::arg("tiles"), nb::arg("bounds"),
+        nb::arg("super_bounds"), nb::arg("thresholds"),
+        nb::arg("counts").noconvert(), nb::arg("rank"), nb::arg("n_devices"),
+        nb::arg("stream"), nb::arg("max_cat_tiles") = 0);
+    m.def(
+        "normalize",
+        [](gpu_array_c<const cooc_count_t, Device> counts,
+           gpu_array_c<const int64_t, Device> order,
+           gpu_array_c<float, Device> marginals, gpu_array_c<float, Device> out,
            std::uintptr_t stream) {
-            return launch_reduce_shared(result.data(), out.data(), k, l_val,
-                                        format, (cudaStream_t)stream);
+            nb_require(
+                order.ndim() == 1 && order.size() > 0 &&
+                    fits_int(order.size()) && counts.ndim() == 3 &&
+                    counts.shape(0) > 0 && fits_int(counts.shape(0)),
+                "normalize: expected a nonempty order vector and 3-D counts");
+            const size_t k = counts.shape(0), bins = order.size();
+            nb_require(has_shape(counts, {k, k, bins}) &&
+                           has_shape(out, {k, k, bins}) &&
+                           has_shape(marginals, {bins, k}),
+                       "normalize: expected counts and output (k, k, bins) "
+                       "and marginals (bins, k)");
+            cooc_normalize<<<bins, COOC_WARP_SIZE, 0,
+                             reinterpret_cast<cudaStream_t>(stream)>>>(
+                counts.data(), order.data(), marginals.data(), out.data(), k,
+                bins);
+            CUDA_CHECK_LAST_ERROR(cooc_normalize);
         },
-        "result"_a, nb::kw_only(), "out"_a, "k"_a, "l_val"_a, "format"_a,
-        "stream"_a = 0);
-
-    m.def(
-        "reduce_global",
-        [](gpu_array_c<const cooc_count_t, Device> result,
-           gpu_array_c<float, Device> inter_out, gpu_array_c<float, Device> out,
-           int k, int l_val, int format, std::uintptr_t stream) {
-            launch_reduce_global(result.data(), inter_out.data(), out.data(), k,
-                                 l_val, format, (cudaStream_t)stream);
-        },
-        "result"_a, nb::kw_only(), "inter_out"_a, "out"_a, "k"_a, "l_val"_a,
-        "format"_a, "stream"_a = 0);
+        nb::arg("counts"), nb::arg("order"), nb::arg("marginals").noconvert(),
+        nb::arg("out").noconvert(), nb::arg("stream"));
 }
 
 NB_MODULE(_cooc_cuda, m) {
-    m.def("get_kernel_config", &get_kernel_config, "l_val"_a, "n_cells"_a,
-          "k"_a,
-          "Get kernel configuration (cell_tile, l_pad, block_size, shared_mem) "
-          "for given "
-          "parameters. Returns None if insufficient shared memory.");
-
+    m.attr("TILE_BYTES") = sizeof(CoocSpatialTile);
+    m.attr("TILE_WIDTH") = COOC_TILE_WIDTH;
+    m.attr("SUPER_SIZE") = COOC_SUPER_SIZE;
     REGISTER_GPU_BINDINGS(register_bindings, m);
 }
