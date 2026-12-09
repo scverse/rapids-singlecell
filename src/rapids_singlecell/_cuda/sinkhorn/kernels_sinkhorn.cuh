@@ -382,23 +382,26 @@ __device__ __forceinline__ void lse_acc(T v, T& rmax, T& rsum) {
 template <typename T>
 __device__ __forceinline__ void lse_acc4(T v0, T v1, T v2, T v3, T& rmax,
                                          T& rsum) {
-    const T nmax = fmax(fmax(rmax, fmax(v0, v1)), fmax(v2, v3));
     if constexpr (std::is_same_v<T, float>) {
+        const T nmax = fmax(fmax(rmax, fmax(v0, v1)), fmax(v2, v3));
         const T shift = (nmax == sk_neg<T>()) ? T(0) : nmax;
         rsum = rsum * sk_exp<T>(rmax - shift) + sk_exp<T>(v0 - shift) +
                sk_exp<T>(v1 - shift) + sk_exp<T>(v2 - shift) +
                sk_exp<T>(v3 - shift);
         rmax = nmax;
     } else {
-        if (nmax == sk_neg<T>()) {
+        const T m4 = fmax(fmax(v0, v1), fmax(v2, v3));
+        if (m4 == sk_neg<T>()) {
             if (isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)) {
                 rsum = NAN;
             }
             return;
         }
-        if (nmax > rmax) {
-            rsum *= sk_exp<T>(rmax - nmax);
-            rmax = nmax;
+        if (m4 > rmax) {
+            if (rsum > T(0)) {
+                rsum *= sk_exp<T>(rmax - m4);
+            }
+            rmax = m4;
         }
         rsum += sk_exp<T>(v0 - rmax) + sk_exp<T>(v1 - rmax) +
                 sk_exp<T>(v2 - rmax) + sk_exp<T>(v3 - rmax);
