@@ -438,7 +438,21 @@ __global__ void __launch_bounds__(kTreeThreads)
 
 constexpr int kFuseMaxInlineLayers = 16;
 constexpr i64 kFuseHeavyDeg = 1024;
-constexpr i64 kFuseHeavyChunkEdges = 4000000;
+constexpr i64 kFuseMinChunkEdges = 65536;
+constexpr i64 kFuseHeavyChunkEdges = 1000000;
+constexpr i64 kFuseMaxChunkSegs = 1000000;
+
+inline i64 mpx_fuse_chunk_edge_budget() {
+    std::size_t free_b = 0, total_b = 0;
+    i64 budget = kFuseHeavyChunkEdges;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > 0) {
+        // Cap temporary scratch (~64 B/edge including CUB) to <= 1/8 of free
+        // VRAM.
+        const i64 vram_cap = static_cast<i64>(free_b / (8ull * 64ull));
+        budget = std::min(budget, std::max<i64>(kFuseMinChunkEdges, vram_cap));
+    }
+    return budget;
+}
 
 template <bool kWrite>
 __device__ __forceinline__ i64 mpx_kway_merge_row(
@@ -680,6 +694,181 @@ __global__ void mpx_find_valid_end_kernel(const u64* __restrict__ keys,
             lo = mid + 1;
     }
     *out = lo;
+}
+
+// ---------------------------------------------------------------------------
+// Single oversized heavy-row tiling & bit-exact sorted-run merging
+// ---------------------------------------------------------------------------
+
+struct MpxTileSeg {
+    int layer;
+    int pad;
+    i64 src_off;
+    i64 dst_off;
+    i64 len;
+};
+
+__global__ void mpx_fuse_tile_emit_kernel(
+    const MpxLayerView* __restrict__ layers, i64 v,
+    const MpxTileSeg* __restrict__ segs, int n_segs, i64 tile_edges,
+    u32* __restrict__ keys, double* __restrict__ vals) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 idx = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < tile_edges; idx += stride) {
+        int lo = 0, hi = n_segs - 1;
+        while (lo < hi) {
+            const int mid = lo + ((hi - lo + 1) >> 1);
+            if (segs[mid].dst_off <= idx)
+                lo = mid;
+            else
+                hi = mid - 1;
+        }
+        const MpxTileSeg& seg = segs[lo];
+        const MpxLayerView& g = layers[seg.layer];
+        const i64 j = g.get_indptr(v) + seg.src_off + (idx - seg.dst_off);
+        const int u = g.get_col(j);
+        const double w = (u != v) ? g.get_val(j) : 0.0;
+        if (w > 0.0) {
+            keys[idx] = static_cast<u32>(u);
+            vals[idx] = __dmul_rn(g.scale, w);
+        } else {
+            keys[idx] = ~0u;
+            vals[idx] = 0.0;
+        }
+    }
+}
+
+__global__ void mpx_mark_unique_u32_kernel(const u32* __restrict__ keys,
+                                           i64 count, int* __restrict__ flags) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += stride) {
+        const u32 k = keys[i];
+        flags[i] = (k != ~0u && (i == 0 || k != keys[i - 1])) ? 1 : 0;
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) flags[count] = 0;
+}
+
+__global__ void mpx_find_valid_end_u32_kernel(const u32* __restrict__ keys,
+                                              i64 count,
+                                              i64* __restrict__ out) {
+    i64 lo = 0, hi = count;
+    while (lo < hi) {
+        const i64 mid = lo + ((hi - lo) >> 1);
+        if (keys[mid] == ~0u)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    *out = lo;
+}
+
+__device__ __forceinline__ i64 mpx_lower_bound_i32(const int* __restrict__ a,
+                                                   i64 n, int target) {
+    i64 lo = 0, hi = n;
+    while (lo < hi) {
+        const i64 mid = lo + ((hi - lo) >> 1);
+        if (a[mid] < target)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+__global__ void mpx_fuse_tile_reduce_first_kernel(
+    const u32* __restrict__ keys, const double* __restrict__ vals,
+    const i64* __restrict__ starts, i64 n_uniq, i64 valid_end,
+    int* __restrict__ out_col, double* __restrict__ out_w) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 g = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         g < n_uniq; g += stride) {
+        const i64 b = starts[g];
+        const i64 e = (g + 1 < n_uniq) ? starts[g + 1] : valid_end;
+        double sum = 0.0;
+        for (i64 i = b; i < e; ++i) sum = __dadd_rn(sum, vals[i]);
+        out_col[g] = static_cast<int>(keys[b]);
+        out_w[g] = sum;
+    }
+}
+
+__global__ void mpx_fuse_tile_update_acc_kernel(
+    const u32* __restrict__ keys, const double* __restrict__ vals,
+    const i64* __restrict__ starts, i64 n_uniq, i64 valid_end,
+    const int* __restrict__ acc_col, i64 acc_len, double* __restrict__ acc_w,
+    int* __restrict__ is_new) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 g = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         g < n_uniq; g += stride) {
+        const i64 b = starts[g];
+        const i64 e = (g + 1 < n_uniq) ? starts[g + 1] : valid_end;
+        const int col = static_cast<int>(keys[b]);
+        const i64 pos = mpx_lower_bound_i32(acc_col, acc_len, col);
+        if (pos < acc_len && acc_col[pos] == col) {
+            double sum = acc_w[pos];
+            for (i64 i = b; i < e; ++i) sum = __dadd_rn(sum, vals[i]);
+            acc_w[pos] = sum;
+            is_new[g] = 0;
+        } else {
+            is_new[g] = 1;
+        }
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) is_new[n_uniq] = 0;
+}
+
+__global__ void mpx_fuse_tile_extract_new_kernel(
+    const u32* __restrict__ keys, const double* __restrict__ vals,
+    const i64* __restrict__ starts, const int* __restrict__ is_new,
+    const i64* __restrict__ new_rank, i64 n_uniq, i64 valid_end,
+    int* __restrict__ new_col, double* __restrict__ new_w) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 g = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         g < n_uniq; g += stride) {
+        if (!is_new[g]) continue;
+        const i64 b = starts[g];
+        const i64 e = (g + 1 < n_uniq) ? starts[g + 1] : valid_end;
+        double sum = 0.0;
+        for (i64 i = b; i < e; ++i) sum = __dadd_rn(sum, vals[i]);
+        const i64 out_i = new_rank[g];
+        new_col[out_i] = static_cast<int>(keys[b]);
+        new_w[out_i] = sum;
+    }
+}
+
+__global__ void mpx_fuse_merge_disjoint_kernel(
+    const int* __restrict__ a_col, const double* __restrict__ a_w, i64 a_len,
+    const int* __restrict__ b_col, const double* __restrict__ b_w, i64 b_len,
+    int* __restrict__ out_col, double* __restrict__ out_w) {
+    const i64 total = a_len + b_len;
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 tid = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         tid < total; tid += stride) {
+        if (tid < a_len) {
+            const int c = a_col[tid];
+            const i64 pos = tid + mpx_lower_bound_i32(b_col, b_len, c);
+            out_col[pos] = c;
+            out_w[pos] = a_w[tid];
+        } else {
+            const i64 j = tid - a_len;
+            const int c = b_col[j];
+            const i64 pos = j + mpx_lower_bound_i32(a_col, a_len, c);
+            out_col[pos] = c;
+            out_w[pos] = b_w[j];
+        }
+    }
+}
+
+__global__ void mpx_fuse_heavy_scatter_single_kernel(
+    const int* __restrict__ out_col, const double* __restrict__ out_w,
+    i64 n_uniq, int row, const i64* __restrict__ indptr_out,
+    int* __restrict__ indices_out, double* __restrict__ weights_out) {
+    const i64 base = indptr_out[row];
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n_uniq; i += stride) {
+        indices_out[base + i] = out_col[i];
+        weights_out[base + i] = out_w[i];
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -936,6 +1125,8 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
     nb_require(L >= 1, "multiplex_fuse requires at least 1 active layer");
     nb_require(n >= 0 && n < kMaxVertices, "n must be in [0, 2^30)");
     std::vector<MpxLayerView> h_layers(static_cast<std::size_t>(L));
+    std::vector<nb::ndarray<nb::c_contig>> kept_arrays;
+    kept_arrays.reserve(static_cast<std::size_t>(L) * 3);
     for (int l = 0; l < L; ++l) {
         nb::tuple tup = nb::cast<nb::tuple>(layer_tuples[l]);
         nb_require(tup.size() == 5 || tup.size() == 6,
@@ -949,6 +1140,9 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
         int val_shift = tup.size() == 6 ? nb::cast<int>(tup[5]) : 0;
         h_layers[l] = make_layer_view(ip, ix, da, weighted, scale, val_shift);
         nb_require(h_layers[l].n == n, "all layers must have shape (n, n)");
+        kept_arrays.push_back(std::move(ip));
+        kept_arrays.push_back(std::move(ix));
+        kept_arrays.push_back(std::move(da));
     }
 
     auto empty = nb::module_::import_("cupy").attr("empty");
@@ -1035,6 +1229,7 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
         double* d_w = nullptr;
         i64* d_rstart = nullptr;
         i64 n_uniq = 0;
+        int single_row = -1;
     };
     std::vector<HeavyChunk> chunks;
 
@@ -1042,229 +1237,611 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
         std::vector<int> h_heavy(static_cast<std::size_t>(h_n_heavy));
         {
             nb::gil_scoped_release release;
-            cuda_check(cudaMemcpyAsync(
-                           h_heavy.data(), heavy.data(),
-                           static_cast<std::size_t>(h_n_heavy) * sizeof(int),
-                           cudaMemcpyDeviceToHost, s),
-                       "multiplex_fuse: copy heavy_rows");
-            cuda_check(cudaStreamSynchronize(s),
-                       "multiplex_fuse: sync heavy_rows");
+            run_synced(s, [&] {
+                cuda_check(cudaMemcpyAsync(h_heavy.data(), heavy.data(),
+                                           static_cast<std::size_t>(h_n_heavy) *
+                                               sizeof(int),
+                                           cudaMemcpyDeviceToHost, s),
+                           "multiplex_fuse: copy heavy_rows");
+                cuda_check(cudaStreamSynchronize(s),
+                           "multiplex_fuse: sync heavy_rows");
+            });
         }
         std::sort(h_heavy.begin(), h_heavy.end());
 
-        nb::object d_hrows_all_o = empty(h_n_heavy, "int32");
-        nb::object d_hdegs_o = empty(static_cast<i64>(h_n_heavy) * L, "int64");
-        auto d_hrows_all =
-            nb::cast<nb::ndarray<int, nb::c_contig>>(d_hrows_all_o);
+        const i64 max_chunk_edges = mpx_fuse_chunk_edge_budget();
+        const i64 max_chunk_segs = std::min(max_chunk_edges, kFuseMaxChunkSegs);
+        const int deg_batch_rows = std::max<int>(
+            1, static_cast<int>(std::min<i64>(
+                   h_n_heavy, std::max<i64>(1, max_chunk_segs / L))));
+
+        nb::object d_hrows_batch_o = empty(deg_batch_rows, "int32");
+        nb::object d_hdegs_o =
+            empty(static_cast<i64>(deg_batch_rows) * L, "int64");
+        auto d_hrows_batch =
+            nb::cast<nb::ndarray<int, nb::c_contig>>(d_hrows_batch_o);
         auto d_hdegs = nb::cast<nb::ndarray<i64, nb::c_contig>>(d_hdegs_o);
-        std::vector<i64> h_degs(static_cast<std::size_t>(h_n_heavy) * L);
-        {
-            nb::gil_scoped_release release;
-            run_synced(s, [&] {
-                cuda_check(cudaMemcpyAsync(d_hrows_all.data(), h_heavy.data(),
-                                           static_cast<std::size_t>(h_n_heavy) *
-                                               sizeof(int),
-                                           cudaMemcpyHostToDevice, s),
-                           "multiplex_fuse: upload heavy_rows");
-                const i64 tot = static_cast<i64>(h_n_heavy) * L;
-                mpx_heavy_layer_degs_kernel<<<grid_items(tot), kBlock, 0, s>>>(
-                    d_layers, L, d_hrows_all.data(), h_n_heavy, d_hdegs.data());
-                CUDA_CHECK_LAST_ERROR(mpx_heavy_layer_degs_kernel);
-                cuda_check(cudaMemcpyAsync(h_degs.data(), d_hdegs.data(),
-                                           h_degs.size() * sizeof(i64),
-                                           cudaMemcpyDeviceToHost, s),
-                           "multiplex_fuse: read heavy degs");
-                cuda_check(cudaStreamSynchronize(s),
-                           "multiplex_fuse: sync heavy degs");
-            });
-        }
+        std::vector<i64> h_degs(static_cast<std::size_t>(deg_batch_rows) * L);
 
-        // Partition heavy rows into bounded-edge chunks.
-        int hi = 0;
-        while (hi < h_n_heavy) {
-            int hj = hi;
-            i64 chunk_edges = 0;
-            while (hj < h_n_heavy) {
-                i64 row_edges = 0;
-                for (int l = 0; l < L; ++l)
-                    row_edges += h_degs[static_cast<std::size_t>(hj) * L + l];
-                if (hj > hi && chunk_edges + row_edges > kFuseHeavyChunkEdges)
-                    break;
-                chunk_edges += row_edges;
-                ++hj;
-            }
-            const int n_chunk = hj - hi;
-            if (chunk_edges == 0) {
-                hi = hj;
-                continue;
-            }
-            std::vector<i64> h_segoff(static_cast<std::size_t>(n_chunk) * L + 1,
-                                      0);
-            for (int r = 0; r < n_chunk; ++r) {
-                for (int l = 0; l < L; ++l) {
-                    const std::size_t idx = static_cast<std::size_t>(r) * L + l;
-                    h_segoff[idx + 1] =
-                        h_segoff[idx] +
-                        h_degs[static_cast<std::size_t>(hi + r) * L + l];
-                }
-            }
-
-            HeavyChunk hc;
-            hc.d_rows_o = empty(n_chunk, "int32");
-            auto d_crows =
-                nb::cast<nb::ndarray<int, nb::c_contig>>(hc.d_rows_o);
-            hc.d_rows = d_crows.data();
-            nb::object d_segoff_o = empty(h_segoff.size(), "int64");
-            auto d_segoff =
-                nb::cast<nb::ndarray<i64, nb::c_contig>>(d_segoff_o);
-
-            nb::object ka_o = empty(chunk_edges, "uint64");
-            nb::object kb_o = empty(chunk_edges, "uint64");
-            nb::object va_o = empty(chunk_edges, "float64");
-            nb::object vb_o = empty(chunk_edges, "float64");
-            nb::object flg_o = empty(chunk_edges + 1, "int32");
-            nb::object rnk_o = empty(chunk_edges + 1, "int64");
-            nb::object ve_o = empty(1, "int64");
-            auto ka = nb::cast<nb::ndarray<u64, nb::c_contig>>(ka_o);
-            auto kb = nb::cast<nb::ndarray<u64, nb::c_contig>>(kb_o);
-            auto va = nb::cast<nb::ndarray<double, nb::c_contig>>(va_o);
-            auto vb = nb::cast<nb::ndarray<double, nb::c_contig>>(vb_o);
-            auto flg = nb::cast<nb::ndarray<int, nb::c_contig>>(flg_o);
-            auto rnk = nb::cast<nb::ndarray<i64, nb::c_contig>>(rnk_o);
-            auto ve = nb::cast<nb::ndarray<i64, nb::c_contig>>(ve_o);
-
-            std::size_t tb_sort = 0, tb_scan = 0;
-            {
-                u64* kp = nullptr;
-                double* vp = nullptr;
-                cub::DoubleBuffer<u64> d_keys(kp, kp);
-                cub::DoubleBuffer<double> d_vals(vp, vp);
-                cuda_check(
-                    cub::DeviceRadixSort::SortPairs(
-                        nullptr, tb_sort, d_keys, d_vals,
-                        cub_items(chunk_edges, "fuse heavy sort"), 0, 64),
-                    "multiplex_fuse: sort query");
-                int* fp = nullptr;
-                i64* rp = nullptr;
-                cuda_check(cub::DeviceScan::ExclusiveSum(
-                               nullptr, tb_scan, fp, rp,
-                               cub_items(chunk_edges + 1, "fuse heavy scan")),
-                           "multiplex_fuse: scan query");
-            }
-            const std::size_t tb = std::max(tb_sort, tb_scan);
-            nb::object cub_o = empty(std::max<std::size_t>(tb, 1), "uint8");
-            auto cub_buf =
-                nb::cast<nb::ndarray<std::uint8_t, nb::c_contig>>(cub_o);
-
-            u64* sorted_k = nullptr;
-            double* sorted_v = nullptr;
-            i64 h_n_uniq = 0;
-            i64 h_valid_end = 0;
+        for (int batch_lo = 0; batch_lo < h_n_heavy;
+             batch_lo += deg_batch_rows) {
+            const int batch_n = std::min(deg_batch_rows, h_n_heavy - batch_lo);
             {
                 nb::gil_scoped_release release;
                 run_synced(s, [&] {
                     cuda_check(
                         cudaMemcpyAsync(
-                            d_crows.data(), h_heavy.data() + hi,
-                            static_cast<std::size_t>(n_chunk) * sizeof(int),
+                            d_hrows_batch.data(), h_heavy.data() + batch_lo,
+                            static_cast<std::size_t>(batch_n) * sizeof(int),
                             cudaMemcpyHostToDevice, s),
-                        "multiplex_fuse: upload chunk rows");
-                    cuda_check(cudaMemcpyAsync(d_segoff.data(), h_segoff.data(),
-                                               h_segoff.size() * sizeof(i64),
-                                               cudaMemcpyHostToDevice, s),
-                               "multiplex_fuse: upload segoff");
-                    const unsigned ge =
-                        grid_resident(static_cast<i64>(n_chunk) * L, 1, 2);
-                    mpx_fuse_heavy_emit_kernel<<<ge, kBlock, 0, s>>>(
-                        d_layers, L, d_crows.data(), n_chunk, d_segoff.data(),
-                        ka.data(), va.data());
-                    CUDA_CHECK_LAST_ERROR(mpx_fuse_heavy_emit_kernel);
-
-                    cub::DoubleBuffer<u64> d_keys(ka.data(), kb.data());
-                    cub::DoubleBuffer<double> d_vals(va.data(), vb.data());
-                    std::size_t tmp_b = tb;
-                    cuda_check(cub::DeviceRadixSort::SortPairs(
-                                   cub_buf.data(), tmp_b, d_keys, d_vals,
-                                   cub_items(chunk_edges, "fuse heavy sort"), 0,
-                                   64, s),
-                               "multiplex_fuse: heavy sort");
-                    sorted_k = d_keys.Current();
-                    sorted_v = d_vals.Current();
-
-                    mpx_mark_unique_u64_kernel<<<grid_items(chunk_edges),
-                                                 kBlock, 0, s>>>(
-                        sorted_k, chunk_edges, flg.data());
-                    CUDA_CHECK_LAST_ERROR(mpx_mark_unique_u64_kernel);
-                    tmp_b = tb;
-                    cuda_check(
-                        cub::DeviceScan::ExclusiveSum(
-                            cub_buf.data(), tmp_b, flg.data(), rnk.data(),
-                            cub_items(chunk_edges + 1, "fuse heavy scan"), s),
-                        "multiplex_fuse: heavy unique scan");
-                    mpx_find_valid_end_kernel<<<1, 1, 0, s>>>(
-                        sorted_k, chunk_edges, ve.data());
-                    CUDA_CHECK_LAST_ERROR(mpx_find_valid_end_kernel);
-                    cuda_check(
-                        cudaMemcpyAsync(&h_n_uniq, rnk.data() + chunk_edges,
-                                        sizeof(i64), cudaMemcpyDeviceToHost, s),
-                        "multiplex_fuse: read n_uniq");
-                    cuda_check(
-                        cudaMemcpyAsync(&h_valid_end, ve.data(), sizeof(i64),
-                                        cudaMemcpyDeviceToHost, s),
-                        "multiplex_fuse: read valid_end");
+                        "multiplex_fuse: upload heavy_rows");
+                    const i64 tot = static_cast<i64>(batch_n) * L;
+                    mpx_heavy_layer_degs_kernel<<<grid_items(tot), kBlock, 0,
+                                                  s>>>(d_layers, L,
+                                                       d_hrows_batch.data(),
+                                                       batch_n, d_hdegs.data());
+                    CUDA_CHECK_LAST_ERROR(mpx_heavy_layer_degs_kernel);
+                    cuda_check(cudaMemcpyAsync(
+                                   h_degs.data(), d_hdegs.data(),
+                                   static_cast<std::size_t>(tot) * sizeof(i64),
+                                   cudaMemcpyDeviceToHost, s),
+                               "multiplex_fuse: read heavy degs");
                     cuda_check(cudaStreamSynchronize(s),
-                               "multiplex_fuse: sync heavy unique");
+                               "multiplex_fuse: sync heavy degs");
                 });
             }
 
-            hc.n_uniq = h_n_uniq;
-            if (h_n_uniq > 0) {
-                nb::object st_o = empty(h_n_uniq, "int64");
-                hc.d_lr_o = empty(h_n_uniq, "int32");
-                hc.d_col_o = empty(h_n_uniq, "int32");
-                hc.d_w_o = empty(h_n_uniq, "float64");
-                hc.d_rstart_o = empty(n_chunk, "int64");
-                auto st = nb::cast<nb::ndarray<i64, nb::c_contig>>(st_o);
-                auto d_lr = nb::cast<nb::ndarray<int, nb::c_contig>>(hc.d_lr_o);
-                auto d_col =
-                    nb::cast<nb::ndarray<int, nb::c_contig>>(hc.d_col_o);
-                auto d_w =
-                    nb::cast<nb::ndarray<double, nb::c_contig>>(hc.d_w_o);
-                auto d_rstart =
-                    nb::cast<nb::ndarray<i64, nb::c_contig>>(hc.d_rstart_o);
-                hc.d_lr = d_lr.data();
-                hc.d_col = d_col.data();
-                hc.d_w = d_w.data();
-                hc.d_rstart = d_rstart.data();
+            // Partition heavy rows into bounded-edge and bounded-segment
+            // chunks.
+            int bi = 0;
+            while (bi < batch_n) {
+                i64 first_row_edges = 0;
+                for (int l = 0; l < L; ++l)
+                    first_row_edges +=
+                        h_degs[static_cast<std::size_t>(bi) * L + l];
+                if (first_row_edges == 0) {
+                    ++bi;
+                    continue;
+                }
+
+                // Single oversized row (or huge L): tile into bounded sorted
+                // runs and merge into a single sorted-unique accumulator.
+                if (first_row_edges > max_chunk_edges ||
+                    static_cast<i64>(L) > max_chunk_segs) {
+                    const int row_v = h_heavy[batch_lo + bi];
+                    struct RowTile {
+                        std::vector<MpxTileSeg> segs;
+                        i64 edges = 0;
+                    };
+                    std::vector<RowTile> tiles;
+                    RowTile cur_tile;
+                    for (int l = 0; l < L; ++l) {
+                        i64 rem = h_degs[static_cast<std::size_t>(bi) * L + l];
+                        if (rem == 0) continue;
+                        if (cur_tile.edges > 0 &&
+                            (cur_tile.edges + rem > max_chunk_edges ||
+                             static_cast<i64>(cur_tile.segs.size()) >=
+                                 max_chunk_segs)) {
+                            tiles.push_back(std::move(cur_tile));
+                            cur_tile = RowTile{};
+                        }
+                        i64 src_off = 0;
+                        while (rem > 0) {
+                            const i64 avail = max_chunk_edges - cur_tile.edges;
+                            const i64 take = std::min(rem, avail);
+                            cur_tile.segs.push_back(MpxTileSeg{
+                                l, 0, src_off, cur_tile.edges, take});
+                            cur_tile.edges += take;
+                            src_off += take;
+                            rem -= take;
+                            if (cur_tile.edges >= max_chunk_edges ||
+                                static_cast<i64>(cur_tile.segs.size()) >=
+                                    max_chunk_segs) {
+                                tiles.push_back(std::move(cur_tile));
+                                cur_tile = RowTile{};
+                            }
+                        }
+                    }
+                    if (cur_tile.edges > 0)
+                        tiles.push_back(std::move(cur_tile));
+
+                    i64 max_tile_edges = 0;
+                    std::size_t max_tile_segs = 0;
+                    for (const RowTile& t : tiles) {
+                        max_tile_edges = std::max(max_tile_edges, t.edges);
+                        max_tile_segs = std::max(max_tile_segs, t.segs.size());
+                    }
+
+                    nb::object d_segs_o =
+                        empty(max_tile_segs * sizeof(MpxTileSeg), "uint8");
+                    auto* d_segs = reinterpret_cast<MpxTileSeg*>(
+                        nb::cast<nb::ndarray<std::uint8_t, nb::c_contig>>(
+                            d_segs_o)
+                            .data());
+                    nb::object ka_o = empty(max_tile_edges, "uint32");
+                    nb::object kb_o = empty(max_tile_edges, "uint32");
+                    nb::object va_o = empty(max_tile_edges, "float64");
+                    nb::object vb_o = empty(max_tile_edges, "float64");
+                    nb::object flg_o = empty(max_tile_edges + 1, "int32");
+                    nb::object rnk_o = empty(max_tile_edges + 1, "int64");
+                    nb::object st_o = empty(max_tile_edges, "int64");
+                    nb::object ve_o = empty(1, "int64");
+                    auto ka = nb::cast<nb::ndarray<u32, nb::c_contig>>(ka_o);
+                    auto kb = nb::cast<nb::ndarray<u32, nb::c_contig>>(kb_o);
+                    auto va = nb::cast<nb::ndarray<double, nb::c_contig>>(va_o);
+                    auto vb = nb::cast<nb::ndarray<double, nb::c_contig>>(vb_o);
+                    auto flg = nb::cast<nb::ndarray<int, nb::c_contig>>(flg_o);
+                    auto rnk = nb::cast<nb::ndarray<i64, nb::c_contig>>(rnk_o);
+                    auto st = nb::cast<nb::ndarray<i64, nb::c_contig>>(st_o);
+                    auto ve = nb::cast<nb::ndarray<i64, nb::c_contig>>(ve_o);
+
+                    std::size_t cub_cap = 0;
+                    nb::object cub_o;
+                    std::uint8_t* cub_ptr = nullptr;
+                    auto ensure_cub = [&](std::size_t need) {
+                        if (need > cub_cap || cub_ptr == nullptr) {
+                            cub_cap = std::max<std::size_t>(need, 1);
+                            cub_o = empty(cub_cap, "uint8");
+                            cub_ptr =
+                                nb::cast<
+                                    nb::ndarray<std::uint8_t, nb::c_contig>>(
+                                    cub_o)
+                                    .data();
+                        }
+                    };
+
+                    nb::object acc_col_o;
+                    nb::object acc_w_o;
+                    int* acc_col = nullptr;
+                    double* acc_w = nullptr;
+                    i64 acc_len = 0;
+
+                    for (const RowTile& tile : tiles) {
+                        const i64 tile_e = tile.edges;
+                        const int n_segs = static_cast<int>(tile.segs.size());
+                        std::size_t tb_sort = 0, tb_scan = 0;
+                        {
+                            u32* kp = nullptr;
+                            double* vp = nullptr;
+                            cub::DoubleBuffer<u32> dk(kp, kp);
+                            cub::DoubleBuffer<double> dv(vp, vp);
+                            cuda_check(
+                                cub::DeviceRadixSort::SortPairs(
+                                    nullptr, tb_sort, dk, dv,
+                                    cub_items(tile_e, "fuse tile sort"), 0, 32),
+                                "multiplex_fuse: tile sort query");
+                            int* fp = nullptr;
+                            i64* rp = nullptr;
+                            cuda_check(
+                                cub::DeviceScan::ExclusiveSum(
+                                    nullptr, tb_scan, fp, rp,
+                                    cub_items(tile_e + 1, "fuse tile scan")),
+                                "multiplex_fuse: tile scan query");
+                        }
+                        ensure_cub(std::max(tb_sort, tb_scan));
+
+                        u32* sorted_k = nullptr;
+                        double* sorted_v = nullptr;
+                        i64 h_tile_uniq = 0;
+                        i64 h_valid_end = 0;
+                        {
+                            nb::gil_scoped_release release;
+                            run_synced(s, [&] {
+                                cuda_check(
+                                    cudaMemcpyAsync(
+                                        d_segs, tile.segs.data(),
+                                        tile.segs.size() * sizeof(MpxTileSeg),
+                                        cudaMemcpyHostToDevice, s),
+                                    "multiplex_fuse: upload tile segs");
+                                mpx_fuse_tile_emit_kernel<<<grid_items(tile_e),
+                                                            kBlock, 0, s>>>(
+                                    d_layers, row_v, d_segs, n_segs, tile_e,
+                                    ka.data(), va.data());
+                                CUDA_CHECK_LAST_ERROR(
+                                    mpx_fuse_tile_emit_kernel);
+
+                                cub::DoubleBuffer<u32> d_keys(ka.data(),
+                                                              kb.data());
+                                cub::DoubleBuffer<double> d_vals(va.data(),
+                                                                 vb.data());
+                                std::size_t tmp_b = cub_cap;
+                                cuda_check(
+                                    cub::DeviceRadixSort::SortPairs(
+                                        cub_ptr, tmp_b, d_keys, d_vals,
+                                        cub_items(tile_e, "fuse tile sort"), 0,
+                                        32, s),
+                                    "multiplex_fuse: tile sort");
+                                sorted_k = d_keys.Current();
+                                sorted_v = d_vals.Current();
+
+                                mpx_mark_unique_u32_kernel<<<grid_items(tile_e),
+                                                             kBlock, 0, s>>>(
+                                    sorted_k, tile_e, flg.data());
+                                CUDA_CHECK_LAST_ERROR(
+                                    mpx_mark_unique_u32_kernel);
+                                tmp_b = cub_cap;
+                                cuda_check(
+                                    cub::DeviceScan::ExclusiveSum(
+                                        cub_ptr, tmp_b, flg.data(), rnk.data(),
+                                        cub_items(tile_e + 1, "fuse tile scan"),
+                                        s),
+                                    "multiplex_fuse: tile unique scan");
+                                mpx_find_valid_end_u32_kernel<<<1, 1, 0, s>>>(
+                                    sorted_k, tile_e, ve.data());
+                                CUDA_CHECK_LAST_ERROR(
+                                    mpx_find_valid_end_u32_kernel);
+                                cuda_check(
+                                    cudaMemcpyAsync(
+                                        &h_tile_uniq, rnk.data() + tile_e,
+                                        sizeof(i64), cudaMemcpyDeviceToHost, s),
+                                    "multiplex_fuse: read tile uniq");
+                                cuda_check(
+                                    cudaMemcpyAsync(&h_valid_end, ve.data(),
+                                                    sizeof(i64),
+                                                    cudaMemcpyDeviceToHost, s),
+                                    "multiplex_fuse: read tile valid_end");
+                                cuda_check(cudaStreamSynchronize(s),
+                                           "multiplex_fuse: sync tile uniq");
+                            });
+                        }
+
+                        if (h_tile_uniq == 0) continue;
+
+                        if (acc_len == 0) {
+                            acc_col_o = empty(h_tile_uniq, "int32");
+                            acc_w_o = empty(h_tile_uniq, "float64");
+                            acc_col = nb::cast<nb::ndarray<int, nb::c_contig>>(
+                                          acc_col_o)
+                                          .data();
+                            acc_w = nb::cast<nb::ndarray<double, nb::c_contig>>(
+                                        acc_w_o)
+                                        .data();
+                            {
+                                nb::gil_scoped_release release;
+                                run_synced(s, [&] {
+                                    mpx_scatter_starts_kernel<<<
+                                        grid_items(tile_e), kBlock, 0, s>>>(
+                                        flg.data(), rnk.data(), tile_e,
+                                        st.data());
+                                    CUDA_CHECK_LAST_ERROR(
+                                        mpx_scatter_starts_kernel);
+                                    mpx_fuse_tile_reduce_first_kernel<<<
+                                        grid_items(h_tile_uniq), kBlock, 0,
+                                        s>>>(sorted_k, sorted_v, st.data(),
+                                             h_tile_uniq, h_valid_end, acc_col,
+                                             acc_w);
+                                    CUDA_CHECK_LAST_ERROR(
+                                        mpx_fuse_tile_reduce_first_kernel);
+                                    cuda_check(
+                                        cudaStreamSynchronize(s),
+                                        "multiplex_fuse: sync tile first");
+                                });
+                            }
+                            acc_len = h_tile_uniq;
+                        } else {
+                            std::size_t tb_new = 0;
+                            {
+                                int* fp = nullptr;
+                                i64* rp = nullptr;
+                                cuda_check(
+                                    cub::DeviceScan::ExclusiveSum(
+                                        nullptr, tb_new, fp, rp,
+                                        cub_items(h_tile_uniq + 1,
+                                                  "fuse tile new scan")),
+                                    "multiplex_fuse: tile new scan query");
+                            }
+                            ensure_cub(tb_new);
+
+                            i64 h_n_new = 0;
+                            {
+                                nb::gil_scoped_release release;
+                                run_synced(s, [&] {
+                                    mpx_scatter_starts_kernel<<<
+                                        grid_items(tile_e), kBlock, 0, s>>>(
+                                        flg.data(), rnk.data(), tile_e,
+                                        st.data());
+                                    CUDA_CHECK_LAST_ERROR(
+                                        mpx_scatter_starts_kernel);
+                                    mpx_fuse_tile_update_acc_kernel<<<
+                                        grid_items(h_tile_uniq), kBlock, 0,
+                                        s>>>(sorted_k, sorted_v, st.data(),
+                                             h_tile_uniq, h_valid_end, acc_col,
+                                             acc_len, acc_w, flg.data());
+                                    CUDA_CHECK_LAST_ERROR(
+                                        mpx_fuse_tile_update_acc_kernel);
+                                    std::size_t tmp_b = cub_cap;
+                                    cuda_check(
+                                        cub::DeviceScan::ExclusiveSum(
+                                            cub_ptr, tmp_b, flg.data(),
+                                            rnk.data(),
+                                            cub_items(h_tile_uniq + 1,
+                                                      "fuse tile new scan"),
+                                            s),
+                                        "multiplex_fuse: tile new scan");
+                                    cuda_check(
+                                        cudaMemcpyAsync(
+                                            &h_n_new, rnk.data() + h_tile_uniq,
+                                            sizeof(i64), cudaMemcpyDeviceToHost,
+                                            s),
+                                        "multiplex_fuse: read tile n_new");
+                                    cuda_check(
+                                        cudaStreamSynchronize(s),
+                                        "multiplex_fuse: sync tile update");
+                                });
+                            }
+
+                            if (h_n_new > 0) {
+                                nb::object new_col_o = empty(h_n_new, "int32");
+                                nb::object new_w_o = empty(h_n_new, "float64");
+                                nb::object mrg_col_o =
+                                    empty(acc_len + h_n_new, "int32");
+                                nb::object mrg_w_o =
+                                    empty(acc_len + h_n_new, "float64");
+                                auto new_col =
+                                    nb::cast<nb::ndarray<int, nb::c_contig>>(
+                                        new_col_o);
+                                auto new_w =
+                                    nb::cast<nb::ndarray<double, nb::c_contig>>(
+                                        new_w_o);
+                                auto mrg_col =
+                                    nb::cast<nb::ndarray<int, nb::c_contig>>(
+                                        mrg_col_o);
+                                auto mrg_w =
+                                    nb::cast<nb::ndarray<double, nb::c_contig>>(
+                                        mrg_w_o);
+                                {
+                                    nb::gil_scoped_release release;
+                                    run_synced(s, [&] {
+                                        mpx_fuse_tile_extract_new_kernel<<<
+                                            grid_items(h_tile_uniq), kBlock, 0,
+                                            s>>>(sorted_k, sorted_v, st.data(),
+                                                 flg.data(), rnk.data(),
+                                                 h_tile_uniq, h_valid_end,
+                                                 new_col.data(), new_w.data());
+                                        CUDA_CHECK_LAST_ERROR(
+                                            mpx_fuse_tile_extract_new_kernel);
+                                        mpx_fuse_merge_disjoint_kernel<<<
+                                            grid_items(acc_len + h_n_new),
+                                            kBlock, 0, s>>>(
+                                            acc_col, acc_w, acc_len,
+                                            new_col.data(), new_w.data(),
+                                            h_n_new, mrg_col.data(),
+                                            mrg_w.data());
+                                        CUDA_CHECK_LAST_ERROR(
+                                            mpx_fuse_merge_disjoint_kernel);
+                                        cuda_check(
+                                            cudaStreamSynchronize(s),
+                                            "multiplex_fuse: sync tile merge");
+                                    });
+                                }
+                                acc_col_o = std::move(mrg_col_o);
+                                acc_w_o = std::move(mrg_w_o);
+                                acc_col = mrg_col.data();
+                                acc_w = mrg_w.data();
+                                acc_len += h_n_new;
+                            }
+                        }
+                    }
+
+                    if (acc_len > 0) {
+                        {
+                            nb::gil_scoped_release release;
+                            run_synced(s, [&] {
+                                cuda_check(
+                                    cudaMemcpyAsync(deg.data() + row_v,
+                                                    &acc_len, sizeof(i64),
+                                                    cudaMemcpyHostToDevice, s),
+                                    "multiplex_fuse: write tiled row deg");
+                                cuda_check(
+                                    cudaStreamSynchronize(s),
+                                    "multiplex_fuse: sync tiled row deg");
+                            });
+                        }
+                        HeavyChunk hc;
+                        hc.d_col_o = std::move(acc_col_o);
+                        hc.d_w_o = std::move(acc_w_o);
+                        hc.d_col = acc_col;
+                        hc.d_w = acc_w;
+                        hc.n_uniq = acc_len;
+                        hc.single_row = row_v;
+                        chunks.push_back(std::move(hc));
+                    }
+                    ++bi;
+                    continue;
+                }
+
+                // Multi-row chunk bounded by both max_chunk_edges and
+                // max_chunk_segs.
+                int bj = bi + 1;
+                i64 chunk_edges = first_row_edges;
+                while (bj < batch_n) {
+                    if (static_cast<i64>(bj - bi + 1) * L > max_chunk_segs)
+                        break;
+                    i64 row_edges = 0;
+                    for (int l = 0; l < L; ++l)
+                        row_edges +=
+                            h_degs[static_cast<std::size_t>(bj) * L + l];
+                    if (chunk_edges + row_edges > max_chunk_edges) break;
+                    chunk_edges += row_edges;
+                    ++bj;
+                }
+                const int n_chunk = bj - bi;
+                std::vector<i64> h_segoff(
+                    static_cast<std::size_t>(n_chunk) * L + 1, 0);
+                for (int r = 0; r < n_chunk; ++r) {
+                    for (int l = 0; l < L; ++l) {
+                        const std::size_t idx =
+                            static_cast<std::size_t>(r) * L + l;
+                        h_segoff[idx + 1] =
+                            h_segoff[idx] +
+                            h_degs[static_cast<std::size_t>(bi + r) * L + l];
+                    }
+                }
+
+                HeavyChunk hc;
+                hc.d_rows_o = empty(n_chunk, "int32");
+                auto d_crows =
+                    nb::cast<nb::ndarray<int, nb::c_contig>>(hc.d_rows_o);
+                hc.d_rows = d_crows.data();
+                nb::object d_segoff_o = empty(h_segoff.size(), "int64");
+                auto d_segoff =
+                    nb::cast<nb::ndarray<i64, nb::c_contig>>(d_segoff_o);
+
+                nb::object ka_o = empty(chunk_edges, "uint64");
+                nb::object kb_o = empty(chunk_edges, "uint64");
+                nb::object va_o = empty(chunk_edges, "float64");
+                nb::object vb_o = empty(chunk_edges, "float64");
+                nb::object flg_o = empty(chunk_edges + 1, "int32");
+                nb::object rnk_o = empty(chunk_edges + 1, "int64");
+                nb::object ve_o = empty(1, "int64");
+                auto ka = nb::cast<nb::ndarray<u64, nb::c_contig>>(ka_o);
+                auto kb = nb::cast<nb::ndarray<u64, nb::c_contig>>(kb_o);
+                auto va = nb::cast<nb::ndarray<double, nb::c_contig>>(va_o);
+                auto vb = nb::cast<nb::ndarray<double, nb::c_contig>>(vb_o);
+                auto flg = nb::cast<nb::ndarray<int, nb::c_contig>>(flg_o);
+                auto rnk = nb::cast<nb::ndarray<i64, nb::c_contig>>(rnk_o);
+                auto ve = nb::cast<nb::ndarray<i64, nb::c_contig>>(ve_o);
+
+                std::size_t tb_sort = 0, tb_scan = 0;
+                {
+                    u64* kp = nullptr;
+                    double* vp = nullptr;
+                    cub::DoubleBuffer<u64> d_keys(kp, kp);
+                    cub::DoubleBuffer<double> d_vals(vp, vp);
+                    cuda_check(
+                        cub::DeviceRadixSort::SortPairs(
+                            nullptr, tb_sort, d_keys, d_vals,
+                            cub_items(chunk_edges, "fuse heavy sort"), 0, 64),
+                        "multiplex_fuse: sort query");
+                    int* fp = nullptr;
+                    i64* rp = nullptr;
+                    cuda_check(
+                        cub::DeviceScan::ExclusiveSum(
+                            nullptr, tb_scan, fp, rp,
+                            cub_items(chunk_edges + 1, "fuse heavy scan")),
+                        "multiplex_fuse: scan query");
+                }
+                const std::size_t tb = std::max(tb_sort, tb_scan);
+                nb::object cub_o = empty(std::max<std::size_t>(tb, 1), "uint8");
+                auto cub_buf =
+                    nb::cast<nb::ndarray<std::uint8_t, nb::c_contig>>(cub_o);
+
+                u64* sorted_k = nullptr;
+                double* sorted_v = nullptr;
+                i64 h_n_uniq = 0;
+                i64 h_valid_end = 0;
                 {
                     nb::gil_scoped_release release;
                     run_synced(s, [&] {
-                        mpx_scatter_starts_kernel<<<grid_items(chunk_edges),
-                                                    kBlock, 0, s>>>(
-                            flg.data(), rnk.data(), chunk_edges, st.data());
-                        CUDA_CHECK_LAST_ERROR(mpx_scatter_starts_kernel);
-                        mpx_fuse_heavy_reduce_kernel<<<grid_items(h_n_uniq),
-                                                       kBlock, 0, s>>>(
-                            sorted_k, sorted_v, st.data(), h_n_uniq,
-                            h_valid_end, d_lr.data(), d_col.data(), d_w.data());
-                        CUDA_CHECK_LAST_ERROR(mpx_fuse_heavy_reduce_kernel);
-                        mpx_fuse_heavy_count_per_row_kernel<<<
-                            grid_items(h_n_uniq), kBlock, 0, s>>>(
-                            d_lr.data(), h_n_uniq, d_crows.data(), deg.data());
-                        CUDA_CHECK_LAST_ERROR(
-                            mpx_fuse_heavy_count_per_row_kernel);
-                        mpx_fuse_heavy_find_starts_kernel<<<
-                            grid_items(h_n_uniq), kBlock, 0, s>>>(
-                            d_lr.data(), h_n_uniq, d_rstart.data());
-                        CUDA_CHECK_LAST_ERROR(
-                            mpx_fuse_heavy_find_starts_kernel);
+                        cuda_check(
+                            cudaMemcpyAsync(
+                                d_crows.data(), h_heavy.data() + batch_lo + bi,
+                                static_cast<std::size_t>(n_chunk) * sizeof(int),
+                                cudaMemcpyHostToDevice, s),
+                            "multiplex_fuse: upload chunk rows");
+                        cuda_check(
+                            cudaMemcpyAsync(d_segoff.data(), h_segoff.data(),
+                                            h_segoff.size() * sizeof(i64),
+                                            cudaMemcpyHostToDevice, s),
+                            "multiplex_fuse: upload segoff");
+                        const unsigned ge =
+                            grid_resident(static_cast<i64>(n_chunk) * L, 1, 2);
+                        mpx_fuse_heavy_emit_kernel<<<ge, kBlock, 0, s>>>(
+                            d_layers, L, d_crows.data(), n_chunk,
+                            d_segoff.data(), ka.data(), va.data());
+                        CUDA_CHECK_LAST_ERROR(mpx_fuse_heavy_emit_kernel);
+
+                        cub::DoubleBuffer<u64> d_keys(ka.data(), kb.data());
+                        cub::DoubleBuffer<double> d_vals(va.data(), vb.data());
+                        std::size_t tmp_b = tb;
+                        cuda_check(
+                            cub::DeviceRadixSort::SortPairs(
+                                cub_buf.data(), tmp_b, d_keys, d_vals,
+                                cub_items(chunk_edges, "fuse heavy sort"), 0,
+                                64, s),
+                            "multiplex_fuse: heavy sort");
+                        sorted_k = d_keys.Current();
+                        sorted_v = d_vals.Current();
+
+                        mpx_mark_unique_u64_kernel<<<grid_items(chunk_edges),
+                                                     kBlock, 0, s>>>(
+                            sorted_k, chunk_edges, flg.data());
+                        CUDA_CHECK_LAST_ERROR(mpx_mark_unique_u64_kernel);
+                        tmp_b = tb;
+                        cuda_check(
+                            cub::DeviceScan::ExclusiveSum(
+                                cub_buf.data(), tmp_b, flg.data(), rnk.data(),
+                                cub_items(chunk_edges + 1, "fuse heavy scan"),
+                                s),
+                            "multiplex_fuse: heavy unique scan");
+                        mpx_find_valid_end_kernel<<<1, 1, 0, s>>>(
+                            sorted_k, chunk_edges, ve.data());
+                        CUDA_CHECK_LAST_ERROR(mpx_find_valid_end_kernel);
+                        cuda_check(cudaMemcpyAsync(
+                                       &h_n_uniq, rnk.data() + chunk_edges,
+                                       sizeof(i64), cudaMemcpyDeviceToHost, s),
+                                   "multiplex_fuse: read n_uniq");
+                        cuda_check(cudaMemcpyAsync(&h_valid_end, ve.data(),
+                                                   sizeof(i64),
+                                                   cudaMemcpyDeviceToHost, s),
+                                   "multiplex_fuse: read valid_end");
                         cuda_check(cudaStreamSynchronize(s),
-                                   "multiplex_fuse: sync heavy reduce");
+                                   "multiplex_fuse: sync heavy unique");
                     });
                 }
-                chunks.push_back(std::move(hc));
+
+                hc.n_uniq = h_n_uniq;
+                if (h_n_uniq > 0) {
+                    nb::object st_o = empty(h_n_uniq, "int64");
+                    hc.d_lr_o = empty(h_n_uniq, "int32");
+                    hc.d_col_o = empty(h_n_uniq, "int32");
+                    hc.d_w_o = empty(h_n_uniq, "float64");
+                    hc.d_rstart_o = empty(n_chunk, "int64");
+                    auto st = nb::cast<nb::ndarray<i64, nb::c_contig>>(st_o);
+                    auto d_lr =
+                        nb::cast<nb::ndarray<int, nb::c_contig>>(hc.d_lr_o);
+                    auto d_col =
+                        nb::cast<nb::ndarray<int, nb::c_contig>>(hc.d_col_o);
+                    auto d_w =
+                        nb::cast<nb::ndarray<double, nb::c_contig>>(hc.d_w_o);
+                    auto d_rstart =
+                        nb::cast<nb::ndarray<i64, nb::c_contig>>(hc.d_rstart_o);
+                    hc.d_lr = d_lr.data();
+                    hc.d_col = d_col.data();
+                    hc.d_w = d_w.data();
+                    hc.d_rstart = d_rstart.data();
+                    {
+                        nb::gil_scoped_release release;
+                        run_synced(s, [&] {
+                            mpx_scatter_starts_kernel<<<grid_items(chunk_edges),
+                                                        kBlock, 0, s>>>(
+                                flg.data(), rnk.data(), chunk_edges, st.data());
+                            CUDA_CHECK_LAST_ERROR(mpx_scatter_starts_kernel);
+                            mpx_fuse_heavy_reduce_kernel<<<grid_items(h_n_uniq),
+                                                           kBlock, 0, s>>>(
+                                sorted_k, sorted_v, st.data(), h_n_uniq,
+                                h_valid_end, d_lr.data(), d_col.data(),
+                                d_w.data());
+                            CUDA_CHECK_LAST_ERROR(mpx_fuse_heavy_reduce_kernel);
+                            mpx_fuse_heavy_count_per_row_kernel<<<
+                                grid_items(h_n_uniq), kBlock, 0, s>>>(
+                                d_lr.data(), h_n_uniq, d_crows.data(),
+                                deg.data());
+                            CUDA_CHECK_LAST_ERROR(
+                                mpx_fuse_heavy_count_per_row_kernel);
+                            mpx_fuse_heavy_find_starts_kernel<<<
+                                grid_items(h_n_uniq), kBlock, 0, s>>>(
+                                d_lr.data(), h_n_uniq, d_rstart.data());
+                            CUDA_CHECK_LAST_ERROR(
+                                mpx_fuse_heavy_find_starts_kernel);
+                            cuda_check(cudaStreamSynchronize(s),
+                                       "multiplex_fuse: sync heavy reduce");
+                        });
+                    }
+                    chunks.push_back(std::move(hc));
+                }
+                bi = bj;
             }
-            hi = hj;
         }
     }
 
@@ -1308,12 +1885,21 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
                 weights_out.data());
             CUDA_CHECK_LAST_ERROR(mpx_fuse_fill_normal_kernel);
             for (const HeavyChunk& hc : chunks) {
-                mpx_fuse_heavy_scatter_kernel<<<grid_items(hc.n_uniq), kBlock,
-                                                0, s>>>(
-                    hc.d_lr, hc.d_col, hc.d_w, hc.n_uniq, hc.d_rows,
-                    hc.d_rstart, indptr_out.data(), indices_out.data(),
-                    weights_out.data());
-                CUDA_CHECK_LAST_ERROR(mpx_fuse_heavy_scatter_kernel);
+                if (hc.single_row >= 0) {
+                    mpx_fuse_heavy_scatter_single_kernel<<<
+                        grid_items(hc.n_uniq), kBlock, 0, s>>>(
+                        hc.d_col, hc.d_w, hc.n_uniq, hc.single_row,
+                        indptr_out.data(), indices_out.data(),
+                        weights_out.data());
+                    CUDA_CHECK_LAST_ERROR(mpx_fuse_heavy_scatter_single_kernel);
+                } else {
+                    mpx_fuse_heavy_scatter_kernel<<<grid_items(hc.n_uniq),
+                                                    kBlock, 0, s>>>(
+                        hc.d_lr, hc.d_col, hc.d_w, hc.n_uniq, hc.d_rows,
+                        hc.d_rstart, indptr_out.data(), indices_out.data(),
+                        weights_out.data());
+                    CUDA_CHECK_LAST_ERROR(mpx_fuse_heavy_scatter_kernel);
+                }
             }
             cuda_check(cudaStreamSynchronize(s), "multiplex_fuse: final sync");
         });

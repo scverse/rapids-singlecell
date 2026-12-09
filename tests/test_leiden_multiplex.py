@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import warnings
 from fractions import Fraction
 from importlib.util import find_spec
@@ -531,8 +532,10 @@ def test_multiplex_extreme_fp64_scales(layers):
         np.testing.assert_array_equal(res.membership, ref.membership)
         np.testing.assert_allclose(res.modularity, ref.modularity)
         assert np.isfinite(res.quality)
-        assert res.quality != 0.0
-        assert res.quality == pytest.approx(ref.quality * factor)
+        expected_q = ref.quality * factor
+        assert res.quality < 0.0
+        assert expected_q < 0.0
+        assert res.quality == pytest.approx(expected_q, rel=1e-6, abs=2 * submin)
 
     # Quality exceeding float64 max still raises a clear ValueError.
     with pytest.raises(ValueError, match="exceeds float64 range"):
@@ -1526,9 +1529,9 @@ def test_multiplex_canonicalize_prescaled_fp64_layer(device):
     )
     normal_l1 = sparse.csr_matrix(
         (
-            np.array([1.0, 1.0, 2.0, 2.0], dtype=np.float64),
-            np.array([2, 0, 4, 3], dtype=np.int32),
-            np.array([0, 1, 1, 2, 3, 4], dtype=np.int32),
+            np.array([1.0, 1.0, 3.0, 3.0, 2.0, 2.0], dtype=np.float64),
+            np.array([2, 0, 3, 2, 4, 3], dtype=np.int32),
+            np.array([0, 1, 1, 3, 5, 6], dtype=np.int32),
         ),
         shape=(5, 5),
     )
@@ -1536,6 +1539,8 @@ def test_multiplex_canonicalize_prescaled_fp64_layer(device):
     # Match exact layer-0 mass w_0 * vol_0 = 24.0:
     # ref_nonlossy has vol_0 = 12.0 (w_0 = 2.0); huge_nonlossy is scaled by 2**1021
     # (vol_0 = 12.0 * 2**1021), so w_0 = 2.0**-1020 gives the identical mass ratio.
+    # Competing cross-component edge (2, 3) in normal_l1 flips membership if
+    # layer 0's scale_exp is dropped or mis-scaled.
     ref = leiden_multiplex(
         [conv(ref_nonlossy), conv(normal_l1)],
         [1.0, 1.0],
@@ -1544,6 +1549,15 @@ def test_multiplex_canonicalize_prescaled_fp64_layer(device):
         n_iterations=2,
         rng=np.random.default_rng(0),
     )
+    mis_scaled = leiden_multiplex(
+        [conv(ref_nonlossy), conv(normal_l1)],
+        [1.0, 1.0],
+        [1e-6, 1.0],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+    )
+    assert not np.array_equal(mis_scaled.membership, ref.membership)
     got = leiden_multiplex(
         [conv(huge_nonlossy), conv(normal_l1)],
         [1.0, 1.0],
@@ -1580,6 +1594,178 @@ def test_multiplex_canonicalize_prescaled_fp64_layer(device):
     np.testing.assert_array_equal(got_lossy.membership, ref.membership)
     np.testing.assert_allclose(got_lossy.modularity, ref.modularity, rtol=1e-12, atol=1e-12)
     assert got_lossy.quality == pytest.approx(ref.quality, rel=1e-12, abs=1e-12)
+
+
+@pytest.mark.parametrize("device", [False, True])
+def test_multiplex_prescaled_duplicate_vs_precoalesced_quality(device):
+    """Duplicate vs precoalesced prescaled FP64 layers match bit-for-bit on labels, modularity, and quality."""
+    conv = gpu_sparse.csr_matrix if device else (lambda m: m)
+    normal_l1 = sparse.csr_matrix(
+        (
+            np.array([1.0, 1.0, 2.0, 2.0], dtype=np.float64),
+            np.array([2, 0, 4, 3], dtype=np.int32),
+            np.array([0, 1, 1, 2, 3, 4], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+
+    big = float(np.ldexp(1.0, 1023))
+    med = float(2.5 * np.ldexp(1.0, 970))
+    tiny = float(np.nextafter(0.0, 1.0))
+
+    # Case 1a: stored-order [2**-801, 2**-801, 2**-800, 2**-747] duplicates across cutoff
+    # (spanning > float64 dynamic range relative to 2**1023; exercised via zero-weight layer
+    # ingestion & modularity reporting with and without subnormal DBL_TRUE_MIN).
+    w_small = float(np.ldexp(1.0, -801))
+    w_mid = float(np.ldexp(1.0, -800))
+    w_hi = float(np.ldexp(1.0, -747))
+    expected_sum = float(np.nextafter(w_hi, np.inf))
+
+    for with_subnormal in (False, True):
+        if with_subnormal:
+            dup_data = [big, med, big, tiny, w_small, w_small, w_mid, w_hi, expected_sum, med, tiny]
+            dup_idx = [1, 4, 0, 4, 3, 3, 3, 3, 2, 0, 1]
+            dup_ptr = [0, 2, 4, 8, 9, 11]
+            ref_data = [big, med, big, tiny, expected_sum, expected_sum, med, tiny]
+            ref_idx = [1, 4, 0, 4, 3, 2, 0, 1]
+            ref_ptr = [0, 2, 4, 5, 6, 8]
+        else:
+            dup_data = [big, med, big, w_small, w_small, w_mid, w_hi, expected_sum, med]
+            dup_idx = [1, 4, 0, 3, 3, 3, 3, 2, 0]
+            dup_ptr = [0, 2, 3, 7, 8, 9]
+            ref_data = [big, med, big, expected_sum, expected_sum, med]
+            ref_idx = [1, 4, 0, 3, 2, 0]
+            ref_ptr = [0, 2, 3, 4, 5, 6]
+        dup_mat = sparse.csr_matrix(
+            (
+                np.array(dup_data, dtype=np.float64),
+                np.array(dup_idx, dtype=np.int32),
+                np.array(dup_ptr, dtype=np.int32),
+            ),
+            shape=(5, 5),
+        )
+        ref_mat = sparse.csr_matrix(
+            (
+                np.array(ref_data, dtype=np.float64),
+                np.array(ref_idx, dtype=np.int32),
+                np.array(ref_ptr, dtype=np.int32),
+            ),
+            shape=(5, 5),
+        )
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            got = leiden_multiplex(
+                [conv(dup_mat), conv(normal_l1)],
+                [1.0, 1.0],
+                [0.0, 1.0],
+                use_weights=True,
+                n_iterations=2,
+                rng=np.random.default_rng(0),
+            )
+        assert not [w for w in record if "not symmetric" in str(w.message)]
+        ref = leiden_multiplex(
+            [conv(ref_mat), conv(normal_l1)],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            use_weights=True,
+            n_iterations=2,
+            rng=np.random.default_rng(0),
+        )
+        np.testing.assert_array_equal(got.membership, ref.membership)
+        np.testing.assert_array_equal(got.modularity, ref.modularity)
+        assert got.quality == ref.quality
+
+    # Case 1b: active prescaled stored-order duplicate sum [2**600, 2**600, 2**601, 2**654]
+    # stays within float64 dynamic range relative to 2**1023 and yields non-zero public quality.
+    ws = float(np.ldexp(1.0, 600))
+    wm = float(np.ldexp(1.0, 601))
+    wh = float(np.ldexp(1.0, 654))
+    es = float(np.nextafter(wh, np.inf))
+    dup_act = sparse.csr_matrix(
+        (
+            np.array([big, med, big, ws, ws, wm, wh, es, med], dtype=np.float64),
+            np.array([1, 4, 0, 3, 3, 3, 3, 2, 0], dtype=np.int32),
+            np.array([0, 2, 3, 7, 8, 9], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+    ref_act = sparse.csr_matrix(
+        (
+            np.array([big, med, big, es, es, med], dtype=np.float64),
+            np.array([1, 4, 0, 3, 2, 0], dtype=np.int32),
+            np.array([0, 2, 3, 4, 5, 6], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+    w0 = float(np.ldexp(1.0, -1022))
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        got_act = leiden_multiplex(
+            [conv(dup_act), conv(normal_l1)],
+            [1.5, 1.0],
+            [w0, 1.0],
+            use_weights=True,
+            n_iterations=2,
+            rng=np.random.default_rng(0),
+        )
+    assert not [w for w in record if "not symmetric" in str(w.message)]
+    exp_act = leiden_multiplex(
+        [conv(ref_act), conv(normal_l1)],
+        [1.5, 1.0],
+        [w0, 1.0],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+    )
+    assert got_act.quality != 0.0
+    np.testing.assert_array_equal(got_act.membership, exp_act.membership)
+    np.testing.assert_array_equal(got_act.modularity, exp_act.modularity)
+    assert got_act.quality == exp_act.quality
+
+    # Case 2: 39 high-magnitude duplicates on (0, 1)/(1, 0) where max_weight >= DBL_MAX / (4 * nnz)
+    # triggers prescaling while the unscaled 39-way sum stays finite (< DBL_MAX).
+    w39 = float(np.ldexp(1.0, 1018))
+    k_dup = 39
+    dup39_data = [w39] * k_dup + [w39] * k_dup + [w39, w39]
+    dup39_idx = [1] * k_dup + [0] * k_dup + [4, 3]
+    dup39_ptr = [0, k_dup, 2 * k_dup, 2 * k_dup, 2 * k_dup + 1, 2 * k_dup + 2]
+    dup39 = sparse.csr_matrix(
+        (
+            np.array(dup39_data, dtype=np.float64),
+            np.array(dup39_idx, dtype=np.int32),
+            np.array(dup39_ptr, dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+    ref39 = sparse.csr_matrix(
+        (
+            np.array([k_dup * w39, k_dup * w39, w39, w39], dtype=np.float64),
+            np.array([1, 0, 4, 3], dtype=np.int32),
+            np.array([0, 1, 2, 2, 3, 4], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+    w0_39 = float(np.ldexp(1.0, -1018))
+    got39 = leiden_multiplex(
+        [conv(dup39), conv(normal_l1)],
+        [1.0, 1.0],
+        [w0_39, 1.0],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+    )
+    exp39 = leiden_multiplex(
+        [conv(ref39), conv(normal_l1)],
+        [1.0, 1.0],
+        [w0_39, 1.0],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+    )
+    assert got39.quality != 0.0
+    np.testing.assert_array_equal(got39.membership, exp39.membership)
+    np.testing.assert_array_equal(got39.modularity, exp39.modularity)
+    assert got39.quality == exp39.quality
 
 
 def test_multiplex_unit_star_2049_touched_slab_clearing():
@@ -1707,3 +1893,222 @@ def test_multiplex_restrict_to_mismatched_shape_and_strided_cupy_csc(device):
             got_sub = rsc.tl.leiden(adata_s, use=["obsp.rna", "obsp.atac"], restrict_to=("g", ["a"]), out=True, rng=0)
             np.testing.assert_array_equal(got_full.to_numpy(), ref_full.to_numpy())
             np.testing.assert_array_equal(got_sub.to_numpy(), ref_sub.to_numpy())
+
+
+def test_multiplex_restrict_to_dask_non_csr_and_mixed_index_dtypes():
+    """Multiplex restrict_to rejects Dask/COO/LIL/int16 before slicing and supports mixed int64/int32 CuPy sparse."""
+    da = pytest.importorskip("dask.array")
+    adj4 = sparse.csr_matrix(
+        [
+            [0.0, 1.0, 5.0, 0.0],
+            [1.0, 0.0, 0.0, 2.0],
+            [5.0, 0.0, 0.0, 3.0],
+            [0.0, 2.0, 3.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    obs = pd.DataFrame({"g": pd.Categorical(["a", "b", "a", "b"])})
+    dask_adj = da.from_array(adj4.toarray(), chunks=(2, 2))
+    for g0, g1 in ((dask_adj, adj4), (adj4, dask_adj)):
+        adata = AnnData(shape=(4, 0), obs=obs.copy())
+        adata.obsp._data["rna"] = g0
+        adata.obsp._data["atac"] = g1
+        with pytest.raises(TypeError, match="Dask"):
+            rsc.tl.leiden(adata, use=["obsp.rna", "obsp.atac"], restrict_to=("g", ["a"]), out=True)
+
+    for bad_fmt in (
+        sparse.coo_matrix(adj4),
+        gpu_sparse.coo_matrix(gpu_sparse.csr_matrix(adj4)),
+        sparse.lil_matrix(adj4),
+    ):
+        for g0, g1 in ((bad_fmt, adj4), (adj4, bad_fmt)):
+            adata = AnnData(shape=(4, 0), obs=obs.copy())
+            adata.obsp._data["rna"] = g0
+            adata.obsp._data["atac"] = g1
+            with pytest.raises(ValueError, match="CSR and CSC"):
+                rsc.tl.leiden(adata, use=["obsp.rna", "obsp.atac"], restrict_to=("g", ["a"]), out=True)
+
+    # Mixed int64/int32 CuPy CSR and CSC work in both layer 0 and layer 1 under restrict_to.
+    ref_adata = AnnData(
+        shape=(4, 0),
+        obsp={"rna": gpu_sparse.csr_matrix(adj4), "atac": gpu_sparse.csr_matrix(adj4)},
+        obs=obs.copy(),
+    )
+    ref_sub = rsc.tl.leiden(ref_adata, use=["obsp.rna", "obsp.atac"], restrict_to=("g", ["a"]), out=True, rng=0)
+    for cls, src in ((gpu_sparse.csr_matrix, adj4), (gpu_sparse.csc_matrix, adj4.tocsc())):
+        mixed = cls(src)
+        mixed.indptr = cp.asarray(src.indptr, dtype=cp.int64)
+        mixed.indices = cp.asarray(src.indices, dtype=cp.int32)
+        mixed.data = cp.asarray(src.data, dtype=cp.float64)
+        for g0, g1 in ((mixed, gpu_sparse.csr_matrix(adj4)), (gpu_sparse.csr_matrix(adj4), mixed)):
+            adata = AnnData(shape=(4, 0), obsp={"rna": g0, "atac": g1}, obs=obs.copy())
+            got_sub = rsc.tl.leiden(adata, use=["obsp.rna", "obsp.atac"], restrict_to=("g", ["a"]), out=True, rng=0)
+            np.testing.assert_array_equal(got_sub.to_numpy(), ref_sub.to_numpy())
+
+
+def test_mpx_devbuf_cleanup_no_gil_deadlock_with_host_callback(monkeypatch):
+    """Unwinding MpxDevBuf on OOM with a pending Python host callback on the stream must not deadlock."""
+    stream = cp.cuda.Stream(non_blocking=True)
+    cb_ran = []
+    n = 5
+    ip = cp.array([0, 1, 2, 3, 4, 4], dtype=cp.int64)
+    ix = cp.array([1, 0, 3, 2], dtype=cp.int32)
+    da = cp.array([1.0, 1.0, 1.0, 1.0], dtype=cp.float64)
+    k_norm = cp.full((n, 1), 0.2, dtype=cp.float64)
+    alpha = cp.array([1.0], dtype=cp.float64)
+    labels_out = cp.empty(n, dtype=cp.int32)
+    work = cp.arange(100_000, dtype=cp.float32)
+    cp.cuda.runtime.deviceSynchronize()
+
+    orig_empty = cp.empty
+    alloc_n = 0
+
+    def fail_on_second_u8(shape, dtype=float, *args, **kwargs):
+        nonlocal alloc_n
+        if np.dtype(dtype) == np.uint8:
+            alloc_n += 1
+            if alloc_n == 2:
+                raise MemoryError("injected OOM")
+        return orig_empty(shape, dtype, *args, **kwargs)
+
+    with stream:
+        _ = cp.sum(work * work)
+        stream.add_callback(lambda _s, _status, arg: cb_ran.append(arg), "done")
+
+    monkeypatch.setattr(cp, "empty", fail_on_second_u8)
+    t0 = time.monotonic()
+    with pytest.raises(MemoryError, match="injected OOM"):
+        _leiden._ld.multiplex_leiden(ip, ix, da, k_norm, alpha, 2, 0, None, labels_out, stream.ptr)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 5.0
+    assert cb_ran == ["done"]
+
+
+def test_multiplex_native_bindings_strided_inputs():
+    """Direct native bindings retain converted temporary arrays for strided inputs past final GPU sync."""
+    n = 65
+    rows = np.concatenate([np.arange(n), np.arange(n)])
+    cols = np.concatenate([(np.arange(n) + 1) % n, (np.arange(n) - 1) % n])
+    ring = sparse.csr_matrix((np.ones(2 * n, dtype=np.float64), (rows, cols)), shape=(n, n))
+    ip = cp.asarray(ring.indptr, dtype=cp.int64)
+    ix = cp.asarray(ring.indices, dtype=cp.int32)
+    da = cp.asarray(ring.data, dtype=cp.float64)
+    k_norm = cp.full((n, 1), 1.0 / n, dtype=cp.float64)
+    alpha = cp.array([1.0], dtype=cp.float64)
+
+    # Strided GPU and CPU initial_membership at n_iterations=0 must return all 65 communities.
+    init_gpu_strided = cp.arange(2 * n, dtype=cp.int32)[::2]
+    init_cpu_strided = np.arange(2 * n, dtype=np.int32)[::2]
+    assert not init_gpu_strided.flags.c_contiguous
+    assert not init_cpu_strided.flags.c_contiguous
+    labels_ref = cp.empty(n, dtype=cp.int32)
+    C_ref, Q_ref = _leiden._ld.multiplex_leiden(
+        ip, ix, da, k_norm, alpha, 0, 0, cp.ascontiguousarray(init_gpu_strided), labels_ref, 0
+    )
+    assert C_ref == n
+    for init_in in (init_gpu_strided, init_cpu_strided):
+        labels_got = cp.empty(n, dtype=cp.int32)
+        C_got, Q_got = _leiden._ld.multiplex_leiden(ip, ix, da, k_norm, alpha, 0, 0, init_in, labels_got, 0)
+        assert C_got == C_ref
+        assert Q_got == Q_ref
+        np.testing.assert_array_equal(cp.asnumpy(labels_got), cp.asnumpy(labels_ref))
+
+    # Host int32 indptr also uploads safely before h_ip goes out of scope.
+    ip32_host = np.asarray(ring.indptr, dtype=np.int32)
+    labels_h = cp.empty(n, dtype=cp.int32)
+    C_h, Q_h = _leiden._ld.multiplex_leiden(
+        ip32_host, ix, da, k_norm, alpha, 0, 0, cp.ascontiguousarray(init_gpu_strided), labels_h, 0
+    )
+    assert C_h == C_ref
+    assert Q_h == Q_ref
+    np.testing.assert_array_equal(cp.asnumpy(labels_h), cp.asnumpy(labels_ref))
+
+    # multiplex_fuse with strided CuPy weights must produce exact 130 entries totaling 520.0.
+    da_strided = cp.full(4 * n, 2.0, dtype=cp.float64)[::2]
+    ip_strided = cp.repeat(ip, 2)[::2]
+    ix_strided = cp.repeat(ix, 2)[::2]
+    assert not da_strided.flags.c_contiguous
+    assert not ip_strided.flags.c_contiguous
+    assert not ix_strided.flags.c_contiguous
+    ref_ip, ref_ix, ref_w = _leiden._ld.multiplex_fuse([(ip, ix, cp.ascontiguousarray(da_strided), True, 2.0, 0)], n, 0)
+    got_ip, got_ix, got_w = _leiden._ld.multiplex_fuse([(ip_strided, ix_strided, da_strided, True, 2.0, 0)], n, 0)
+    assert int(got_ip[-1]) == 2 * n
+    assert float(got_w.sum()) == 520.0
+    np.testing.assert_array_equal(cp.asnumpy(got_ip), cp.asnumpy(ref_ip))
+    np.testing.assert_array_equal(cp.asnumpy(got_ix), cp.asnumpy(ref_ix))
+    np.testing.assert_array_equal(cp.asnumpy(got_w), cp.asnumpy(ref_w))
+
+
+def test_multiplex_fuse_single_oversized_heavy_row_tiled(monkeypatch):
+    """Single oversized heavy row (8x600k star + partial-overlap mid-layer split) tiles cleanly with bounded scratch."""
+    # 1. Eight identical 600,000-leaf stars: 4.8M input entries in row 0 -> 600k unique neighbors.
+    n_star = 600_001
+    leaves = cp.arange(1, n_star, dtype=cp.int32)
+    star_ip = cp.empty(n_star + 1, dtype=cp.int64)
+    star_ip[0] = 0
+    star_ip[1:] = cp.arange(n_star - 1, 2 * (n_star - 1) + 1, dtype=cp.int64)
+    star_ix = cp.concatenate([leaves, cp.zeros(n_star - 1, dtype=cp.int32)])
+    star_da = cp.ones(2 * (n_star - 1), dtype=cp.float64)
+    cp.cuda.runtime.deviceSynchronize()
+
+    orig_empty = cp.empty
+    alloc_bytes = []
+
+    def tracking_empty(shape, dtype=float, *args, **kwargs):
+        out = orig_empty(shape, dtype, *args, **kwargs)
+        alloc_bytes.append(out.nbytes)
+        return out
+
+    scales = [1.0 + 0.1 * l for l in range(8)]
+    layers8 = [(star_ip, star_ix, star_da, True, sc, 0) for sc in scales]
+    monkeypatch.setattr(cp, "empty", tracking_empty)
+    out_ip, out_ix, out_w = _leiden._ld.multiplex_fuse(layers8, n_star, 0)
+    monkeypatch.undo()
+
+    expected_w = 0.0
+    for sc in scales:
+        expected_w += sc
+    assert int(out_ip[-1]) == 2 * (n_star - 1)
+    assert int(out_ip[1]) == n_star - 1
+    np.testing.assert_array_equal(cp.asnumpy(out_ix[: n_star - 1]), np.arange(1, n_star, dtype=np.int32))
+    np.testing.assert_allclose(cp.asnumpy(out_w[: n_star - 1]), expected_w, rtol=0.0, atol=0.0)
+    # Total of ALL allocations (temp + CUB + accumulator + outputs) stays well under the old 211 MB temp spike.
+    assert sum(alloc_bytes) < 100_000_000
+
+    # 2. Partially-overlapping + mid-layer-split oversized row (> 1M edges in a single layer)
+    # exercises mid-layer slicing, disjoint sorted merge (h_n_new > 0), and in-place update (h_n_new == 0).
+    n2 = 750_001
+    # Layer 0: row 0 connects to 1..500_000 (scale 1.25)
+    c0 = cp.arange(1, 500_001, dtype=cp.int32)
+    ip0 = cp.zeros(n2 + 1, dtype=cp.int64)
+    ip0[1:] = c0.size
+    da0 = cp.ones(c0.size, dtype=cp.float64)
+    # Layer 1: row 0 connects to 250_001..750_000 (scale 2.5) -> 250k overlap + 250k new
+    c1 = cp.arange(250_001, 750_001, dtype=cp.int32)
+    ip1 = cp.zeros(n2 + 1, dtype=cp.int64)
+    ip1[1:] = c1.size
+    da1 = cp.ones(c1.size, dtype=cp.float64)
+    # Layer 2: single layer with 1_100_000 entries in row 0 (exceeds 1M tile budget -> mid-layer split!):
+    # 1..750_000 plus 350_000 self-loops (col 0) which are stripped.
+    c2 = cp.concatenate([cp.arange(1, 750_001, dtype=cp.int32), cp.zeros(350_000, dtype=cp.int32)])
+    ip2 = cp.zeros(n2 + 1, dtype=cp.int64)
+    ip2[1:] = c2.size
+    da2 = cp.ones(c2.size, dtype=cp.float64)
+
+    m_ip, m_ix, m_w = _leiden._ld.multiplex_fuse(
+        [
+            (ip0, c0, da0, True, 1.25, 0),
+            (ip1, c1, da1, True, 2.5, 0),
+            (ip2, c2, da2, True, 0.5, 0),
+        ],
+        n2,
+        0,
+    )
+    assert int(m_ip[1]) == 750_000
+    assert int(m_ip[-1]) == 750_000
+    m_ix_h = cp.asnumpy(m_ix)
+    m_w_h = cp.asnumpy(m_w)
+    np.testing.assert_array_equal(m_ix_h, np.arange(1, 750_001, dtype=np.int32))
+    np.testing.assert_allclose(m_w_h[:250_000], 1.25 + 0.5, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(m_w_h[250_000:500_000], 1.25 + 2.5 + 0.5, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(m_w_h[500_000:], 2.5 + 0.5, rtol=0.0, atol=0.0)

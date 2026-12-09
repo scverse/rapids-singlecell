@@ -419,23 +419,26 @@ def _leiden_labels(adata, part, *, restrict_to, indices):
     return pd.Categorical(values=groups.astype("U"), categories=natsorted(map(str, np.unique(groups))))
 
 
-def _validate_restrict_sparse(graph) -> None:
-    if cpx_sparse.issparse(graph) or sparse.issparse(graph):
-        if graph.format not in ("csr", "csc"):
-            msg = f"flavor='rsc' only supports CSR and CSC sparse matrices, got '{graph.format}'."
-            raise ValueError(msg)
+def _validate_restrict_graph(graph, expected_shape: tuple[int, int]) -> None:
+    if isinstance(graph, DaskArray):
+        msg = "flavor='rsc' does not support Dask arrays as adjacency input."
+        raise TypeError(msg)
+    is_sparse = cpx_sparse.issparse(graph) or sparse.issparse(graph)
+    if is_sparse and graph.format not in ("csr", "csc"):
+        msg = f"flavor='rsc' only supports CSR and CSC sparse matrices, got '{graph.format}'."
+        raise ValueError(msg)
+    if getattr(graph, "shape", None) != expected_shape:
+        msg = f"adjacency must have shape {expected_shape} to match adata.n_obs, got {getattr(graph, 'shape', None)}."
+        raise ValueError(msg)
+    if is_sparse:
         _validate_compressed_sparse(graph)
 
 
 def _restrict_graph(graph, indices):
-    expected_shape = (len(indices), len(indices))
-    if getattr(graph, "shape", None) != expected_shape:
-        msg = f"adjacency must have shape {expected_shape} to match adata.n_obs, got {getattr(graph, 'shape', None)}."
-        raise ValueError(msg)
-    _validate_restrict_sparse(graph)
+    _validate_restrict_graph(graph, (len(indices), len(indices)))
     if cpx_sparse.issparse(graph):
         with cp.cuda.Device(graph.data.device.id):
-            csr = _as_contiguous_cupy_sparse(graph)
+            csr = _as_contiguous_cupy_sparse(graph, match_index_dtype=True)
             if csr.format != "csr":
                 csr = csr.tocsr()
             idx = cp.asarray(indices)
@@ -542,16 +545,12 @@ def _leiden_layers(
 
     indices = None
     if restrict_to is not None:
-        expected_shape = (adata.n_obs, adata.n_obs)
-        if getattr(graphs[0], "shape", None) != expected_shape:
-            msg = f"adjacency must have shape {expected_shape} to match adata.n_obs, got {getattr(graphs[0], 'shape', None)}."
-            raise ValueError(msg)
-        _validate_restrict_sparse(graphs[0])
+        _validate_restrict_graph(graphs[0], (adata.n_obs, adata.n_obs))
         source = _input_device(graphs[0])
         with cp.cuda.Device(source) if source is not None else nullcontext():
             g0 = graphs[0]
             if cpx_sparse.issparse(g0):
-                g0 = _as_contiguous_cupy_sparse(g0)
+                g0 = _as_contiguous_cupy_sparse(g0, match_index_dtype=True)
                 if g0.format == "csc":
                     g0 = g0.tocsr()
             elif sparse.issparse(g0) and g0.format == "csc":

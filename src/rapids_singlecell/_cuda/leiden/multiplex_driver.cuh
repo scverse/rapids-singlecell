@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -1384,11 +1385,16 @@ inline nb::tuple run_multiplex_leiden(
     const auto s = (cudaStream_t)stream;
 
     // Optional init_labels extraction & device validation while GIL is held.
+    // Keep any converted temporary array and host staging vector alive past
+    // the final GPU synchronization (destroyed after MpxDevBufs sync stream s).
+    std::optional<nb::ndarray<const int32_t, nb::c_contig>> init_arr_owner;
+    std::vector<i64> h_ip;
     MpxDevBuf init_copy_buf(s);
     const int* d_init = nullptr;
     if (!init_labels.is_none()) {
-        auto init_arr =
-            nb::cast<nb::ndarray<const int32_t, nb::c_contig>>(init_labels);
+        init_arr_owner.emplace(
+            nb::cast<nb::ndarray<const int32_t, nb::c_contig>>(init_labels));
+        const auto& init_arr = *init_arr_owner;
         nb_require(
             init_arr.ndim() == 1 && static_cast<i64>(init_arr.size()) == n,
             "init_labels must be 1-D int32 array of length n");
@@ -1426,7 +1432,7 @@ inline nb::tuple run_multiplex_leiden(
     } else if (indptr.dtype() == nb::dtype<int32_t>()) {
         i64* dst = indptr64_buf.as<i64>(static_cast<std::size_t>(n + 1));
         if (indptr.device_type() == nb::device::cpu::value) {
-            std::vector<i64> h_ip(static_cast<std::size_t>(n + 1));
+            h_ip.resize(static_cast<std::size_t>(n + 1));
             const auto* src = static_cast<const int32_t*>(indptr.data());
             for (i64 i = 0; i <= n; ++i)
                 h_ip[static_cast<std::size_t>(i)] = src[i];

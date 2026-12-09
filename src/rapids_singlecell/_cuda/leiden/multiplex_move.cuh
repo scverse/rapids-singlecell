@@ -32,6 +32,17 @@ struct MpxDevBuf {
     std::size_t cap = 0;
     cudaStream_t stream = nullptr;
 
+    static cudaError_t sync_stream_nogil(cudaStream_t s) noexcept {
+        if (Py_IsInitialized()) {
+            // Limited-API-safe GIL release regardless of whether the caller
+            // currently holds the GIL (PyGILState_Check is not in abi3).
+            nb::gil_scoped_acquire acq;
+            nb::gil_scoped_release rel;
+            return cudaStreamSynchronize(s);
+        }
+        return cudaStreamSynchronize(s);
+    }
+
     MpxDevBuf() = default;
     explicit MpxDevBuf(cudaStream_t s) : stream(s) {
     }
@@ -44,7 +55,7 @@ struct MpxDevBuf {
     }
     MpxDevBuf& operator=(MpxDevBuf&& o) noexcept {
         if (this != &o) {
-            if (obj.is_valid()) (void)cudaStreamSynchronize(stream);
+            if (obj.is_valid()) (void)sync_stream_nogil(stream);
             release();
             obj = std::move(o.obj);
             ptr = o.ptr;
@@ -56,14 +67,22 @@ struct MpxDevBuf {
         return *this;
     }
     ~MpxDevBuf() {
-        if (obj.is_valid()) (void)cudaStreamSynchronize(stream);
+        if (obj.is_valid()) (void)sync_stream_nogil(stream);
         release();
     }
 
-    void release() {
+    void release() noexcept {
         if (obj.is_valid()) {
-            nb::gil_scoped_acquire gil;
-            obj.reset();
+            if (Py_IsInitialized()) {
+                try {
+                    nb::gil_scoped_acquire gil;
+                    obj.reset();
+                } catch (...) {
+                    (void)obj.release();
+                }
+            } else {
+                (void)obj.release();
+            }
         }
         ptr = nullptr;
         cap = 0;
@@ -74,10 +93,13 @@ struct MpxDevBuf {
         if (bytes <= cap && ptr != nullptr) return;
         const std::size_t alloc_bytes = std::max<std::size_t>(bytes, 1);
         if (obj.is_valid()) {
-            cuda_check(cudaStreamSynchronize(stream),
+            cuda_check(sync_stream_nogil(stream),
                        "MpxDevBuf: sync before regrow");
         }
         nb::gil_scoped_acquire gil;
+        obj.reset();
+        ptr = nullptr;
+        cap = 0;
         auto empty = nb::module_::import_("cupy").attr("empty");
         obj = empty(alloc_bytes, "uint8");
         auto arr = nb::cast<nb::ndarray<std::uint8_t, nb::c_contig>>(obj);
