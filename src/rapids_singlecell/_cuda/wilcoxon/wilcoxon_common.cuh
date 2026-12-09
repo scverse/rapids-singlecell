@@ -116,7 +116,7 @@ __device__ __forceinline__ double wilcoxon_block_sum(double val,
 
 // Final tie-correction factor: 1 - sum(t^3 - t) / (n^3 - n), or 1.0 when the
 // ranking population n_total is too small for a correction.
-__device__ __forceinline__ double finalize_tie_corr(int n_total,
+__device__ __forceinline__ double finalize_tie_corr(long long n_total,
                                                     double tie_sum) {
     double dn = (double)n_total;
     double denom = dn * dn * dn - dn;
@@ -126,8 +126,9 @@ __device__ __forceinline__ double finalize_tie_corr(int n_total,
 // Sorted-array bounds over [lo, hi): lower is first >= v, upper first > v.
 // Advanced `lo` exploits monotonic strides; global/shared arrays both work.
 
-__device__ __forceinline__ int sorted_lower_bound(const float* arr, int lo,
-                                                  int hi, float v) {
+template <typename T>
+__device__ __forceinline__ int sorted_lower_bound(const T* arr, int lo, int hi,
+                                                  T v) {
     while (lo < hi) {
         int m = lo + ((hi - lo) >> 1);
         if (arr[m] < v)

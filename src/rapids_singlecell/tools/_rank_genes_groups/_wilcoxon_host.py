@@ -260,6 +260,8 @@ def _device_csr_column_shard(X, start: int, stop: int):
 def _device_column_shard(X, start: int, stop: int, device_id: int, *, dtype=None):
     source_device = X.device.id if isinstance(X, cp.ndarray) else X.data.device.id
     if start == 0 and stop == X.shape[1] and (device_id == source_device or not isinstance(X, cp.ndarray)):
+        if device_id == source_device and (dtype is None or dtype == X.dtype):
+            return X
         return X_to_GPU(X, device=device_id, dtype=dtype)
 
     with cp.cuda.Device(source_device):

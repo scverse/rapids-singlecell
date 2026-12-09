@@ -9,6 +9,7 @@ import cupyx.scipy.special as cupyx_special
 import numpy as np
 import scipy.sparse as sp
 
+from rapids_singlecell._compat import DaskArray
 from rapids_singlecell._cuda import _wilcoxon_cuda as _wc
 
 from ._utils import EPS, MIN_GROUP_SIZE_WARNING
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from ._core import _RankGenes
+    from ._wilcoxon_dask import _DaskWilcoxonResult
 
 # Default genes per column batch by (layout, OVR); rows x width sizes the sort
 # and slab scratch, and sparse batches are additionally capped by nnz.
@@ -55,6 +57,14 @@ def _logfoldchanges_from_means(
     return cp.log2((group_expr + EPS) / (reference_expr + EPS))
 
 
+def _wilcoxon_z_p(diff, variance, *, use_continuity):
+    if use_continuity:
+        diff = cp.sign(diff) * cp.maximum(cp.abs(diff) - 0.5, 0.0)
+    z = diff / cp.sqrt(variance)
+    cp.nan_to_num(z, copy=False)
+    return z, cupyx_special.erfc(cp.abs(z) * cp.float64(cp.sqrt(0.5)))
+
+
 def _finish_wilcoxon(
     rank_sums: cp.ndarray,
     expected: cp.ndarray,
@@ -67,12 +77,7 @@ def _finish_wilcoxon(
     logfoldchanges_gpu: cp.ndarray | None,
 ) -> _WilcoxonResult:
     """Compute the shared normal approximation and return its GPU result."""
-    diff = rank_sums - expected
-    if use_continuity:
-        diff = cp.sign(diff) * cp.maximum(cp.abs(diff) - 0.5, 0.0)
-    z = diff / cp.sqrt(variance)
-    cp.nan_to_num(z, copy=False)
-    p_values = cupyx_special.erfc(cp.abs(z) * cp.float64(cp.sqrt(0.5)))
+    z, p_values = _wilcoxon_z_p(rank_sums - expected, variance, use_continuity=use_continuity)
     scores = rank_sums - sizes[:, None] * (sizes[:, None] + 1.0) / 2.0 if return_u_values else z
     return (
         group_indices,
@@ -138,10 +143,10 @@ def wilcoxon(
     use_continuity: bool = False,
     multi_gpu: bool | list[int] | str | None = None,
     return_u_values: bool = False,
-) -> _WilcoxonResult | None:
+) -> _WilcoxonResult | _DaskWilcoxonResult | None:
     """Compute Wilcoxon rank-sum test statistics."""
     X = rg.X
-    _validate_wilcoxon_sparse_dtype(X)
+    _validate_wilcoxon_sparse_dtype(X._meta if isinstance(X, DaskArray) else X)
     rg.means = rg.vars = rg.pts = None
     rg.means_rest = rg.vars_rest = rg.pts_rest = None
     if rg.ireference is None:
@@ -149,6 +154,16 @@ def wilcoxon(
     else:
         _warn_small_ovo_groups(rg, rg.group_sizes)
 
+    if isinstance(X, DaskArray):
+        from ._wilcoxon_dask import _run_dask_wilcoxon
+
+        return _run_dask_wilcoxon(
+            rg,
+            tie_correct=tie_correct,
+            use_continuity=use_continuity,
+            multi_gpu=multi_gpu,
+            return_u_values=return_u_values,
+        )
     return _run_sharded_wilcoxon(
         rg,
         tie_correct=tie_correct,
