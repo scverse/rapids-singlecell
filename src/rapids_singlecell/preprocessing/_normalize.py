@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-import sys
 import warnings
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, Union
 
@@ -355,106 +354,46 @@ def _sum_csc_block(X_part) -> cp.ndarray:
         return counts
 
 
-def _sum_csc_block_host(X_part):
-    with X_part.data.device:
-        return cp.asnumpy(_sum_csc_block(X_part))
-
-
-def _compute_csc_row_sums(X: DaskArray) -> cp.ndarray:
-    """Compute CSC row sums with bounded in-flight chunks on distributed clients."""
-    import dask
-    import numpy as np
-    from dask import threaded
-    from dask.base import get_scheduler
-
-    scheduler = get_scheduler(collections=[X])
-    client = getattr(scheduler, "__self__", None)
-    workers = list(client.nthreads()) if hasattr(client, "nthreads") else []
-    if not workers or any(np.isnan(c) for c in X.chunks[0]):
-        counts = _row_sums(X)
-        return counts.compute(num_workers=1) if scheduler is threaded.get else counts.compute()
-
-    from distributed import as_completed
-
-    persisted = _has_persisted_futures(X)
-    row_starts = np.cumsum((0, *X.chunks[0][:-1]))
-    tasks = X.to_delayed()
-    items = [
-        (int(row_starts[i]), dask.delayed(_sum_csc_block_host)(tasks[i, j]))
-        for i, n_rows in enumerate(X.chunks[0])
-        if n_rows > 0
-        for j, n_cols in enumerate(X.chunks[1])
-        if n_cols > 0
-    ]
-    totals = np.zeros(X.shape[0], dtype=np.float64)
-    completed = as_completed(loop=client.loop, with_results=True)
-    pending: dict = {}
-    queue = iter(items)
-
-    def submit_next(worker):
-        item = next(queue, None)
-        if item is None:
-            return
-        row_start, task = item
-        target = None if persisted else [worker]
-        job = client.compute(task, workers=target)
-        pending[job] = (row_start, worker)
-        completed.add(job)
-
-    for worker in workers:
-        submit_next(worker)
-    try:
-        for job, partial in completed:
-            row_start, worker = pending.pop(job)
-            job.release()
-            submit_next(worker)
-            totals[row_start : row_start + len(partial)] += partial
-    finally:
-        for job in pending:
-            job.release()
-        completed.clear()
-    return cp.asarray(totals, dtype=X.dtype)
-
-
 def _normalize_total_dask(
     X: DaskArray, target_sum: float | None, *, return_factor: bool = False
 ) -> tuple[DaskArray, DaskArray | None]:
     is_csc = isinstance(X._meta, sparse.csc_matrix)
-    if target_sum is None or X.numblocks[1] > 1:
+    two_step = is_csc or target_sum is None
+    counts = _row_sums(X) if (two_step or return_factor) else None
+    totals: cp.ndarray | None = None
+    if two_step:
+        # First pass: compute row sums once (as in `_scale_dask`) so lazy scaling does not
+        # keep every chunk pinned in memory across a two-pass graph.
         import dask.array as da
 
-        if is_csc and X.numblocks[1] > 1:
-            # First pass: bound in-flight CSC chunks so workers do not decode all gene chunks concurrently.
-            totals = _compute_csc_row_sums(X)
-            chunks = (X.chunks[0],)
-        else:
-            # First pass: lazy row sums would keep every gene chunk in memory until the last one is summed.
-            counts = _row_sums(X)
-            totals = counts.compute()
-            chunks = counts.chunks
+        assert counts is not None
+        totals = counts.compute()
         if target_sum is None:
             target_sum = float(cp.median(totals[totals > 0]))
-        counts = da.from_array(totals, chunks=chunks)
-    elif return_factor or is_csc:
-        counts = _row_sums(X)
-    else:
-        counts = None
+        counts = da.from_array(totals, chunks=counts.chunks)
 
-    norm_factor = counts.map_blocks(_counts_to_norm_factor, target_sum, meta=counts._meta) if return_factor else None
+    norm_factor = (
+        counts.map_blocks(_counts_to_norm_factor, target_sum, meta=counts._meta)
+        if return_factor and counts is not None
+        else None
+    )
 
     if is_csc:
+        import dask.array as da
+
         from rapids_singlecell._cuda import _norm_cuda as _nc
 
-        def row_scales(counts):
-            scales = _counts_to_scales(counts, target_sum)
-            # Match the fused CSR and dense kernels, which skip nonpositive scales.
-            return cp.where(scales > 0, scales, scales.dtype.type(1))
+        assert totals is not None
+        assert counts is not None
+        scales = _counts_to_scales(totals, target_sum)
+        # Match the fused CSR and dense kernels, which skip nonpositive scales.
+        scales = cp.where(scales > 0, scales, scales.dtype.type(1))
 
-        def scale_csc(X_part, scales):
+        def scale_csc(X_part, scales_part):
             with X_part.data.device:
                 data = cp.array(X_part.data, copy=True, order="C")
                 if X_part.nnz:
-                    scales_1d = cp.ascontiguousarray(cp.asarray(scales.ravel(), dtype=data.dtype))
+                    scales_1d = cp.ascontiguousarray(cp.asarray(scales_part, dtype=data.dtype))
                     _nc.prescaled_mul_csc(
                         cp.ascontiguousarray(X_part.indices),
                         data,
@@ -464,8 +403,16 @@ def _normalize_total_dask(
                     )
                 return X_part._with_data(data, copy=False)
 
-        scales = counts.map_blocks(row_scales, meta=counts._meta)
-        X = X.map_blocks(scale_csc, scales[:, None], meta=X._meta)
+        X = da.blockwise(
+            scale_csc,
+            "ij",
+            X,
+            "ij",
+            da.from_array(scales, chunks=counts.chunks),
+            "i",
+            meta=X._meta,
+            dtype=X.dtype,
+        )
     elif isinstance(X._meta, sparse.csr_matrix):
         from rapids_singlecell._cuda import _norm_cuda as _nc
 
@@ -542,14 +489,6 @@ def _row_sums(X: ArrayTypesDask) -> cp.ndarray | DaskArray:
         chunks=(X.chunks[0],),
         drop_axis=1,
     )
-
-
-def _has_persisted_futures(X: DaskArray) -> bool:
-    if "distributed" not in sys.modules:
-        return False
-    from distributed import futures_of
-
-    return bool(futures_of(X))
 
 
 def _calc_log1p_dask_block(X_part, base: float | None = None):
