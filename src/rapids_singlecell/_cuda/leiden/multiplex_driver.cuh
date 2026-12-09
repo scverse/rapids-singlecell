@@ -1392,8 +1392,10 @@ inline nb::tuple run_multiplex_leiden(
     MpxDevBuf init_copy_buf(s);
     const int* d_init = nullptr;
     if (!init_labels.is_none()) {
-        init_arr_owner.emplace(
-            nb::cast<nb::ndarray<const int32_t, nb::c_contig>>(init_labels));
+        bool init_gpu_converted = false;
+        init_arr_owner.emplace(mpx_cast_ndarray_track_gpu_convert<
+                               nb::ndarray<const int32_t, nb::c_contig>>(
+            init_labels, init_gpu_converted));
         const auto& init_arr = *init_arr_owner;
         nb_require(
             init_arr.ndim() == 1 && static_cast<i64>(init_arr.size()) == n,
@@ -1409,6 +1411,9 @@ inline nb::tuple run_multiplex_leiden(
                     "multiplex_leiden: upload init_labels");
                 d_init = dst;
             } else {
+                if (init_gpu_converted) {
+                    mpx_order_cupy_current_stream_before(s);
+                }
                 d_init = init_arr.data();
             }
         }

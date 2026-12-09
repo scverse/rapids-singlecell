@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import subprocess
+import sys
 import time
 import warnings
 from fractions import Fraction
@@ -1203,13 +1205,15 @@ def test_multiplex_contraction_preserves_subfloor_with_nonzero_kacc():
 
 def test_multiplex_move_delta_subfloor_leave_gain_no_cancellation():
     # Community 0 holds V1 (k_sub = 2**-80) and bound pair {V2 (k_sub = 2**-160), V3}.
+    # Masses are mass_0 = 2.0 and mass_1 = 4.0 -> factor_0 = 0.5, alpha_0 = 0.5 * 4 = 2.0,
+    # so pmag_0 = alpha_0 * kv * (ks + kv) = 2 * 2**-80 * 2**-79 = 2**-158.
     # V1 has a layer-1 edge to bound target pair T = {t0, t1} with fused weight
-    # e_t = 2**-203 = 64 * DBL_EPSILON * pmag_0, so:
-    #   mag = 2**-157 * (1 + 2**-46), 64 * DBL_EPSILON * mag = 2**-203 + 2**-249.
+    # e_t = 2**-204 = 64 * DBL_EPSILON * pmag_0, so:
+    #   mag = 2**-158 * (1 + 2**-46), 64 * DBL_EPSILON * mag = 2**-204 + 2**-250.
     # Naive rem_s_sub = max(ks_sub - kv_sub, 0) cancels 2**-80 - 2**-80 = 0.0,
-    # yielding d = 2**-203 < 2**-203 + 2**-249 so V1 misses the improving move.
+    # yielding d = 2**-204 < 2**-204 + 2**-250 so V1 misses the improving move.
     # Exact top/rest K_rest_f64 preserves rem_s_sub = 2**-160, giving
-    # d = 2**-203 + 4 * 2**-240 = 2**-203 + 2**-238 > 2**-203 + 2**-249 so V1 joins T.
+    # d = 2**-204 + 2 * 2**-240 = 2**-204 + 2**-239 > 2**-204 + 2**-250 so V1 joins T.
     # Unrelated pair {7, 8} merges with O(1) dQ so Q_new > best_Q commits the result.
     # Vertices: 0=V1, 1=V2, 2=V3, 3=t0, 4=t1, 5=h0, 6=h1, 7=m0, 8=m1.
     k1 = 2.0**-80
@@ -1219,8 +1223,8 @@ def test_multiplex_move_delta_subfloor_leave_gain_no_cancellation():
     c0 = np.array([6, 5, 5, 0, 5, 1, 1, 0], dtype=np.int64)
     d0 = np.array([1.0, 1.0, 2.0 * k1, 2.0 * k1, 2.0 * k2, 2.0 * k2, w_tiny, w_tiny], dtype=np.float64)
     layer0 = sparse.csr_matrix((d0, (r0, c0)), shape=(9, 9), dtype=np.float64)
-    # vol_1 == 4.0 bit-exact (2 * (0.75 + 0.75 + 0.5)), so w_1 = 4 * 2**-203 -> e_t = 2**-203.
-    w_v1_t0 = 4.0 * (2.0**-203)
+    # vol_1 == 4.0 bit-exact (2 * (0.75 + 0.75 + 0.5)), so w_1 = 4 * 2**-204 -> e_t = 2**-204.
+    w_v1_t0 = 4.0 * (2.0**-204)
     r1 = np.array([1, 2, 3, 4, 7, 8, 0, 3], dtype=np.int64)
     c1 = np.array([2, 1, 4, 3, 8, 7, 3, 0], dtype=np.int64)
     d1 = np.array([0.75, 0.75, 0.75, 0.75, 0.5, 0.5, w_v1_t0, w_v1_t0], dtype=np.float64)
@@ -1946,42 +1950,64 @@ def test_multiplex_restrict_to_dask_non_csr_and_mixed_index_dtypes():
             np.testing.assert_array_equal(got_sub.to_numpy(), ref_sub.to_numpy())
 
 
-def test_mpx_devbuf_cleanup_no_gil_deadlock_with_host_callback(monkeypatch):
-    """Unwinding MpxDevBuf on OOM with a pending Python host callback on the stream must not deadlock."""
-    stream = cp.cuda.Stream(non_blocking=True)
-    cb_ran = []
-    n = 5
-    ip = cp.array([0, 1, 2, 3, 4, 4], dtype=cp.int64)
-    ix = cp.array([1, 0, 3, 2], dtype=cp.int32)
-    da = cp.array([1.0, 1.0, 1.0, 1.0], dtype=cp.float64)
-    k_norm = cp.full((n, 1), 0.2, dtype=cp.float64)
-    alpha = cp.array([1.0], dtype=cp.float64)
-    labels_out = cp.empty(n, dtype=cp.int32)
-    work = cp.arange(100_000, dtype=cp.float32)
-    cp.cuda.runtime.deviceSynchronize()
+def test_mpx_devbuf_cleanup_no_gil_deadlock_with_host_callback():
+    """Unwinding MpxDevBuf on OOM with a guaranteed-pending Python host callback must not deadlock."""
+    script = """
+import sys
+import cupy as cp
+import numpy as np
+from rapids_singlecell.tools import _leiden
 
-    orig_empty = cp.empty
-    alloc_n = 0
+sys.setswitchinterval(1000.0)
+stream = cp.cuda.Stream(non_blocking=True)
+cb_ran = []
+n = 5
+ip = cp.array([0, 1, 2, 3, 4, 4], dtype=cp.int64)
+ix = cp.array([1, 0, 3, 2], dtype=cp.int32)
+da = cp.array([1.0, 1.0, 1.0, 1.0], dtype=cp.float64)
+k_norm = cp.full((n, 1), 0.2, dtype=cp.float64)
+alpha = cp.array([1.0], dtype=cp.float64)
+labels_out = cp.empty(n, dtype=cp.int32)
+cp.cuda.runtime.deviceSynchronize()
 
-    def fail_on_second_u8(shape, dtype=float, *args, **kwargs):
-        nonlocal alloc_n
-        if np.dtype(dtype) == np.uint8:
-            alloc_n += 1
-            if alloc_n == 2:
-                raise MemoryError("injected OOM")
-        return orig_empty(shape, dtype, *args, **kwargs)
+orig_empty = cp.empty
+alloc_n = 0
+cb_was_pending_at_oom = False
 
-    with stream:
-        _ = cp.sum(work * work)
-        stream.add_callback(lambda _s, _status, arg: cb_ran.append(arg), "done")
 
-    monkeypatch.setattr(cp, "empty", fail_on_second_u8)
-    t0 = time.monotonic()
-    with pytest.raises(MemoryError, match="injected OOM"):
-        _leiden._ld.multiplex_leiden(ip, ix, da, k_norm, alpha, 2, 0, None, labels_out, stream.ptr)
-    elapsed = time.monotonic() - t0
-    assert elapsed < 5.0
-    assert cb_ran == ["done"]
+def fail_on_second_u8(shape, dtype=float, *args, **kwargs):
+    global alloc_n, cb_was_pending_at_oom
+    if np.dtype(dtype) == np.uint8:
+        alloc_n += 1
+        if alloc_n == 2:
+            stream.add_callback(lambda _s, _status, arg: cb_ran.append(arg), "done")
+            cb_was_pending_at_oom = len(cb_ran) == 0
+            raise MemoryError("injected OOM")
+    return orig_empty(shape, dtype, *args, **kwargs)
+
+
+cp.empty = fail_on_second_u8
+try:
+    _leiden._ld.multiplex_leiden(ip, ix, da, k_norm, alpha, 2, 0, None, labels_out, stream.ptr)
+except MemoryError as err:
+    assert "injected OOM" in str(err)
+    assert cb_was_pending_at_oom, "callback completed before OOM was raised"
+    assert cb_ran == ["done"], f"callback did not run during MpxDevBuf cleanup: {cb_ran}"
+else:
+    raise AssertionError("expected injected MemoryError")
+finally:
+    cp.empty = orig_empty
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"subprocess failed ({proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
 
 
 def test_multiplex_native_bindings_strided_inputs():
@@ -2112,3 +2138,277 @@ def test_multiplex_fuse_single_oversized_heavy_row_tiled(monkeypatch):
     np.testing.assert_allclose(m_w_h[:250_000], 1.25 + 0.5, rtol=0.0, atol=0.0)
     np.testing.assert_allclose(m_w_h[250_000:500_000], 1.25 + 2.5 + 0.5, rtol=0.0, atol=0.0)
     np.testing.assert_allclose(m_w_h[500_000:], 2.5 + 0.5, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("device", [False, True])
+def test_multiplex_unrestricted_shape_misaligned_and_boolean_cupy_layers(device):
+    """Unrestricted _leiden_layers validates (n_obs, n_obs), aligns misaligned CuPy inputs, and widens bool layers."""
+    adj2 = sparse.csr_matrix([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32)
+    sp = gpu_sparse if device else sparse
+    adata_bad = AnnData(shape=(4, 0))
+    adata_bad.obsp._data["rna"] = sp.csr_matrix(adj2)
+    adata_bad.obsp._data["atac"] = sp.csr_matrix(adj2)
+    with pytest.raises(ValueError, match=r"\(4, 4\).*\(2, 2\)"):
+        rsc.tl.leiden(adata_bad, use=["obsp.rna", "obsp.atac"], out=True)
+
+    if not device:
+        return
+
+    def misaligned(arr: np.ndarray, *, offset: int = 1, reverse: bool = False) -> cp.ndarray:
+        src = np.ascontiguousarray(arr[::-1] if reverse else arr)
+        buf = cp.empty(src.nbytes + offset + 16, dtype=cp.uint8)
+        buf[offset : offset + src.nbytes] = cp.asarray(src.ravel().view(np.uint8))
+        view = buf[offset : offset + src.nbytes].view(src.dtype).reshape(src.shape)
+        if reverse:
+            view = view[::-1]
+        assert view.data.ptr % view.dtype.itemsize != 0
+        return view
+
+    adj4 = sparse.csr_matrix(
+        [
+            [0.0, 1.0, 5.0, 0.0],
+            [1.0, 0.0, 0.0, 2.0],
+            [5.0, 0.0, 0.0, 3.0],
+            [0.0, 2.0, 3.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    adj4_csc = adj4.tocsc()
+    obs = pd.DataFrame({"g": pd.Categorical(["a", "b", "a", "b"])})
+    adata_ref = AnnData(
+        shape=(4, 0),
+        obsp={"rna": gpu_sparse.csr_matrix(adj4), "atac": gpu_sparse.csr_matrix(adj4)},
+        obs=obs.copy(),
+    )
+    ref_full = rsc.tl.leiden(adata_ref, use=["obsp.rna", "obsp.atac"], out=True, rng=0)
+    ref_sub = rsc.tl.leiden(adata_ref, use=["obsp.rna", "obsp.atac"], restrict_to=("g", ["a"]), out=True, rng=0)
+
+    for reverse in (False, True):
+        for sp_cls, host_mat in ((gpu_sparse.csr_matrix, adj4), (gpu_sparse.csc_matrix, adj4_csc)):
+            mat = sp_cls((4, 4), dtype=cp.float64)
+            mat.data = misaligned(host_mat.data.astype(np.float64), reverse=reverse)
+            mat.indices = misaligned(host_mat.indices.astype(np.int32), reverse=reverse)
+            mat.indptr = misaligned(host_mat.indptr.astype(np.int32), reverse=reverse)
+            adata_m = AnnData(
+                shape=(4, 0),
+                obsp={"rna": mat, "atac": gpu_sparse.csr_matrix(adj4)},
+                obs=obs.copy(),
+            )
+            np.testing.assert_array_equal(
+                rsc.tl.leiden(adata_m, use=["obsp.rna", "obsp.atac"], out=True, rng=0).to_numpy(),
+                ref_full.to_numpy(),
+            )
+            np.testing.assert_array_equal(
+                rsc.tl.leiden(
+                    adata_m, use=["obsp.rna", "obsp.atac"], restrict_to=("g", ["a"]), out=True, rng=0
+                ).to_numpy(),
+                ref_sub.to_numpy(),
+            )
+
+        dense_mis = misaligned(adj4.toarray(), reverse=reverse)
+        init_host = np.array([0, 1, 0, 1], dtype=np.int32)
+        init_mis = misaligned(init_host, reverse=reverse)
+        adata_d = AnnData(
+            shape=(4, 0),
+            obsp={"rna": dense_mis, "atac": gpu_sparse.csr_matrix(adj4)},
+            obs=obs.copy(),
+        )
+        np.testing.assert_array_equal(
+            rsc.tl.leiden(
+                adata_d,
+                use=["obsp.rna", "obsp.atac"],
+                restrict_to=("g", ["a"]),
+                initial_membership=init_mis,
+                out=True,
+                rng=0,
+            ).to_numpy(),
+            rsc.tl.leiden(
+                adata_ref,
+                use=["obsp.rna", "obsp.atac"],
+                restrict_to=("g", ["a"]),
+                initial_membership=init_host,
+                out=True,
+                rng=0,
+            ).to_numpy(),
+        )
+
+    # Boolean CuPy CSR and CSC layers widen safely on both unrestricted and restrict_to paths.
+    adj_bin = sparse.csr_matrix(
+        [[0, 1, 0, 0], [1, 0, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]],
+        dtype=np.float32,
+    )
+    adj_bool = adj_bin.astype(np.bool_)
+    adata_bin_ref = AnnData(
+        shape=(4, 0),
+        obsp={"rna": gpu_sparse.csr_matrix(adj_bin), "atac": gpu_sparse.csr_matrix(adj_bin)},
+        obs=pd.DataFrame({"g": pd.Categorical(["a", "a", "b", "b"])}),
+    )
+    ref_bin_full = rsc.tl.leiden(adata_bin_ref, use=["obsp.rna", "obsp.atac"], out=True, rng=0)
+    ref_bin_sub = rsc.tl.leiden(adata_bin_ref, use=["obsp.rna", "obsp.atac"], restrict_to=("g", ["a"]), out=True, rng=0)
+    for g_bool in (gpu_sparse.csr_matrix(adj_bool), gpu_sparse.csc_matrix(adj_bool.tocsc())):
+        assert g_bool.data.dtype == cp.bool_
+        adata_b = AnnData(
+            shape=(4, 0),
+            obsp={"rna": g_bool, "atac": gpu_sparse.csr_matrix(adj_bin)},
+            obs=pd.DataFrame({"g": pd.Categorical(["a", "a", "b", "b"])}),
+        )
+        np.testing.assert_array_equal(
+            rsc.tl.leiden(adata_b, use=["obsp.rna", "obsp.atac"], out=True, rng=0).to_numpy(),
+            ref_bin_full.to_numpy(),
+        )
+        np.testing.assert_array_equal(
+            rsc.tl.leiden(adata_b, use=["obsp.rna", "obsp.atac"], restrict_to=("g", ["a"]), out=True, rng=0).to_numpy(),
+            ref_bin_sub.to_numpy(),
+        )
+
+
+def test_multiplex_fuse_empty_n0_explicit_stream_sync(monkeypatch):
+    """multiplex_fuse(n=0) on an explicit stream completes zeroing indptr before returning."""
+    stream = cp.cuda.Stream(non_blocking=True)
+    ip0 = cp.zeros(1, dtype=cp.int64)
+    ix0 = cp.empty(0, dtype=cp.int32)
+    da0 = cp.empty(0, dtype=cp.float64)
+    cp.cuda.runtime.deviceSynchronize()
+
+    # Direct explicit-stream call: discard result and reuse pool memory with sentinel 77.
+    out_ip, out_ix, out_w = _leiden._ld.multiplex_fuse([(ip0, ix0, da0, True, 1.0, 0)], 0, stream.ptr)
+    assert int(out_ip[0]) == 0
+    assert out_ix.size == 0
+    assert out_w.size == 0
+    del out_ip, out_ix, out_w
+    reused = cp.full(1, 77, dtype=cp.int64)
+    stream.synchronize()
+    assert int(reused[0]) == 77
+
+    # Deterministic probe: delay explicit stream right before empty indptr memset.
+    # Without synchronizing stream before return, discarding ip_o lets CuPy reuse its
+    # address for `probe = cp.full(1, 77)` and the pending memset overwrites 77 -> 0.
+    orig_empty = cp.empty
+    delayed = False
+
+    def delay_before_empty_indptr(shape, dtype=float, *args, **kwargs):
+        nonlocal delayed
+        arr = orig_empty(shape, dtype, *args, **kwargs)
+        if not delayed and np.dtype(dtype) == np.int64 and shape == 1:
+            delayed = True
+            stream.add_callback(lambda _s, _st, _arg: time.sleep(0.1), None)
+        return arr
+
+    monkeypatch.setattr(cp, "empty", delay_before_empty_indptr)
+    ip_o, ix_o, w_o = _leiden._ld.multiplex_fuse([(ip0, ix0, da0, True, 1.0, 0)], 0, stream.ptr)
+    monkeypatch.undo()
+    assert delayed
+    freed_ptr = ip_o.data.ptr
+    assert int(ip_o[0]) == 0
+    del ip_o, ix_o, w_o
+    probes = []
+    for _ in range(8):
+        p = cp.full(1, 77, dtype=cp.int64)
+        probes.append(p)
+        if p.data.ptr == freed_ptr:
+            break
+    stream.synchronize()
+    assert any(p.data.ptr == freed_ptr for p in probes)
+    assert all(int(p[0]) == 77 for p in probes)
+
+
+def test_multiplex_explicit_stream_strided_conversions_ordered():
+    """Strided GPU inputs converted on CuPy's current stream are ordered before an explicit launch stream."""
+    cur_s = cp.cuda.Stream(non_blocking=True)
+    launch_s = cp.cuda.Stream(non_blocking=True)
+
+    # 1a. multiplex_fuse with 2-edge strided weights [1.0, 2.0] (poison pool with 9.0).
+    ip2 = cp.array([0, 1, 2], dtype=cp.int64)
+    ix2 = cp.array([1, 0], dtype=cp.int32)
+    da2_strided = cp.array([1.0, 99.0, 2.0, 99.0], dtype=cp.float64)[::2]
+    assert not da2_strided.flags.c_contiguous
+    cp.cuda.runtime.deviceSynchronize()
+
+    with cur_s:
+        poison = cp.full(2, 9.0, dtype=cp.float64)
+        cur_s.synchronize()
+        del poison
+        cur_s.add_callback(lambda _s, _st, _a: time.sleep(0.1), None)
+        f_ip, f_ix, f_w = _leiden._ld.multiplex_fuse([(ip2, ix2, da2_strided, True, 1.0, 0)], 2, launch_s.ptr)
+    launch_s.synchronize()
+    cur_s.synchronize()
+    np.testing.assert_array_equal(cp.asnumpy(f_ip), np.array([0, 1, 2], dtype=np.int64))
+    np.testing.assert_array_equal(cp.asnumpy(f_ix), np.array([1, 0], dtype=np.int32))
+    np.testing.assert_array_equal(cp.asnumpy(f_w), np.array([1.0, 2.0], dtype=np.float64))
+
+    # 1b. multiplex_fuse with 65-vertex ring strided indptr/indices/data -> 130 entries totaling 520.0.
+    n = 65
+    rows = np.concatenate([np.arange(n), np.arange(n)])
+    cols = np.concatenate([(np.arange(n) + 1) % n, (np.arange(n) - 1) % n])
+    ring = sparse.csr_matrix((np.ones(2 * n, dtype=np.float64), (rows, cols)), shape=(n, n))
+    ip_r = cp.asarray(ring.indptr, dtype=cp.int64)
+    ix_r = cp.asarray(ring.indices, dtype=cp.int32)
+    ip_strided = cp.repeat(ip_r, 2)[::2]
+    ix_strided = cp.repeat(ix_r, 2)[::2]
+    da_strided = cp.full(4 * n, 2.0, dtype=cp.float64)[::2]
+    assert not ip_strided.flags.c_contiguous
+    assert not ix_strided.flags.c_contiguous
+    assert not da_strided.flags.c_contiguous
+    cp.cuda.runtime.deviceSynchronize()
+
+    with cur_s:
+        p1 = cp.zeros(n + 1, dtype=cp.int64)
+        p2 = cp.zeros(2 * n, dtype=cp.int32)
+        p3 = cp.zeros(2 * n, dtype=cp.float64)
+        cur_s.synchronize()
+        del p1, p2, p3
+        cur_s.add_callback(lambda _s, _st, _a: time.sleep(0.1), None)
+        r_ip, r_ix, r_w = _leiden._ld.multiplex_fuse(
+            [(ip_strided, ix_strided, da_strided, True, 2.0, 0)], n, launch_s.ptr
+        )
+    launch_s.synchronize()
+    cur_s.synchronize()
+    assert int(r_ip[-1]) == 2 * n
+    assert float(r_w.sum()) == 520.0
+
+    # 2a. multiplex_leiden zero-iteration with strided 2-community init_labels.
+    k_norm2 = cp.full((2, 1), 0.5, dtype=cp.float64)
+    alpha = cp.array([1.0], dtype=cp.float64)
+    da2 = cp.array([1.0, 1.0], dtype=cp.float64)
+    init2_strided = cp.array([0, 0, 1, 0], dtype=cp.int32)[::2]
+    labels2 = cp.empty(2, dtype=cp.int32)
+    assert not init2_strided.flags.c_contiguous
+    cp.cuda.runtime.deviceSynchronize()
+
+    with cur_s:
+        p_init2 = cp.zeros(2, dtype=cp.int32)
+        cur_s.synchronize()
+        del p_init2
+        cur_s.add_callback(lambda _s, _st, _a: time.sleep(0.1), None)
+        c2, _ = _leiden._ld.multiplex_leiden(ip2, ix2, da2, k_norm2, alpha, 0, 0, init2_strided, labels2, launch_s.ptr)
+    launch_s.synchronize()
+    cur_s.synchronize()
+    assert c2 == 2
+    assert len(set(cp.asnumpy(labels2).tolist())) == 2
+
+    # 2b. multiplex_leiden zero-iteration with strided 65-community init_labels.
+    da_r = cp.asarray(ring.data, dtype=cp.float64)
+    k_norm_r = cp.full((n, 1), 1.0 / n, dtype=cp.float64)
+    init65_strided = cp.arange(2 * n, dtype=cp.int32)[::2]
+    labels65_ref = cp.empty(n, dtype=cp.int32)
+    labels65_got = cp.empty(n, dtype=cp.int32)
+    assert not init65_strided.flags.c_contiguous
+    c65_ref, q65_ref = _leiden._ld.multiplex_leiden(
+        ip_r, ix_r, da_r, k_norm_r, alpha, 0, 0, cp.ascontiguousarray(init65_strided), labels65_ref, 0
+    )
+    cp.cuda.runtime.deviceSynchronize()
+
+    with cur_s:
+        p_init65 = cp.zeros(n, dtype=cp.int32)
+        cur_s.synchronize()
+        del p_init65
+        cur_s.add_callback(lambda _s, _st, _a: time.sleep(0.1), None)
+        c65_got, q65_got = _leiden._ld.multiplex_leiden(
+            ip_r, ix_r, da_r, k_norm_r, alpha, 0, 0, init65_strided, labels65_got, launch_s.ptr
+        )
+    launch_s.synchronize()
+    cur_s.synchronize()
+    assert c65_got == n
+    assert c65_got == c65_ref
+    assert q65_got == q65_ref
+    np.testing.assert_array_equal(cp.asnumpy(labels65_got), cp.asnumpy(labels65_ref))

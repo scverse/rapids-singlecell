@@ -442,16 +442,65 @@ constexpr i64 kFuseMinChunkEdges = 65536;
 constexpr i64 kFuseHeavyChunkEdges = 1000000;
 constexpr i64 kFuseMaxChunkSegs = 1000000;
 
-inline i64 mpx_fuse_chunk_edge_budget() {
+inline std::size_t mpx_cupy_pool_free_bytes() {
+    try {
+        return nb::cast<std::size_t>(
+            nb::module_::import_("cupy").attr("get_default_memory_pool")().attr(
+                "free_bytes")());
+    } catch (...) {
+        return 0;
+    }
+}
+
+inline i64 mpx_fuse_chunk_edge_budget(std::size_t pool_free_b = 0) {
     std::size_t free_b = 0, total_b = 0;
     i64 budget = kFuseHeavyChunkEdges;
-    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > 0) {
-        // Cap temporary scratch (~64 B/edge including CUB) to <= 1/8 of free
-        // VRAM.
-        const i64 vram_cap = static_cast<i64>(free_b / (8ull * 64ull));
-        budget = std::min(budget, std::max<i64>(kFuseMinChunkEdges, vram_cap));
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        const std::size_t avail_b =
+            (pool_free_b > total_b - free_b) ? total_b : (free_b + pool_free_b);
+        if (avail_b > 0) {
+            // Cap temporary scratch (~64 B/edge including CUB) to <= 1/8 of
+            // available VRAM (device free + CuPy pool free, clamped to total).
+            const i64 vram_cap = static_cast<i64>(avail_b / (8ull * 64ull));
+            budget =
+                std::min(budget, std::max<i64>(kFuseMinChunkEdges, vram_cap));
+        }
     }
     return budget;
+}
+
+template <typename NdArrayT>
+inline NdArrayT mpx_cast_ndarray_track_gpu_convert(nb::handle obj,
+                                                   bool& any_gpu_converted) {
+    NdArrayT out;
+    if (nb::try_cast<NdArrayT>(obj, out, /*convert=*/false)) {
+        return out;
+    }
+    out = nb::cast<NdArrayT>(obj);
+    if (out.device_type() == nb::device::cuda::value) {
+        any_gpu_converted = true;
+    }
+    return out;
+}
+
+inline void mpx_order_cupy_current_stream_before(cudaStream_t s) {
+    const auto cur_ptr =
+        nb::cast<std::uintptr_t>(nb::module_::import_("cupy")
+                                     .attr("cuda")
+                                     .attr("get_current_stream")()
+                                     .attr("ptr"));
+    const auto cur_s = reinterpret_cast<cudaStream_t>(cur_ptr);
+    if (cur_s == s) return;
+    cudaEvent_t ev = nullptr;
+    cuda_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming),
+               "multiplex: create stream order event");
+    cudaError_t rec_err = cudaEventRecord(ev, cur_s);
+    cudaError_t wait_err =
+        (rec_err == cudaSuccess) ? cudaStreamWaitEvent(s, ev, 0) : rec_err;
+    cudaError_t destroy_err = cudaEventDestroy(ev);
+    cuda_check(rec_err, "multiplex: record current stream event");
+    cuda_check(wait_err, "multiplex: wait current stream event");
+    cuda_check(destroy_err, "multiplex: destroy stream order event");
 }
 
 template <bool kWrite>
@@ -1127,14 +1176,18 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
     std::vector<MpxLayerView> h_layers(static_cast<std::size_t>(L));
     std::vector<nb::ndarray<nb::c_contig>> kept_arrays;
     kept_arrays.reserve(static_cast<std::size_t>(L) * 3);
+    bool any_gpu_converted = false;
     for (int l = 0; l < L; ++l) {
         nb::tuple tup = nb::cast<nb::tuple>(layer_tuples[l]);
         nb_require(tup.size() == 5 || tup.size() == 6,
                    "layer tuple must be (indptr, indices, data, weighted, "
                    "scale[, val_shift])");
-        auto ip = nb::cast<nb::ndarray<nb::c_contig>>(tup[0]);
-        auto ix = nb::cast<nb::ndarray<nb::c_contig>>(tup[1]);
-        auto da = nb::cast<nb::ndarray<nb::c_contig>>(tup[2]);
+        auto ip = mpx_cast_ndarray_track_gpu_convert<nb::ndarray<nb::c_contig>>(
+            tup[0], any_gpu_converted);
+        auto ix = mpx_cast_ndarray_track_gpu_convert<nb::ndarray<nb::c_contig>>(
+            tup[1], any_gpu_converted);
+        auto da = mpx_cast_ndarray_track_gpu_convert<nb::ndarray<nb::c_contig>>(
+            tup[2], any_gpu_converted);
         bool weighted = nb::cast<bool>(tup[3]);
         double scale = nb::cast<double>(tup[4]);
         int val_shift = tup.size() == 6 ? nb::cast<int>(tup[5]) : 0;
@@ -1147,6 +1200,9 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
 
     auto empty = nb::module_::import_("cupy").attr("empty");
     const auto s = (cudaStream_t)stream;
+    if (any_gpu_converted) {
+        mpx_order_cupy_current_stream_before(s);
+    }
 
     nb::object err_o = empty(1, "uint32");
     auto err_buf = nb::cast<nb::ndarray<u32, nb::c_contig>>(err_o);
@@ -1174,10 +1230,16 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
 
     if (n == 0) {
         nb::object ip_o = empty(1, "int64");
-        cuda_check(cudaMemsetAsync(
-                       nb::cast<nb::ndarray<i64, nb::c_contig>>(ip_o).data(), 0,
-                       sizeof(i64), s),
-                   "multiplex_fuse: zero empty indptr");
+        auto ip_arr = nb::cast<nb::ndarray<i64, nb::c_contig>>(ip_o);
+        {
+            nb::gil_scoped_release release;
+            run_synced(s, [&] {
+                cuda_check(cudaMemsetAsync(ip_arr.data(), 0, sizeof(i64), s),
+                           "multiplex_fuse: zero empty indptr");
+                cuda_check(cudaStreamSynchronize(s),
+                           "multiplex_fuse: sync empty");
+            });
+        }
         return nb::make_tuple(ip_o, empty(0, "int32"), empty(0, "float64"));
     }
 
@@ -1249,7 +1311,8 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
         }
         std::sort(h_heavy.begin(), h_heavy.end());
 
-        const i64 max_chunk_edges = mpx_fuse_chunk_edge_budget();
+        const i64 max_chunk_edges =
+            mpx_fuse_chunk_edge_budget(mpx_cupy_pool_free_bytes());
         const i64 max_chunk_segs = std::min(max_chunk_edges, kFuseMaxChunkSegs);
         const int deg_batch_rows = std::max<int>(
             1, static_cast<int>(std::min<i64>(

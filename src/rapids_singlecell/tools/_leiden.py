@@ -447,6 +447,7 @@ def _restrict_graph(graph, indices):
         csr = graph.tocsr() if graph.format == "csc" else graph
         return csr[indices, :][:, indices]
     if isinstance(graph, cp.ndarray):
+        graph = _as_aligned_contiguous_cupy(graph)
         with cp.cuda.Device(graph.device.id):
             idx = cp.asarray(indices)
             return graph[idx, :][:, idx]
@@ -543,6 +544,17 @@ def _leiden_layers(
         names = [_multiplex_graph_key(graph) for graph in use]
         graphs = [adata.obsp[name] for name in names]
 
+    if adata is not None:
+        expected_shape = (adata.n_obs, adata.n_obs)
+        for g in graphs:
+            shape = getattr(g, "shape", None)
+            if shape is not None and (len(shape) != 2 or shape[0] != shape[1]):
+                msg = f"adjacency must be square, but has shape {shape}."
+                raise ValueError(msg)
+            if shape != expected_shape:
+                msg = f"adjacency must have shape {expected_shape} to match adata.n_obs, got {shape}."
+                raise ValueError(msg)
+
     indices = None
     if restrict_to is not None:
         _validate_restrict_graph(graphs[0], (adata.n_obs, adata.n_obs))
@@ -555,6 +567,8 @@ def _leiden_layers(
                     g0 = g0.tocsr()
             elif sparse.issparse(g0) and g0.format == "csc":
                 g0 = g0.tocsr()
+            elif isinstance(g0, cp.ndarray):
+                g0 = _as_aligned_contiguous_cupy(g0)
             graphs[0], indices = _restrict_adjacency(
                 adata,
                 restrict_to[0],
@@ -568,6 +582,7 @@ def _leiden_layers(
             )
             if init_arr.ndim == 1 and init_arr.shape[0] == adata.n_obs and graphs[0].shape[0] != adata.n_obs:
                 if isinstance(init_arr, cp.ndarray):
+                    init_arr = _as_aligned_contiguous_cupy(init_arr)
                     with cp.cuda.Device(init_arr.device.id):
                         initial_membership = init_arr[cp.asarray(indices)]
                 else:
