@@ -11,6 +11,8 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <string>
 #include <vector>
 
 #include "arena.cuh"
@@ -259,26 +261,37 @@ inline MpxLayerView make_layer_view(const nb::ndarray<nb::c_contig>& indptr,
     v.val_shift = val_shift;
     v.weighted = weighted;
 
-    if (indptr.dtype() == nb::dtype<int32_t>())
+    if (indptr.dtype() == nb::dtype<int32_t>()) {
         v.ip64 = false;
-    else if (indptr.dtype() == nb::dtype<int64_t>())
+        check_ptr_alignment(v.indptr, alignof(int32_t), "indptr");
+    } else if (indptr.dtype() == nb::dtype<int64_t>()) {
         v.ip64 = true;
-    else
+        check_ptr_alignment(v.indptr, alignof(int64_t), "indptr");
+    } else {
         throw std::invalid_argument("leiden: indptr must be int32 or int64");
+    }
 
-    if (indices.dtype() == nb::dtype<int32_t>())
+    if (indices.dtype() == nb::dtype<int32_t>()) {
         v.ix64 = false;
-    else if (indices.dtype() == nb::dtype<int64_t>())
+        if (v.nnz > 0)
+            check_ptr_alignment(v.indices, alignof(int32_t), "indices");
+    } else if (indices.dtype() == nb::dtype<int64_t>()) {
         v.ix64 = true;
-    else
+        if (v.nnz > 0)
+            check_ptr_alignment(v.indices, alignof(int64_t), "indices");
+    } else {
         throw std::invalid_argument("leiden: indices must be int32 or int64");
+    }
 
-    if (data.dtype() == nb::dtype<float>())
+    if (data.dtype() == nb::dtype<float>()) {
         v.wf64 = false;
-    else if (data.dtype() == nb::dtype<double>())
+        if (v.nnz > 0) check_ptr_alignment(v.data, alignof(float), "data");
+    } else if (data.dtype() == nb::dtype<double>()) {
         v.wf64 = true;
-    else
+        if (v.nnz > 0) check_ptr_alignment(v.data, alignof(double), "data");
+    } else {
         throw std::invalid_argument("leiden: data must be float32 or float64");
+    }
 
     return v;
 }
@@ -442,66 +455,182 @@ constexpr i64 kFuseMinChunkEdges = 65536;
 constexpr i64 kFuseHeavyChunkEdges = 1000000;
 constexpr i64 kFuseMaxChunkSegs = 1000000;
 
-inline std::size_t mpx_cupy_pool_free_bytes() {
+struct MpxAllocBudgetInfo {
+    std::size_t pool_free = 0;
+    std::size_t pool_limit = 0;
+    std::size_t pool_used = 0;
+    bool is_memory_pool = false;
+};
+
+inline MpxAllocBudgetInfo mpx_active_allocator_info() {
+    MpxAllocBudgetInfo info;
     try {
-        return nb::cast<std::size_t>(
-            nb::module_::import_("cupy").attr("get_default_memory_pool")().attr(
-                "free_bytes")());
+        nb::object cuda_mod = nb::module_::import_("cupy").attr("cuda");
+        nb::object alloc = cuda_mod.attr("get_allocator")();
+        nb::object owner = nb::getattr(alloc, "__self__", nb::none());
+        nb::object mp_cls = cuda_mod.attr("MemoryPool");
+        const int is_mp = PyObject_IsInstance(owner.ptr(), mp_cls.ptr());
+        if (is_mp < 0) {
+            PyErr_Clear();
+        } else if (is_mp == 1) {
+            info.is_memory_pool = true;
+            info.pool_free = nb::cast<std::size_t>(owner.attr("free_bytes")());
+            info.pool_limit = nb::cast<std::size_t>(owner.attr("get_limit")());
+            info.pool_used = nb::cast<std::size_t>(owner.attr("used_bytes")());
+        }
     } catch (...) {
-        return 0;
+        return MpxAllocBudgetInfo{};
     }
+    return info;
 }
 
-inline i64 mpx_fuse_chunk_edge_budget(std::size_t pool_free_b = 0) {
-    std::size_t free_b = 0, total_b = 0;
+inline i64 mpx_fuse_chunk_edge_budget(const MpxAllocBudgetInfo& alloc_info) {
+    std::size_t driver_free = 0, total_vram = 0;
     i64 budget = kFuseHeavyChunkEdges;
-    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-        const std::size_t avail_b =
-            (pool_free_b > total_b - free_b) ? total_b : (free_b + pool_free_b);
-        if (avail_b > 0) {
-            // Cap temporary scratch (~64 B/edge including CUB) to <= 1/8 of
-            // available VRAM (device free + CuPy pool free, clamped to total).
-            const i64 vram_cap = static_cast<i64>(avail_b / (8ull * 64ull));
-            budget =
-                std::min(budget, std::max<i64>(kFuseMinChunkEdges, vram_cap));
+    if (cudaMemGetInfo(&driver_free, &total_vram) == cudaSuccess) {
+        std::size_t avail_b = driver_free;
+        if (alloc_info.is_memory_pool) {
+            const std::size_t pool_free = alloc_info.pool_free;
+            const std::size_t sum_b =
+                (pool_free >
+                 std::numeric_limits<std::size_t>::max() - driver_free)
+                    ? std::numeric_limits<std::size_t>::max()
+                    : (driver_free + pool_free);
+            if (alloc_info.pool_limit > 0) {
+                const std::size_t limit_rem =
+                    (alloc_info.pool_limit > alloc_info.pool_used)
+                        ? (alloc_info.pool_limit - alloc_info.pool_used)
+                        : 0;
+                avail_b = std::min(sum_b, limit_rem);
+            } else {
+                avail_b = std::min(total_vram, sum_b);
+            }
         }
+        // Cap temporary scratch (~64 B/edge including CUB) to <= 1/8 of
+        // effective available bytes for the active allocator.
+        const i64 vram_cap = static_cast<i64>(avail_b / (8ull * 64ull));
+        budget = std::min(budget, std::max<i64>(kFuseMinChunkEdges, vram_cap));
     }
     return budget;
 }
 
+inline cudaStream_t mpx_producer_stream_for_obj(nb::handle obj, int dev) {
+    std::string top_mod;
+    nb::object mod_obj = nb::getattr(obj.type(), "__module__", nb::str(""));
+    if (nb::isinstance<nb::str>(mod_obj)) {
+        std::string mod = nb::cast<std::string>(mod_obj);
+        const auto dot = mod.find('.');
+        top_mod = (dot == std::string::npos) ? mod : mod.substr(0, dot);
+    }
+    if (top_mod == "torch") {
+        nb::object torch_mod = nb::module_::import_("torch");
+        const auto ptr = nb::cast<std::uintptr_t>(
+            torch_mod.attr("cuda").attr("current_stream")(dev).attr(
+                "cuda_stream"));
+        return reinterpret_cast<cudaStream_t>(ptr);
+    }
+    const auto ptr = nb::cast<std::uintptr_t>(nb::module_::import_("cupy")
+                                                  .attr("cuda")
+                                                  .attr("get_current_stream")()
+                                                  .attr("ptr"));
+    return reinterpret_cast<cudaStream_t>(ptr);
+}
+
+inline void mpx_record_producer_stream(std::vector<cudaStream_t>& streams,
+                                       cudaStream_t prod_s) {
+    if (std::find(streams.begin(), streams.end(), prod_s) == streams.end()) {
+        streams.push_back(prod_s);
+    }
+}
+
 template <typename NdArrayT>
-inline NdArrayT mpx_cast_ndarray_track_gpu_convert(nb::handle obj,
-                                                   bool& any_gpu_converted) {
+inline NdArrayT mpx_cast_ndarray_track_gpu_convert(
+    nb::handle obj, int cur_dev, std::vector<cudaStream_t>& producer_streams) {
     NdArrayT out;
     if (nb::try_cast<NdArrayT>(obj, out, /*convert=*/false)) {
         return out;
     }
     out = nb::cast<NdArrayT>(obj);
-    if (out.device_type() == nb::device::cuda::value) {
-        any_gpu_converted = true;
+    const int dt = out.device_type();
+    if (is_gpu_device_type(dt)) {
+        if (dt == nb::device::cuda::value && out.device_id() != cur_dev) {
+            return out;
+        }
+        mpx_record_producer_stream(producer_streams,
+                                   mpx_producer_stream_for_obj(obj, cur_dev));
     }
     return out;
 }
 
-inline void mpx_order_cupy_current_stream_before(cudaStream_t s) {
-    const auto cur_ptr =
-        nb::cast<std::uintptr_t>(nb::module_::import_("cupy")
-                                     .attr("cuda")
-                                     .attr("get_current_stream")()
-                                     .attr("ptr"));
-    const auto cur_s = reinterpret_cast<cudaStream_t>(cur_ptr);
-    if (cur_s == s) return;
+inline void mpx_order_stream_before(cudaStream_t prod_s, cudaStream_t exec_s) {
+    if (prod_s == exec_s) return;
     cudaEvent_t ev = nullptr;
     cuda_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming),
                "multiplex: create stream order event");
-    cudaError_t rec_err = cudaEventRecord(ev, cur_s);
+    cudaError_t rec_err = cudaEventRecord(ev, prod_s);
     cudaError_t wait_err =
-        (rec_err == cudaSuccess) ? cudaStreamWaitEvent(s, ev, 0) : rec_err;
+        (rec_err == cudaSuccess) ? cudaStreamWaitEvent(exec_s, ev, 0) : rec_err;
     cudaError_t destroy_err = cudaEventDestroy(ev);
-    cuda_check(rec_err, "multiplex: record current stream event");
-    cuda_check(wait_err, "multiplex: wait current stream event");
+    cuda_check(rec_err, "multiplex: record producer stream event");
+    cuda_check(wait_err, "multiplex: wait producer stream event");
     cuda_check(destroy_err, "multiplex: destroy stream order event");
 }
+
+inline void mpx_order_streams_before(
+    const std::vector<cudaStream_t>& producer_streams, cudaStream_t exec_s) {
+    for (cudaStream_t prod_s : producer_streams) {
+        mpx_order_stream_before(prod_s, exec_s);
+    }
+}
+
+struct MpxCudaStreamProto {
+    std::uintptr_t ptr = 0;
+};
+
+struct MpxCupyStreamScope {
+    nb::object ext;
+    bool active = false;
+
+    explicit MpxCupyStreamScope(cudaStream_t s) {
+        nb::object cuda_mod = nb::module_::import_("cupy").attr("cuda");
+        const auto cur_ptr = nb::cast<std::uintptr_t>(
+            cuda_mod.attr("get_current_stream")().attr("ptr"));
+        if (reinterpret_cast<cudaStream_t>(cur_ptr) == s) return;
+        const auto s_ptr = reinterpret_cast<std::uintptr_t>(s);
+        nb::object stream_cls = cuda_mod.attr("Stream");
+        if (nb::hasattr(stream_cls, "from_external")) {
+            ext = stream_cls.attr("from_external")(
+                nb::cast(MpxCudaStreamProto{s_ptr}));
+        } else {
+            ext = cuda_mod.attr("ExternalStream")(s_ptr);
+        }
+        ext.attr("__enter__")();
+        active = true;
+    }
+
+    MpxCupyStreamScope(const MpxCupyStreamScope&) = delete;
+    MpxCupyStreamScope& operator=(const MpxCupyStreamScope&) = delete;
+
+    ~MpxCupyStreamScope() {
+        if (!active) return;
+        if (Py_IsInitialized()) {
+            try {
+                nb::gil_scoped_acquire gil;
+                nb::error_scope scope;
+                try {
+                    ext.attr("__exit__")(nb::none(), nb::none(), nb::none());
+                } catch (...) {
+                    PyErr_Clear();
+                }
+                ext.reset();
+            } catch (...) {
+                (void)ext.release();
+            }
+        } else {
+            (void)ext.release();
+        }
+    }
+};
 
 template <bool kWrite>
 __device__ __forceinline__ i64 mpx_kway_merge_row(
@@ -1067,14 +1196,16 @@ inline nb::dict run_multiplex_layer_stats(
                "k_out must be 1-D of length n");
     const int cur_dev = current_cuda_device();
     mpx_require_current_device(k_out, cur_dev, "k_out");
+    if (g.n > 0) check_ptr_alignment(k_out.data(), alignof(double), "k_out");
 
+    const auto s = (cudaStream_t)stream;
+    MpxCupyStreamScope stream_scope(s);
     auto empty = nb::module_::import_("cupy").attr("empty");
     nb::object err_o = empty(1, "uint32");
     auto err_buf = nb::cast<nb::ndarray<u32, nb::c_contig>>(err_o);
     u32 h_err = 0u;
     {
         nb::gil_scoped_release release;
-        const auto s = (cudaStream_t)stream;
         run_synced(s, [&] {
             cuda_check(cudaMemsetAsync(err_buf.data(), 0, sizeof(u32), s),
                        "multiplex_layer_stats: clear err");
@@ -1094,11 +1225,16 @@ inline nb::dict run_multiplex_layer_stats(
     nb::dict res;
     if (g.n == 0 || g.nnz == 0) {
         if (g.n > 0) {
-            cuda_check(
-                cudaMemsetAsync(k_out.data(), 0,
-                                static_cast<std::size_t>(g.n) * sizeof(double),
-                                (cudaStream_t)stream),
-                "multiplex_layer_stats: zero k_out");
+            nb::gil_scoped_release release;
+            run_synced(s, [&] {
+                cuda_check(
+                    cudaMemsetAsync(
+                        k_out.data(), 0,
+                        static_cast<std::size_t>(g.n) * sizeof(double), s),
+                    "multiplex_layer_stats: zero k_out");
+                cuda_check(cudaStreamSynchronize(s),
+                           "multiplex_layer_stats: sync empty");
+            });
         }
         res["volume"] = 0.0;
         res["min_edge"] = 0.0;
@@ -1118,7 +1254,6 @@ inline nb::dict run_multiplex_layer_stats(
     MpxStatsOut h{};
     {
         nb::gil_scoped_release release;
-        const auto s = (cudaStream_t)stream;
         run_synced(s, [&] {
             cuda_check(cudaMemsetAsync(d_out, 0, sizeof(MpxStatsOut), s),
                        "multiplex_layer_stats: clear out");
@@ -1173,21 +1308,22 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
     const int L = static_cast<int>(layer_tuples.size());
     nb_require(L >= 1, "multiplex_fuse requires at least 1 active layer");
     nb_require(n >= 0 && n < kMaxVertices, "n must be in [0, 2^30)");
+    const int cur_dev = current_cuda_device();
     std::vector<MpxLayerView> h_layers(static_cast<std::size_t>(L));
     std::vector<nb::ndarray<nb::c_contig>> kept_arrays;
     kept_arrays.reserve(static_cast<std::size_t>(L) * 3);
-    bool any_gpu_converted = false;
+    std::vector<cudaStream_t> producer_streams;
     for (int l = 0; l < L; ++l) {
         nb::tuple tup = nb::cast<nb::tuple>(layer_tuples[l]);
         nb_require(tup.size() == 5 || tup.size() == 6,
                    "layer tuple must be (indptr, indices, data, weighted, "
                    "scale[, val_shift])");
         auto ip = mpx_cast_ndarray_track_gpu_convert<nb::ndarray<nb::c_contig>>(
-            tup[0], any_gpu_converted);
+            tup[0], cur_dev, producer_streams);
         auto ix = mpx_cast_ndarray_track_gpu_convert<nb::ndarray<nb::c_contig>>(
-            tup[1], any_gpu_converted);
+            tup[1], cur_dev, producer_streams);
         auto da = mpx_cast_ndarray_track_gpu_convert<nb::ndarray<nb::c_contig>>(
-            tup[2], any_gpu_converted);
+            tup[2], cur_dev, producer_streams);
         bool weighted = nb::cast<bool>(tup[3]);
         double scale = nb::cast<double>(tup[4]);
         int val_shift = tup.size() == 6 ? nb::cast<int>(tup[5]) : 0;
@@ -1198,11 +1334,13 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
         kept_arrays.push_back(std::move(da));
     }
 
-    auto empty = nb::module_::import_("cupy").attr("empty");
     const auto s = (cudaStream_t)stream;
-    if (any_gpu_converted) {
-        mpx_order_cupy_current_stream_before(s);
+    if (!producer_streams.empty()) {
+        mpx_order_streams_before(producer_streams, s);
     }
+
+    MpxCupyStreamScope stream_scope(s);
+    auto empty = nb::module_::import_("cupy").attr("empty");
 
     nb::object err_o = empty(1, "uint32");
     auto err_buf = nb::cast<nb::ndarray<u32, nb::c_contig>>(err_o);
@@ -1312,7 +1450,7 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
         std::sort(h_heavy.begin(), h_heavy.end());
 
         const i64 max_chunk_edges =
-            mpx_fuse_chunk_edge_budget(mpx_cupy_pool_free_bytes());
+            mpx_fuse_chunk_edge_budget(mpx_active_allocator_info());
         const i64 max_chunk_segs = std::min(max_chunk_edges, kFuseMaxChunkSegs);
         const int deg_batch_rows = std::max<int>(
             1, static_cast<int>(std::min<i64>(
@@ -1995,9 +2133,14 @@ inline double run_multiplex_layer_modularity(
     const int cur_dev = current_cuda_device();
     mpx_require_current_device(labels, cur_dev, "labels");
     mpx_require_current_device(k_raw, cur_dev, "k_raw");
+    if (g.n > 0) {
+        check_ptr_alignment(labels.data(), alignof(int), "labels");
+        check_ptr_alignment(k_raw.data(), alignof(double), "k_raw");
+    }
 
-    auto empty = nb::module_::import_("cupy").attr("empty");
     const auto s = (cudaStream_t)stream;
+    MpxCupyStreamScope stream_scope(s);
+    auto empty = nb::module_::import_("cupy").attr("empty");
 
     nb::object err_o = empty(1, "uint32");
     auto err_buf = nb::cast<nb::ndarray<u32, nb::c_contig>>(err_o);

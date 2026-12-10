@@ -76,7 +76,12 @@ struct MpxDevBuf {
             if (Py_IsInitialized()) {
                 try {
                     nb::gil_scoped_acquire gil;
-                    obj.reset();
+                    try {
+                        MpxCupyStreamScope stream_scope(stream);
+                        obj.reset();
+                    } catch (...) {
+                        obj.reset();
+                    }
                 } catch (...) {
                     (void)obj.release();
                 }
@@ -97,6 +102,7 @@ struct MpxDevBuf {
                        "MpxDevBuf: sync before regrow");
         }
         nb::gil_scoped_acquire gil;
+        MpxCupyStreamScope stream_scope(stream);
         obj.reset();
         ptr = nullptr;
         cap = 0;

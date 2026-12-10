@@ -2264,52 +2264,63 @@ def test_multiplex_unrestricted_shape_misaligned_and_boolean_cupy_layers(device)
 
 def test_multiplex_fuse_empty_n0_explicit_stream_sync(monkeypatch):
     """multiplex_fuse(n=0) on an explicit stream completes zeroing indptr before returning."""
-    stream = cp.cuda.Stream(non_blocking=True)
-    ip0 = cp.zeros(1, dtype=cp.int64)
-    ix0 = cp.empty(0, dtype=cp.int32)
-    da0 = cp.empty(0, dtype=cp.float64)
-    cp.cuda.runtime.deviceSynchronize()
+    pool = cp.cuda.MemoryPool()
+    with cp.cuda.using_allocator(pool.malloc):
+        try:
+            stream = cp.cuda.Stream(non_blocking=True)
+            ip0 = cp.zeros(1, dtype=cp.int64)
+            ix0 = cp.empty(0, dtype=cp.int32)
+            da0 = cp.empty(0, dtype=cp.float64)
+            cp.cuda.runtime.deviceSynchronize()
 
-    # Direct explicit-stream call: discard result and reuse pool memory with sentinel 77.
-    out_ip, out_ix, out_w = _leiden._ld.multiplex_fuse([(ip0, ix0, da0, True, 1.0, 0)], 0, stream.ptr)
-    assert int(out_ip[0]) == 0
-    assert out_ix.size == 0
-    assert out_w.size == 0
-    del out_ip, out_ix, out_w
-    reused = cp.full(1, 77, dtype=cp.int64)
-    stream.synchronize()
-    assert int(reused[0]) == 77
+            # Direct explicit-stream call: discard result and reuse pool memory with sentinel 77.
+            out_ip, out_ix, out_w = _leiden._ld.multiplex_fuse([(ip0, ix0, da0, True, 1.0, 0)], 0, stream.ptr)
+            assert int(out_ip[0]) == 0
+            assert out_ix.size == 0
+            assert out_w.size == 0
+            del out_ip, out_ix, out_w
+            reused = cp.full(1, 77, dtype=cp.int64)
+            stream.synchronize()
+            assert int(reused[0]) == 77
 
-    # Deterministic probe: delay explicit stream right before empty indptr memset.
-    # Without synchronizing stream before return, discarding ip_o lets CuPy reuse its
-    # address for `probe = cp.full(1, 77)` and the pending memset overwrites 77 -> 0.
-    orig_empty = cp.empty
-    delayed = False
+            # Deterministic probe: delay explicit stream right before empty indptr memset.
+            # Without synchronizing stream before return, discarding ip_o lets CuPy reuse its
+            # address for `probe = cp.full(1, 77)` and the pending memset overwrites 77 -> 0.
+            orig_empty = cp.empty
+            delayed = False
 
-    def delay_before_empty_indptr(shape, dtype=float, *args, **kwargs):
-        nonlocal delayed
-        arr = orig_empty(shape, dtype, *args, **kwargs)
-        if not delayed and np.dtype(dtype) == np.int64 and shape == 1:
-            delayed = True
-            stream.add_callback(lambda _s, _st, _arg: time.sleep(0.1), None)
-        return arr
+            def delay_before_empty_indptr(shape, dtype=float, *args, **kwargs):
+                nonlocal delayed
+                arr = orig_empty(shape, dtype, *args, **kwargs)
+                if not delayed and np.dtype(dtype) == np.int64 and shape == 1:
+                    delayed = True
+                    stream.add_callback(lambda _s, _st, _arg: time.sleep(0.1), None)
+                return arr
 
-    monkeypatch.setattr(cp, "empty", delay_before_empty_indptr)
-    ip_o, ix_o, w_o = _leiden._ld.multiplex_fuse([(ip0, ix0, da0, True, 1.0, 0)], 0, stream.ptr)
-    monkeypatch.undo()
-    assert delayed
-    freed_ptr = ip_o.data.ptr
-    assert int(ip_o[0]) == 0
-    del ip_o, ix_o, w_o
-    probes = []
-    for _ in range(8):
-        p = cp.full(1, 77, dtype=cp.int64)
-        probes.append(p)
-        if p.data.ptr == freed_ptr:
-            break
-    stream.synchronize()
-    assert any(p.data.ptr == freed_ptr for p in probes)
-    assert all(int(p[0]) == 77 for p in probes)
+            monkeypatch.setattr(cp, "empty", delay_before_empty_indptr)
+            ip_o, ix_o, w_o = _leiden._ld.multiplex_fuse([(ip0, ix0, da0, True, 1.0, 0)], 0, stream.ptr)
+            monkeypatch.undo()
+            assert delayed
+            assert stream.done
+            freed_ptr = ip_o.data.ptr
+            assert int(ip_o[0]) == 0
+            # Overwrite on default stream immediately; any unsynced memset on `stream` would clobber 77 -> 0.
+            ip_o.fill(77)
+            stream.synchronize()
+            assert int(ip_o[0]) == 77
+            del ip_o, ix_o, w_o
+            probes = []
+            with stream:
+                for _ in range(8):
+                    p = cp.full(1, 77, dtype=cp.int64)
+                    probes.append(p)
+                    if p.data.ptr == freed_ptr:
+                        break
+            stream.synchronize()
+            assert any(p.data.ptr == freed_ptr for p in probes)
+            assert all(int(p[0]) == 77 for p in probes)
+        finally:
+            pool.free_all_blocks()
 
 
 def test_multiplex_explicit_stream_strided_conversions_ordered():
@@ -2412,3 +2423,376 @@ def test_multiplex_explicit_stream_strided_conversions_ordered():
     assert c65_got == c65_ref
     assert q65_got == q65_ref
     np.testing.assert_array_equal(cp.asnumpy(labels65_got), cp.asnumpy(labels65_ref))
+
+
+def test_multiplex_managed_cupy_strided_cross_stream_ordering():
+    """Strided managed-memory CuPy inputs (kDLCUDAManaged=13) are ordered before an explicit launch stream."""
+    pool = cp.cuda.MemoryPool(cp.cuda.malloc_managed)
+    with cp.cuda.using_allocator(pool.malloc):
+        try:
+            cur_s = cp.cuda.Stream(non_blocking=True)
+            launch_s = cp.cuda.Stream(non_blocking=True)
+
+            ip2 = cp.array([0, 1, 2], dtype=cp.int64)
+            ix2 = cp.array([1, 0], dtype=cp.int32)
+            da2_strided = cp.array([1.0, 99.0, 2.0, 99.0], dtype=cp.float64)[::2]
+            assert not da2_strided.flags.c_contiguous
+            assert da2_strided.__dlpack_device__()[0] == 13
+            cp.cuda.runtime.deviceSynchronize()
+
+            with cur_s:
+                poison = cp.full(2, 9.0, dtype=cp.float64)
+                cur_s.synchronize()
+                del poison
+                cur_s.add_callback(lambda _s, _st, _a: time.sleep(0.1), None)
+                f_ip, f_ix, f_w = _leiden._ld.multiplex_fuse([(ip2, ix2, da2_strided, True, 1.0, 0)], 2, launch_s.ptr)
+            launch_s.synchronize()
+            cur_s.synchronize()
+            np.testing.assert_array_equal(cp.asnumpy(f_ip), np.array([0, 1, 2], dtype=cp.int64))
+            np.testing.assert_array_equal(cp.asnumpy(f_ix), np.array([1, 0], dtype=cp.int32))
+            np.testing.assert_array_equal(cp.asnumpy(f_w), np.array([1.0, 2.0], dtype=cp.float64))
+
+            k_norm2 = cp.full((2, 1), 0.5, dtype=cp.float64)
+            alpha = cp.array([1.0], dtype=cp.float64)
+            da2 = cp.array([1.0, 1.0], dtype=cp.float64)
+            init2_strided = cp.array([0, 0, 1, 0], dtype=cp.int32)[::2]
+            labels2 = cp.empty(2, dtype=cp.int32)
+            assert not init2_strided.flags.c_contiguous
+            assert init2_strided.__dlpack_device__()[0] == 13
+            cp.cuda.runtime.deviceSynchronize()
+
+            with cur_s:
+                p_init2 = cp.zeros(2, dtype=cp.int32)
+                cur_s.synchronize()
+                del p_init2
+                cur_s.add_callback(lambda _s, _st, _a: time.sleep(0.1), None)
+                c2, _ = _leiden._ld.multiplex_leiden(
+                    ip2, ix2, da2, k_norm2, alpha, 0, 0, init2_strided, labels2, launch_s.ptr
+                )
+            launch_s.synchronize()
+            cur_s.synchronize()
+            assert c2 == 2
+            assert len(set(cp.asnumpy(labels2).tolist())) == 2
+        finally:
+            pool.free_all_blocks()
+
+
+def test_multiplex_torch_strided_cross_stream_ordering():
+    """Strided CUDA PyTorch tensors are ordered from torch's current stream before an explicit launch stream."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA PyTorch not available")
+
+    launch_s = cp.cuda.Stream(non_blocking=True)
+    torch_s = torch.cuda.Stream()
+    ip2 = cp.array([0, 1, 2], dtype=cp.int64)
+    ix2 = cp.array([1, 0], dtype=cp.int32)
+    da2_torch = torch.tensor([1.0, 99.0, 2.0, 99.0], dtype=torch.float64, device="cuda")[::2]
+    assert not da2_torch.is_contiguous()
+    cp.cuda.runtime.deviceSynchronize()
+
+    with torch.cuda.stream(torch_s):
+        _ = torch.ones((1024, 1024), device="cuda") @ torch.ones((1024, 1024), device="cuda")
+        f_ip, f_ix, f_w = _leiden._ld.multiplex_fuse([(ip2, ix2, da2_torch, True, 1.0, 0)], 2, launch_s.ptr)
+    launch_s.synchronize()
+    torch_s.synchronize()
+    np.testing.assert_array_equal(cp.asnumpy(f_ip), np.array([0, 1, 2], dtype=cp.int64))
+    np.testing.assert_array_equal(cp.asnumpy(f_ix), np.array([1, 0], dtype=cp.int32))
+    np.testing.assert_array_equal(cp.asnumpy(f_w), np.array([1.0, 2.0], dtype=cp.float64))
+
+    k_norm2 = cp.full((2, 1), 0.5, dtype=cp.float64)
+    alpha = cp.array([1.0], dtype=cp.float64)
+    da2 = cp.array([1.0, 1.0], dtype=cp.float64)
+    init2_torch = torch.tensor([0, 0, 1, 0], dtype=torch.int32, device="cuda")[::2]
+    labels2 = cp.empty(2, dtype=cp.int32)
+    assert not init2_torch.is_contiguous()
+    cp.cuda.runtime.deviceSynchronize()
+
+    with torch.cuda.stream(torch_s):
+        _ = torch.ones((1024, 1024), device="cuda") @ torch.ones((1024, 1024), device="cuda")
+        c2, _ = _leiden._ld.multiplex_leiden(ip2, ix2, da2, k_norm2, alpha, 0, 0, init2_torch, labels2, launch_s.ptr)
+    launch_s.synchronize()
+    torch_s.synchronize()
+    assert c2 == 2
+    assert len(set(cp.asnumpy(labels2).tolist())) == 2
+
+
+def test_multiplex_memory_async_pool_explicit_stream():
+    """MemoryAsyncPool allocates multiplex scratch on the explicit execution stream with exact parity."""
+    pool = cp.cuda.MemoryAsyncPool()
+    with cp.cuda.using_allocator(pool.malloc):
+        n = 32
+        rows, cols, vals1, vals2 = [], [], [], []
+        for blk in (0, 16):
+            for i in range(blk, blk + 16):
+                for j in range(blk, blk + 16):
+                    if i != j:
+                        rows.append(i)
+                        cols.append(j)
+                        vals1.append(2.0)
+                        vals2.append(1.0)
+        # Weak inter-block bridges
+        for i, j in ((0, 16), (16, 0), (1, 17), (17, 1)):
+            rows.append(i)
+            cols.append(j)
+            vals1.append(0.1)
+            vals2.append(0.1)
+
+        g1 = sparse.csr_matrix((np.array(vals1, dtype=np.float64), (rows, cols)), shape=(n, n))
+        g2 = sparse.csr_matrix((np.array(vals2, dtype=np.float64), (rows, cols)), shape=(n, n))
+        g1.sort_indices()
+        g2.sort_indices()
+
+        ip1 = cp.asarray(g1.indptr, dtype=cp.int64)
+        ix1 = cp.asarray(g1.indices, dtype=cp.int32)
+        da1 = cp.asarray(g1.data, dtype=cp.float64)
+        ip2 = cp.asarray(g2.indptr, dtype=cp.int64)
+        ix2 = cp.asarray(g2.indices, dtype=cp.int32)
+        da2 = cp.asarray(g2.data, dtype=cp.float64)
+        da2_strided = cp.repeat(da2, 2)[::2]
+        assert not da2_strided.flags.c_contiguous
+
+        # Reference on default stream (0)
+        k1_ref = cp.empty(n, dtype=cp.float64)
+        k2_ref = cp.empty(n, dtype=cp.float64)
+        s1_ref = _leiden._ld.multiplex_layer_stats(ip1, ix1, da1, True, k1_ref, 0, val_shift=0)
+        s2_ref = _leiden._ld.multiplex_layer_stats(ip2, ix2, da2, True, k2_ref, 0, val_shift=0)
+        f_ip_ref, f_ix_ref, f_w_ref = _leiden._ld.multiplex_fuse(
+            [(ip1, ix1, da1, True, 0.5 / s1_ref["volume"], 0), (ip2, ix2, da2, True, 0.5 / s2_ref["volume"], 0)],
+            n,
+            0,
+        )
+        k_norm_ref = cp.column_stack([k1_ref / s1_ref["volume"], k2_ref / s2_ref["volume"]])
+        alpha = cp.array([0.5, 0.5], dtype=cp.float64)
+        labels_ref = cp.empty(n, dtype=cp.int32)
+        c_ref, q_ref = _leiden._ld.multiplex_leiden(
+            f_ip_ref, f_ix_ref, f_w_ref, k_norm_ref, alpha, 4, 42, None, labels_ref, 0
+        )
+        m1_ref = _leiden._ld.multiplex_layer_modularity(
+            ip1, ix1, da1, True, labels_ref, int(c_ref), k1_ref, s1_ref["volume"], 1.0, 0, val_shift=0
+        )
+
+        # Explicit non-blocking launch stream different from CuPy's current stream
+        cur_s = cp.cuda.Stream(non_blocking=True)
+        launch_s = cp.cuda.Stream(non_blocking=True)
+        k1_got = cp.empty(n, dtype=cp.float64)
+        k2_got = cp.empty(n, dtype=cp.float64)
+        labels_got = cp.empty(n, dtype=cp.int32)
+        cp.cuda.runtime.deviceSynchronize()
+
+        with cur_s:
+            s1_got = _leiden._ld.multiplex_layer_stats(ip1, ix1, da1, True, k1_got, launch_s.ptr, val_shift=0)
+            s2_got = _leiden._ld.multiplex_layer_stats(ip2, ix2, da2, True, k2_got, launch_s.ptr, val_shift=0)
+            f_ip_got, f_ix_got, f_w_got = _leiden._ld.multiplex_fuse(
+                [
+                    (ip1, ix1, da1, True, 0.5 / s1_got["volume"], 0),
+                    (ip2, ix2, da2_strided, True, 0.5 / s2_got["volume"], 0),
+                ],
+                n,
+                launch_s.ptr,
+            )
+            k_norm_got = cp.column_stack([k1_got / s1_got["volume"], k2_got / s2_got["volume"]])
+            cur_s.synchronize()
+            c_got, q_got = _leiden._ld.multiplex_leiden(
+                f_ip_got, f_ix_got, f_w_got, k_norm_got, alpha, 4, 42, None, labels_got, launch_s.ptr
+            )
+            m1_got = _leiden._ld.multiplex_layer_modularity(
+                ip1, ix1, da1, True, labels_got, int(c_got), k1_got, s1_got["volume"], 1.0, launch_s.ptr, val_shift=0
+            )
+        launch_s.synchronize()
+        cur_s.synchronize()
+
+        assert s1_got == s1_ref
+        assert s2_got == s2_ref
+        np.testing.assert_array_equal(cp.asnumpy(k1_got), cp.asnumpy(k1_ref))
+        np.testing.assert_array_equal(cp.asnumpy(f_ip_got), cp.asnumpy(f_ip_ref))
+        np.testing.assert_array_equal(cp.asnumpy(f_ix_got), cp.asnumpy(f_ix_ref))
+        np.testing.assert_array_equal(cp.asnumpy(f_w_got), cp.asnumpy(f_w_ref))
+        assert c_got == c_ref
+        assert q_got == q_ref
+        assert m1_got == m1_ref
+        np.testing.assert_array_equal(cp.asnumpy(labels_got), cp.asnumpy(labels_ref))
+
+
+def test_multiplex_layer_stats_empty_nnz0_explicit_stream_sync():
+    """multiplex_layer_stats(n=31, nnz=0) syncs explicit stream so pool reuse never overwrites 99 -> 0."""
+    pool = cp.cuda.MemoryPool()
+    with cp.cuda.using_allocator(pool.malloc):
+        try:
+            n = 31
+            stream = cp.cuda.Stream(non_blocking=True)
+            ip = cp.zeros(n + 1, dtype=cp.int64)
+            ix = cp.empty(0, dtype=cp.int32)
+            da = cp.empty(0, dtype=cp.float64)
+            k_out = cp.full(n, 7.0, dtype=cp.float64)
+            cp.cuda.runtime.deviceSynchronize()
+
+            stats = _leiden._ld.multiplex_layer_stats(ip, ix, da, True, k_out, stream.ptr, val_shift=0)
+            assert stream.done
+            assert stats["volume"] == 0.0
+            assert stats["min_edge"] == 0.0
+            assert stats["min_k"] == 0.0
+            assert stats["has_heavy"] is False
+            np.testing.assert_array_equal(cp.asnumpy(k_out), np.zeros(n, dtype=np.float64))
+
+            freed_ptr = k_out.data.ptr
+            del k_out
+            probes = []
+            for _ in range(8):
+                p = cp.full(n, 99.0, dtype=cp.float64)
+                probes.append(p)
+                if p.data.ptr == freed_ptr:
+                    break
+            stream.synchronize()
+            assert any(p.data.ptr == freed_ptr for p in probes)
+            for p in probes:
+                np.testing.assert_array_equal(cp.asnumpy(p), np.full(n, 99.0, dtype=np.float64))
+        finally:
+            pool.free_all_blocks()
+
+
+def test_multiplex_fuse_heavy_row_budget_respects_active_limited_pool():
+    """Heavy-row fusion budgets against the active MemoryPool limit, not an inactive 600 MiB default pool."""
+    n_leaves = 200_000
+    n = n_leaves + 1
+    n_layers = 8
+    scales = [float(l + 1) for l in range(n_layers)]
+    default_pool = cp.get_default_memory_pool()
+    limited_pool = cp.cuda.MemoryPool()
+    limited_pool.set_limit(size=40 * 1024 * 1024)
+
+    # Pre-warm default pool with >= 600 MiB of free cached blocks and build star layer in default pool.
+    try:
+        free_b, _ = cp.cuda.runtime.memGetInfo()
+        if free_b + default_pool.free_bytes() < 750 * 1024 * 1024:
+            pytest.skip("Not enough GPU memory to pre-warm 600 MiB default pool")
+        with cp.cuda.using_allocator(default_pool.malloc):
+            warm = cp.empty(600 * 1024 * 1024, dtype=cp.uint8)
+            del warm
+        assert default_pool.free_bytes() >= 600 * 1024 * 1024
+
+        # Symmetric star: hub 0 connected to leaves 1..200_000 (degree 200_000 in each of 8 layers -> 1.6M edges).
+        indptr = cp.empty(n + 1, dtype=cp.int64)
+        indptr[0] = 0
+        indptr[1] = n_leaves
+        indptr[2:] = n_leaves + cp.arange(1, n_leaves + 1, dtype=cp.int64)
+        indices = cp.empty(2 * n_leaves, dtype=cp.int32)
+        indices[:n_leaves] = cp.arange(1, n_leaves + 1, dtype=cp.int32)
+        indices[n_leaves:] = 0
+        data = cp.ones(2 * n_leaves, dtype=cp.float64)
+        layer_tuples = [(indptr, indices, data, True, sc, 0) for sc in scales]
+        cp.cuda.runtime.deviceSynchronize()
+
+        with cp.cuda.using_allocator(limited_pool.malloc):
+            out_ip, out_ix, out_w = _leiden._ld.multiplex_fuse(layer_tuples, n, 0)
+            assert int(out_ip[0]) == 0
+            assert int(out_ip[1]) == n_leaves
+            assert int(out_ip[-1]) == 2 * n_leaves
+            np.testing.assert_array_equal(cp.asnumpy(out_ix[:n_leaves]), np.arange(1, n_leaves + 1, dtype=np.int32))
+            np.testing.assert_array_equal(cp.asnumpy(out_ix[n_leaves:]), np.zeros(n_leaves, dtype=np.int32))
+            expected_w = float(sum(scales))
+            np.testing.assert_array_equal(cp.asnumpy(out_w), np.full(2 * n_leaves, expected_w, dtype=np.float64))
+            del out_ip, out_ix, out_w
+    finally:
+        limited_pool.free_all_blocks()
+        default_pool.free_all_blocks()
+
+
+def test_multiplex_native_rejects_misaligned_pointers():
+    """Native multiplex bindings reject misaligned pointers with ValueError before launching GPU kernels."""
+    ld = _leiden._ld
+    stream = cp.cuda.get_current_stream().ptr
+
+    def misaligned_gpu(arr: np.ndarray, *, offset: int = 1) -> cp.ndarray:
+        src = np.ascontiguousarray(arr)
+        buf = cp.empty(src.nbytes + offset + 16, dtype=cp.uint8)
+        buf[offset : offset + src.nbytes] = cp.asarray(src.ravel().view(np.uint8))
+        view = buf[offset : offset + src.nbytes].view(src.dtype).reshape(src.shape)
+        assert view.data.ptr % view.dtype.itemsize != 0
+        return view
+
+    def misaligned_host(arr: np.ndarray, *, offset: int = 1) -> np.ndarray:
+        src = np.ascontiguousarray(arr)
+        buf = bytearray(src.nbytes + offset)
+        view = np.ndarray(src.shape, dtype=src.dtype, buffer=buf, offset=offset)
+        view[:] = src
+        assert view.flags.c_contiguous and not view.flags.aligned
+        return view
+
+    ip64 = cp.array([0, 1, 2], dtype=cp.int64)
+    ix32 = cp.array([1, 0], dtype=cp.int32)
+    da64 = cp.array([1.0, 1.0], dtype=cp.float64)
+    k_out = cp.empty(2, dtype=cp.float64)
+    labels = cp.array([0, 0], dtype=cp.int32)
+    k_raw = cp.array([1.0, 1.0], dtype=cp.float64)
+    k_norm = cp.full((2, 1), 0.5, dtype=cp.float64)
+    alpha = cp.array([1.0], dtype=cp.float64)
+    labels_out = cp.empty(2, dtype=cp.int32)
+
+    mis_ip64 = misaligned_gpu(np.array([0, 1, 2], dtype=np.int64))
+    mis_ip32 = misaligned_gpu(np.array([0, 1, 2], dtype=np.int32))
+    mis_ix32 = misaligned_gpu(np.array([1, 0], dtype=np.int32))
+    mis_ix64 = misaligned_gpu(np.array([1, 0], dtype=np.int64))
+    mis_da64 = misaligned_gpu(np.array([1.0, 1.0], dtype=np.float64))
+    mis_da32 = misaligned_gpu(np.array([1.0, 1.0], dtype=np.float32))
+    mis_k_out = misaligned_gpu(np.zeros(2, dtype=np.float64))
+    mis_labels = misaligned_gpu(np.array([0, 0], dtype=np.int32))
+    mis_k_raw = misaligned_gpu(np.array([1.0, 1.0], dtype=np.float64))
+    mis_k_norm = misaligned_gpu(np.full((2, 1), 0.5, dtype=np.float64))
+    mis_alpha = misaligned_gpu(np.array([1.0], dtype=np.float64))
+    mis_init = misaligned_gpu(np.array([0, 1], dtype=np.int32))
+    mis_labels_out = misaligned_gpu(np.zeros(2, dtype=np.int32))
+
+    # 1. multiplex_fuse
+    for bad_tup in (
+        (ip64, ix32, mis_da64, True, 1.0, 0),
+        (ip64, ix32, mis_da32, True, 1.0, 0),
+        (ip64, mis_ix32, da64, True, 1.0, 0),
+        (ip64, mis_ix64, da64, True, 1.0, 0),
+        (mis_ip64, ix32, da64, True, 1.0, 0),
+        (mis_ip32, ix32, da64, True, 1.0, 0),
+    ):
+        with pytest.raises(ValueError, match="aligned"):
+            ld.multiplex_fuse([bad_tup], 2, stream)
+
+    # 2. multiplex_layer_stats
+    for ip_a, ix_a, da_a, k_a in (
+        (ip64, ix32, mis_da64, k_out),
+        (ip64, ix32, mis_da32, k_out),
+        (ip64, mis_ix32, da64, k_out),
+        (ip64, mis_ix64, da64, k_out),
+        (mis_ip64, ix32, da64, k_out),
+        (mis_ip32, ix32, da64, k_out),
+        (ip64, ix32, da64, mis_k_out),
+    ):
+        with pytest.raises(ValueError, match="aligned"):
+            ld.multiplex_layer_stats(ip_a, ix_a, da_a, True, k_a, stream, val_shift=0)
+
+    # 3. multiplex_layer_modularity
+    for ip_a, ix_a, da_a, lab_a, kr_a in (
+        (ip64, ix32, mis_da64, labels, k_raw),
+        (ip64, mis_ix32, da64, labels, k_raw),
+        (mis_ip64, ix32, da64, labels, k_raw),
+        (ip64, ix32, da64, mis_labels, k_raw),
+        (ip64, ix32, da64, labels, mis_k_raw),
+    ):
+        with pytest.raises(ValueError, match="aligned"):
+            ld.multiplex_layer_modularity(ip_a, ix_a, da_a, True, lab_a, 1, kr_a, 2.0, 1.0, stream, val_shift=0)
+
+    # 4. multiplex_leiden (GPU + CPU misaligned inputs)
+    for ip_a, ix_a, da_a, kn_a, al_a, init_a, lo_a in (
+        (mis_ip64, ix32, da64, k_norm, alpha, None, labels_out),
+        (mis_ip32, ix32, da64, k_norm, alpha, None, labels_out),
+        (misaligned_host(np.array([0, 1, 2], dtype=np.int64)), ix32, da64, k_norm, alpha, None, labels_out),
+        (misaligned_host(np.array([0, 1, 2], dtype=np.int32)), ix32, da64, k_norm, alpha, None, labels_out),
+        (ip64, mis_ix32, da64, k_norm, alpha, None, labels_out),
+        (ip64, ix32, mis_da64, k_norm, alpha, None, labels_out),
+        (ip64, ix32, da64, mis_k_norm, alpha, None, labels_out),
+        (ip64, ix32, da64, k_norm, mis_alpha, None, labels_out),
+        (ip64, ix32, da64, k_norm, misaligned_host(np.array([1.0], dtype=np.float64)), None, labels_out),
+        (ip64, ix32, da64, k_norm, alpha, mis_init, labels_out),
+        (ip64, ix32, da64, k_norm, alpha, misaligned_host(np.array([0, 1], dtype=np.int32)), labels_out),
+        (ip64, ix32, da64, k_norm, alpha, None, mis_labels_out),
+    ):
+        with pytest.raises(ValueError, match="aligned"):
+            ld.multiplex_leiden(ip_a, ix_a, da_a, kn_a, al_a, 0, 0, init_a, lo_a, stream)

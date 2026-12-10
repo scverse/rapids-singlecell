@@ -1382,47 +1382,74 @@ inline nb::tuple run_multiplex_leiden(
     mpx_require_cpu_or_current_device(alpha, cur_dev, "alpha");
     mpx_require_current_device(labels_out, cur_dev, "labels_out");
 
+    const bool indptr_is_i64 = (indptr.dtype() == nb::dtype<int64_t>());
+    const bool indptr_is_i32 = (indptr.dtype() == nb::dtype<int32_t>());
+    if (!indptr_is_i64 && !indptr_is_i32) {
+        throw std::invalid_argument(
+            "multiplex_leiden: indptr must be int64 or int32");
+    }
+    check_ptr_alignment(indptr.data(),
+                        indptr_is_i64 ? alignof(int64_t) : alignof(int32_t),
+                        "indptr");
+    if (nnz > 0) {
+        check_ptr_alignment(indices.data(), alignof(int32_t), "indices");
+        check_ptr_alignment(data.data(), alignof(double), "data");
+    }
+    if (n > 0) {
+        check_ptr_alignment(k_norm.data(), alignof(double), "k_norm");
+        check_ptr_alignment(labels_out.data(), alignof(int32_t), "labels_out");
+    }
+    check_ptr_alignment(alpha.data(), alignof(double), "alpha");
+
     const auto s = (cudaStream_t)stream;
 
     // Optional init_labels extraction & device validation while GIL is held.
     // Keep any converted temporary array and host staging vector alive past
-    // the final GPU synchronization (destroyed after MpxDevBufs sync stream s).
+    // the final GPU synchronization (destroyed after MpxCupyStreamScope and
+    // MpxDevBufs sync stream s).
     std::optional<nb::ndarray<const int32_t, nb::c_contig>> init_arr_owner;
     std::vector<i64> h_ip;
-    MpxDevBuf init_copy_buf(s);
-    const int* d_init = nullptr;
+    std::vector<cudaStream_t> init_producer_streams;
     if (!init_labels.is_none()) {
-        bool init_gpu_converted = false;
         init_arr_owner.emplace(mpx_cast_ndarray_track_gpu_convert<
                                nb::ndarray<const int32_t, nb::c_contig>>(
-            init_labels, init_gpu_converted));
+            init_labels, cur_dev, init_producer_streams));
         const auto& init_arr = *init_arr_owner;
         nb_require(
             init_arr.ndim() == 1 && static_cast<i64>(init_arr.size()) == n,
             "init_labels must be 1-D int32 array of length n");
         mpx_require_cpu_or_current_device(init_arr, cur_dev, "init_labels");
         if (n > 0) {
-            if (init_arr.device_type() == nb::device::cpu::value) {
-                int* dst = init_copy_buf.as<int>(static_cast<std::size_t>(n));
-                cuda_check(
-                    cudaMemcpyAsync(dst, init_arr.data(),
-                                    static_cast<std::size_t>(n) * sizeof(int),
-                                    cudaMemcpyHostToDevice, s),
-                    "multiplex_leiden: upload init_labels");
-                d_init = dst;
-            } else {
-                if (init_gpu_converted) {
-                    mpx_order_cupy_current_stream_before(s);
-                }
-                d_init = init_arr.data();
-            }
+            check_ptr_alignment(init_arr.data(), alignof(int32_t),
+                                "init_labels");
+        }
+    }
+    if (n > 0 && !init_producer_streams.empty()) {
+        mpx_order_streams_before(init_producer_streams, s);
+    }
+
+    MpxCupyStreamScope stream_scope(s);
+    MpxDevBuf init_copy_buf(s);
+    const int* d_init = nullptr;
+    if (init_arr_owner && n > 0) {
+        const auto& init_arr = *init_arr_owner;
+        if (init_arr.device_type() == nb::device::cpu::value) {
+            int* dst = init_copy_buf.as<int>(static_cast<std::size_t>(n));
+            cuda_check(
+                cudaMemcpyAsync(dst, init_arr.data(),
+                                static_cast<std::size_t>(n) * sizeof(int),
+                                cudaMemcpyHostToDevice, s),
+                "multiplex_leiden: upload init_labels");
+            d_init = dst;
+        } else {
+            d_init = init_arr.data();
         }
     }
 
     // Prepare indptr as int64 device pointer.
     MpxDevBuf indptr64_buf(s);
     const i64* d_indptr = nullptr;
-    if (indptr.dtype() == nb::dtype<int64_t>()) {
+    if (indptr_is_i64) {
         if (indptr.device_type() == nb::device::cpu::value) {
             i64* dst = indptr64_buf.as<i64>(static_cast<std::size_t>(n + 1));
             cuda_check(
@@ -1434,7 +1461,7 @@ inline nb::tuple run_multiplex_leiden(
         } else {
             d_indptr = static_cast<const i64*>(indptr.data());
         }
-    } else if (indptr.dtype() == nb::dtype<int32_t>()) {
+    } else {
         i64* dst = indptr64_buf.as<i64>(static_cast<std::size_t>(n + 1));
         if (indptr.device_type() == nb::device::cpu::value) {
             h_ip.resize(static_cast<std::size_t>(n + 1));
@@ -1451,9 +1478,6 @@ inline nb::tuple run_multiplex_leiden(
             CUDA_CHECK_LAST_ERROR(mpx_cast_i32_to_i64_kernel);
         }
         d_indptr = dst;
-    } else {
-        throw std::invalid_argument(
-            "multiplex_leiden: indptr must be int64 or int32");
     }
 
     // Prepare alpha on device if passed from host.
@@ -1755,6 +1779,11 @@ inline nb::tuple run_multiplex_leiden(
 }
 
 inline void register_multiplex_api(nb::module_& m) {
+    nb::class_<MpxCudaStreamProto>(m, "_MpxCudaStreamProto")
+        .def("__cuda_stream__", [](const MpxCudaStreamProto& self) {
+            return nb::make_tuple(0, self.ptr);
+        });
+
     m.def("multiplex_layer_stats", &run_multiplex_layer_stats,
           "indptr"_a.noconvert(), "indices"_a.noconvert(), "data"_a.noconvert(),
           "use_weights"_a, "k_out"_a.noconvert(), "stream"_a = 0,
