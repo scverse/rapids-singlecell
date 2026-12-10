@@ -1771,6 +1771,8 @@ template <typename WI, typename OutW>
 nb::tuple run_symmetrize_directed(IdxPtr indptr, IdxPtr indices, const WI* data,
                                   i64 n, i64 nnz, bool use_weights,
                                   cudaStream_t s) {
+    // Scope internal CuPy allocations/frees (e.g. MemoryAsyncPool) to `s`.
+    CupyStreamScope stream_scope(s);
     auto cp = nb::module_::import_("cupy");
     auto empty = cp.attr("empty");
     const char* out_dtype =
