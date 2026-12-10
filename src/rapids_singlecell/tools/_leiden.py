@@ -4,10 +4,11 @@ import atexit
 import math
 import traceback
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, suppress
 from numbers import Integral, Real
 from pathlib import Path
-from threading import Lock
+from threading import Lock, RLock
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 
@@ -25,6 +26,20 @@ import rapids_singlecell
 from rapids_singlecell._compat import DaskArray
 from rapids_singlecell._cuda import _leiden_cuda as _ld
 from rapids_singlecell._utils._multi_gpu import _copy_to_device as _copy_to_gpu
+
+if hasattr(_ld, "set_nccl_lib_path"):
+    with suppress(ImportError, OSError):
+        import nvidia.nccl
+
+        for _nccl_dir in getattr(nvidia.nccl, "__path__", ()):
+            _nccl_so = Path(_nccl_dir) / "lib" / "libnccl.so.2"
+            if _nccl_so.is_file():
+                _ld.set_nccl_lib_path(str(_nccl_so))
+                break
+from rapids_singlecell._utils._multi_gpu import (
+    _peer_copies_work,
+    resolve_stream_devices,
+)
 from rapids_singlecell._utils._random import (
     _accepts_legacy_random_state,
     _LegacyRng,
@@ -59,6 +74,12 @@ _HOST_ZERO_COPY = True
 _H2D_CHUNK_BYTES = 1 << 23
 _WORKSPACE_CACHE_BYTES = 1 << 31  # see `_WORKSPACE_CACHE`; 0 disables it
 _N_ITER_WARN = 20  # above this: warn and run the -1 rule
+_SINGLE_GPU_VRAM_FRACTION = 0.80  # proactive multi_gpu=True dispatch threshold
+# Test knobs: `_N_PARTITIONS` forces the number of partitions (round-robin
+# over the devices, several per device); `_MAX_REPLICAS` caps the replicas of
+# small graphs (1: none, which partitioned runs require).
+_N_PARTITIONS: int | None = None
+_MAX_REPLICAS: int | None = None
 _MAX_RESOLUTION = 2.0**20  # bound of the integer no-overflow proof
 # cuGraph returns the refined partition when it hits `max_iter` levels, so
 # `n_iterations` is not forwarded and the cap stays well above what it needs.
@@ -95,6 +116,7 @@ def leiden(
     theta: float | None = None,
     dtype: str | np.dtype = np.float32,
     use_dask: bool = False,
+    multi_gpu: bool | int | list[int] | str | None = None,
     use: GraphAcc | str | None = None,
     out: AdRef | str | bool = False,
     # deprecated
@@ -182,6 +204,25 @@ def leiden(
     use_dask
         Deprecated. If ``True``, run cuGraph's Dask implementation on all GPUs
         (this implies ``flavor='cugraph'``).
+    multi_gpu
+        GPUs of ``flavor='rsc'`` (not supported by ``flavor='cugraph'``):
+
+        - ``None`` or ``False`` (default): the current GPU.
+        - ``True``: all GPUs, used automatically when the estimated working set
+          exceeds 80% of free VRAM on the current GPU or when a single-GPU run
+          runs out of memory.
+        - positive ``int`` (e.g. ``2``), ``list[int]``, or comma-separated
+          ``str`` (e.g. ``"0,2"``): these GPUs, always split (one GPU: run on
+          it).
+
+        A split run gives each GPU a contiguous range of rows balanced by
+        stored entries, with local-only row offsets uploaded in parallel across
+        GPUs. Coarse levels stay distributed across GPUs while their edge count
+        exceeds a dynamic single-GPU handoff threshold, then gather onto the
+        root GPU for the remaining small levels. Labels and modularity are
+        bitwise identical to the single-GPU result. Graphs with at most
+        ``2**16`` cells and ``2**18`` counted entries run as replicas on one
+        GPU and issue a warning when a split is requested.
     key_added
         Base key for the cluster labels in ``.obs`` and clustering parameters
         in ``.uns``.
@@ -231,6 +272,9 @@ def leiden(
         :func:`scanpy.metrics.modularity` for the score with gamma = 1 (it
         counts self-loops).
     """
+    if directed and multi_gpu is not None and multi_gpu is not False:
+        msg = f"Cannot use multi_gpu={multi_gpu!r} with a directed graph."
+        raise ValueError(msg)
     flavor = _validate_flavor(
         flavor,
         directed=directed,
@@ -238,6 +282,9 @@ def leiden(
         theta=theta,
         clustering_args=clustering_args,
     )
+    if flavor == "cugraph" and multi_gpu is not None and multi_gpu is not False:
+        msg = "multi_gpu is supported by flavor='rsc'; flavor='cugraph' runs on all GPUs with use_dask=True."
+        raise ValueError(msg)
     dtype = _check_dtype(dtype)
     use_weights = bool(use_weights)  # the bindings take a Python bool
     _validate_n_iterations(n_iterations, flavor=flavor)
@@ -307,6 +354,8 @@ def leiden(
                 rng=rng,
                 n_iterations=n_iterations,
                 use_weights=use_weights,
+                directed=bool(directed),
+                multi_gpu=multi_gpu,
                 **clustering_args,
             )
         else:
@@ -426,6 +475,83 @@ def _validate_resolutions(resolution: float | Sequence[float]) -> list[float]:
     return resolutions
 
 
+def _resolve_leiden_devices(*, multi_gpu: bool | int | list[int] | str | None) -> tuple[list[int], bool]:
+    """Return ``(devices, explicit)`` for native Leiden's ``multi_gpu`` argument."""
+    if isinstance(multi_gpu, Integral) and not isinstance(multi_gpu, bool):
+        n_available = cp.cuda.runtime.getDeviceCount()
+        count = int(multi_gpu)
+        if count < 1 or count > n_available:
+            msg = f"multi_gpu integer must be between 1 and {n_available}, got {multi_gpu}."
+            raise ValueError(msg)
+        return list(range(count)), True
+    devices = resolve_stream_devices(multi_gpu=multi_gpu)
+    explicit = isinstance(multi_gpu, list | str)
+    return devices, explicit
+
+
+def _estimate_graph_size(adjacency) -> tuple[int, int] | None:
+    """Cheap ``(n, nnz)`` estimate before uploading host input, or ``None``."""
+    if sparse.issparse(adjacency) or cpx_sparse.issparse(adjacency):
+        return int(adjacency.shape[0]), int(adjacency.nnz)
+    return None
+
+
+def _py_cached_bytes_on(device: int) -> int:
+    """Bytes currently held in Python workspace/arena caches on ``device``."""
+    with _CACHE_LOCK:
+        total = 0
+        ws = _WORKSPACE_CACHE.get(device)
+        if ws is not None:
+            total += ws.nbytes
+        for blk in _ARENA_CACHE.get(device, ()):
+            total += blk.nbytes
+        for blocks in _MG_WORKSPACE_CACHE.values():
+            for blk in blocks:
+                if blk.device.id == device:
+                    total += blk.nbytes
+        for blocks in _MG_ARENA_CACHE.values():
+            for blk in blocks:
+                if blk.device.id == device:
+                    total += blk.nbytes
+        return total
+
+
+def _mg_cache_bytes_on(device: int) -> int:
+    """Estimated bytes currently held in idle native MG resource pools on ``device``."""
+    if _ld is not None and hasattr(_ld, "mg_cache_bytes"):
+        return int(_ld.mg_cache_bytes(device))
+    return 0
+
+
+def _cached_bytes_on(device: int) -> int:
+    """Bytes currently held in our caches (Python + idle native MG pool) on ``device``."""
+    return _py_cached_bytes_on(device) + _mg_cache_bytes_on(device)
+
+
+def _cupy_pool_free_bytes(device: int) -> int:
+    """Reclaimable free bytes currently held in CuPy's default memory pool on ``device``."""
+    with cp.cuda.Device(device):
+        return int(cp.get_default_memory_pool().free_bytes())
+
+
+def _exceeds_single_gpu_vram(n: int, nnz: int, device: int) -> bool:
+    """True when the estimated 1-GPU peak working set (16*E + 110*N) exceeds 80% of free VRAM."""
+    est_bytes = 16 * nnz + 110 * n
+    free_bytes = int(cp.cuda.Device(device).mem_info[0])
+    py_cached = _py_cached_bytes_on(device)
+    cupy_free = _cupy_pool_free_bytes(device)
+    mg_cached = _mg_cache_bytes_on(device)
+    avail_no_mg = free_bytes + py_cached + cupy_free
+    if est_bytes <= _SINGLE_GPU_VRAM_FRACTION * avail_no_mg:
+        return False
+    if mg_cached <= 0 or est_bytes > _SINGLE_GPU_VRAM_FRACTION * (avail_no_mg + mg_cached):
+        return True
+    if _ld is not None and hasattr(_ld, "clear_idle_mg_cache") and _ld.clear_idle_mg_cache(device):
+        free_bytes = int(cp.cuda.Device(device).mem_info[0])
+        return est_bytes > _SINGLE_GPU_VRAM_FRACTION * (free_bytes + py_cached + cupy_free)
+    return True
+
+
 def _leiden_rsc(
     adjacency,
     resolutions: list[float],
@@ -433,11 +559,16 @@ def _leiden_rsc(
     rng: np.random.Generator,
     n_iterations: int,
     use_weights: bool,
+    directed: bool = False,
+    multi_gpu: bool | int | list[int] | str | None = None,
     beta: float = 0.0,
     initial_membership=None,
     objective_function: str = "modularity",
 ) -> list[SimpleNamespace]:
-    """Run every resolution in one native call (`_leiden_cuda.leiden`)."""
+    """Run every resolution in one native call (`_leiden_cuda.leiden`, or `leiden_mg` split over GPUs)."""
+    if directed and multi_gpu is not None and multi_gpu is not False:
+        msg = f"Cannot use multi_gpu={multi_gpu!r} with a directed graph."
+        raise ValueError(msg)
     if objective_function.lower() != "modularity":
         msg = "flavor='rsc' supports objective_function='modularity' (CPM: planned)."
         raise NotImplementedError(msg)
@@ -449,36 +580,190 @@ def _leiden_rsc(
         raise NotImplementedError(msg)
     if n_iterations > _N_ITER_WARN:  # warned about in `leiden`
         n_iterations = -1
-    home = cp.cuda.Device().id
+    devices, explicit = _resolve_leiden_devices(multi_gpu=multi_gpu)
+    # An explicit multi-device selection splits directly (1 GPU: early return).
+    # True splits proactively when estimated 1-GPU peak exceeds 80% of free VRAM,
+    # or on fallback if a single-GPU run runs out of memory.
+    home = devices[0] if explicit else cp.cuda.Device().id
     source = _input_device(adjacency)
-    with _cuda_memory_errors():
-        with cp.cuda.Device(home if source is None else source):
-            csr = _as_csr(adjacency, use_weights=use_weights)
-        if source not in (None, home):
-            csr = X_to_GPU(csr, device=home)
-        n = csr.shape[0]
+    n_parts = _N_PARTITIONS if _N_PARTITIONS is not None else (len(devices) if explicit else 1)
+    max_replicas = 4 if _MAX_REPLICAS is None else _MAX_REPLICAS
+    proactive_mg = False
+    if n_parts == 1 and multi_gpu is True and len(devices) > 1:
+        est = _estimate_graph_size(adjacency)
+        if (
+            est is not None
+            and est[1] > 0
+            and _ld.n_replicas(2 * est[1], est[0], max_replicas) == 1
+            and _exceeds_single_gpu_vram(est[0], est[1], home)
+        ):
+            n_parts = len(devices)
+            proactive_mg = True
+    seeds: list[int] = []
+    single_ingest_oom = False
+
+    def prepare(n_parts: int, devices: list[int], *, input_device: int | None, oom: MemoryError | None):
+        read_only = n_parts > 1 and input_device is not None and input_device not in devices
+        if read_only and (
+            getattr(adjacency, "format", None) != "csr"
+            or adjacency.dtype not in (np.float32, np.float64)
+            or not all(a.dtype in (np.int32, np.int64) for a in (adjacency.indptr, adjacency.indices))
+        ):
+            return None
+        if input_device is None and source is not None:
+            with cp.cuda.Device(source):
+                if getattr(adjacency, "format", None) == "csr":
+                    _check_csr_storage(adjacency)
+                original = adjacency.get()
+        else:
+            original = adjacency
+        with cp.cuda.Device(home if input_device is None else input_device):
+            if read_only:
+                _check_csr_storage(original)
+            csr = _as_csr(original, use_weights=use_weights)
+        del original
+        n, stored = csr.shape[0], csr.nnz
+        # A + A.T can at most double the counted entries. Small replica runs
+        # can go straight to one GPU even when a device list was requested.
+        shard = (
+            input_device is None
+            and n_parts > 1
+            and (source is not None or oom is not None or _ld.n_replicas(2 * stored, n, max_replicas) == 1)
+        )
+        ingest_device = input_device if n_parts > 1 and input_device is not None else home
+        weights = use_weights
         graph, info = None, {"nnz_counted": 0}
-        if csr.nnz:
-            host_input = _HOST_ZERO_COPY and source is None and _reads_host_memory(home)
-            graph, info, use_weights = _ingest(csr, use_weights=use_weights, host_input=host_input)
+        with cp.cuda.Device(ingest_device):
+            if input_device not in (None, ingest_device):
+                csr = X_to_GPU(csr, device=ingest_device)
+            if stored:
+                host_input = (
+                    _HOST_ZERO_COPY and input_device is None and not shard and _reads_host_memory(ingest_device)
+                )
+                graph, info, weights = _ingest(
+                    csr,
+                    use_weights=weights,
+                    host_input=host_input,
+                    split=(n_parts, devices) if shard else None,
+                    read_only=read_only,
+                )
+                if graph is None:
+                    return None
         del csr
-        membership = _compact_initial_membership(initial_membership, n)
-    if info["nnz_counted"] == 0:
-        return [
-            SimpleNamespace(membership=np.arange(n, dtype=np.int32), modularity=0.0, n_clusters=n) for _ in resolutions
-        ]
-    args = {
-        "indices": graph.indices,
-        "data": graph.data,
-        "use_weights": use_weights,
-        "check": info,
-        "resolutions": [float(res) for res in resolutions],
-        "seeds": [_seed_from_rng(rng, allow_none=False) & 0xFFFFFFFF for _ in resolutions],
-        "n_iterations": int(n_iterations),
-        "initial_membership": membership,
-        "stream": cp.cuda.get_current_stream().ptr,
-    }
-    return _leiden_single(graph, args, n)
+        if info["nnz_counted"] == 0:
+            return n, graph, info, weights, n_parts
+        if n_parts > 1 and _ld.n_replicas(info["nnz_counted"], n, max_replicas) > 1:
+            prepared_replica = shard and (graph.nnz < stored or (single_ingest_oom and source is not None))
+            if oom is not None and not prepared_replica:
+                return None
+            msg = "multi_gpu: graphs this small run as replicas, which split runs do not have; running on one GPU."
+            warnings.warn(msg, UserWarning, skip_file_prefixes=_SKIP)
+            if shard and not (_HOST_ZERO_COPY and _reads_host_memory(home)):
+                csr = sparse.csr_matrix((graph.data, graph.indices, graph.indptr), shape=(n, n))
+                graph = _to_device(csr)
+                graph.nnz = csr.nnz
+                del csr
+            elif ingest_device != home:
+                graph.indptr = _copy_to_gpu(graph.indptr, home)
+                graph.indices = _copy_to_gpu(graph.indices, home)
+                graph.data = _copy_to_gpu(graph.data, home)
+            n_parts = 1
+        elif n_parts > 1 and not shard:
+            owned = (
+                cpx_sparse.issparse(adjacency)
+                and graph.indices is getattr(adjacency, "indices", None)
+                and graph.data is adjacency.data
+            )
+            with cp.cuda.Device(ingest_device):
+                graph = _split_rows(graph, n_parts, devices, owned=owned)
+        return n, graph, info, weights, n_parts
+
+    def run(n_parts: int, devices: list[int], *, oom: MemoryError | None = None):
+        nonlocal single_ingest_oom
+        locations = (source,)
+        if n_parts > 1 and source is not None:
+            # Use resident device rows when possible. Repairs and copies can need
+            # temporary space on the source or destination even when its shard fits.
+            locations = (source, None) if not single_ingest_oom else (None,)
+        for location in locations:
+            try:
+                with _cuda_memory_errors():
+                    prepared = prepare(n_parts, devices, input_device=location, oom=oom)
+                if prepared is None:
+                    continue
+                n, graph, info, weights, n_parts = prepared
+                del prepared
+                break
+            except MemoryError:
+                if n_parts == 1:
+                    single_ingest_oom = True
+                    raise
+                if location is None:
+                    raise
+        else:
+            raise oom  # the graph still requires replicas after staging it on the host
+        with cp.cuda.Device(home if n_parts == 1 else devices[0]), _cuda_memory_errors():
+            membership = _compact_initial_membership(initial_membership, n)
+        if info["nnz_counted"] == 0:
+            return [
+                SimpleNamespace(membership=np.arange(n, dtype=np.int32), modularity=0.0, n_clusters=n)
+                for _ in resolutions
+            ]
+        if not seeds:  # a split retry uses exactly the seeds of the original attempt
+            seeds.extend(_seed_from_rng(rng, allow_none=False) & 0xFFFFFFFF for _ in resolutions)
+        if n_parts == 1:
+            args = {
+                "indices": graph.indices,
+                "data": graph.data,
+                "use_weights": weights,
+                "check": info,
+                "resolutions": [float(res) for res in resolutions],
+                "seeds": seeds,
+                "n_iterations": int(n_iterations),
+                "initial_membership": membership,
+                "max_replicas": max_replicas,
+                "stream": cp.cuda.get_current_stream().ptr,
+            }
+            return _leiden_single(graph, args, n)
+        return _leiden_partitioned(
+            graph,
+            info,
+            n=n,
+            use_weights=weights,
+            resolutions=resolutions,
+            seeds=seeds,
+            n_iterations=n_iterations,
+            membership=membership,
+        )
+
+    with cp.cuda.Device(home):
+        oom = None
+        if n_parts == 1:
+            try:
+                return run(n_parts, devices)
+            except MemoryError as err:
+                if multi_gpu is not True or len(devices) == 1:
+                    raise
+                # Keep the error message without retaining the failed workspace.
+                oom = MemoryError(str(err))
+            n_parts = len(devices)
+        if oom is not None or proactive_mg:
+            for device in devices:
+                _evict_device_caches(device)
+        if oom is None and not proactive_mg:
+            if len(devices) > 1 and devices[0] == source:
+                devices = devices[1:] + devices[:1]
+            return run(n_parts, devices)
+        # Driver free bytes exclude memory reserved by the caller's allocator.
+        devices = sorted(devices, key=lambda d: (cp.cuda.Device(d).mem_info[0], d != source), reverse=True)
+        last_root = devices[-1]
+        while True:
+            try:
+                return run(n_parts, devices, oom=oom)
+            except MemoryError as err:
+                if (oom is not None and err is oom) or devices[0] == last_root:
+                    raise
+            devices = devices[1:] + devices[:1]
 
 
 @contextmanager
@@ -489,6 +774,11 @@ def _cuda_memory_errors():
         if err.status != 2:  # cudaErrorMemoryAllocation
             raise
         raise MemoryError(str(err)) from err
+    except RuntimeError as err:
+        low = str(err).lower()
+        if "out of memory" in low or "memory allocation" in low:
+            raise MemoryError(str(err)) from err
+        raise
 
 
 def _is_oom_error(exc: BaseException) -> bool:
@@ -500,57 +790,93 @@ class _ArenaBlocks:
     """Device blocks of the native engine's level arena, allocated as levels need them and freed as they end.
 
     Reuses freed blocks within a call (and optionally across calls under non-pooling allocators).
+    With ``ready``, a newly allocated block is synchronized on the allocator's stream before it
+    is handed to ``leiden_mg``'s non-blocking streams.
     Leaving the context frees what a failed call left and raises the engine's own CUDA
     out-of-memory errors (RuntimeError) as MemoryError, as the allocators do.
     """
 
-    def __init__(self, cached: list[cp.ndarray] | None = None) -> None:
+    def __init__(
+        self,
+        cached: list[cp.ndarray] | None = None,
+        *,
+        ready: bool = False,
+        tight: bool = False,
+        evict_mg_pool: bool = True,
+    ) -> None:
         self.live: dict[int, cp.ndarray] = {}
-        self.free_list: list[cp.ndarray] = cached if cached is not None else []
+        if cached is not None:
+            self.free_list: list[cp.ndarray] = list(cached)
+            cached.clear()
+        else:
+            self.free_list = []
+        self.ready = ready
+        self.tight = tight
+        self.evict_mg_pool = evict_mg_pool
+        self._allocator = cp.cuda.get_allocator()
+        self._lock = Lock()
+        self._evict_gen = 0
 
     def __enter__(self) -> _ArenaBlocks:
         return self
 
     def __exit__(self, kind, err, tb) -> None:
-        self.live.clear()  # the call is done with them: it synchronises before it raises
-        if err is not None:
-            self.free_list.clear()
-        if isinstance(err, RuntimeError) and "out of memory" in str(err):
-            raise MemoryError(str(err)) from err
+        with self._lock:
+            self.live.clear()  # the call is done with them: it synchronises before it raises
+            if err is not None:
+                self.free_list.clear()
+                self._evict_gen += 1
+        if isinstance(err, RuntimeError):
+            low = str(err).lower()
+            if "out of memory" in low or "memory allocation" in low:
+                raise MemoryError(str(err)) from err
 
     def alloc(self, nbytes: int, device: int) -> int:
-        max_fit = max(nbytes * 2, nbytes + (1 << 18))
-        best_i = -1
-        best_sz = max_fit + 1
-        for i, blk in enumerate(self.free_list):
-            sz = blk.nbytes
-            if blk.device.id == device and nbytes <= sz < best_sz:
-                best_i = i
-                best_sz = sz
-        blk = None
-        if best_i >= 0:
-            block = self.free_list.pop(best_i)
-            self.live[block.data.ptr] = block
-            return block.data.ptr
-        with cp.cuda.Device(device):
+        max_fit = nbytes + max(nbytes // 8, 1 << 18) if self.tight else max(nbytes * 2, nbytes + (1 << 18))
+        with self._lock:
+            best_i = -1
+            best_sz = max_fit + 1
+            for i, blk in enumerate(self.free_list):
+                sz = blk.nbytes
+                if blk.device.id == device and nbytes <= sz < best_sz:
+                    best_i = i
+                    best_sz = sz
+            blk = None
+            if best_i >= 0:
+                block = self.free_list.pop(best_i)
+                self.live[block.data.ptr] = block
+                return block.data.ptr
+            gen = self._evict_gen
+        with cp.cuda.using_allocator(self._allocator), cp.cuda.Device(device):
             try:
                 block = cp.empty(nbytes, dtype=cp.uint8)
             except (MemoryError, cp.cuda.runtime.CUDARuntimeError) as err:
                 if not _is_oom_error(err):
                     raise
-                had_blocks = bool(self.free_list)
-                self.free_list.clear()
-                evicted = _evict_device_caches(device)
-                if not (had_blocks or evicted):
+                with self._lock:
+                    evicted = self._evict_gen != gen
+                    if self.free_list:
+                        to_free = self.free_list
+                        self.free_list = []
+                        del to_free
+                        self._evict_gen += 1
+                        evicted = True
+                    if _evict_device_caches(device, mg_pool=self.evict_mg_pool):
+                        evicted = True
+                if not evicted:
                     raise
                 cp.get_default_memory_pool().free_all_blocks()
                 block = cp.empty(nbytes, dtype=cp.uint8)
-        self.live[block.data.ptr] = block
+            if self.ready:
+                cp.cuda.get_current_stream().synchronize()
+        with self._lock:
+            self.live[block.data.ptr] = block
         return block.data.ptr
 
     def free(self, ptr: int) -> None:
-        block = self.live.pop(ptr)
-        self.free_list.append(block)
+        with self._lock:
+            block = self.live.pop(ptr)
+            self.free_list.append(block)
 
     def take_free(self) -> list[cp.ndarray]:
         blocks = self.free_list
@@ -617,8 +943,271 @@ def _leiden_single(graph: SimpleNamespace, args: dict, n: int) -> list[SimpleNam
                 arena_free=blocks.free,
             )
         free_arena = blocks.take_free()
-    ws_bytes = _cache_workspace(workspace)
-    _cache_arena(device, free_arena, ws_bytes)
+    _cache_workspace(workspace)
+    _cache_arena(device, free_arena)
+    return _results(codes, out)
+
+
+def _row_bounds(indptr: np.ndarray, n_parts: int) -> list[int]:
+    """Row bounds of the partitions, balanced by stored entries.
+
+    Every bound but n is a multiple of 32, so each word of an activity bitmap
+    has one owner; a 32-row block of hubs can leave partitions empty.
+    """
+    n, nnz = indptr.shape[0] - 1, int(indptr[-1])
+    targets = np.arange(1, n_parts, dtype=np.float64) * nnz / n_parts
+    inner = -(-np.searchsorted(indptr, targets, side="left") // 32) * 32
+    return [0, *np.maximum.accumulate(np.minimum(inner, n)).tolist(), n]
+
+
+def _split_rows(
+    graph: SimpleNamespace,
+    n_parts: int,
+    devices: list[int],
+    *,
+    owned: bool,
+    check_weights: bool | None = None,
+) -> SimpleNamespace | tuple[SimpleNamespace, list[dict]]:
+    """The rows of each partition (`_row_bounds`) on its device (`leiden_mg`'s level 0).
+
+    Partition p holds local-only int64 indptr offsets of length
+    ``bounds[p + 1] - bounds[p] + 1`` (starting at 0), int32 indices and the
+    data of its rows; it views user-owned device input on its device, else
+    holds copies, so the caller can free the fixed-up graph. Partitions go
+    round-robin over ``devices``. Host inputs upload (and optionally run
+    ``ingest_check``) concurrently across distinct GPUs.
+    """
+    host = isinstance(graph.indptr, np.ndarray)
+    indptr = np.asarray(graph.indptr if host else cp.asnumpy(graph.indptr), dtype=np.int64)
+    n = indptr.size - 1
+    bounds = _row_bounds(indptr, n_parts)
+    devs = [devices[p % len(devices)] for p in range(n_parts)]
+    for p in range(n_parts):
+        r0, r1 = bounds[p], bounds[p + 1]
+        e0, e1 = int(indptr[r0]), int(indptr[r1])
+        if not 0 <= e0 <= e1 <= graph.indices.size:
+            msg = "leiden: indptr must start at 0, be non-decreasing and end at nnz"
+            raise ValueError(msg)
+
+    by_device: dict[int, list[int]] = {}
+    for p, device in enumerate(devs):
+        by_device.setdefault(device, []).append(p)
+    parallel = host and len(by_device) > 1
+
+    caller_alloc = cp.cuda.get_allocator()
+
+    def upload_device(device: int, part_ids: list[int]):
+        out = []
+        with cp.cuda.using_allocator(caller_alloc), cp.cuda.Device(device):
+            for p in part_ids:
+                r0, r1 = bounds[p], bounds[p + 1]
+                e0, e1 = int(indptr[r0]), int(indptr[r1])
+                local_ip = np.ascontiguousarray(indptr[r0 : r1 + 1] - e0, dtype=np.int64)
+                offsets = cp.empty(local_ip.size, dtype=cp.int64)
+                _copy_to_device(local_ip, offsets)
+                target_mem_type = _cuda_memory_type(offsets)
+                columns = graph.indices[e0:e1]
+                if not host and columns.device.id not in devices and columns.dtype == np.int64:
+                    columns = _copy_to_gpu(columns, device)
+                idx = _rows_on(columns, device, view=owned, narrow_n=n, mem_type=target_mem_type)
+                dat = _rows_on(graph.data[e0:e1], device, view=owned, mem_type=target_mem_type)
+                chk = None
+                if check_weights is not None:
+                    chk = _ld.ingest_check(
+                        offsets,
+                        indices=idx,
+                        data=dat,
+                        use_weights=check_weights,
+                        stream=cp.cuda.get_current_stream().ptr,
+                        row_offset=r0,
+                        n_vertices=n,
+                    )
+                out.append((p, offsets, idx, dat, chk))
+            if parallel:
+                cp.cuda.get_current_stream().synchronize()
+        return out
+
+    indptrs: list[cp.ndarray | None] = [None] * n_parts
+    indices: list[cp.ndarray | None] = [None] * n_parts
+    data: list[cp.ndarray | None] = [None] * n_parts
+    checks: list[dict | None] = [None] * n_parts
+
+    if parallel:
+        with ThreadPoolExecutor(max_workers=len(by_device)) as pool:
+            futures = [pool.submit(upload_device, dev, pids) for dev, pids in by_device.items()]
+            for fut in futures:
+                for p, offsets, idx, dat, chk in fut.result():
+                    indptrs[p], indices[p], data[p], checks[p] = offsets, idx, dat, chk
+    else:
+        for dev, pids in by_device.items():
+            for p, offsets, idx, dat, chk in upload_device(dev, pids):
+                indptrs[p], indices[p], data[p], checks[p] = offsets, idx, dat, chk
+
+    parts = SimpleNamespace(bounds=bounds, devices=devs, indptrs=indptrs, indices=indices, data=data)
+    if check_weights is not None:
+        return parts, checks
+    return parts
+
+
+def _ingest_host_parts(graph, n, n_parts, devices, *, use_weights):
+    # Offsets at the ends are rebased when split; interior offsets, narrowed
+    # columns and weights are validated by each device's scan in parallel.
+    ip = graph.indptr
+    if len(ip) != n + 1 or ip[0] != 0 or ip[-1] != graph.nnz:
+        msg = "leiden: indptr must start at 0, be non-decreasing and end at nnz"
+        raise ValueError(msg)
+    if graph.data.size != graph.nnz:
+        msg = "data and indices must have equal length"
+        raise ValueError(msg)
+    parts, checks = _split_rows(graph, n_parts, devices, owned=False, check_weights=use_weights)
+    parts.counted = [int(c["nnz_counted"]) for c in checks]
+    info = _ld.merge_ingest_checks(checks)
+    if (
+        info["symmetric"]
+        and info["canonical"]
+        and not info["neg"]
+        and not info["nonfinite"]
+        and info["nnz_counted"] > 0
+        and not _ld.verify_sym_parts(
+            parts.indptrs,
+            indices=parts.indices,
+            data=parts.data,
+            devices=parts.devices,
+            bounds=parts.bounds,
+            use_weights=use_weights,
+            peer=_peer_copies_work(sorted(set(parts.devices))),
+            validated=True,
+        )
+    ):
+        info["symmetric"] = False
+        info["flags"] = int(info["flags"]) | (1 << 3)
+    return parts, info
+
+
+def _cuda_memory_type(array: cp.ndarray) -> int | None:
+    """CUDA pointer memory type of a non-empty CuPy array, or None if empty/null."""
+    if array.size == 0 or array.data.ptr == 0:
+        return None
+    return cp.cuda.runtime.pointerGetAttributes(array.data.ptr).type
+
+
+def _rows_on(
+    array,
+    device: int,
+    *,
+    view: bool,
+    narrow_n=None,
+    mem_type: int | None = None,
+) -> cp.ndarray:
+    """A partition's entries on its device: a view of user-owned device input there, else a copy."""
+    dtype = np.int32 if narrow_n is not None else array.dtype
+    if array.shape[0] == 0:  # a slice: new empty arrays report CUDA memory also under a managed allocator
+        with cp.cuda.Device(device):
+            return cp.empty(1, dtype=dtype)[:0]
+    if isinstance(array, np.ndarray):
+        with cp.cuda.Device(device):
+            if array.dtype != dtype or array.nbytes >= 1 << 20:
+                result = cp.empty(array.size, dtype=dtype)
+                _copy_to_device(array, result, narrow_n=narrow_n if array.dtype != dtype else None)
+                return result
+            return cp.asarray(np.ascontiguousarray(array, dtype=dtype))
+    with cp.cuda.Device(array.device.id):
+        if array.dtype != dtype:
+            array, view = array.astype(dtype), True  # a fresh copy
+        if array.device.id == device:
+            if view and (mem_type is None or _cuda_memory_type(array) == mem_type):
+                return array
+            return array.copy()
+    return _copy_to_gpu(array, device)
+
+
+@_cuda_memory_errors()
+def _leiden_partitioned(
+    parts: SimpleNamespace,
+    info: dict,
+    *,
+    n: int,
+    use_weights: bool,
+    resolutions: list[float],
+    seeds: list[int],
+    n_iterations: int,
+    membership: cp.ndarray | None,
+) -> list[SimpleNamespace]:
+    """Every resolution in one `_leiden_cuda.leiden_mg` call over the partitions of `_split_rows`."""
+    root = parts.devices[0]
+    if membership is not None and membership.device.id != root:
+        membership = _copy_to_gpu(membership, root)
+    input_arrays = (*parts.indptrs, *parts.indices, *parts.data)
+    if membership is not None:
+        input_arrays = (*input_arrays, membership)
+    kinds = {_memory_kind(a) for a in input_arrays}
+    if len(kinds) > 1:
+        msg = "multi_gpu needs one kind of memory on all its GPUs, e.g. RMM managed memory on each: rmm.reinitialize(managed_memory=True, devices=[0, 1])."
+        raise ValueError(msg)
+    kind = next(iter(kinds))
+    peer = _peer_copies_work(sorted(set(parts.devices)))
+    args = {
+        "indices": parts.indices,
+        "data": parts.data,
+        "devices": parts.devices,
+        "bounds": parts.bounds,
+        "use_weights": use_weights,
+        "check": info,
+        "peer": peer,
+        "resolutions": [float(res) for res in resolutions],
+        "seeds": seeds,
+        "n_iterations": int(n_iterations),
+        "initial_membership": membership,
+        "validated": True,
+    }
+
+    sizes = _ld.leiden_mg(parts.indptrs, **args, workspaces=[])["required_bytes"]
+    key = tuple(parts.devices)
+    workspaces = _allocate_mg_workspaces(key, parts.devices, sizes, kind)
+    if any(_memory_kind(w) != kind for w in workspaces):
+        msg = "multi_gpu needs one kind of memory on all its GPUs, e.g. RMM managed memory on each: rmm.reinitialize(managed_memory=True, devices=[0, 1])."
+        raise ValueError(msg)
+    cached_arena = _pop_cached_mg_arena(key, kind)
+    codes = _host_labels((len(resolutions), n))
+    # leiden_mg runs on its own streams: the inputs and buffers must be ready
+    for device in {*parts.devices, cp.cuda.Device().id}:
+        with cp.cuda.Device(device):
+            cp.cuda.get_current_stream().synchronize()
+    for low_memory in (False, True):
+        try:
+            with (
+                _cuda_memory_errors(),
+                _ArenaBlocks(cached_arena, ready=True, tight=low_memory, evict_mg_pool=False) as blocks,
+            ):
+                out = _ld.leiden_mg(
+                    parts.indptrs,
+                    **args,
+                    workspaces=workspaces,
+                    labels_out=codes,
+                    arena_alloc=blocks.alloc,
+                    arena_free=blocks.free,
+                    low_memory=low_memory,
+                )
+                free_arena = blocks.take_free()
+            break
+        except MemoryError as err:
+            cached_arena = []
+            if low_memory:
+                raise
+            # The driver synchronizes on failure. Drop the failed arena, evict
+            # idle caches (including idle native MgResourcePool entries), and
+            # reuse the fixed workspaces and seeds for the two-pass contraction.
+            traceback.clear_frames(err.__traceback__)
+            for device in set(parts.devices):
+                _evict_device_caches(device, mg_pool=True, idle_only=True)
+                with cp.cuda.Device(device):
+                    cp.get_default_memory_pool().free_all_blocks()
+    _cache_mg_workspaces(key, workspaces)
+    _cache_mg_arena(key, free_arena)
+    return _results(codes, out)
+
+
+def _results(codes, out):
     return [
         SimpleNamespace(membership=c, modularity=float(q), n_clusters=int(k))
         for c, q, k in zip(codes, out["modularity"], out["n_clusters"], strict=True)
@@ -843,22 +1432,29 @@ def _as_csr(adjacency, *, use_weights: bool = True):
     return csr
 
 
-def _ingest(csr, *, use_weights: bool, host_input: bool):
+def _ingest(csr, *, use_weights: bool, host_input: bool, split=None, read_only: bool = False):
     """Check the input natively and fix it up (before sizing the workspace).
 
-    Returns the arrays the driver reads, their ingest check and the weight mode.
+    Returns the arrays the driver reads, their global ingest check and
+    the weight mode. With ``split``, row owners validate host input directly
+    and replica-eligible graphs stay on the host until their single-GPU run.
     """
     n = csr.shape[0]
     if cpx_sparse.issparse(csr):
         arrays = (csr.indptr, csr.indices, csr.data)
         # Each binding takes contiguous arrays of a single memory kind.
-        kind = _current_memory_kind()
-        if kind is None:
-            kind = (
-                _memory_kind(arrays[0])
-                if isinstance(arrays[0], cp.ndarray)
-                else _memory_kind(cp.empty(1, dtype=cp.uint8))
-            )
+        if read_only:
+            kind = _memory_kind(csr.indptr)
+            if not all(_is_aligned_contiguous_cupy(a) and _memory_kind(a) == kind for a in arrays):
+                return None, None, use_weights
+        else:
+            kind = _current_memory_kind()
+            if kind is None:
+                kind = (
+                    _memory_kind(arrays[0])
+                    if isinstance(arrays[0], cp.ndarray)
+                    else _memory_kind(cp.empty(1, dtype=cp.uint8))
+                )
         arrays = tuple(
             a
             if _is_aligned_contiguous_cupy(a) and _memory_kind(a) == kind
@@ -866,7 +1462,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
             for a in arrays
         )
         graph = SimpleNamespace(indptr=arrays[0], indices=arrays[1], data=arrays[2], host=False)
-    elif host_input:
+    elif host_input or split is not None:
         graph = SimpleNamespace(
             indptr=np.require(csr.indptr, requirements=("C", "A")),
             indices=np.require(csr.indices, requirements=("C", "A")),
@@ -880,14 +1476,18 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
         asymmetric_underflow = False
         while True:
             graph.nnz = int(graph.indices.shape[0])
-            info = _ld.ingest_check(
-                graph.indptr,
-                indices=graph.indices,
-                data=graph.data,
-                use_weights=use_weights,
-                pinned=pinned.ptr,
-                stream=cp.cuda.get_current_stream().ptr,
-            )
+            parts = None
+            if split is None:
+                info = _ld.ingest_check(
+                    graph.indptr,
+                    indices=graph.indices,
+                    data=graph.data,
+                    use_weights=use_weights,
+                    pinned=pinned.ptr,
+                    stream=cp.cuda.get_current_stream().ptr,
+                )
+            else:
+                parts, info = _ingest_host_parts(graph, n, *split, use_weights=use_weights)
             if info["neg"] or info["nonfinite"]:
                 msg = "adjacency weights must be finite and non-negative."
                 raise ValueError(msg)
@@ -896,14 +1496,22 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                 problem = "symmetric"
             if problem is None:
                 counted = info["nnz_counted"]
-                if 0 < counted < graph.nnz and _ld.n_replicas(graph.nnz, n) < _ld.n_replicas(counted, n):
+                cap = 4 if _MAX_REPLICAS is None else _MAX_REPLICAS
+                if parts is not None and _ld.n_replicas(counted, n, cap) == 1:
+                    return parts, info, use_weights
+                if 0 < counted < graph.nnz and _ld.n_replicas(graph.nnz, n, cap) < _ld.n_replicas(counted, n, cap):
+                    if read_only:
+                        return None, info, use_weights
                     graph = _drop_ignored_entries(graph, counted)
                     continue
                 return graph, info, use_weights
+            if read_only:
+                return None, info, use_weights
             if problem in fixed:  # each fix-up runs at most once
                 msg = f"The adjacency is still not {problem} after fixing it."
                 raise RuntimeError(msg)
             fixed.add(problem)
+            units = not use_weights
             if not use_weights:
                 # Duplicates and A + A.T must add up unit weights (multiplicities),
                 # so the fix-ups and the driver read the unit values as weights.
@@ -912,11 +1520,21 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
             if problem == "canonical":
                 # Strip ignored diagonal/zero entries after validation so
                 # duplicate large self-loops cannot overflow fp64 sums.
-                if info["nnz_counted"] < graph.nnz:
-                    graph = _drop_ignored_entries(graph, info["nnz_counted"])
-                    graph.nnz = int(graph.indices.shape[0])
-                if graph.nnz:
-                    graph, asymmetric_underflow = _canonicalize(graph, info["wmax"], pinned_ptr=pinned.ptr)
+                if parts is None:
+                    if info["nnz_counted"] < graph.nnz:
+                        graph = _drop_ignored_entries(graph, info["nnz_counted"])
+                        graph.nnz = int(graph.indices.shape[0])
+                    if graph.nnz:
+                        graph, asymmetric_underflow = _canonicalize(graph, info["wmax"], pinned_ptr=pinned.ptr)
+                else:
+                    graph, asymmetric_underflow = _canonicalize_host_parts(
+                        graph,
+                        parts,
+                        n,
+                        units=units,
+                        drop_ignored=info["nnz_counted"] < graph.nnz,
+                        max_weight=info["wmax"],
+                    )
             else:
                 asymmetric_underflow = False
                 msg = "adjacency is not symmetric; clustering A + A.T instead."
@@ -927,6 +1545,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                     graph = _drop_ignored_entries(graph, info["nnz_counted"])
                     graph.nnz = int(graph.indices.shape[0])
                 graph = _symmetrize(graph, n, info["wmax"])
+            del parts
 
 
 def _nonzero_mask(data: np.ndarray | cp.ndarray) -> np.ndarray | cp.ndarray:
@@ -939,7 +1558,7 @@ def _nonzero_mask(data: np.ndarray | cp.ndarray) -> np.ndarray | cp.ndarray:
     return data != 0
 
 
-def _drop_ignored_entries(graph: SimpleNamespace, counted: int) -> SimpleNamespace:
+def _drop_ignored_entries(graph: SimpleNamespace, counted: int, *, row_offset: int = 0) -> SimpleNamespace:
     """Strip ignored diagonal and zero entries in bounded chunks."""
     xp = np if graph.host else cp
     n = graph.indptr.shape[0] - 1
@@ -959,7 +1578,7 @@ def _drop_ignored_entries(graph: SimpleNamespace, counted: int) -> SimpleNamespa
             if nz.size:
                 rows = xp.searchsorted(graph.indptr, nz + i, side="right") - 1
                 cols = graph.indices[i:end][nz]
-                mask = cols != rows
+                mask = cols != rows + row_offset
                 kept_cols = cols[mask]
                 if kept_cols.size:
                     kept_rows = rows[mask]
@@ -1038,25 +1657,192 @@ def _copy_to_device(src: np.ndarray, dst: cp.ndarray, *, narrow_n=None) -> None:
         stream.synchronize()
 
 
+def _canonicalize_host_parts(
+    graph, parts, n, *, units, drop_ignored: bool = False, max_weight: float = 0.0
+) -> tuple[SimpleNamespace, bool]:
+    """Sort each owner's rows on its GPU and join them on the host for the next global check."""
+    scale = None
+    lossy_threshold = 0.0
+    has_lossy = False
+    if (
+        not units
+        and graph.data.dtype == np.float64
+        and graph.nnz > 1
+        and max_weight >= np.finfo(np.float64).max / (4.0 * graph.nnz)
+    ):
+        shift = int(graph.nnz).bit_length() + 2
+        scale = float(np.ldexp(1.0, -shift))
+        lossy_threshold = float(np.ldexp(np.finfo(np.float64).tiny, shift))
+        for p, device in enumerate(parts.devices):
+            with cp.cuda.Device(device):
+                d = parts.data[p]
+                if d.size and bool(cp.any((d > 0.0) & (d < lossy_threshold))):
+                    has_lossy = True
+                    break
+    ip = np.empty(n + 1, dtype=np.int64)
+    indices = np.empty(graph.nnz, dtype=np.int32)
+    data = np.empty(graph.nnz, dtype=graph.data.dtype)
+    s_data = np.empty(graph.nnz, dtype=np.float64) if has_lossy else None
+    total = 0
+    for p, device in enumerate(parts.devices):
+        r0, r1 = parts.bounds[p : p + 2]
+        e0, e1 = graph.indptr[[r0, r1]]
+        local = SimpleNamespace(indptr=parts.indptrs[p], indices=parts.indices[p], nnz=e1 - e0, host=False)
+        s_vals = None
+        with cp.cuda.Device(device):
+            try:
+                with _cuda_memory_errors():
+                    local.data = _nonzero_mask(parts.data[p]).astype(cp.float32) if units else parts.data[p]
+                    if drop_ignored and local.nnz:
+                        local = _drop_ignored_entries(local, parts.counted[p], row_offset=r0)
+                        local.nnz = int(local.indices.shape[0])
+                    if not local.nnz:
+                        result = local
+                        if has_lossy:
+                            s_vals = np.empty(0, dtype=np.float64)
+                    elif scale is not None and local.data.dtype == np.float64:
+                        stream = cp.cuda.get_current_stream().ptr
+                        eff_lossy = lossy_threshold if has_lossy else 0.0
+                        res = _ld.canonicalize(
+                            local.indptr,
+                            indices=local.indices,
+                            data=local.data,
+                            scale=scale,
+                            lossy_threshold=eff_lossy,
+                            stream=stream,
+                        )
+                        if has_lossy:
+                            indptr_p, indices_p, out_data, s_vals = res
+                        else:
+                            indptr_p, indices_p, out_data = res
+                        result = SimpleNamespace(indptr=indptr_p, indices=indices_p, data=out_data, host=False)
+                    else:
+                        result = _canonicalize(local)[0]
+            except MemoryError:
+                # A long row can require more sort scratch than the owner's free memory.
+                local = SimpleNamespace(
+                    indptr=graph.indptr[r0 : r1 + 1] - e0,
+                    indices=graph.indices[e0:e1],
+                    data=graph.data[e0:e1],
+                    nnz=e1 - e0,
+                    host=True,
+                )
+                if drop_ignored and local.nnz:
+                    local = _drop_ignored_entries(local, parts.counted[p], row_offset=r0)
+                    local.nnz = int(local.indices.shape[0])
+                if local.nnz:
+                    result, s_vals = _canonicalize_host(
+                        local, n, scale=scale, lossy_threshold=lossy_threshold, has_lossy=has_lossy
+                    )
+                else:
+                    result = local
+                    if has_lossy:
+                        s_vals = np.empty(0, dtype=np.float64)
+            end = total + result.indices.size
+            np.add(cp.asnumpy(result.indptr), total, dtype=np.int64, out=ip[r0 : r1 + 1])
+            indices[total:end] = cp.asnumpy(result.indices)
+            if result.data.dtype == np.float64 and data.dtype == np.float32:
+                wide = np.empty(end + (graph.nnz - int(e1)), dtype=np.float64)
+                wide[:total] = data[:total]
+                data = wide
+            data[total:end] = cp.asnumpy(result.data)
+            if s_data is not None:
+                s_data[total:end] = cp.asnumpy(s_vals)
+            total = end
+            del result, local, s_vals
+    out_graph = SimpleNamespace(indptr=ip, indices=indices[:total], data=data[:total], host=True)
+    asymmetric_underflow = False
+    if s_data is not None and total > 0:
+        small_graph = SimpleNamespace(
+            indptr=ip,
+            indices=indices[:total],
+            data=s_data[:total],
+            nnz=total,
+            host=True,
+        )
+        _, small_info = _ingest_host_parts(
+            small_graph,
+            n,
+            len(parts.devices),
+            parts.devices,
+            use_weights=True,
+        )
+        asymmetric_underflow = not small_info["symmetric"]
+    return out_graph, asymmetric_underflow
+
+
+def _canonicalize_host(
+    graph,
+    n_cols,
+    *,
+    scale: float | None = None,
+    lossy_threshold: float = 0.0,
+    has_lossy: bool = False,
+) -> tuple[SimpleNamespace, np.ndarray | None]:
+    """Stable column order and sequential fp64 duplicate sums without a whole-graph device allocation."""
+    n_rows = len(graph.indptr) - 1
+    rows = np.repeat(np.arange(n_rows, dtype=np.int32), np.diff(graph.indptr))
+    order = np.lexsort((graph.indices, rows))
+    cols_sorted = graph.indices[order]
+    raw_data = graph.data[order]
+    if scale is not None and raw_data.dtype == np.float64:
+        a = sparse.csr_matrix(
+            (raw_data.copy(), cols_sorted.copy(), graph.indptr.copy()),
+            shape=(n_rows, n_cols),
+        )
+        a.has_sorted_indices = True
+        a.sum_duplicates()
+        unscaled = a.data
+        inf_mask = np.isinf(unscaled)
+        min_pos = float(np.nextafter(0.0, 1.0))
+        scaled = np.where(unscaled > 0.0, np.maximum(unscaled * scale, min_pos), 0.0)
+        if np.any(inf_mask):
+            b = sparse.csr_matrix(
+                (raw_data * scale, cols_sorted, graph.indptr.copy()),
+                shape=(n_rows, n_cols),
+            )
+            b.has_sorted_indices = True
+            b.sum_duplicates()
+            out_data = np.where(inf_mask, b.data, scaled)
+        else:
+            out_data = scaled
+        s_vals = np.where((~inf_mask) & (unscaled < 2.0 * lossy_threshold), unscaled, 0.0) if has_lossy else None
+        return SimpleNamespace(indptr=a.indptr, indices=a.indices, data=out_data, host=True), s_vals
+    a = sparse.csr_matrix(
+        (raw_data, cols_sorted, graph.indptr.copy()),
+        shape=(n_rows, n_cols),
+    )
+    a.has_sorted_indices = True
+    if not a.has_canonical_format:
+        a.data = a.data.astype(np.float64, copy=False)
+        a.sum_duplicates()
+        if graph.data.dtype == np.float32:
+            with np.errstate(over="ignore"):
+                compact = a.data.astype(np.float32)
+            if np.array_equal(compact, a.data):
+                a.data = compact
+    return SimpleNamespace(indptr=a.indptr, indices=a.indices, data=a.data, host=True), None
+
+
 def _canonicalize(
     graph: SimpleNamespace,
     max_weight: float = 0.0,
     *,
-    pinned_ptr: int,
+    pinned_ptr: int = 0,
 ) -> tuple[SimpleNamespace, bool]:
     """Sort rows and sum duplicates (fp64, stored order) on the device."""
     stream = cp.cuda.get_current_stream().ptr
     indptr_in = cp.asarray(graph.indptr)
     indices_in = cp.asarray(graph.indices)
     raw_data = cp.asarray(graph.data)
-    scale = 1.0
+    eff_scale = 1.0
     lossy_threshold = 0.0
     if raw_data.dtype == np.float64 and graph.nnz > 1 and max_weight >= np.finfo(np.float64).max / (4.0 * graph.nnz):
         # Power-of-two scaling with conservative headroom keeps counted FP64
         # duplicate sums finite under sequential rounding without altering
         # modularity or fixed-point quantization.
         shift = int(graph.nnz).bit_length() + 2
-        scale = float(np.ldexp(1.0, -shift))
+        eff_scale = float(np.ldexp(1.0, -shift))
         candidate = float(np.ldexp(np.finfo(np.float64).tiny, shift))
         if bool(cp.any((raw_data > 0.0) & (raw_data < candidate))):
             lossy_threshold = candidate
@@ -1064,7 +1850,7 @@ def _canonicalize(
         indptr_in,
         indices=indices_in,
         data=raw_data,
-        scale=scale,
+        scale=eff_scale,
         lossy_threshold=lossy_threshold,
         stream=stream,
     )
@@ -1124,6 +1910,9 @@ def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> SimpleName
 # result.
 _WORKSPACE_CACHE: dict[int, cp.ndarray] = {}
 _ARENA_CACHE: dict[int, list[cp.ndarray]] = {}
+_MG_WORKSPACE_CACHE: dict[tuple[int, ...], list[cp.ndarray]] = {}
+_MG_ARENA_CACHE: dict[tuple[int, ...], list[cp.ndarray]] = {}
+_CACHE_LOCK = RLock()
 _PINNED_CACHE: dict[int, list[cp.cuda.PinnedMemoryPointer]] = {}
 _PINNED_LOCK = Lock()
 _TOTAL_MEM: dict[int, int] = {}
@@ -1131,15 +1920,46 @@ _READS_HOST_MEM: dict[int, bool] = {}
 _MAX_ARENA_CACHE_BLOCKS = 16
 
 
-def _evict_device_caches(device: int) -> bool:
-    ws = _WORKSPACE_CACHE.pop(device, None)
-    arena = _ARENA_CACHE.pop(device, None)
-    return ws is not None or bool(arena)
+def _has_cached_device_mem(device: int, *, mg_pool: bool = True) -> bool:
+    with _CACHE_LOCK:
+        has_py = (
+            device in _WORKSPACE_CACHE
+            or device in _ARENA_CACHE
+            or any(device in key for key in _MG_WORKSPACE_CACHE)
+            or any(device in key for key in _MG_ARENA_CACHE)
+        )
+    return has_py or (mg_pool and _ld is not None and hasattr(_ld, "has_mg_cache") and _ld.has_mg_cache(device))
+
+
+def _evict_device_caches(device: int, *, mg_pool: bool = True, idle_only: bool = False) -> bool:
+    with _CACHE_LOCK:
+        evicted = _WORKSPACE_CACHE.pop(device, None) is not None
+        evicted = bool(_ARENA_CACHE.pop(device, None)) or evicted
+        for key in [k for k in _MG_WORKSPACE_CACHE if device in k]:
+            if _MG_WORKSPACE_CACHE.pop(key, None) is not None:
+                evicted = True
+        for key in [k for k in _MG_ARENA_CACHE if device in k]:
+            if _MG_ARENA_CACHE.pop(key, None):
+                evicted = True
+    if mg_pool and _ld is not None:
+        if idle_only and hasattr(_ld, "clear_idle_mg_cache"):
+            if _ld.clear_idle_mg_cache(device):
+                evicted = True
+        elif hasattr(_ld, "clear_mg_cache"):
+            if hasattr(_ld, "has_mg_cache") and _ld.has_mg_cache(device):
+                evicted = True
+            _ld.clear_mg_cache(device)
+    return evicted
 
 
 def _clear_device_caches() -> None:
-    _WORKSPACE_CACHE.clear()
-    _ARENA_CACHE.clear()
+    with _CACHE_LOCK:
+        _WORKSPACE_CACHE.clear()
+        _ARENA_CACHE.clear()
+        _MG_WORKSPACE_CACHE.clear()
+        _MG_ARENA_CACHE.clear()
+    if _ld is not None and hasattr(_ld, "clear_mg_cache"):
+        _ld.clear_mg_cache()
 
 
 def _clear_all_caches() -> None:
@@ -1206,43 +2026,204 @@ def _current_memory_kind() -> int | None:
 
 
 def _pop_cached_workspace(device: int, kind: int | None) -> cp.ndarray | None:
-    buffer = _WORKSPACE_CACHE.pop(device, None)
+    with _CACHE_LOCK:
+        buffer = _WORKSPACE_CACHE.pop(device, None)
     if buffer is not None and _workspace_cache_applies() and kind in (None, _memory_kind(buffer)):
         return buffer
     return None
 
 
 def _pop_cached_arena(device: int, kind: int | None) -> list[cp.ndarray]:
-    blocks = _ARENA_CACHE.pop(device, None)
+    with _CACHE_LOCK:
+        blocks = _ARENA_CACHE.pop(device, None)
     if not blocks or not _workspace_cache_applies():
         return []
     return [b for b in blocks if kind in (None, _memory_kind(b))]
 
 
-def _cache_workspace(buffer: cp.ndarray) -> int:
-    device = cp.cuda.Device().id
+def _make_cache_room(
+    device: int,
+    needed: int,
+    limit: int,
+    *,
+    replacing_bytes: int = 0,
+    keep_single_ws: bool = False,
+    keep_single_arena: bool = False,
+    keep_mg_ws: tuple[int, ...] | None = None,
+    keep_mg_arena: tuple[int, ...] | None = None,
+) -> int:
+    """Evict other-key cache entries touching ``device`` (arenas first) until ``used + needed <= limit``."""
+    with _CACHE_LOCK:
+        used = _py_cached_bytes_on(device) - replacing_bytes
+        if needed > limit or used + needed <= limit:
+            return used
+        if not keep_single_arena and device in _ARENA_CACHE:
+            used -= sum(b.nbytes for b in _ARENA_CACHE.pop(device))
+            if used + needed <= limit:
+                return used
+        for k in [k for k in _MG_ARENA_CACHE if device in k and k != keep_mg_arena]:
+            used -= sum(b.nbytes for b in _MG_ARENA_CACHE.pop(k) if b.device.id == device)
+            if used + needed <= limit:
+                return used
+        if not keep_single_ws and device in _WORKSPACE_CACHE:
+            used -= _WORKSPACE_CACHE.pop(device).nbytes
+            if used + needed <= limit:
+                return used
+        for k in [k for k in _MG_WORKSPACE_CACHE if device in k and k != keep_mg_ws]:
+            used -= sum(b.nbytes for b in _MG_WORKSPACE_CACHE.pop(k) if b.device.id == device)
+            if used + needed <= limit:
+                return used
+        return used
+
+
+def _cache_workspace(buffer: cp.ndarray) -> None:
+    if not _workspace_cache_applies():
+        return
+    device = buffer.device.id
     limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(device) // 16)
-    if buffer.nbytes <= limit and _workspace_cache_applies():
-        _WORKSPACE_CACHE[device] = buffer
-        return buffer.nbytes
-    return 0
+    if buffer.nbytes > limit:
+        return
+    with _CACHE_LOCK:
+        existing = _WORKSPACE_CACHE.get(device)
+        replacing = existing.nbytes if existing is not None else 0
+        used = _make_cache_room(device, buffer.nbytes, limit, replacing_bytes=replacing, keep_single_ws=True)
+        if used + buffer.nbytes <= limit:
+            _WORKSPACE_CACHE[device] = buffer
 
 
-def _cache_arena(device: int, blocks: list[cp.ndarray], ws_bytes: int) -> None:
+def _cache_arena(device: int, blocks: list[cp.ndarray]) -> None:
     if not blocks or not _workspace_cache_applies():
         return
     limit = min(_WORKSPACE_CACHE_BYTES, _device_total_mem(device) // 16)
-    budget = limit - ws_bytes
-    if budget <= 0:
+    with _CACHE_LOCK:
+        ws_bytes = _WORKSPACE_CACHE[device].nbytes if device in _WORKSPACE_CACHE else 0
+        kept: list[cp.ndarray] = []
+        kept_bytes = 0
+        for blk in sorted(blocks, key=lambda b: b.nbytes, reverse=True):
+            if (
+                blk.device.id == device
+                and ws_bytes + kept_bytes + blk.nbytes <= limit
+                and len(kept) < _MAX_ARENA_CACHE_BLOCKS
+            ):
+                kept.append(blk)
+                kept_bytes += blk.nbytes
+        if not kept:
+            return
+        existing = sum(blk.nbytes for blk in _ARENA_CACHE.get(device, ()))
+        used = _make_cache_room(
+            device,
+            kept_bytes,
+            limit,
+            replacing_bytes=existing,
+            keep_single_ws=True,
+            keep_single_arena=True,
+        )
+        if used + kept_bytes <= limit:
+            _ARENA_CACHE[device] = kept
+
+
+def _allocate_mg_workspaces(
+    key: tuple[int, ...],
+    devices: list[int],
+    sizes: list[int],
+    kind: int,
+) -> list[cp.ndarray]:
+    """Allocate (or reuse cached) per-partition workspaces for a multi-GPU run."""
+    with _CACHE_LOCK:
+        cached = _MG_WORKSPACE_CACHE.pop(key, None)
+    if (
+        cached is not None
+        and _workspace_cache_applies()
+        and len(cached) == len(sizes)
+        and all(
+            blk.device.id == dev and blk.nbytes >= sz and _memory_kind(blk) == kind
+            for blk, dev, sz in zip(cached, devices, sizes, strict=True)
+        )
+    ):
+        return cached
+    cached = None
+    workspaces: list[cp.ndarray] = []
+    for device, nbytes in zip(devices, sizes, strict=True):
+        with cp.cuda.Device(device):
+            try:
+                workspaces.append(cp.empty(nbytes, dtype=cp.uint8))
+            except (MemoryError, cp.cuda.runtime.CUDARuntimeError) as err:
+                if not _is_oom_error(err) or not _evict_device_caches(device):
+                    raise
+                cp.get_default_memory_pool().free_all_blocks()
+                workspaces.append(cp.empty(nbytes, dtype=cp.uint8))
+    return workspaces
+
+
+def _pop_cached_mg_arena(key: tuple[int, ...], kind: int) -> list[cp.ndarray]:
+    with _CACHE_LOCK:
+        blocks = _MG_ARENA_CACHE.pop(key, None)
+    if not blocks or not _workspace_cache_applies():
+        return []
+    return [b for b in blocks if _memory_kind(b) == kind]
+
+
+def _cache_mg_workspaces(key: tuple[int, ...], workspaces: list[cp.ndarray]) -> None:
+    """Cache multi-GPU workspaces, evicting other-key entries on each device if needed."""
+    if not workspaces or not _workspace_cache_applies():
         return
-    kept: list[cp.ndarray] = []
-    used = 0
-    for blk in sorted(blocks, key=lambda b: b.nbytes, reverse=True):
-        if blk.device.id == device and used + blk.nbytes <= budget and len(kept) < _MAX_ARENA_CACHE_BLOCKS:
-            kept.append(blk)
-            used += blk.nbytes
-    if kept:
-        _ARENA_CACHE[device] = kept
+    per_dev: dict[int, int] = {}
+    for ws in workspaces:
+        dev = ws.device.id
+        per_dev[dev] = per_dev.get(dev, 0) + ws.nbytes
+    limits = {dev: min(_WORKSPACE_CACHE_BYTES, _device_total_mem(dev) // 16) for dev in per_dev}
+    if any(nbytes > limits[dev] for dev, nbytes in per_dev.items()):
+        return
+    with _CACHE_LOCK:
+        old_dev: dict[int, int] = {}
+        for ws in _MG_WORKSPACE_CACHE.get(key, ()):
+            dev = ws.device.id
+            old_dev[dev] = old_dev.get(dev, 0) + ws.nbytes
+        for dev, nbytes in per_dev.items():
+            _make_cache_room(dev, nbytes, limits[dev], replacing_bytes=old_dev.get(dev, 0), keep_mg_ws=key)
+        if all(
+            _py_cached_bytes_on(dev) - old_dev.get(dev, 0) + nbytes <= limits[dev] for dev, nbytes in per_dev.items()
+        ):
+            _MG_WORKSPACE_CACHE[key] = workspaces
+
+
+def _cache_mg_arena(key: tuple[int, ...], blocks: list[cp.ndarray]) -> None:
+    if not blocks or not _workspace_cache_applies():
+        return
+    limits = {blk.device.id: min(_WORKSPACE_CACHE_BYTES, _device_total_mem(blk.device.id) // 16) for blk in blocks}
+    with _CACHE_LOCK:
+        ws_dev: dict[int, int] = {}
+        for ws in _MG_WORKSPACE_CACHE.get(key, ()):
+            dev = ws.device.id
+            ws_dev[dev] = ws_dev.get(dev, 0) + ws.nbytes
+        kept: list[cp.ndarray] = []
+        kept_dev: dict[int, int] = {}
+        max_blocks = _MAX_ARENA_CACHE_BLOCKS * len(set(key))
+        for blk in sorted(blocks, key=lambda b: b.nbytes, reverse=True):
+            dev = blk.device.id
+            limit = limits[dev]
+            if ws_dev.get(dev, 0) + kept_dev.get(dev, 0) + blk.nbytes <= limit and len(kept) < max_blocks:
+                kept.append(blk)
+                kept_dev[dev] = kept_dev.get(dev, 0) + blk.nbytes
+        if not kept:
+            return
+        old_dev: dict[int, int] = {}
+        for blk in _MG_ARENA_CACHE.get(key, ()):
+            dev = blk.device.id
+            old_dev[dev] = old_dev.get(dev, 0) + blk.nbytes
+        for dev, nbytes in kept_dev.items():
+            _make_cache_room(
+                dev,
+                nbytes,
+                limits[dev],
+                replacing_bytes=old_dev.get(dev, 0),
+                keep_mg_ws=key,
+                keep_mg_arena=key,
+            )
+        if all(
+            _py_cached_bytes_on(dev) - old_dev.get(dev, 0) + nbytes <= limits[dev] for dev, nbytes in kept_dev.items()
+        ):
+            _MG_ARENA_CACHE[key] = kept
 
 
 def _memory_kind(array: cp.ndarray) -> int:

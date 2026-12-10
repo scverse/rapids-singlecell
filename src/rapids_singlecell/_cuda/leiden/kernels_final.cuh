@@ -106,15 +106,16 @@ __device__ __forceinline__ void cc_hook_warp_chunk(
 // Warp per row: hooks light rows (or all rows when !split_heavy).
 __global__ void cc_hook_kernel(const i64* __restrict__ indptr,
                                const int* __restrict__ indices, RuntimeEdgeW w,
-                               const int* __restrict__ P, i64 n,
+                               const int* __restrict__ P, i64 v0, i64 n_local,
                                bool split_heavy, int* parent) {
     const int lane = threadIdx.x & (kWarp - 1);
     const i64 warp0 =
         static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
-    for (i64 v = warp0; v < n; v += nwarps) {
-        const i64 b = indptr[v], e = indptr[v + 1];
+    for (i64 lv = warp0; lv < n_local; lv += nwarps) {
+        const i64 b = indptr[lv], e = indptr[lv + 1];
         if (split_heavy && e - b > kHeavyRowDeg) continue;
+        const i64 v = v0 + lv;
         const int pv = P[v];
         for (i64 j0 = b; j0 < e; j0 += kWarp)
             cc_hook_warp_chunk(indices, w, P, v, pv, j0, e, lane, parent);
@@ -124,7 +125,8 @@ __global__ void cc_hook_kernel(const i64* __restrict__ indptr,
 __global__ void cc_hook_heavy_kernel(const i64* __restrict__ indptr,
                                      const int* __restrict__ indices,
                                      RuntimeEdgeW w, const int* __restrict__ P,
-                                     i64 n, i64 nnz, int* parent) {
+                                     i64 v0, i64 n_local, i64 nnz,
+                                     int* parent) {
     __shared__ i64 s_rows[3];
     const int tid = threadIdx.x;
     const int lane = tid & (kWarp - 1), wib = tid / kWarp;
@@ -133,7 +135,9 @@ __global__ void cc_hook_heavy_kernel(const i64* __restrict__ indptr,
         const i64 e0 = t * kHeavyTile;
         const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
         for_each_heavy_row_in_tile(
-            indptr, n, e0, e1, s_rows, [&](i64 v, i64, i64, i64 sb, i64 se) {
+            indptr, n_local, e0, e1, s_rows,
+            [&](i64 lv, i64, i64, i64 sb, i64 se) {
+                const i64 v = v0 + lv;
                 const int pv = P[v];
                 for (i64 j0 = sb + static_cast<i64>(wib) * kWarp; j0 < se;
                      j0 += blockDim.x)
@@ -166,6 +170,57 @@ __global__ void cc_relabel_kernel(i64 n, const int* __restrict__ parent,
     if (blockIdx.x == 0 && threadIdx.x == 0) ctl->n_components = rank[n];
 }
 
+// CC_SPLIT stage 1: hooks owned intra-community edges and flattens
+// parent[0..n).
+inline void cc_forest(const i64* indptr, const int* indices, RuntimeEdgeW w,
+                      const int* P, i64 n, const FinalBufs& fb, cudaStream_t s,
+                      i64 nnz = 0, bool has_heavy = false, i64 v0 = 0,
+                      i64 v1 = -1) {
+    if (n == 0) return;
+    if (v1 < 0) v1 = n;
+    const i64 n_local = v1 - v0;
+    const unsigned gi = grid_items(n);
+    cc_init_kernel<<<gi, kBlock, 0, s>>>(n, fb.parent);
+    CUDA_CHECK_LAST_ERROR(cc_init_kernel);
+    if (n_local > 0) {
+        const bool split_heavy = has_heavy && nnz > kHeavyRowDeg;
+        cc_hook_kernel<<<grid_rows(n_local), kBlock, 0, s>>>(
+            indptr, indices, w, P, v0, n_local, split_heavy, fb.parent);
+        CUDA_CHECK_LAST_ERROR(cc_hook_kernel);
+        if (split_heavy) {
+            const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
+            cc_hook_heavy_kernel<<<grid_occ(cc_hook_heavy_kernel, ntiles, 1),
+                                   kBlock, 0, s>>>(indptr, indices, w, P, v0,
+                                                   n_local, nnz, fb.parent);
+            CUDA_CHECK_LAST_ERROR(cc_hook_heavy_kernel);
+        }
+    }
+    cc_flatten_kernel<<<gi, kBlock, 0, s>>>(n, fb.parent, fb.flags);
+    CUDA_CHECK_LAST_ERROR(cc_flatten_kernel);
+}
+
+// CC_SPLIT stage 2: compact component roots into P and set ctl->n_components.
+inline void cc_relabel(int* P, i64 n, const FinalBufs& fb, void* cub,
+                       std::size_t cub_bytes, Control* ctl, cudaStream_t s,
+                       bool flatten = false) {
+    if (n == 0) {
+        cuda_check(cudaMemsetAsync(&ctl->n_components, 0, sizeof(i64), s),
+                   "leiden: cc empty");
+        return;
+    }
+    const unsigned gi = grid_items(n);
+    if (flatten) {
+        cc_flatten_kernel<<<gi, kBlock, 0, s>>>(n, fb.parent, fb.flags);
+        CUDA_CHECK_LAST_ERROR(cc_flatten_kernel);
+    }
+    std::size_t tb = cub_bytes;
+    cuda_check(cub::DeviceScan::ExclusiveSum(cub, tb, fb.flags, fb.rank,
+                                             cub_items(n + 1, "cc compact"), s),
+               "leiden: cc compact scan");
+    cc_relabel_kernel<<<gi, kBlock, 0, s>>>(n, fb.parent, fb.rank, P, ctl);
+    CUDA_CHECK_LAST_ERROR(cc_relabel_kernel);
+}
+
 // CC_SPLIT: P <- COMPACT(component minimum).
 inline void run_cc_split(const i64* indptr, const int* indices, RuntimeEdgeW w,
                          int* P, i64 n, const FinalBufs& fb, void* cub,
@@ -176,46 +231,27 @@ inline void run_cc_split(const i64* indptr, const int* indices, RuntimeEdgeW w,
                    "leiden: cc empty");
         return;
     }
-    const unsigned gi = grid_items(n);
-    cc_init_kernel<<<gi, kBlock, 0, s>>>(n, fb.parent);
-    CUDA_CHECK_LAST_ERROR(cc_init_kernel);
-    const bool split_heavy = has_heavy && nnz > kHeavyRowDeg;
-    cc_hook_kernel<<<grid_rows(n), kBlock, 0, s>>>(indptr, indices, w, P, n,
-                                                   split_heavy, fb.parent);
-    CUDA_CHECK_LAST_ERROR(cc_hook_kernel);
-    if (split_heavy) {
-        const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
-        cc_hook_heavy_kernel<<<grid_occ(cc_hook_heavy_kernel, ntiles, 1),
-                               kBlock, 0, s>>>(indptr, indices, w, P, n, nnz,
-                                               fb.parent);
-        CUDA_CHECK_LAST_ERROR(cc_hook_heavy_kernel);
-    }
-    cc_flatten_kernel<<<gi, kBlock, 0, s>>>(n, fb.parent, fb.flags);
-    CUDA_CHECK_LAST_ERROR(cc_flatten_kernel);
-    std::size_t tb = cub_bytes;
-    cuda_check(cub::DeviceScan::ExclusiveSum(cub, tb, fb.flags, fb.rank,
-                                             cub_items(n + 1, "cc compact"), s),
-               "leiden: cc compact scan");
-    cc_relabel_kernel<<<gi, kBlock, 0, s>>>(n, fb.parent, fb.rank, P, ctl);
-    CUDA_CHECK_LAST_ERROR(cc_relabel_kernel);
+    cc_forest(indptr, indices, w, P, n, fb, s, nnz, has_heavy);
+    cc_relabel(P, n, fb, cub, cub_bytes, ctl, s, false);
 }
 
-// Warp per union row x = r n + v of the single-copy graph: L_hat[r] +=
-// intra-community counted weight, K[P[x]] += k_hat_v, repmask[P[x]] |= 1 << r.
+// Warp per union row x = r * n_local + lv of the single-copy graph:
+// L_hat[r] += intra-community counted weight over [v0, v0 + n_local), and when
+// accum_k is true also K[P[x]] += k_hat_v, repmask[P[x]] |= 1 << r.
 // Community volumes are warp-aggregated into global memory (integer sums are
 // exact and order-free).
 __global__ void quality_rows_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices,
     RuntimeEdgeW w, const i64* __restrict__ khat, const int* __restrict__ P,
-    i64 n, int R, i64 C, bool split_heavy, i64* __restrict__ Kc,
-    int* __restrict__ repmask, Control* ctl) {
+    i64 n, i64 v0, i64 n_local, int R, i64 C, bool split_heavy, bool accum_k,
+    i64* __restrict__ Kc, int* __restrict__ repmask, Control* ctl) {
     __shared__ i64 s_l[kWarpsPerBlock][kMaxReplicas];
     __shared__ i64 s_k[kWarpsPerBlock][kWarp];
     __shared__ int s_r[kWarpsPerBlock][kWarp];
     const int lane = threadIdx.x & (kWarp - 1), wib = threadIdx.x / kWarp;
     const i64 warp0 = static_cast<i64>(blockIdx.x) * kWarpsPerBlock + wib;
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
-    const i64 rows = static_cast<i64>(R) * n;
+    const i64 rows = static_cast<i64>(R) * n_local;
     i64 lacc[kMaxReplicas] = {0, 0, 0, 0};
     u32 bad = 0;
     for (i64 base = warp0; base < rows; base += kWarp * nwarps) {
@@ -224,12 +260,13 @@ __global__ void quality_rows_kernel(
         for (int i = 0; i < kWarp; ++i) {
             const i64 x = base + static_cast<i64>(i) * nwarps;
             if (x >= rows) break;  // warp-uniform
-            const int r = static_cast<int>(x / n);
-            const i64 v = x - static_cast<i64>(r) * n;
+            const int r = static_cast<int>(x / n_local);
+            const i64 lv = x - static_cast<i64>(r) * n_local;
+            const i64 v = v0 + lv;
             const i64 off = static_cast<i64>(r) * n;
-            const int pv = P[x];
+            const int pv = P[off + v];
             const bool valid = pv >= 0 && pv < C;
-            const i64 b = indptr[v], e = indptr[v + 1];
+            const i64 b = indptr[lv], e = indptr[lv + 1];
             i64 l = 0;
             if (!split_heavy || e - b <= kHeavyRowDeg) {
                 for (i64 j = b + lane; j < e; j += kWarp) {
@@ -243,28 +280,31 @@ __global__ void quality_rows_kernel(
                 bad = kFlagBadLabel;
             } else {
                 if (lane == 0) lacc[r] += l;
-                if (lane == i) {
+                if (accum_k && lane == i) {
                     my_c = pv;
                     my_r = r;
                     my_k = khat[v];
                 }
             }
         }
-        const unsigned m = __match_any_sync(kFullMask, my_c);
-        s_k[wib][lane] = my_k;
-        s_r[wib][lane] = 1 << my_r;
-        __syncwarp();
-        if (my_c >= 0 && lane == __ffs(m) - 1) {
-            i64 sum = 0;
-            int rmask = 0;
-            for (unsigned mm = m; mm; mm &= mm - 1) {
-                sum += s_k[wib][__ffs(mm) - 1];
-                rmask |= s_r[wib][__ffs(mm) - 1];
+        if (accum_k) {
+            const unsigned m = __match_any_sync(kFullMask, my_c);
+            s_k[wib][lane] = my_k;
+            s_r[wib][lane] = 1 << my_r;
+            __syncwarp();
+            if (my_c >= 0 && lane == __ffs(m) - 1) {
+                i64 sum = 0;
+                int rmask = 0;
+                for (unsigned mm = m; mm; mm &= mm - 1) {
+                    sum += s_k[wib][__ffs(mm) - 1];
+                    rmask |= s_r[wib][__ffs(mm) - 1];
+                }
+                atomicAdd(reinterpret_cast<u64*>(&Kc[my_c]),
+                          static_cast<u64>(sum));
+                if (R > 1) atomicOr(&repmask[my_c], rmask);
             }
-            atomicAdd(reinterpret_cast<u64*>(&Kc[my_c]), static_cast<u64>(sum));
-            if (R > 1) atomicOr(&repmask[my_c], rmask);
+            __syncwarp();
         }
-        __syncwarp();
     }
     if (lane == 0) {
         for (int r = 0; r < kMaxReplicas; ++r) s_l[wib][r] = lacc[r];
@@ -284,7 +324,8 @@ __global__ void quality_rows_heavy_kernel(const i64* __restrict__ indptr,
                                           const int* __restrict__ indices,
                                           RuntimeEdgeW w,
                                           const int* __restrict__ P, i64 n,
-                                          i64 nnz, int R, i64 C, Control* ctl) {
+                                          i64 v0, i64 n_local, i64 nnz, int R,
+                                          i64 C, Control* ctl) {
     __shared__ i64 s_rows[3];
     __shared__ i64 s_l[kWarpsPerBlock][kMaxReplicas];
     const int tid = threadIdx.x;
@@ -295,7 +336,9 @@ __global__ void quality_rows_heavy_kernel(const i64* __restrict__ indptr,
         const i64 e0 = t * kHeavyTile;
         const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
         for_each_heavy_row_in_tile(
-            indptr, n, e0, e1, s_rows, [&](i64 v, i64, i64, i64 sb, i64 se) {
+            indptr, n_local, e0, e1, s_rows,
+            [&](i64 lv, i64, i64, i64 sb, i64 se) {
+                const i64 v = v0 + lv;
                 for (int r = 0; r < R; ++r) {
                     const i64 off = static_cast<i64>(r) * n;
                     const int pv = P[off + v];
@@ -322,6 +365,44 @@ __global__ void quality_rows_heavy_kernel(const i64* __restrict__ indptr,
             atomicAdd(reinterpret_cast<u64*>(&ctl->l_hat[tid]),
                       static_cast<u64>(tot));
     }
+}
+
+// Replicated-state K[P[v]] += khat[v] over [0, n) for R = 1 (used on root in
+// partitioned mode so partitions only accumulate l_hat over [v0, v1)).
+__global__ void quality_volumes_kernel(const i64* __restrict__ khat,
+                                       const int* __restrict__ P, i64 n, i64 C,
+                                       i64* __restrict__ Kc, Control* ctl) {
+    __shared__ i64 s_k[kWarpsPerBlock][kWarp];
+    const int lane = threadIdx.x & (kWarp - 1), wib = threadIdx.x / kWarp;
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    u32 bad = 0;
+    for (i64 base = static_cast<i64>(blockIdx.x) * blockDim.x +
+                    (threadIdx.x & ~(kWarp - 1));
+         base < n; base += stride) {
+        const i64 v = base + lane;
+        int c = -1;
+        i64 k = 0;
+        if (v < n) {
+            const int pv = P[v];
+            if (pv >= 0 && pv < C) {
+                c = pv;
+                k = khat[v];
+            } else {
+                bad = kFlagBadLabel;
+            }
+        }
+        const unsigned m = __match_any_sync(kFullMask, c);
+        s_k[wib][lane] = k;
+        __syncwarp();
+        if (c >= 0 && lane == __ffs(m) - 1) {
+            i64 sum = 0;
+            for (unsigned mm = m; mm; mm &= mm - 1)
+                sum += s_k[wib][__ffs(mm) - 1];
+            atomicAdd(reinterpret_cast<u64*>(&Kc[c]), static_cast<u64>(sum));
+        }
+        __syncwarp();
+    }
+    if (bad) atomicOr(&ctl->flags, bad);
 }
 
 // t_c = (K_c / 2m)^2, grid-wide (the divisions stay off the tree block).
@@ -381,38 +462,55 @@ __global__ void __launch_bounds__(kTreeThreads)
     }
 }
 
-// Q of partition P (compact ids < C; R copies of n vertices, the graph and
-// k_hat the single copy) with one copy's 2m_hat: ctl->l_hat / sum_t / q [r].
-inline void run_quality(const i64* indptr, const int* indices, RuntimeEdgeW w,
-                        const i64* khat, const int* P, i64 n, int R, i64 C,
-                        i64 two_m, double gamma, const FinalBufs& fb,
-                        Control* ctl, cudaStream_t s, i64 nnz = 0,
-                        bool has_heavy = false) {
+inline void quality_rows(const i64* indptr, const int* indices, RuntimeEdgeW w,
+                         const i64* khat, const int* P, i64 n, int R, i64 C,
+                         const FinalBufs& fb, Control* ctl, cudaStream_t s,
+                         i64 nnz = 0, bool has_heavy = false, i64 v0 = 0,
+                         i64 v1 = -1, bool accum_k = true) {
+    if (v1 < 0) v1 = n;
+    const i64 n_local = v1 - v0;
     cuda_check(cudaMemsetAsync(ctl->l_hat, 0, sizeof(ctl->l_hat), s),
                "leiden: clear L_hat");
-    if (C > 0) {
+    if (accum_k && C > 0) {
         cuda_check(cudaMemsetAsync(fb.K, 0, C * sizeof(i64), s),
                    "leiden: clear K_hat");
         cuda_check(cudaMemsetAsync(fb.rep, 0, C * sizeof(int), s),
                    "leiden: clear replica masks");
     }
-    if (n > 0 && C > 0) {
-        const i64 rows = static_cast<i64>(R) * n;
+    if (n_local > 0 && C > 0) {
+        const i64 rows = static_cast<i64>(R) * n_local;
         const bool split_heavy = has_heavy && nnz > kHeavyRowDeg;
         quality_rows_kernel<<<grid_occ(quality_rows_kernel, rows,
                                        kWarpsPerBlock),
-                              kBlock, 0, s>>>(indptr, indices, w, khat, P, n, R,
-                                              C, split_heavy, fb.K, fb.rep,
-                                              ctl);
+                              kBlock, 0, s>>>(indptr, indices, w, khat, P, n,
+                                              v0, n_local, R, C, split_heavy,
+                                              accum_k, fb.K, fb.rep, ctl);
         CUDA_CHECK_LAST_ERROR(quality_rows_kernel);
         if (split_heavy) {
             const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
             quality_rows_heavy_kernel<<<
                 grid_occ(quality_rows_heavy_kernel, ntiles, 1), kBlock, 0, s>>>(
-                indptr, indices, w, P, n, nnz, R, C, ctl);
+                indptr, indices, w, P, n, v0, n_local, nnz, R, C, ctl);
             CUDA_CHECK_LAST_ERROR(quality_rows_heavy_kernel);
         }
     }
+}
+
+inline void quality_volumes(const i64* khat, const int* P, i64 n, i64 C,
+                            const FinalBufs& fb, Control* ctl, cudaStream_t s) {
+    if (C > 0) {
+        cuda_check(cudaMemsetAsync(fb.K, 0, C * sizeof(i64), s),
+                   "leiden: clear K_hat");
+    }
+    if (n > 0 && C > 0) {
+        quality_volumes_kernel<<<grid_items(n), kBlock, 0, s>>>(khat, P, n, C,
+                                                                fb.K, ctl);
+        CUDA_CHECK_LAST_ERROR(quality_volumes_kernel);
+    }
+}
+
+inline void quality_tree(i64 C, int R, i64 two_m, double gamma,
+                         const FinalBufs& fb, Control* ctl, cudaStream_t s) {
     if (C > 0 && two_m > 0) {
         volume_terms_kernel<<<grid_items(C), kBlock, 0, s>>>(fb.K, C, two_m,
                                                              fb.t);
@@ -421,6 +519,18 @@ inline void run_quality(const i64* indptr, const int* indices, RuntimeEdgeW w,
     quality_tree_kernel<<<R, kTreeThreads, 0, s>>>(fb.t, fb.rep, C, R, two_m,
                                                    gamma, ctl);
     CUDA_CHECK_LAST_ERROR(quality_tree_kernel);
+}
+
+// Q of partition P (compact ids < C; R copies of n vertices, the graph and
+// k_hat the single copy) with one copy's 2m_hat: ctl->l_hat / sum_t / q [r].
+inline void run_quality(const i64* indptr, const int* indices, RuntimeEdgeW w,
+                        const i64* khat, const int* P, i64 n, int R, i64 C,
+                        i64 two_m, double gamma, const FinalBufs& fb,
+                        Control* ctl, cudaStream_t s, i64 nnz = 0,
+                        bool has_heavy = false) {
+    quality_rows(indptr, indices, w, khat, P, n, R, C, fb, ctl, s, nnz,
+                 has_heavy);
+    quality_tree(C, R, two_m, gamma, fb, ctl, s);
 }
 
 constexpr int kSmemLabelCommunities = 4096;
