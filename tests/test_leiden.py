@@ -3135,6 +3135,124 @@ def test_canonicalize_explicit_stream_memory_async_pool():
 
 
 @needs_native
+def test_symmetrize_directed_explicit_stream_memory_async_pool():
+    """symmetrize_directed scopes internal CuPy allocations to its explicit stream under MemoryAsyncPool."""
+    pool = cp.cuda.MemoryAsyncPool()
+    s_prep = cp.cuda.Stream(non_blocking=True)
+    s_exec = cp.cuda.Stream(non_blocking=True)
+    s_other = cp.cuda.Stream(non_blocking=True)
+
+    def assert_sym_result(res, *, exp_ip, exp_ix, exp_out, exp_in, exp_meta):
+        out_ip, out_ix, out_dat, out_in = (cp.asnumpy(x) for x in res[:4])
+        np.testing.assert_array_equal(out_ip, exp_ip)
+        assert res[4:] == exp_meta
+        for v in range(len(exp_ip) - 1):
+            lo, hi = int(out_ip[v]), int(out_ip[v + 1])
+            order = np.argsort(out_ix[lo:hi])
+            np.testing.assert_array_equal(out_ix[lo:hi][order], exp_ix[lo:hi])
+            np.testing.assert_array_equal(out_dat[lo:hi][order], exp_out[lo:hi])
+            np.testing.assert_array_equal(out_in[lo:hi][order], exp_in[lo:hi])
+
+    cases = [
+        # Minimal 2-vertex directed graph (0 -> 1, Round 10 reproducer; float32 stage 1 + stage 2).
+        (
+            np.array([0, 1, 1], dtype=np.int64),
+            np.array([1], dtype=np.int32),
+            np.array([1.5], dtype=np.float32),
+            np.array([0, 1, 2], dtype=np.int64),
+            np.array([1, 0], dtype=np.int32),
+            np.array([1.5, 0.0], dtype=np.float32),
+            np.array([0.0, 1.5], dtype=np.float32),
+            (1.5, False, False),
+        ),
+        # Asymmetric multi-vertex directed graph (float64; reciprocal, one-way, self-loop, and zero entries).
+        (
+            np.array([0, 3, 6, 7, 7], dtype=np.int64),
+            np.array([0, 1, 2, 0, 2, 3, 3], dtype=np.int32),
+            np.array([5.0, 2.0, 1.5, 0.5, 0.0, 3.0, 4.0], dtype=np.float64),
+            np.array([0, 2, 4, 6, 8], dtype=np.int64),
+            np.array([1, 2, 0, 3, 0, 3, 1, 2], dtype=np.int32),
+            np.array([2.0, 1.5, 0.5, 3.0, 0.0, 4.0, 0.0, 0.0], dtype=np.float64),
+            np.array([0.5, 0.0, 2.0, 0.0, 1.5, 0.0, 3.0, 4.0], dtype=np.float64),
+            (4.0, False, False),
+        ),
+        # Empty directed graph with n > 0, nnz == 0 (early empty-result path).
+        (
+            np.array([0, 0, 0, 0], dtype=np.int64),
+            np.array([], dtype=np.int32),
+            np.array([], dtype=np.float32),
+            np.array([0, 0, 0, 0], dtype=np.int64),
+            np.array([], dtype=np.int32),
+            np.array([], dtype=np.float32),
+            np.array([], dtype=np.float32),
+            (0.0, True, False),
+        ),
+        # Empty directed graph with n == 0, nnz == 0 (early empty-result path).
+        (
+            np.array([0], dtype=np.int64),
+            np.array([], dtype=np.int32),
+            np.array([], dtype=np.float64),
+            np.array([0], dtype=np.int64),
+            np.array([], dtype=np.int32),
+            np.array([], dtype=np.float64),
+            np.array([], dtype=np.float64),
+            (0.0, True, False),
+        ),
+        # Self-loop-only directed graph (n > 0, nnz > 0, out_nnz == 0 after stage 1).
+        (
+            np.array([0, 1, 2], dtype=np.int64),
+            np.array([0, 1], dtype=np.int32),
+            np.array([1.0, 2.0], dtype=np.float32),
+            np.array([0, 0, 0], dtype=np.int64),
+            np.array([], dtype=np.int32),
+            np.array([], dtype=np.float32),
+            np.array([], dtype=np.float32),
+            (0.0, True, False),
+        ),
+    ]
+    with cp.cuda.using_allocator(pool.malloc):
+        try:
+            for ip_h, ix_h, dat_h, exp_ip, exp_ix, exp_out, exp_in, exp_meta in cases:
+                with s_prep:
+                    ip_d = cp.asarray(ip_h)
+                    ix_d = cp.asarray(ix_h)
+                    dat_d = cp.asarray(dat_h)
+                s_prep.synchronize()
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    with s_other:
+                        res_exec = _leiden._ld.symmetrize_directed(
+                            ip_d, indices=ix_d, data=dat_d, use_weights=True, stream=s_exec.ptr
+                        )
+                        assert cp.cuda.get_current_stream().ptr == s_other.ptr
+                assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+                s_exec.synchronize()
+                assert_sym_result(
+                    res_exec, exp_ip=exp_ip, exp_ix=exp_ix, exp_out=exp_out, exp_in=exp_in, exp_meta=exp_meta
+                )
+                # Also verify stream=0 (legacy NULL stream) while s_other is current.
+                with warnings.catch_warnings(record=True) as caught_null:
+                    warnings.simplefilter("always")
+                    with s_other:
+                        res_null = _leiden._ld.symmetrize_directed(
+                            ip_d, indices=ix_d, data=dat_d, use_weights=True, stream=0
+                        )
+                        assert cp.cuda.get_current_stream().ptr == s_other.ptr
+                assert not [w for w in caught_null if issubclass(w.category, DeprecationWarning)]
+                cp.cuda.Stream.null.synchronize()
+                assert_sym_result(
+                    res_null, exp_ip=exp_ip, exp_ix=exp_ix, exp_out=exp_out, exp_in=exp_in, exp_meta=exp_meta
+                )
+                del res_exec, res_null, ip_d, ix_d, dat_d
+            s_prep.synchronize()
+            s_exec.synchronize()
+            s_other.synchronize()
+            cp.cuda.Stream.null.synchronize()
+        finally:
+            pool.free_all_blocks()
+
+
+@needs_native
 def test_leiden_memory_async_pool_and_explicit_stream(adata_neighbors, monkeypatch):
     """rsc.tl.leiden and _ld.leiden under MemoryAsyncPool satisfy 256-byte arena alignment and parity."""
     ref = rsc.tl.leiden(adata_neighbors, out=True)
