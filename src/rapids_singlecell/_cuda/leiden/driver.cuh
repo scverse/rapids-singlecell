@@ -954,6 +954,10 @@ inline DriverResult call_leiden(
         } else {
             check_gpu_array_device(*incoming, device, "incoming");
         }
+        if (incoming->size() > 0)
+            check_ptr_alignment(incoming->data(),
+                                data_f32 ? alignof(float) : alignof(double),
+                                "incoming");
     }
     if (workspace) {
         check_gpu_array_device(*workspace, device, "workspace");

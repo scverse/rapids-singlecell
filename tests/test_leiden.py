@@ -2490,6 +2490,105 @@ def test_directed_misaligned_cupy_sparse_inputs():
 
 
 @needs_native
+def test_directed_native_binding_rejects_misaligned_incoming():
+    """Directed native bindings reject misaligned incoming weights and CSR pointers."""
+    ld = _leiden._ld
+
+    def misaligned_gpu(arr: np.ndarray, *, offset: int = 1) -> cp.ndarray:
+        src = np.ascontiguousarray(arr)
+        buf = cp.empty(src.nbytes + offset + 16, dtype=cp.uint8)
+        buf[offset : offset + src.nbytes] = cp.asarray(src.ravel().view(np.uint8))
+        view = buf[offset : offset + src.nbytes].view(src.dtype).reshape(src.shape)
+        assert view.data.ptr % view.dtype.itemsize != 0
+        return view
+
+    indptr = cp.array([0, 1, 2], dtype=cp.int32)
+    indices = cp.array([1, 0], dtype=cp.int32)
+    stream = cp.cuda.get_current_stream().ptr
+
+    for dtype in (np.float64, np.float32):
+        data = cp.array([2.0, 1.0], dtype=dtype)
+        incoming_ok = cp.array([1.0, 2.0], dtype=dtype)
+        incoming_mis = misaligned_gpu(np.array([1.0, 2.0], dtype=dtype))
+
+        # symmetrize_directed rejects misaligned CSR pointers before launching kernels
+        with pytest.raises(ValueError, match="aligned"):
+            ld.symmetrize_directed(
+                misaligned_gpu(np.array([0, 1, 2], dtype=np.int32)),
+                indices=indices,
+                data=data,
+                use_weights=True,
+                stream=stream,
+            )
+        with pytest.raises(ValueError, match="aligned"):
+            ld.symmetrize_directed(
+                indptr,
+                indices=misaligned_gpu(np.array([1, 0], dtype=np.int32)),
+                data=data,
+                use_weights=True,
+                stream=stream,
+            )
+        with pytest.raises(ValueError, match="aligned"):
+            ld.symmetrize_directed(
+                indptr,
+                indices=indices,
+                data=misaligned_gpu(np.array([2.0, 1.0], dtype=dtype)),
+                use_weights=True,
+                stream=stream,
+            )
+
+        info = ld.ingest_check(indptr, indices=indices, data=data, use_weights=True, stream=stream)
+        req = ld.leiden(
+            indptr,
+            indices=indices,
+            data=data,
+            use_weights=True,
+            check=info,
+            resolutions=[1.0],
+            seeds=[0],
+            n_iterations=2,
+            stream=stream,
+            incoming=incoming_ok,
+        )["required_bytes"]
+
+        # Sizing path rejects misaligned incoming
+        with pytest.raises(ValueError, match="aligned"):
+            ld.leiden(
+                indptr,
+                indices=indices,
+                data=data,
+                use_weights=True,
+                check=info,
+                resolutions=[1.0],
+                seeds=[0],
+                n_iterations=2,
+                stream=stream,
+                incoming=incoming_mis,
+            )
+
+        # Execution path rejects misaligned incoming before launching quantize_degrees_kernel
+        ws_ok = cp.empty(req, dtype=cp.uint8)
+        labels_ok = np.empty((1, 2), dtype=np.int32)
+        with _leiden._ArenaBlocks() as arena, pytest.raises(ValueError, match="aligned"):
+            ld.leiden(
+                indptr,
+                indices=indices,
+                data=data,
+                use_weights=True,
+                check=info,
+                workspace=ws_ok,
+                labels_out=labels_ok,
+                resolutions=[1.0],
+                seeds=[0],
+                n_iterations=2,
+                stream=stream,
+                arena_alloc=arena.alloc,
+                arena_free=arena.free,
+                incoming=incoming_mis,
+            )
+
+
+@needs_native
 def test_explicit_zeros_self_loops_and_unweighted():
     """Stored zeros and the diagonal change nothing; use_weights=False equals
     weight 1 on every stored nonzero (explicit zeros stay uncounted)."""
