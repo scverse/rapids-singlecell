@@ -161,7 +161,7 @@ def normalize_total(
 
     norm_factor = None
     if isinstance(X, DaskArray):
-        X, norm_factor = _normalize_total_dask(X, target_sum, copy=detached or need_factor, return_factor=need_factor)
+        X, norm_factor = _normalize_total_dask(X, target_sum, return_factor=need_factor)
     elif isinstance(X, sparse.csr_matrix):
         X = _normalize_total_csr(
             X,
@@ -338,66 +338,113 @@ def _normalize_total_dense(
     return X
 
 
+def _sum_csc_block(X_part) -> cp.ndarray:
+    from rapids_singlecell._cuda import _norm_cuda as _nc
+
+    with X_part.data.device:
+        counts = cp.zeros(X_part.shape[0], dtype=cp.float64)
+        if X_part.nnz:
+            _nc.sum_minor(
+                cp.ascontiguousarray(X_part.indices),
+                cp.ascontiguousarray(X_part.data),
+                sums=counts,
+                nnz=int(X_part.nnz),
+                stream=cp.cuda.get_current_stream().ptr,
+            )
+        return counts
+
+
 def _normalize_total_dask(
-    X: DaskArray, target_sum: float | None, *, copy: bool, return_factor: bool = False
+    X: DaskArray, target_sum: float | None, *, return_factor: bool = False
 ) -> tuple[DaskArray, DaskArray | None]:
-    need_counts = target_sum is None or X.numblocks[1] > 1 or return_factor or isinstance(X._meta, sparse.csc_matrix)
-    counts = _row_sums(X) if need_counts else None
-    if target_sum is None or X.numblocks[1] > 1:
-        # First pass: lazy row sums would keep every gene chunk in memory until the last one is summed.
+    is_csc = isinstance(X._meta, sparse.csc_matrix)
+    two_step = is_csc or target_sum is None
+    counts = _row_sums(X) if (two_step or return_factor) else None
+    totals: cp.ndarray | None = None
+    if two_step:
+        # First pass: compute row sums once (as in `_scale_dask`) so lazy scaling does not
+        # keep every chunk pinned in memory across a two-pass graph.
+        import dask.array as da
+
+        assert counts is not None
         totals = counts.compute()
         if target_sum is None:
             target_sum = float(cp.median(totals[totals > 0]))
-        import dask.array as da
-
         counts = da.from_array(totals, chunks=counts.chunks)
 
-    norm_factor = counts.map_blocks(_counts_to_norm_factor, target_sum, meta=counts._meta) if return_factor else None
+    norm_factor = (
+        counts.map_blocks(_counts_to_norm_factor, target_sum, meta=counts._meta)
+        if return_factor and counts is not None
+        else None
+    )
 
-    if isinstance(X._meta, sparse.csc_matrix):
+    if is_csc:
+        import dask.array as da
 
-        def row_scales(counts):
-            scales = _counts_to_scales(counts, target_sum)
-            # Match the fused CSR and dense kernels, which skip nonpositive scales.
-            return cp.where(scales > 0, scales, 1)
+        from rapids_singlecell._cuda import _norm_cuda as _nc
 
-        def scale_csc(X_part, scales):
-            X_part = X_part.copy()
-            X_part.data *= scales.ravel()[X_part.indices]
-            return X_part
+        assert totals is not None
+        assert counts is not None
+        scales = _counts_to_scales(totals, target_sum)
+        # Match the fused CSR and dense kernels, which skip nonpositive scales.
+        scales = cp.where(scales > 0, scales, scales.dtype.type(1))
 
-        scales = counts.map_blocks(row_scales, meta=counts._meta)
-        X = X.map_blocks(scale_csc, scales[:, None], meta=X._meta)
+        def scale_csc(X_part, scales_part):
+            with X_part.data.device:
+                data = cp.array(X_part.data, copy=True, order="C")
+                if X_part.nnz:
+                    scales_1d = cp.ascontiguousarray(cp.asarray(scales_part, dtype=data.dtype))
+                    _nc.prescaled_mul_csc(
+                        cp.ascontiguousarray(X_part.indices),
+                        data,
+                        scales=scales_1d,
+                        nnz=int(X_part.nnz),
+                        stream=cp.cuda.get_current_stream().ptr,
+                    )
+                return X_part._with_data(data, copy=False)
+
+        X = da.blockwise(
+            scale_csc,
+            "ij",
+            X,
+            "ij",
+            da.from_array(scales, chunks=counts.chunks),
+            "i",
+            meta=X._meta,
+            dtype=X.dtype,
+        )
     elif isinstance(X._meta, sparse.csr_matrix):
         from rapids_singlecell._cuda import _norm_cuda as _nc
 
         def __mul(X_part):
-            if copy:  # scaled in place: keep the input blocks for other results and the row sums taken before
-                X_part = X_part.copy()
-            _nc.mul_csr(
-                X_part.indptr,
-                X_part.data,
-                nrows=X_part.shape[0],
-                target_sum=float(target_sum),
-                stream=cp.cuda.get_current_stream().ptr,
-            )
-            return X_part
+            with X_part.data.device:
+                data = cp.array(X_part.data, copy=True, order="C")
+                if X_part.nnz:
+                    _nc.mul_csr(
+                        cp.ascontiguousarray(X_part.indptr),
+                        data,
+                        nrows=X_part.shape[0],
+                        target_sum=float(target_sum),
+                        stream=cp.cuda.get_current_stream().ptr,
+                    )
+                return X_part._with_data(data, copy=False)
 
         X = X.map_blocks(__mul, meta=_meta_sparse(X.dtype))
     elif isinstance(X._meta, cp.ndarray):
         from rapids_singlecell._cuda import _norm_cuda as _nc
 
         def __mul(X_part):
-            if copy:
-                X_part = X_part.copy()
-            _nc.mul_dense(
-                X_part,
-                nrows=X_part.shape[0],
-                ncols=X_part.shape[1],
-                target_sum=float(target_sum),
-                stream=cp.cuda.get_current_stream().ptr,
-            )
-            return X_part
+            with X_part.device:
+                X_part = cp.array(X_part, copy=True, order="C")
+                if X_part.size:
+                    _nc.mul_dense(
+                        X_part,
+                        nrows=X_part.shape[0],
+                        ncols=X_part.shape[1],
+                        target_sum=float(target_sum),
+                        stream=cp.cuda.get_current_stream().ptr,
+                    )
+                return X_part
 
         X = X.map_blocks(__mul, meta=_meta_dense(X.dtype))
     else:
@@ -412,11 +459,9 @@ def _row_sums(X: ArrayTypesDask) -> cp.ndarray | DaskArray:
     if isinstance(X._meta, sparse.csc_matrix):
 
         def sum_csc(X_part):
-            counts = cp.zeros(X_part.shape[0], dtype=X_part.dtype)
-            cp.add.at(counts, X_part.indices, X_part.data)
-            return counts[None, :]
+            return _sum_csc_block(X_part)[None, :]
 
-        return _sum_dask_partials(X, 1, sum_csc, n_sums=1, dtype=X.dtype)[0]
+        return _sum_dask_partials(X, 1, sum_csc, n_sums=1, dtype=cp.float64)[0].astype(X.dtype)
     if isinstance(X._meta, sparse.csr_matrix):
         from rapids_singlecell._cuda import _norm_cuda as _nc
 
@@ -446,18 +491,35 @@ def _row_sums(X: ArrayTypesDask) -> cp.ndarray | DaskArray:
     )
 
 
+def _calc_log1p_dask_block(X_part, base: float | None = None):
+    if sparse.issparse(X_part):
+        with X_part.data.device:
+            data = cp.log1p(X_part.data)
+            if base is not None:
+                data /= cp.log(base)
+            return X_part._with_data(data, copy=False)
+    with X_part.device:
+        X_part = cp.log1p(X_part)
+        if base is not None:
+            X_part /= cp.log(base)
+        return X_part
+
+
 def _calc_log1p(X: ArrayTypesDask, base: float | None = None) -> ArrayTypesDask:
     if isinstance(X, DaskArray):
-        X = X.map_blocks(_calc_log1p, base=base, meta=_calc_log1p(X._meta, base=base))
+        X = X.map_blocks(
+            _calc_log1p_dask_block,
+            base=base,
+            meta=_calc_log1p_dask_block(X._meta, base=base),
+        )
+    elif sparse.issparse(X):
+        X = X.log1p()
+        if base is not None:
+            X.data /= cp.log(base)
     else:
-        if sparse.issparse(X):
-            X = X.log1p()
-            if base is not None:
-                X.data /= cp.log(base)
-        else:
-            X = cp.log1p(X)
-            if base is not None:
-                X /= cp.log(base)
+        X = cp.log1p(X)
+        if base is not None:
+            X /= cp.log(base)
     return X
 
 
