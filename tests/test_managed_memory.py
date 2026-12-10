@@ -103,6 +103,9 @@ def test_leiden(managed_memory, monkeypatch):
 
     from rapids_singlecell.tools import _leiden
 
+    if _leiden._ld is None or not hasattr(_leiden._ld, "leiden"):
+        pytest.skip("native leiden extension not built")
+
     a = pbmc68k_reduced().obsp["connectivities"]
     n = a.shape[0]
     start = np.arange(n) % 7

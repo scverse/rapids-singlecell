@@ -757,7 +757,7 @@ def _as_contiguous_cupy_sparse(mat, *, match_index_dtype: bool = False):
     """Ensure a CuPy CSR/CSC matrix has aligned, C-contiguous backing arrays on its owning device."""
     with cp.cuda.Device(mat.data.device.id):
         data = _as_aligned_contiguous_cupy(mat.data)
-        if data.dtype == cp.bool_:
+        if data.dtype not in (cp.float32, cp.float64):
             data = data.astype(cp.float32)
         indices = _as_aligned_contiguous_cupy(mat.indices)
         indptr = _as_aligned_contiguous_cupy(mat.indptr)
@@ -803,12 +803,15 @@ def _as_csr(adjacency):
         msg = f"adjacency must be square, but has shape {csr.shape}."
         raise ValueError(msg)
     _check_csr_storage(csr)
-    if cpx_sparse.issparse(csr) and not (
-        _is_aligned_contiguous_cupy(csr.indptr)
-        and _is_aligned_contiguous_cupy(csr.indices)
-        and _is_aligned_contiguous_cupy(csr.data)
+    if cpx_sparse.issparse(csr) and (
+        csr.dtype not in (np.float32, np.float64)
+        or not (
+            _is_aligned_contiguous_cupy(csr.indptr)
+            and _is_aligned_contiguous_cupy(csr.indices)
+            and _is_aligned_contiguous_cupy(csr.data)
+        )
     ):
-        csr = _as_contiguous_cupy_sparse(csr)
+        csr = _as_contiguous_cupy_sparse(csr, match_index_dtype=True)
     if not csr.indices.size and (csr.data.size or csr.indptr.any()):
         msg = "leiden: an empty CSR must have no stored entries and an all-zero indptr"
         raise ValueError(msg)
@@ -843,9 +846,9 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
         graph = SimpleNamespace(indptr=arrays[0], indices=arrays[1], data=arrays[2], host=False)
     elif host_input:
         graph = SimpleNamespace(
-            indptr=np.ascontiguousarray(csr.indptr),
-            indices=np.ascontiguousarray(csr.indices),
-            data=np.ascontiguousarray(csr.data),
+            indptr=np.require(csr.indptr, requirements=("C", "A")),
+            indices=np.require(csr.indices, requirements=("C", "A")),
+            data=np.require(csr.data, requirements=("C", "A")),
             host=True,
         )
     else:

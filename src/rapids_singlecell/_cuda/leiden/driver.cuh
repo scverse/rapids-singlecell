@@ -776,23 +776,75 @@ using optional_gpu_array = std::optional<nb::ndarray<T, nb::c_contig>>;
 using host_labels = std::optional<
     nb::ndarray<int, nb::numpy, nb::ndim<2>, nb::c_contig, nb::device::cpu>>;
 
+struct RestoreDevice {
+    int prev = 0;
+    bool switched = false;
+    ~RestoreDevice() {
+        if (switched) cudaSetDevice(prev);
+    }
+};
+
 // Arena blocks from Python: alloc(nbytes, device) -> pointer, free(pointer),
 // called with the GIL; their exceptions (MemoryError, KeyboardInterrupt)
 // propagate unchanged. The caller keeps both callbacks alive for the call.
-inline ArenaGrower python_grower(nb::handle alloc, nb::handle free,
-                                 int device) {
+inline ArenaGrower python_grower(nb::handle alloc, nb::handle free, int device,
+                                 cudaStream_t sync = nullptr) {
     ArenaGrower g;
-    g.alloc = [alloc, device](std::size_t bytes) -> void* {
+    g.alloc = [alloc, free, device](std::size_t bytes) -> void* {
         nb::gil_scoped_acquire gil;
-        return reinterpret_cast<void*>(
-            nb::cast<std::uintptr_t>(alloc(bytes, device)));
+        const std::uintptr_t addr =
+            nb::cast<std::uintptr_t>(alloc(bytes, device));
+        if (addr == 0 || addr % kAlign != 0) {
+            if (addr != 0) free(addr);
+            throw std::invalid_argument("leiden: arena block must be " +
+                                        std::to_string(kAlign) +
+                                        "-byte aligned");
+        }
+        return reinterpret_cast<void*>(addr);
     };
-    g.free = [free](void* p) {
-        nb::gil_scoped_acquire gil;
-        free(reinterpret_cast<std::uintptr_t>(p));
+    g.free = [free, device, sync](void* p) {
+        cudaError_t sync_err = cudaSuccess;
+        const char* err_what = nullptr;
+        if (sync) {
+            RestoreDevice restore;
+            sync_err = cudaGetDevice(&restore.prev);
+            if (sync_err != cudaSuccess) {
+                err_what = "leiden: current device";
+            } else {
+                if (restore.prev != device) {
+                    sync_err = cudaSetDevice(device);
+                    if (sync_err != cudaSuccess) {
+                        err_what = "leiden: set device";
+                    } else {
+                        restore.switched = true;
+                    }
+                }
+                if (sync_err == cudaSuccess) {
+                    sync_err = cudaStreamSynchronize(sync);
+                    if (sync_err != cudaSuccess)
+                        err_what = "leiden: arena free sync";
+                }
+            }
+        }
+        {
+            nb::gil_scoped_acquire gil;
+            free(reinterpret_cast<std::uintptr_t>(p));
+        }
+        if (sync_err != cudaSuccess) cuda_check(sync_err, err_what);
     };
-    g.free_nothrow = [free](void* p) noexcept {
+    g.free_nothrow = [free, device, sync](void* p) noexcept {
         try {
+            if (sync) {
+                RestoreDevice restore;
+                if (cudaGetDevice(&restore.prev) == cudaSuccess) {
+                    if (restore.prev != device &&
+                        cudaSetDevice(device) == cudaSuccess) {
+                        restore.switched = true;
+                    }
+                    cudaStreamSynchronize(sync);
+                }
+                cudaGetLastError();
+            }
             nb::gil_scoped_acquire gil;
             nb::error_scope scope;
             try {
@@ -835,8 +887,20 @@ inline DriverResult call_leiden(
     const IdxPtr ip = check_idx_array(indptr, "indptr");
     const IdxPtr ix = check_idx_array(indices, "indices");
     const bool data_f32 = check_data_is_f32(data);
-    if (workspace) check_gpu_array_device(*workspace, device, "workspace");
-    if (init) check_gpu_array_device(*init, device, "initial_membership");
+    if (workspace) {
+        check_gpu_array_device(*workspace, device, "workspace");
+        if (workspace->size() > 0)
+            check_ptr_alignment(workspace->data(), kAlign, "workspace");
+    }
+    if (init) {
+        check_gpu_array_device(*init, device, "initial_membership");
+        if (init->size() > 0)
+            check_ptr_alignment(init->data(), alignof(int),
+                                "initial_membership");
+    }
+    if (pinned != 0)
+        check_ptr_alignment(reinterpret_cast<const void*>(pinned),
+                            alignof(Control), "pinned");
     const std::size_t n_res = resolutions.size();
     if (n_res == 0 || seeds.size() != n_res)
         throw std::invalid_argument(
@@ -849,6 +913,8 @@ inline DriverResult call_leiden(
          static_cast<i64>(labels_out->shape(1)) != n))
         throw std::invalid_argument(
             "labels_out must have shape (len(resolutions), n)");
+    if (labels_out && labels_out->size() > 0)
+        check_ptr_alignment(labels_out->data(), alignof(int), "labels_out");
     if (init && static_cast<i64>(init->size()) != n)
         throw std::invalid_argument("initial_membership must have n entries");
     if (!(dp.n_iterations == -1 ||

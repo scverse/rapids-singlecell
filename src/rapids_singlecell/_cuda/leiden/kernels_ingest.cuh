@@ -1082,18 +1082,41 @@ inline bool is_gpu_device_type(int dt) {
            dt == nb::device::cuda_managed::value;
 }
 
+inline void check_ptr_alignment(const void* ptr, std::size_t align,
+                                const char* name) {
+    if (ptr != nullptr && reinterpret_cast<std::uintptr_t>(ptr) % align != 0) {
+        throw std::invalid_argument(std::string("leiden: ") + name +
+                                    " must be " + std::to_string(align) +
+                                    "-byte aligned");
+    }
+}
+
 inline IdxPtr check_idx_array(const any_ro_array& a, const char* name) {
     const auto dt = a.dtype();
-    if (dt == nb::dtype<int>()) return IdxPtr{a.data(), false};
-    if (dt == nb::dtype<i64>()) return IdxPtr{a.data(), true};
+    if (dt == nb::dtype<int>()) {
+        if (a.size() > 0) check_ptr_alignment(a.data(), alignof(int), name);
+        return IdxPtr{a.data(), false};
+    }
+    if (dt == nb::dtype<i64>()) {
+        if (a.size() > 0) check_ptr_alignment(a.data(), alignof(i64), name);
+        return IdxPtr{a.data(), true};
+    }
     throw std::invalid_argument(std::string("leiden: ") + name +
                                 " must have int32 or int64 dtype");
 }
 
 inline bool check_data_is_f32(const any_ro_array& data) {
     const auto dt = data.dtype();
-    if (dt == nb::dtype<float>()) return true;
-    if (dt == nb::dtype<double>()) return false;
+    if (dt == nb::dtype<float>()) {
+        if (data.size() > 0)
+            check_ptr_alignment(data.data(), alignof(float), "data");
+        return true;
+    }
+    if (dt == nb::dtype<double>()) {
+        if (data.size() > 0)
+            check_ptr_alignment(data.data(), alignof(double), "data");
+        return false;
+    }
     throw std::invalid_argument(
         "leiden: data must have float32 or float64 dtype");
 }
@@ -1252,6 +1275,9 @@ inline void register_ingest_api(nb::module_& m) {
             const IdxPtr ip = check_idx_array(indptr, "indptr");
             const IdxPtr ix = check_idx_array(indices, "indices");
             const bool f32 = check_data_is_f32(data);
+            if (pinned != 0)
+                check_ptr_alignment(reinterpret_cast<const void*>(pinned),
+                                    alignof(Control), "pinned");
             const void* wdata = data.data();
             IngestInfo r;
             {
@@ -1383,6 +1409,8 @@ void register_narrow_indices(nb::module_& m) {
             if (n < 0 || n >= kMaxVertices)
                 throw std::invalid_argument("leiden: n must be in [0, 2^30)");
             if (count > 0) {
+                check_ptr_alignment(src.data(), alignof(i64), "src");
+                check_ptr_alignment(dst.data(), alignof(int), "dst");
                 narrow_indices_kernel<<<grid_items(count), kBlock, 0,
                                         (cudaStream_t)stream>>>(
                     src.data(), count, n, dst.data());

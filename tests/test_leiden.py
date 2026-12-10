@@ -464,6 +464,214 @@ def test_misaligned_cupy_sparse_inputs():
 
 
 @needs_native
+def test_host_zero_copy_misaligned_scipy_csr():
+    """Host zero-copy ingest aligns byte-offset SciPy CSR buffers while preserving aligned zero-copy."""
+    dev = cp.cuda.Device().id
+    if not cp.cuda.runtime.deviceGetAttribute(cp.cuda.runtime.cudaDevAttrPageableMemoryAccess, dev):
+        pytest.skip("GPU does not support pageable host memory access")
+
+    def misaligned_host(arr: np.ndarray, *, offset: int = 1) -> np.ndarray:
+        src = np.ascontiguousarray(arr)
+        buf = bytearray(src.nbytes + offset)
+        view = np.ndarray(src.shape, dtype=src.dtype, buffer=buf, offset=offset)
+        view[:] = src
+        assert view.flags.c_contiguous and not view.flags.aligned
+        return view
+
+    a = sparse.csr_matrix(
+        (
+            np.array([1.0, 1.0], dtype=np.float64),
+            np.array([1, 0], dtype=np.int32),
+            np.array([0, 1, 2], dtype=np.int32),
+        ),
+        shape=(2, 2),
+    )
+    aligned_graph, aligned_info, _ = _leiden._ingest(a, use_weights=True, host_input=True)
+    assert aligned_info["nnz_counted"] == 2
+    assert aligned_graph.indptr is a.indptr
+    assert aligned_graph.indices is a.indices
+    assert aligned_graph.data is a.data
+
+    weights = np.ndarray(2, dtype=np.float64, buffer=bytearray(17), offset=1)
+    weights[:] = 1.0
+    a.data = weights
+    a.indices = misaligned_host(np.array([1, 0], dtype=np.int32))
+    a.indptr = misaligned_host(np.array([0, 1, 2], dtype=np.int32))
+    graph, info, _ = _leiden._ingest(a, use_weights=True, host_input=True)
+    assert info["nnz_counted"] == 2
+    assert graph.indptr.flags.aligned
+    assert graph.indices.flags.aligned
+    assert graph.data.flags.aligned
+
+
+@needs_native
+def test_native_bindings_reject_misaligned_pointers():
+    """Native bindings reject misaligned CSR, workspace, pinned, initial_membership, and labels_out pointers."""
+    ld = _leiden._ld
+
+    def misaligned_gpu(arr: np.ndarray, *, offset: int = 1) -> cp.ndarray:
+        src = np.ascontiguousarray(arr)
+        buf = cp.empty(src.nbytes + offset + 16, dtype=cp.uint8)
+        buf[offset : offset + src.nbytes] = cp.asarray(src.ravel().view(np.uint8))
+        view = buf[offset : offset + src.nbytes].view(src.dtype).reshape(src.shape)
+        assert view.data.ptr % view.dtype.itemsize != 0
+        return view
+
+    indptr = cp.array([0, 1, 2], dtype=cp.int32)
+    indices = cp.array([1, 0], dtype=cp.int32)
+    data = cp.array([1.0, 1.0], dtype=cp.float64)
+    stream = cp.cuda.get_current_stream().ptr
+
+    with pytest.raises(ValueError, match="aligned"):
+        ld.ingest_check(
+            indptr,
+            indices=indices,
+            data=misaligned_gpu(np.array([1.0, 1.0], dtype=np.float64)),
+            use_weights=True,
+            stream=stream,
+        )
+    with pytest.raises(ValueError, match="aligned"):
+        ld.ingest_check(
+            indptr, indices=misaligned_gpu(np.array([1, 0], dtype=np.int32)), data=data, use_weights=True, stream=stream
+        )
+    with pytest.raises(ValueError, match="aligned"):
+        ld.ingest_check(
+            indptr, indices=misaligned_gpu(np.array([1, 0], dtype=np.int64)), data=data, use_weights=True, stream=stream
+        )
+    with pytest.raises(ValueError, match="aligned"):
+        ld.ingest_check(
+            misaligned_gpu(np.array([0, 1, 2], dtype=np.int32)),
+            indices=indices,
+            data=data,
+            use_weights=True,
+            stream=stream,
+        )
+    with pytest.raises(ValueError, match="aligned"):
+        ld.ingest_check(
+            misaligned_gpu(np.array([0, 1, 2], dtype=np.int64)),
+            indices=indices,
+            data=data,
+            use_weights=True,
+            stream=stream,
+        )
+    with pytest.raises(ValueError, match="aligned"):
+        ld.ingest_check(indptr, indices=indices, data=data, use_weights=True, pinned=1, stream=stream)
+
+    with pytest.raises(ValueError, match="aligned"):
+        ld.canonicalize(
+            indptr, indices=indices, data=misaligned_gpu(np.array([1.0, 1.0], dtype=np.float64)), stream=stream
+        )
+
+    with pytest.raises(ValueError, match="aligned"):
+        ld.narrow_indices(
+            misaligned_gpu(np.array([1, 0], dtype=np.int64)), dst=cp.empty(2, dtype=cp.int32), n=2, stream=stream
+        )
+    with pytest.raises(ValueError, match="aligned"):
+        ld.narrow_indices(
+            cp.array([1, 0], dtype=cp.int64), dst=misaligned_gpu(np.zeros(2, dtype=np.int32)), n=2, stream=stream
+        )
+
+    info = ld.ingest_check(indptr, indices=indices, data=data, use_weights=True, stream=stream)
+    req = ld.leiden(
+        indptr,
+        indices=indices,
+        data=data,
+        use_weights=True,
+        check=info,
+        resolutions=[1.0],
+        seeds=[0],
+        n_iterations=2,
+        stream=stream,
+    )["required_bytes"]
+
+    ws_buf = cp.empty(req + 256, dtype=cp.uint8)
+    ws_mis = ws_buf[1 : 1 + req]
+    assert ws_mis.data.ptr % 256 != 0
+    ws_ok = cp.empty(req, dtype=cp.uint8)
+    labels_ok = np.empty((1, 2), dtype=np.int32)
+    labels_mis = np.ndarray((1, 2), dtype=np.int32, buffer=bytearray(2 * 4 + 1), offset=1)
+
+    with _leiden._ArenaBlocks() as arena:
+        with pytest.raises(ValueError, match="aligned"):
+            ld.leiden(
+                indptr,
+                indices=indices,
+                data=data,
+                use_weights=True,
+                check=info,
+                workspace=ws_mis,
+                labels_out=labels_ok,
+                resolutions=[1.0],
+                seeds=[0],
+                n_iterations=2,
+                stream=stream,
+                arena_alloc=arena.alloc,
+                arena_free=arena.free,
+            )
+        with pytest.raises(ValueError, match="aligned"):
+            ld.leiden(
+                indptr,
+                indices=indices,
+                data=data,
+                use_weights=True,
+                check=info,
+                workspace=ws_ok,
+                labels_out=labels_ok,
+                resolutions=[1.0],
+                seeds=[0],
+                n_iterations=2,
+                initial_membership=misaligned_gpu(np.array([0, 1], dtype=np.int32)),
+                stream=stream,
+                arena_alloc=arena.alloc,
+                arena_free=arena.free,
+            )
+        with pytest.raises(ValueError, match="aligned"):
+            ld.leiden(
+                indptr,
+                indices=indices,
+                data=data,
+                use_weights=True,
+                check=info,
+                workspace=ws_ok,
+                labels_out=labels_mis,
+                resolutions=[1.0],
+                seeds=[0],
+                n_iterations=2,
+                stream=stream,
+                arena_alloc=arena.alloc,
+                arena_free=arena.free,
+            )
+
+
+@needs_native
+def test_strided_int_data_mixed_index_width_cupy_csr():
+    """Strided and contiguous int32 CuPy CSR with mixed index widths normalize cleanly."""
+    ref = sparse.csr_matrix(
+        (
+            np.ones(4, dtype=np.float32),
+            np.array([1, 0, 3, 2], dtype=np.int32),
+            np.array([0, 1, 2, 3, 4], dtype=np.int32),
+        ),
+        shape=(4, 4),
+    )
+    expected = native(ref, [1.0])
+
+    for ip_dtype, ix_dtype in ((cp.int64, cp.int32), (cp.int32, cp.int64)):
+        m = cpx_sparse.csr_matrix((4, 4), dtype=cp.float32)
+        m.data = cp.repeat(cp.ones(4, dtype=cp.int32), 2)[::2]
+        m.indices = cp.array([1, 0, 3, 2], dtype=ix_dtype)
+        m.indptr = cp.array([0, 1, 2, 3, 4], dtype=ip_dtype)
+        assert not m.data.flags.c_contiguous
+        assert_same(native(m, [1.0]), expected)
+
+        m_contig = cpx_sparse.csr_matrix((4, 4), dtype=cp.float32)
+        m_contig.data = cp.ones(4, dtype=cp.int32)
+        m_contig.indices = cp.array([1, 0, 3, 2], dtype=ix_dtype)
+        m_contig.indptr = cp.array([0, 1, 2, 3, 4], dtype=ip_dtype)
+        assert_same(native(m_contig, [1.0]), expected)
+
+
+@needs_native
 def test_cupy_csc_mixed_index_widths_and_invalid_index_dtypes():
     """Mixed int64/int32 CuPy CSC/CSR normalize losslessly; int16 index dtypes are rejected."""
     ref = sparse.csc_matrix(
