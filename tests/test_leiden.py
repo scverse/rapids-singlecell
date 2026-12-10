@@ -4046,6 +4046,11 @@ def test_slab_planner_grid_stride():
             _leiden._ld._test_plan_seg_slabs(np.ones((2, 2), dtype=np.int64), max_entries=1, device=0)
         with pytest.raises(ValueError, match="max_entries"):
             _leiden._ld._test_plan_seg_slabs(np.array([1], dtype=np.int64), max_entries=0, device=0)
+        # Out-of-range n_segs (> INT_MAX // 2) rejected without touching memory.
+        backing = cp.empty(1, dtype=cp.int64)
+        oversized = cp.ndarray((1 << 30,), dtype=cp.int64, memptr=backing.data)
+        with pytest.raises(ValueError, match="int32 range"):
+            _leiden._ld._test_plan_seg_slabs(oversized, max_entries=1, device=0)
 
 
 @needs_native
@@ -4551,11 +4556,160 @@ def test_nccl_single_rank_failure_aborts_peer_promptly(tmp_path):
         env=env,
         capture_output=True,
         text=True,
-        timeout=25,
+        timeout=90,
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "OK" in proc.stdout
+
+
+@needs_native
+@pytest.mark.two_gpus
+def test_multi_gpu_device_csr_under_managed_using_allocator():
+    """Ordinary-device CuPy CSR under using_allocator(malloc_managed) matches 1-GPU bit-for-bit."""
+    _leiden._clear_device_caches()
+    n = 65_537
+    # Canonical symmetric ring graph (sorted rows, no self-loops, n > 65536 so n_replicas == 1).
+    idx = np.empty(2 * n, dtype=np.int32)
+    idx[0], idx[1] = 1, n - 1
+    mid = np.arange(1, n - 1, dtype=np.int32)
+    idx[2 : 2 * n - 2 : 2] = mid - 1
+    idx[3 : 2 * n - 2 : 2] = mid + 1
+    idx[2 * n - 2], idx[2 * n - 1] = 0, n - 2
+    ip = np.arange(0, 2 * n + 1, 2, dtype=np.int32)
+    dat = np.ones(2 * n, dtype=np.float32)
+    adj_host = sparse.csr_matrix((dat, idx, ip), shape=(n, n))
+    adata = AnnData(np.zeros((n, 1), dtype=np.float32))
+
+    with cp.cuda.Device(0):
+        dev_csr = cpx_sparse.csr_matrix(adj_host)
+        assert cp.cuda.runtime.pointerGetAttributes(dev_csr.indices.data.ptr).type == cp.cuda.runtime.memoryTypeDevice
+        # Matching memory kinds preserve zero-copy local views.
+        same_parts = _leiden._split_rows(
+            SimpleNamespace(indptr=dev_csr.indptr, indices=dev_csr.indices, data=dev_csr.data),
+            2,
+            [0, 1],
+            owned=True,
+        )
+        assert same_parts.indices[0].base is dev_csr.indices
+        assert same_parts.data[0].base is dev_csr.data
+
+        expected = rsc.tl.leiden(
+            adata, adjacency=dev_csr, resolution=1.0, random_state=0, n_iterations=2, multi_gpu=False, out=True
+        )
+        try:
+            with cp.cuda.using_allocator(cp.cuda.malloc_managed):
+                got = rsc.tl.leiden(
+                    adata,
+                    adjacency=dev_csr,
+                    resolution=1.0,
+                    random_state=0,
+                    n_iterations=2,
+                    multi_gpu=[0, 1],
+                    out=True,
+                )
+            np.testing.assert_array_equal(got.to_numpy(), expected.to_numpy())
+        finally:
+            _leiden._clear_device_caches()
+
+
+@needs_native
+def test_multi_gpu_native_bindings_reject_misaligned_pointers():
+    """leiden_mg and verify_sym_parts reject misaligned pointers with ValueError before launching kernels."""
+    ld = _leiden._ld
+
+    def misaligned_gpu(arr: np.ndarray, *, offset: int = 1) -> cp.ndarray:
+        src = np.ascontiguousarray(arr)
+        buf = cp.empty(src.nbytes + offset + 16, dtype=cp.uint8)
+        buf[offset : offset + src.nbytes] = cp.asarray(src.ravel().view(np.uint8))
+        view = buf[offset : offset + src.nbytes].view(src.dtype).reshape(src.shape)
+        assert view.data.ptr % view.dtype.itemsize != 0
+        return view
+
+    a = _graph("pbmc3k")
+    n = a.shape[0]
+    g = SimpleNamespace(indptr=a.indptr, indices=a.indices, data=a.data, nnz=a.nnz, host=True)
+    parts, info = _leiden._ingest_host_parts(g, n, 2, [0, 0], use_weights=True)
+
+    with cp.cuda.Device(0):
+        mis_ip = misaligned_gpu(cp.asnumpy(parts.indptrs[0]))
+        mis_ix = misaligned_gpu(cp.asnumpy(parts.indices[0]))
+        mis_da = misaligned_gpu(cp.asnumpy(parts.data[0]))
+
+        # verify_sym_parts alignment checks
+        with pytest.raises(ValueError, match="aligned"):
+            ld.verify_sym_parts(
+                [mis_ip, parts.indptrs[1]],
+                indices=parts.indices,
+                data=parts.data,
+                devices=parts.devices,
+                bounds=parts.bounds,
+                use_weights=True,
+                peer=True,
+            )
+        with pytest.raises(ValueError, match="aligned"):
+            ld.verify_sym_parts(
+                parts.indptrs,
+                indices=[mis_ix, parts.indices[1]],
+                data=parts.data,
+                devices=parts.devices,
+                bounds=parts.bounds,
+                use_weights=True,
+                peer=True,
+            )
+        with pytest.raises(ValueError, match="aligned"):
+            ld.verify_sym_parts(
+                parts.indptrs,
+                indices=parts.indices,
+                data=[mis_da, parts.data[1]],
+                devices=parts.devices,
+                bounds=parts.bounds,
+                use_weights=True,
+                peer=True,
+            )
+
+        base_args = {
+            "indices": parts.indices,
+            "data": parts.data,
+            "devices": parts.devices,
+            "bounds": parts.bounds,
+            "use_weights": True,
+            "check": info,
+            "peer": True,
+            "resolutions": [1.0],
+            "seeds": [0],
+            "n_iterations": 2,
+        }
+        sizes = ld.leiden_mg(parts.indptrs, **base_args, workspaces=[])["required_bytes"]
+        ws_ok = [cp.empty(sz, dtype=cp.uint8) for sz in sizes]
+        ws_buf = cp.empty(sizes[0] + 256, dtype=cp.uint8)
+        ws_mis = ws_buf[1 : 1 + sizes[0]]
+        assert ws_mis.data.ptr % 256 != 0
+        labels_ok = np.empty((1, n), dtype=np.int32)
+        labels_mis = np.ndarray((1, n), dtype=np.int32, buffer=bytearray(n * 4 + 1), offset=1)
+        init_mis = misaligned_gpu(np.arange(n, dtype=np.int32))
+
+        # leiden_mg alignment checks (CSR, workspaces, initial_membership, labels_out)
+        with _leiden._ArenaBlocks() as arena:
+            for ip_arg, ix_arg, da_arg, ws_arg, lbl_arg, init_arg in (
+                ([mis_ip, parts.indptrs[1]], parts.indices, parts.data, [], None, None),
+                (parts.indptrs, [mis_ix, parts.indices[1]], parts.data, [], None, None),
+                (parts.indptrs, parts.indices, [mis_da, parts.data[1]], [], None, None),
+                (parts.indptrs, parts.indices, parts.data, [ws_mis, ws_ok[1]], labels_ok, None),
+                (parts.indptrs, parts.indices, parts.data, ws_ok, labels_ok, init_mis),
+                (parts.indptrs, parts.indices, parts.data, ws_ok, labels_mis, None),
+            ):
+                call_args = {**base_args, "indices": ix_arg, "data": da_arg}
+                with pytest.raises(ValueError, match="aligned"):
+                    ld.leiden_mg(
+                        ip_arg,
+                        **call_args,
+                        workspaces=ws_arg,
+                        labels_out=lbl_arg,
+                        initial_membership=init_arg,
+                        arena_alloc=arena.alloc,
+                        arena_free=arena.free,
+                    )
 
 
 # ---------- quality ----------

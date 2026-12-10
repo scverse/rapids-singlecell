@@ -2536,6 +2536,12 @@ inline void register_ingest(nb::module_& m) {
                 check_gpu_array_device(indptrs[p], devices[p], "indptrs");
                 check_gpu_array_device(indices[p], devices[p], "indices");
                 check_gpu_array_device(data[p], devices[p], "data");
+                if (indptrs[p].size() > 0)
+                    check_ptr_alignment(indptrs[p].data(), alignof(i64),
+                                        "indptrs");
+                if (indices[p].size() > 0)
+                    check_ptr_alignment(indices[p].data(), alignof(int),
+                                        "indices");
                 if (check_data_is_f32(data[p]) != f32)
                     throw std::invalid_argument(
                         "leiden: verify_sym_parts mixed data dtypes");

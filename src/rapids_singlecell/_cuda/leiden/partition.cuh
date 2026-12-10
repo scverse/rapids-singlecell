@@ -340,8 +340,8 @@ __global__ void part_count_seg_slabs_kernel(const i64* __restrict__ edge_prefix,
                                             const i64* __restrict__ seg_b,
                                             int n_segs, int P, i64 cost_cap,
                                             int* __restrict__ seg_cnt) {
-    const int stride = static_cast<int>(gridDim.x * blockDim.x);
-    for (int j = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 j = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
          j < n_segs; j += stride) {
         i64 s0 = seg_a[j];
         const i64 hi = seg_b[j];
@@ -358,8 +358,8 @@ __global__ void part_fill_seg_slabs_kernel(
     const i64* __restrict__ edge_prefix, const i64* __restrict__ seg_a,
     const i64* __restrict__ seg_b, const int* __restrict__ seg_off, int n_segs,
     int P, i64 cost_cap, i64* __restrict__ out_s0, i64* __restrict__ out_s1) {
-    const int stride = static_cast<int>(gridDim.x * blockDim.x);
-    for (int j = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 j = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
          j < n_segs; j += stride) {
         i64 s0 = seg_a[j];
         const i64 hi = seg_b[j];

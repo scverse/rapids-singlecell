@@ -1005,11 +1005,12 @@ def _split_rows(
                 local_ip = np.ascontiguousarray(indptr[r0 : r1 + 1] - e0, dtype=np.int64)
                 offsets = cp.empty(local_ip.size, dtype=cp.int64)
                 _copy_to_device(local_ip, offsets)
+                target_mem_type = _cuda_memory_type(offsets)
                 columns = graph.indices[e0:e1]
                 if not host and columns.device.id not in devices and columns.dtype == np.int64:
                     columns = _copy_to_gpu(columns, device)
-                idx = _rows_on(columns, device, view=owned, narrow_n=n)
-                dat = _rows_on(graph.data[e0:e1], device, view=owned)
+                idx = _rows_on(columns, device, view=owned, narrow_n=n, mem_type=target_mem_type)
+                dat = _rows_on(graph.data[e0:e1], device, view=owned, mem_type=target_mem_type)
                 chk = None
                 if check_weights is not None:
                     chk = _ld.ingest_check(
@@ -1083,7 +1084,21 @@ def _ingest_host_parts(graph, n, n_parts, devices, *, use_weights):
     return parts, info
 
 
-def _rows_on(array, device: int, *, view: bool, narrow_n=None) -> cp.ndarray:
+def _cuda_memory_type(array: cp.ndarray) -> int | None:
+    """CUDA pointer memory type of a non-empty CuPy array, or None if empty/null."""
+    if array.size == 0 or array.data.ptr == 0:
+        return None
+    return cp.cuda.runtime.pointerGetAttributes(array.data.ptr).type
+
+
+def _rows_on(
+    array,
+    device: int,
+    *,
+    view: bool,
+    narrow_n=None,
+    mem_type: int | None = None,
+) -> cp.ndarray:
     """A partition's entries on its device: a view of user-owned device input there, else a copy."""
     dtype = np.int32 if narrow_n is not None else array.dtype
     if array.shape[0] == 0:  # a slice: new empty arrays report CUDA memory also under a managed allocator
@@ -1100,7 +1115,9 @@ def _rows_on(array, device: int, *, view: bool, narrow_n=None) -> cp.ndarray:
         if array.dtype != dtype:
             array, view = array.astype(dtype), True  # a fresh copy
         if array.device.id == device:
-            return array if view else array.copy()
+            if view and (mem_type is None or _cuda_memory_type(array) == mem_type):
+                return array
+            return array.copy()
     return _copy_to_gpu(array, device)
 
 

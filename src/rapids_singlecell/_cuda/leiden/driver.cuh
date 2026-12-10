@@ -814,10 +814,10 @@ using optional_gpu_array = std::optional<nb::ndarray<T, nb::c_contig>>;
 using host_labels = std::optional<
     nb::ndarray<int, nb::numpy, nb::ndim<2>, nb::c_contig, nb::device::cpu>>;
 
-struct RestoreDevice {
+struct ScopedDeviceRestore {
     int prev = 0;
     bool switched = false;
-    ~RestoreDevice() {
+    ~ScopedDeviceRestore() {
         if (switched) cudaSetDevice(prev);
     }
 };
@@ -844,7 +844,7 @@ inline ArenaGrower python_grower(nb::handle alloc, nb::handle free, int device,
         cudaError_t sync_err = cudaSuccess;
         const char* err_what = nullptr;
         if (sync) {
-            RestoreDevice restore;
+            ScopedDeviceRestore restore;
             sync_err = cudaGetDevice(&restore.prev);
             if (sync_err != cudaSuccess) {
                 err_what = "leiden: current device";
@@ -873,7 +873,7 @@ inline ArenaGrower python_grower(nb::handle alloc, nb::handle free, int device,
     g.free_nothrow = [free, device, sync](void* p) noexcept {
         try {
             if (sync) {
-                RestoreDevice restore;
+                ScopedDeviceRestore restore;
                 if (cudaGetDevice(&restore.prev) == cudaSuccess) {
                     if (restore.prev != device &&
                         cudaSetDevice(device) == cudaSuccess) {

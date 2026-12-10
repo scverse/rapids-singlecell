@@ -2689,6 +2689,10 @@ inline nb::dict call_leiden_mg(
         check_gpu_array_device(indptrs[p], devices[p], "indptrs");
         check_gpu_array_device(indices[p], devices[p], "indices");
         check_gpu_array_device(data[p], devices[p], "data");
+        if (indptrs[p].size() > 0)
+            check_ptr_alignment(indptrs[p].data(), alignof(i64), "indptrs");
+        if (indices[p].size() > 0)
+            check_ptr_alignment(indices[p].data(), alignof(int), "indices");
         if (check_data_is_f32(data[p]) != data_f32)
             throw std::invalid_argument(
                 "leiden_mg: all partitions must share the same data dtype");
@@ -2732,9 +2736,16 @@ inline nb::dict call_leiden_mg(
             if (workspaces[p].ndim() != 1)
                 throw std::invalid_argument(
                     "leiden_mg: workspaces[p] must be a 1-D GPU array");
+            if (workspaces[p].size() > 0)
+                check_ptr_alignment(workspaces[p].data(), kAlign, "workspaces");
         }
     }
-    if (init) check_gpu_array_device(*init, devices[0], "initial_membership");
+    if (init) {
+        check_gpu_array_device(*init, devices[0], "initial_membership");
+        if (init->size() > 0)
+            check_ptr_alignment(init->data(), alignof(int),
+                                "initial_membership");
+    }
     if (run != labels_out.has_value())
         throw std::invalid_argument("workspaces and labels_out go together");
     if (labels_out &&
@@ -2742,6 +2753,8 @@ inline nb::dict call_leiden_mg(
          static_cast<i64>(labels_out->shape(1)) != n))
         throw std::invalid_argument(
             "labels_out must have shape (len(resolutions), n)");
+    if (labels_out && labels_out->size() > 0)
+        check_ptr_alignment(labels_out->data(), alignof(int), "labels_out");
     if (init && static_cast<i64>(init->size()) != n)
         throw std::invalid_argument("initial_membership must have n entries");
     DriverInput in;
@@ -2994,10 +3007,11 @@ inline void register_mg(nb::module_& m) {
                 throw std::invalid_argument("leiden: invalid CUDA device");
             }
             const std::size_t n_segs_sz = seg_lens.size();
-            if (n_segs_sz >
-                static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-                throw std::invalid_argument(
-                    "leiden: seg_lens length exceeds int32 range");
+            constexpr std::size_t kMaxTestPlanSegs =
+                static_cast<std::size_t>(std::numeric_limits<int>::max() / 2);
+            if (n_segs_sz > kMaxTestPlanSegs) {
+                throw nb::value_error(
+                    "leiden: seg_lens length exceeds safe int32 range");
             }
             const int n_segs = static_cast<int>(n_segs_sz);
             const bool is_gpu = is_gpu_device_type(seg_lens.device_type());
@@ -3007,6 +3021,9 @@ inline void register_mg(nb::module_& m) {
             }
             if (is_gpu) {
                 check_gpu_array_device(seg_lens, device, "seg_lens");
+            }
+            if (n_segs > 0) {
+                check_ptr_alignment(seg_lens.data(), alignof(i64), "seg_lens");
             }
 
             RestoreDevice restore;
