@@ -453,7 +453,7 @@ def _leiden_rsc(
     source = _input_device(adjacency)
     with _cuda_memory_errors():
         with cp.cuda.Device(home if source is None else source):
-            csr = _as_csr(adjacency)
+            csr = _as_csr(adjacency, use_weights=use_weights)
         if source not in (None, home):
             csr = X_to_GPU(csr, device=home)
         n = csr.shape[0]
@@ -776,7 +776,7 @@ def _as_contiguous_cupy_sparse(mat, *, match_index_dtype: bool = False):
         return out
 
 
-def _as_csr(adjacency):
+def _as_csr(adjacency, *, use_weights: bool = True):
     """CSR with float weights, kept on the host or device it lives on."""
     if isinstance(adjacency, DaskArray):
         msg = "flavor='rsc' does not support Dask arrays as adjacency input."
@@ -816,8 +816,19 @@ def _as_csr(adjacency):
         msg = "leiden: an empty CSR must have no stored entries and an all-zero indptr"
         raise ValueError(msg)
     if csr.dtype not in (np.float32, np.float64):
+        data = csr.data
+        if data.dtype.kind == "f" and data.dtype.itemsize > 4:
+            if use_weights:
+                if np.any(~np.isfinite(data)) or np.any(data < 0):
+                    msg = "adjacency weights must be finite and non-negative."
+                    raise ValueError(msg)
+                data = data.astype(np.float64)
+            else:
+                data = (data != 0).astype(np.float32)
+        else:
+            data = data.astype(np.float32)
         # Sparse astype may coalesce duplicates before we validate or count them.
-        csr = type(csr)((csr.data.astype(np.float32), csr.indices, csr.indptr), shape=csr.shape)
+        csr = type(csr)((data, csr.indices, csr.indptr), shape=csr.shape)
     return csr
 
 

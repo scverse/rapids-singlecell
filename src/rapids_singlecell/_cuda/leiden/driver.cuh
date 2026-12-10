@@ -943,8 +943,10 @@ inline DriverResult call_leiden(
         throw std::invalid_argument("a run needs arena_alloc and arena_free");
     const ArenaGrower grower = python_grower(arena_alloc, arena_free, device);
     in.grow = &grower;
-    nb::gil_scoped_release release;
     const auto s = (cudaStream_t)stream;
+    std::optional<CupyStreamScope> stream_scope;
+    if (workspace) stream_scope.emplace(s);
+    nb::gil_scoped_release release;
     return run_synced(s, [&] {
         DriverResult r = run_leiden(in, dp, s);
         if (r.status == "ok")

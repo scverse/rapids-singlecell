@@ -1345,6 +1345,51 @@ def test_invalid_weights(adata_neighbors, bad):
 
 
 @needs_native
+def test_longdouble_weights_validated_before_narrowing():
+    """Extended-precision weights validate finiteness and sign before narrowing."""
+    bad_values = [np.longdouble("-1e-100"), np.longdouble("nan"), np.longdouble("inf")]
+    if np.finfo(np.longdouble).minexp < -1022:
+        bad_values.append(np.longdouble("-1e-400"))
+
+    adata = AnnData(np.zeros((2, 1), dtype=np.float32))
+    for bad in bad_values:
+        adata.obsp["connectivities"] = sparse.csr_matrix(
+            (np.array([bad, bad], dtype=np.longdouble), np.array([1, 0], dtype=np.int32), np.array([0, 1, 2])),
+            shape=(2, 2),
+        )
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            rsc.tl.leiden(adata, use="obsp.connectivities", out=True)
+
+    # Unweighted mode preserves nonzero extended-precision entries without failing.
+    adata.obsp["connectivities"] = sparse.csr_matrix(
+        (
+            np.array([np.longdouble("-1e-100"), np.longdouble("-1e-100")], dtype=np.longdouble),
+            np.array([1, 0], dtype=np.int32),
+            np.array([0, 1, 2]),
+        ),
+        shape=(2, 2),
+    )
+    unweighted = rsc.tl.leiden(adata, use="obsp.connectivities", use_weights=False, out=True)
+    assert unweighted.tolist() == ["0", "0"]
+
+    # Positive sub-fp32 values in longdouble stay nonzero when narrowed to fp64.
+    pos_tiny_ld = sparse.csr_matrix(
+        (
+            np.array([np.longdouble("1e-100"), np.longdouble("1e-100")], dtype=np.longdouble),
+            np.array([1, 0], dtype=np.int32),
+            np.array([0, 1, 2]),
+        ),
+        shape=(2, 2),
+    )
+    adata.obsp["ld"] = pos_tiny_ld
+    adata.obsp["f64"] = pos_tiny_ld.astype(np.float64)
+    pd.testing.assert_extension_array_equal(
+        rsc.tl.leiden(adata, use="obsp.ld", out=True),
+        rsc.tl.leiden(adata, use="obsp.f64", out=True),
+    )
+
+
+@needs_native
 @pytest.mark.parametrize("device", [False, True])
 def test_non_canonical_input(device):
     """Unsorted rows and duplicate entries (as stored) give the result of the
@@ -2353,6 +2398,160 @@ def test_streams_and_allocators():
         assert_same(native(a, [0.5, 1.0]), expected)
     finally:
         cp.cuda.set_allocator(allocator)
+
+
+@needs_native
+def test_canonicalize_explicit_stream_memory_async_pool():
+    """canonicalize scopes internal CuPy allocations to its explicit stream under MemoryAsyncPool."""
+    pool = cp.cuda.MemoryAsyncPool()
+    s_prep = cp.cuda.Stream(non_blocking=True)
+    s_exec = cp.cuda.Stream(non_blocking=True)
+    s_other = cp.cuda.Stream(non_blocking=True)
+    cases = [
+        # Unsorted rows with duplicates (exercises scratch + indices_out + canon_sum_kernel).
+        (
+            np.array([0, 4, 7, 10], dtype=np.int64),
+            np.array([2, 1, 2, 0, 2, 0, 0, 1, 0, 1], dtype=np.int32),
+            np.array([1.5, 2.0, 0.5, 3.0, 4.0, 1.0, 2.5, 1.0, 0.5, 2.0], dtype=np.float64),
+            np.array([0, 3, 5, 7], dtype=np.int64),
+            np.array([0, 1, 2, 0, 2, 0, 1], dtype=np.int32),
+            np.array([3.0, 2.0, 2.0, 3.5, 4.0, 0.5, 3.0], dtype=np.float64),
+        ),
+        # Unsorted rows without duplicates (exercises scratch + canon_gather_kernel).
+        (
+            np.array([0, 2, 4, 5], dtype=np.int64),
+            np.array([2, 1, 2, 0, 0], dtype=np.int32),
+            np.array([1.25, 0.75, 2.5, 0.5, 3.0], dtype=np.float32),
+            np.array([0, 2, 4, 5], dtype=np.int64),
+            np.array([1, 2, 0, 2, 0], dtype=np.int32),
+            np.array([0.75, 1.25, 0.5, 2.5, 3.0], dtype=np.float32),
+        ),
+        # Empty input (exercises early/zero-nnz path).
+        (
+            np.array([0, 0, 0], dtype=np.int64),
+            np.array([], dtype=np.int32),
+            np.array([], dtype=np.float32),
+            np.array([0, 0, 0], dtype=np.int64),
+            np.array([], dtype=np.int32),
+            np.array([], dtype=np.float32),
+        ),
+    ]
+    with cp.cuda.using_allocator(pool.malloc):
+        try:
+            for ip_h, ix_h, dat_h, exp_ip, exp_ix, exp_dat in cases:
+                with s_prep:
+                    ip_d = cp.asarray(ip_h)
+                    ix_d = cp.asarray(ix_h)
+                    dat_d = cp.asarray(dat_h)
+                s_prep.synchronize()
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    with s_other:
+                        out_ip, out_ix, out_dat = _leiden._ld.canonicalize(
+                            ip_d, indices=ix_d, data=dat_d, stream=s_exec.ptr
+                        )
+                        assert cp.cuda.get_current_stream().ptr == s_other.ptr
+                assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+                s_exec.synchronize()
+                np.testing.assert_array_equal(cp.asnumpy(out_ip), exp_ip)
+                np.testing.assert_array_equal(cp.asnumpy(out_ix), exp_ix)
+                np.testing.assert_array_equal(cp.asnumpy(out_dat), exp_dat)
+                # Also verify stream=0 (legacy NULL stream) while s_other is current.
+                with s_other:
+                    null_ip, null_ix, null_dat = _leiden._ld.canonicalize(ip_d, indices=ix_d, data=dat_d, stream=0)
+                    assert cp.cuda.get_current_stream().ptr == s_other.ptr
+                cp.cuda.Stream.null.synchronize()
+                np.testing.assert_array_equal(cp.asnumpy(null_ip), exp_ip)
+                np.testing.assert_array_equal(cp.asnumpy(null_ix), exp_ix)
+                np.testing.assert_array_equal(cp.asnumpy(null_dat), exp_dat)
+                del out_ip, out_ix, out_dat, null_ip, null_ix, null_dat, ip_d, ix_d, dat_d
+            s_prep.synchronize()
+            s_exec.synchronize()
+            s_other.synchronize()
+            cp.cuda.Stream.null.synchronize()
+        finally:
+            pool.free_all_blocks()
+
+
+@needs_native
+def test_leiden_memory_async_pool_and_explicit_stream(adata_neighbors, monkeypatch):
+    """rsc.tl.leiden and _ld.leiden under MemoryAsyncPool satisfy 256-byte arena alignment and parity."""
+    ref = rsc.tl.leiden(adata_neighbors, out=True)
+    orig_alloc = _leiden._ArenaBlocks.alloc
+    alloc_ptrs = []
+
+    def spy_alloc(self, nbytes, device):
+        ptr = orig_alloc(self, nbytes, device)
+        alloc_ptrs.append(ptr)
+        return ptr
+
+    monkeypatch.setattr(_leiden._ArenaBlocks, "alloc", spy_alloc)
+
+    pool = cp.cuda.MemoryAsyncPool()
+    with cp.cuda.using_allocator(pool.malloc):
+        try:
+            got = rsc.tl.leiden(adata_neighbors, out=True)
+            pd.testing.assert_extension_array_equal(got, ref)
+            assert len(alloc_ptrs) > 0
+            assert all(ptr % 256 == 0 for ptr in alloc_ptrs)
+
+            # Direct _ld.leiden on an explicit nonblocking stream while another stream is current.
+            a = _graph("pbmc68k")
+            s_prep = cp.cuda.Stream(non_blocking=True)
+            s_exec = cp.cuda.Stream(non_blocking=True)
+            s_other = cp.cuda.Stream(non_blocking=True)
+            with s_prep:
+                ip_d = cp.asarray(a.indptr)
+                ix_d = cp.asarray(a.indices)
+                dat_d = cp.asarray(a.data)
+            s_prep.synchronize()
+            info = _leiden._ld.ingest_check(ip_d, indices=ix_d, data=dat_d, use_weights=True, stream=s_exec.ptr)
+            req = _leiden._ld.leiden(
+                ip_d,
+                indices=ix_d,
+                data=dat_d,
+                use_weights=True,
+                check=info,
+                resolutions=[1.0],
+                seeds=[0],
+                n_iterations=2,
+                stream=s_exec.ptr,
+            )["required_bytes"]
+            with s_exec:
+                ws = cp.empty(req, dtype=cp.uint8)
+            s_exec.synchronize()
+            labels = np.empty((1, a.shape[0]), dtype=np.int32)
+            alloc_ptrs.clear()
+            with _leiden._ArenaBlocks() as arena, s_other:
+                out = _leiden._ld.leiden(
+                    ip_d,
+                    indices=ix_d,
+                    data=dat_d,
+                    use_weights=True,
+                    check=info,
+                    workspace=ws,
+                    labels_out=labels,
+                    resolutions=[1.0],
+                    seeds=[0],
+                    n_iterations=2,
+                    stream=s_exec.ptr,
+                    arena_alloc=arena.alloc,
+                    arena_free=arena.free,
+                )
+                assert cp.cuda.get_current_stream().ptr == s_other.ptr
+                assert out["status"] == "ok"
+            s_exec.synchronize()
+            s_other.synchronize()
+            assert len(alloc_ptrs) > 0
+            assert all(ptr % 256 == 0 for ptr in alloc_ptrs)
+            expected = native(a, [1.0], seed=0)[0]
+            np.testing.assert_array_equal(labels[0], expected.membership)
+            del ws, ip_d, ix_d, dat_d
+            s_prep.synchronize()
+            s_exec.synchronize()
+            s_other.synchronize()
+        finally:
+            pool.free_all_blocks()
 
 
 @needs_native

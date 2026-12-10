@@ -1175,11 +1175,65 @@ inline bool check_csr_devices(const any_ro_array& indptr,
         "the GPU");
 }
 
+// Scopes CuPy's current thread-local stream to `s` when it differs from
+// `cupy.cuda.get_current_stream().ptr` (e.g. so `cp.empty` under
+// `MemoryAsyncPool` allocates and frees on `s`). Construct while holding the
+// GIL; destruction is noexcept and acquires the GIL if needed.
+class CupyStreamScope {
+   public:
+    explicit CupyStreamScope(cudaStream_t s) {
+        const auto target = reinterpret_cast<std::uintptr_t>(s);
+        nb::object cuda = nb::module_::import_("cupy").attr("cuda");
+        const auto cur = nb::cast<std::uintptr_t>(
+            cuda.attr("get_current_stream")().attr("ptr"));
+        if (target == cur) return;
+        nb::object stream_cls = cuda.attr("Stream");
+        nb::object ext;
+        if (target == 0) {
+            ext = stream_cls.attr("null");
+        } else if (nb::hasattr(stream_cls, "from_external")) {
+            nb::object ns =
+                nb::module_::import_("types").attr("SimpleNamespace");
+            nb::object wrap =
+                ns("__cuda_stream__"_a = nb::cpp_function(
+                       [target]() { return nb::make_tuple(0, target); }));
+            ext = stream_cls.attr("from_external")(wrap);
+        } else {
+            ext = cuda.attr("ExternalStream")(target);
+        }
+        ext.attr("__enter__")();
+        stream_ = std::move(ext);
+    }
+
+    ~CupyStreamScope() noexcept {
+        if (!stream_.is_valid()) return;
+        try {
+            nb::gil_scoped_acquire gil;
+            nb::error_scope err;
+            try {
+                stream_.attr("__exit__")(nb::none(), nb::none(), nb::none());
+            } catch (nb::python_error& e) {
+                e.discard_as_unraisable(stream_);
+            }
+            stream_.reset();
+        } catch (...) {
+        }
+    }
+
+    CupyStreamScope(const CupyStreamScope&) = delete;
+    CupyStreamScope& operator=(const CupyStreamScope&) = delete;
+
+   private:
+    nb::object stream_;
+};
+
 template <typename WI>
 nb::tuple canonicalize_impl(IdxPtr ip, const std::vector<i64>& raw, IdxPtr ix,
                             const WI* wdata, i64 n, i64 nnz, i64 cap,
                             double scale, double lossy_threshold,
                             cudaStream_t s) {
+    // Scope internal CuPy allocations/frees (e.g. MemoryAsyncPool) to `s`.
+    CupyStreamScope stream_scope(s);
     // The active CuPy allocator may differ from the input (CUDA or CUDA
     // managed). Its output pointers are GPU-accessible.
     auto empty = nb::module_::import_("cupy").attr("empty");
