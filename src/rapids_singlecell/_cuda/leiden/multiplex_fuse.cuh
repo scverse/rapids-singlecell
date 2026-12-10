@@ -706,14 +706,70 @@ inline NdArrayT mpx_cast_ndarray_track_gpu_convert(
     if (nb::try_cast<NdArrayT>(obj, out, /*convert=*/false)) {
         return out;
     }
+
+    bool src_is_gpu = false;
+    int src_dev_type = 0;
+    int src_dev_id = cur_dev;
+    {
+        nb::ndarray<nb::ro> raw_view;
+        if (nb::try_cast<nb::ndarray<nb::ro>>(obj, raw_view,
+                                              /*convert=*/false)) {
+            const int rdt = raw_view.device_type();
+            if (is_gpu_device_type(rdt)) {
+                src_is_gpu = true;
+                src_dev_type = rdt;
+                src_dev_id = raw_view.device_id();
+            }
+        }
+    }
+    if (!src_is_gpu && nb::hasattr(obj, "__dlpack_device__")) {
+        nb::object dev_obj = obj.attr("__dlpack_device__")();
+        if (nb::isinstance<nb::tuple>(dev_obj) ||
+            nb::isinstance<nb::list>(dev_obj)) {
+            nb::sequence dev_seq = nb::borrow<nb::sequence>(dev_obj);
+            int rdt = 0;
+            int rid = cur_dev;
+            if (nb::len(dev_seq) >= 2 && nb::try_cast<int>(dev_seq[0], rdt) &&
+                nb::try_cast<int>(dev_seq[1], rid) && is_gpu_device_type(rdt)) {
+                src_is_gpu = true;
+                src_dev_type = rdt;
+                src_dev_id = rid;
+            }
+        }
+    }
+    if (!src_is_gpu && nb::hasattr(obj, "__cuda_array_interface__")) {
+        src_is_gpu = true;
+        src_dev_type = nb::device::cuda::value;
+        src_dev_id = cur_dev;
+    }
+
+    bool has_pre_stream = false;
+    cudaStream_t pre_stream = nullptr;
+    if (src_is_gpu) {
+        const int query_dev =
+            (src_dev_type == nb::device::cuda::value && src_dev_id >= 0)
+                ? src_dev_id
+                : cur_dev;
+        pre_stream = mpx_producer_stream_for_obj(obj, query_dev);
+        has_pre_stream = true;
+        if (src_dev_type == nb::device::cuda::value && src_dev_id != cur_dev) {
+            throw std::invalid_argument(
+                std::string("leiden: ") + name + " is on CUDA device " +
+                std::to_string(src_dev_id) + ", expected current device " +
+                std::to_string(cur_dev));
+        }
+    }
+
     out = nb::cast<NdArrayT>(obj);
     const int dt = out.device_type();
     if (is_gpu_device_type(dt)) {
         if (dt == nb::device::cuda::value && out.device_id() != cur_dev) {
             return out;
         }
-        mpx_record_producer_stream(producer_streams,
-                                   mpx_producer_stream_for_obj(obj, cur_dev));
+        const cudaStream_t prod_s =
+            has_pre_stream ? pre_stream
+                           : mpx_producer_stream_for_obj(obj, cur_dev);
+        mpx_record_producer_stream(producer_streams, prod_s);
     }
     return out;
 }

@@ -3034,6 +3034,30 @@ def test_multiplex_unknown_gpu_producer_rejected_and_torch_subclass_dispatch(mon
     with pytest.raises(ValueError, match="Cannot determine producer CUDA stream"):
         ld.multiplex_leiden(ip2, ix2, da2, k_norm2, alpha, 0, 0, ForeignGPUWrapper(init2_strided), labels2, 0)
 
+    # Misaligned foreign GPU wrapper must be rejected BEFORE nanobind implicit conversion
+    # so no misaligned GPU kernel is launched and the CUDA context stays clean.
+    mis_buf = cp.zeros(32, dtype="u1")
+    mis_w = cp.ndarray((2,), dtype="f8", memptr=mis_buf.data + 1, strides=(16,))
+    mis_w_contig = cp.ndarray((2,), dtype="f8", memptr=mis_buf.data + 1)
+    mis_i32 = cp.ndarray((2,), dtype="i4", memptr=mis_buf.data + 1, strides=(8,))
+    k_out2 = cp.empty(2, dtype=cp.float64)
+
+    with pytest.raises(ValueError, match="Cannot determine producer CUDA stream"):
+        ld.multiplex_fuse([(ip2, ix2, ForeignGPUWrapper(mis_w), True, 1.0, 0)], 2, 0)
+    cp.cuda.runtime.deviceSynchronize()
+
+    with pytest.raises(ValueError, match="Cannot determine producer CUDA stream"):
+        ld.multiplex_leiden(ip2, ix2, da2, k_norm2, alpha, 0, 0, ForeignGPUWrapper(mis_i32), labels2, 0)
+    cp.cuda.runtime.deviceSynchronize()
+
+    with pytest.raises(TypeError, match="C-contiguous"):
+        ld.multiplex_layer_stats(ip2, ix2, ForeignGPUWrapper(mis_w), True, k_out2, 0)
+    cp.cuda.runtime.deviceSynchronize()
+
+    with pytest.raises(ValueError, match="aligned"):
+        ld.multiplex_layer_stats(ip2, ix2, ForeignGPUWrapper(mis_w_contig), True, k_out2, 0)
+    cp.cuda.runtime.deviceSynchronize()
+
     if not torch_was_loaded:
         assert "torch" not in sys.modules
 
