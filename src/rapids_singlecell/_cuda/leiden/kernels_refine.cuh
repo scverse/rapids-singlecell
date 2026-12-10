@@ -37,28 +37,16 @@ __device__ __forceinline__ i64 refine_ord(u64 ctx_order, int v, bool flipped) {
     return order_key(order_f(ctx_order, v), flipped);
 }
 
-// refine_vertex_ok: whether v, in move community S, may be merged by the
-// refinement (the vertex condition of the refinement). ext_v = W(v, S - v)
-// (exact int64), K_S = the summed node weight of S (v included), k_v = v's node
-// weight, lam = lambda_hat (pen(K, make_mult(k, lam)) = lambda_hat * k * K).
-// Implemented: ext_v >= pen(K_S - k_v, make_mult(k_v, lam)), the set R of
-// Traag et al. 2019, Algorithm A.2 line 34 (MergeNodesSubset: E(v, S - v) >=
-// gamma ||v|| (||S|| - ||v||), for modularity ||v|| = k_v and gamma rescaled
-// by 2m, Appendix A eq. (A5)), as NetworKit ParallelLeiden.cpp:435-436
-// (R-Set Condition).
-__device__ __forceinline__ bool refine_vertex_ok(i64 ext_v, i64 K_S, i64 k_v,
-                                                 double lam) {
-    return ext_v >= pen(K_S - k_v, make_mult(k_v, lam));
-}
-
-// R1: ext_v and the vertex test U_v (refine_vertex_ok). Strided warp-per-row
-// eliminates consecutive-row hub bunching; heavy rows (> kHeavyRowDeg) split
-// across CTAs via refine_ext_u_heavy_kernel.
+// R1: ext_v = W(v, S - v). The vertex may merge when its edges to the
+// rest of S meet the null-model expectation (Traag et al., Algorithm A.2).
+// Strided warp-per-row eliminates consecutive-row hub bunching; heavy rows
+// (> kHeavyRowDeg) split across CTAs via refine_ext_u_heavy_kernel.
 template <WKind K>
 __global__ void refine_ext_u_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices, EdgeW<K> w,
     const i64* __restrict__ khat, const int* __restrict__ S,
-    const i64* __restrict__ KS, i64 n, i64 C_host,
+    const i64* __restrict__ KS, const Strength* __restrict__ kstr,
+    const Strength* __restrict__ KSstr, i64 n, i64 C_host,
     const i64* __restrict__ C_dev, double lam, bool split_heavy,
     i64* __restrict__ ext, unsigned char* __restrict__ U, int* __restrict__ SU,
     Control* ctl) {
@@ -67,13 +55,20 @@ __global__ void refine_ext_u_kernel(
     const i64 warp0 =
         static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
+    const bool directed = kstr != nullptr;
     for (i64 v = warp0; v < n; v += nwarps) {
-        const i64 b = indptr[v], e = indptr[v + 1];
         int s = S[v];
         if (s < 0 || s >= C) {
-            if (lane == 0) atomicOr(&ctl->flags, kFlagBadLabel);
-            s = -1;
+            if (lane == 0) {
+                atomicOr(&ctl->flags, kFlagBadLabel);
+                ext[v] = 0;
+                U[v] = 0;
+                SU[v] = -1;
+            }
+            continue;
         }
+        const i64 b = indptr[v];
+        const i64 e = indptr[v + 1];
         if (split_heavy && e - b > kHeavyRowDeg) {
             if (lane == 0) {
                 ext[v] = 0;
@@ -83,19 +78,20 @@ __global__ void refine_ext_u_kernel(
             continue;
         }
         i64 acc = 0;
-        if (s >= 0) {
-            for (i64 j = b + lane; j < e; j += kWarp) {
-                const int u = __ldcs(&indices[j]);
-                if (u == v) continue;
-                const i64 x = w.cs(j);
-                if (x > 0 && S[u] == s) acc += x;
-            }
+        for (i64 j = b + lane; j < e; j += kWarp) {
+            const int u = __ldcs(&indices[j]);
+            if (u == v) continue;
+            const i64 x = w.cs(j);
+            if (x > 0 && S[u] == s) acc += x;
         }
         acc = warp_sum(acc);
         if (lane == 0) {
             ext[v] = acc;
-            bool u_ok = false;
-            if (s >= 0) u_ok = refine_vertex_ok(acc, KS[s], khat[v], lam);
+            const bool u_ok =
+                directed
+                    ? acc >= pen(kstr ? KSstr[s] - kstr[v] : Strength{0, 0},
+                                 make_mult<true>(kstr[v], lam))
+                    : acc >= pen(KS[s] - khat[v], make_mult(khat[v], lam));
             U[v] = u_ok ? 1 : 0;
             SU[v] = u_ok ? s : -1;  // R2's neighbour test in one gather
         }
@@ -144,18 +140,24 @@ __global__ void refine_ext_u_heavy_kernel(
 __global__ void refine_ext_u_heavy_finish_kernel(
     const i64* __restrict__ indptr, const i64* __restrict__ khat,
     const int* __restrict__ S, const i64* __restrict__ KS,
+    const Strength* __restrict__ kstr, const Strength* __restrict__ KSstr,
     const i64* __restrict__ ext, i64 n, i64 C_host,
     const i64* __restrict__ C_dev, double lam, unsigned char* __restrict__ U,
     int* __restrict__ SU) {
     const i64 C = C_dev ? *C_dev : C_host;
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    const bool directed = kstr != nullptr;
     for (i64 v = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; v < n;
          v += stride) {
         if (indptr[v + 1] - indptr[v] <= kHeavyRowDeg) continue;
         const int s = S[v];
         bool u_ok = false;
-        if (s >= 0 && s < C)
-            u_ok = refine_vertex_ok(ext[v], KS[s], khat[v], lam);
+        if (s >= 0 && s < C) {
+            u_ok = directed ? ext[v] >= pen(KSstr[s] - kstr[v],
+                                            make_mult<true>(kstr[v], lam))
+                            : ext[v] >=
+                                  pen(KS[s] - khat[v], make_mult(khat[v], lam));
+        }
         U[v] = u_ok ? 1 : 0;
         SU[v] = u_ok ? s : -1;
     }
@@ -163,13 +165,14 @@ __global__ void refine_ext_u_heavy_finish_kernel(
 
 // R2: hn_v = argmax of (key, -u), key = w_vu - pen_v(k_u) >= 0, over counted U
 // neighbours u in S_v (SU = U_u ? S_u : -1); v if U_v fails or there is none.
-template <WKind K>
+template <WKind K, bool Directed>
 __global__ void refine_choose_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices, EdgeW<K> w,
-    const i64* __restrict__ khat, const int* __restrict__ S,
-    const unsigned char* __restrict__ U, const int* __restrict__ SU, i64 n,
-    double lam, bool split_heavy, int* __restrict__ hn, int* __restrict__ root,
-    i64* __restrict__ best_key, int* __restrict__ best_u) {
+    const i64* __restrict__ khat, const Strength* __restrict__ kstr,
+    const int* __restrict__ S, const unsigned char* __restrict__ U,
+    const int* __restrict__ SU, i64 n, double lam, bool split_heavy,
+    int* __restrict__ hn, int* __restrict__ root, i64* __restrict__ best_key,
+    int* __restrict__ best_u) {
     const int lane = threadIdx.x & (kWarp - 1);
     const i64 warp0 =
         static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
@@ -182,7 +185,8 @@ __global__ void refine_choose_kernel(
             }
             continue;
         }
-        const i64 b = indptr[v], e = indptr[v + 1];
+        const i64 b = indptr[v];
+        const i64 e = indptr[v + 1];
         if (split_heavy && e - b > kHeavyRowDeg) {
             if (lane == 0) {
                 hn[v] = static_cast<int>(v);
@@ -193,7 +197,11 @@ __global__ void refine_choose_kernel(
             continue;
         }
         const int s = S[v];
-        const Mult mq = make_mult(khat[v], lam);
+        PenaltyMult<Directed> mv{};
+        if (lane == 0)
+            mv = make_mult<Directed>(load_strength<Directed>(khat, kstr, v),
+                                     lam);
+        mv = warp_broadcast(mv, 0);
         i64 bk = -1;       // best key (valid keys are >= 0)
         int bv = INT_MAX;  // its vertex
         for (i64 j = b + lane; j < e; j += kWarp) {
@@ -201,7 +209,7 @@ __global__ void refine_choose_kernel(
             if (u == v || SU[u] != s) continue;  // S_u == S_v, U_u
             const i64 x = w.cs(j);
             if (x <= 0) continue;  // not counted
-            const i64 key = x - pen(khat[u], mq);
+            const i64 key = x - pen(load_strength<Directed>(khat, kstr, u), mv);
             if (key > bk || (key == bk && u < bv)) {
                 bk = key;
                 bv = u;
@@ -226,7 +234,8 @@ __global__ void refine_choose_kernel(
 
 __global__ void refine_choose_heavy_maxkey_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices,
-    RuntimeEdgeW w, const i64* __restrict__ khat, const int* __restrict__ S,
+    RuntimeEdgeW w, const i64* __restrict__ khat,
+    const Strength* __restrict__ kstr, const int* __restrict__ S,
     const unsigned char* __restrict__ U, const int* __restrict__ SU, i64 n,
     i64 nnz, double lam, i64* __restrict__ best_key) {
     __shared__ i64 s_rows[3];
@@ -234,6 +243,7 @@ __global__ void refine_choose_heavy_maxkey_kernel(
     const int tid = threadIdx.x;
     const int lane = tid & (kWarp - 1), wib = tid / kWarp;
     const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
+    const bool directed = kstr != nullptr;
     for (i64 t = blockIdx.x; t < ntiles; t += gridDim.x) {
         const i64 e0 = t * kHeavyTile;
         const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
@@ -241,14 +251,17 @@ __global__ void refine_choose_heavy_maxkey_kernel(
             indptr, n, e0, e1, s_rows, [&](i64 v, i64, i64, i64 sb, i64 se) {
                 if (!U[v]) return;
                 const int sv = S[v];
-                const Mult mq = make_mult(khat[v], lam);
+                const DirectedMult md =
+                    directed ? make_mult<true>(kstr[v], lam) : DirectedMult{};
+                const Mult mu = directed ? Mult{} : make_mult(khat[v], lam);
                 i64 bk = -1;
                 for (i64 j = sb + tid; j < se; j += blockDim.x) {
                     const int u = __ldcs(&indices[j]);
                     if (u == v || SU[u] != sv) continue;
                     const i64 x = w.cs(j);
                     if (x <= 0) continue;
-                    const i64 key = x - pen(khat[u], mq);
+                    const i64 key =
+                        x - (directed ? pen(kstr[u], md) : pen(khat[u], mu));
                     if (key > bk) bk = key;
                 }
                 bk = warp_max(bk);
@@ -267,7 +280,8 @@ __global__ void refine_choose_heavy_maxkey_kernel(
 
 __global__ void refine_choose_heavy_minu_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices,
-    RuntimeEdgeW w, const i64* __restrict__ khat, const int* __restrict__ S,
+    RuntimeEdgeW w, const i64* __restrict__ khat,
+    const Strength* __restrict__ kstr, const int* __restrict__ S,
     const unsigned char* __restrict__ U, const int* __restrict__ SU, i64 n,
     i64 nnz, double lam, const i64* __restrict__ best_key,
     int* __restrict__ best_u) {
@@ -276,6 +290,7 @@ __global__ void refine_choose_heavy_minu_kernel(
     const int tid = threadIdx.x;
     const int lane = tid & (kWarp - 1), wib = tid / kWarp;
     const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
+    const bool directed = kstr != nullptr;
     for (i64 t = blockIdx.x; t < ntiles; t += gridDim.x) {
         const i64 e0 = t * kHeavyTile;
         const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
@@ -285,14 +300,17 @@ __global__ void refine_choose_heavy_minu_kernel(
                 const i64 target = best_key[v];
                 if (target < 0) return;
                 const int sv = S[v];
-                const Mult mq = make_mult(khat[v], lam);
+                const DirectedMult md =
+                    directed ? make_mult<true>(kstr[v], lam) : DirectedMult{};
+                const Mult mu = directed ? Mult{} : make_mult(khat[v], lam);
                 int bv = INT_MAX;
                 for (i64 j = sb + tid; j < se; j += blockDim.x) {
                     const int u = __ldcs(&indices[j]);
                     if (u == v || SU[u] != sv) continue;
                     const i64 x = w.cs(j);
                     if (x <= 0) continue;
-                    const i64 key = x - pen(khat[u], mq);
+                    const i64 key =
+                        x - (directed ? pen(kstr[u], md) : pen(khat[u], mu));
                     if (key == target && u < bv) bv = u;
                 }
                 bv = warp_min(bv);
@@ -557,16 +575,16 @@ __global__ void tree_scatter_kernel(
 // extpre = W(prefix, S - prefix) (exact; the exclusive prefix sum of
 // ext - 2 inner, with inner_x = W(x, members before x) and inner_root = 0),
 // ks = K_S, kx = k_x, ix = inner_x = W(x, prefix), lam = lambda_hat.
-// Implemented: ix >= pen(kpre, make_mult(kx, lam)) (Delta H(x -> prefix) >= 0,
-// Traag et al. 2019, Algorithm A.2 line 38) and extpre >= pen(ks - kpre,
-// make_mult(kpre, lam)) (the prefix C is in T: E(C, S - C) >= gamma ||C||
-// (||S|| - ||C||), line 37), the two checks of the proof of Lemma 1 of pLeiden
-// (Gilbert & Madduri, IPDPS 2026, arXiv:2608.01503: "it verifies w'(v, Cx) >=
-// 0 and w'(Cx, B[Cx]) >= 0"); NetworKit ParallelLeiden.cpp:457 and 462-464.
-__device__ __forceinline__ bool refine_commit_ok(i64 kpre, i64 extpre, i64 ks,
-                                                 i64 kx, i64 ix, double lam) {
-    const bool gain = ix >= pen(kpre, make_mult(kx, lam));
-    const bool well = extpre >= pen(ks - kpre, make_mult(kpre, lam));
+// The gain of joining the prefix must be nonnegative, and the prefix must
+// remain sufficiently connected to the rest of S (Traag et al. 2019,
+// Algorithm A.2 lines 37-38; pLeiden, Lemma 1). For a directed graph the
+// expected edge mass across each cut uses the strengths in both directions.
+template <bool Directed>
+__device__ __forceinline__ bool refine_commit_ok(Strength kpre, i64 extpre,
+                                                 Strength ks, Strength kx,
+                                                 i64 ix, double lam) {
+    const bool gain = ix >= pen(kpre, make_mult<Directed>(kx, lam));
+    const bool well = extpre >= pen(ks - kpre, make_mult<Directed>(kpre, lam));
     return gain & well;
 }
 
@@ -601,13 +619,15 @@ __device__ __forceinline__ void refine_warp_sort(u64& key, int& val) {
 }
 
 // Thread per tree of <= 8 members: odd-even sort in registers, prefix walk.
+template <bool Directed>
 __global__ void tree_commit_thread_kernel(
     const int* __restrict__ tree_list, const int* __restrict__ tree_offset,
     const int* __restrict__ members, const unsigned char* __restrict__ flipped,
     const i64* __restrict__ khat, const i64* __restrict__ ext,
     const i64* __restrict__ inner, const int* __restrict__ S,
-    const i64* __restrict__ KS, double lam, u64 ctx_order, int* __restrict__ r,
-    Control* ctl) {
+    const i64* __restrict__ KS, const Strength* __restrict__ kstr,
+    const Strength* __restrict__ KSstr, double lam, u64 ctx_order,
+    int* __restrict__ r, Control* ctl) {
     const i64 count = ctl->tree_list_count[kTreeThread];
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -642,18 +662,20 @@ __global__ void tree_commit_thread_kernel(
             }
         }
         const int x0 = x[0];
-        const i64 ks = KS[S[x0]];
-        i64 kpre = khat[x0];
+        const auto ks = load_strength<Directed>(KS, KSstr, S[x0]);
+        auto kpre = load_strength<Directed>(khat, kstr, x0);
         i64 extpre = ext[x0] - 2 * inner[x0];
         bool open = true;
 #pragma unroll
         for (int k = 1; k < kTinyTree; ++k) {
             if (open && k < size) {
                 const int xk = x[k];
-                const i64 kx = khat[xk], ix = inner[xk];
-                if (refine_commit_ok(kpre, extpre, ks, kx, ix, lam)) {
+                const auto kx = load_strength<Directed>(khat, kstr, xk);
+                const i64 ix = inner[xk];
+                if (refine_commit_ok<Directed>(kpre, extpre, ks, kx, ix, lam)) {
                     r[xk] = x0;
-                    kpre += kx;
+                    kpre.total += kx.total;
+                    kpre.out += kx.out;
                     extpre += ext[xk] - 2 * ix;
                 } else {
                     open = false;
@@ -664,13 +686,15 @@ __global__ void tree_commit_thread_kernel(
     }
 }
 
+template <bool Directed>
 __global__ void tree_commit_warp_kernel(
     const int* __restrict__ tree_list, i64 n,
     const int* __restrict__ tree_offset, const int* __restrict__ members,
     const unsigned char* __restrict__ flipped, const i64* __restrict__ khat,
     const i64* __restrict__ ext, const i64* __restrict__ inner,
-    const int* __restrict__ S, const i64* __restrict__ KS, double lam,
-    u64 ctx_order, int* __restrict__ r, Control* ctl) {
+    const int* __restrict__ S, const i64* __restrict__ KS,
+    const Strength* __restrict__ kstr, const Strength* __restrict__ KSstr,
+    double lam, u64 ctx_order, int* __restrict__ r, Control* ctl) {
     const int lane = threadIdx.x & (kWarp - 1);
     const i64 warp0 =
         static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
@@ -688,18 +712,21 @@ __global__ void tree_commit_warp_kernel(
         }
         refine_warp_sort(key, x);
         const bool valid = lane < size;
-        i64 kx = 0, dx = 0, ix = 0;
+        Strength kx{};
+        i64 dx = 0, ix = 0;
         if (valid) {
-            kx = khat[x];
+            kx = load_strength<Directed>(khat, kstr, x);
             ix = inner[x];
             dx = ext[x] - 2 * ix;
         }
-        const i64 kpre = refine_warp_scan(kx);
+        Strength kpre{refine_warp_scan(kx.total), 0};
+        if constexpr (Directed) kpre.out = refine_warp_scan(kx.out);
         const i64 extpre = refine_warp_scan(dx);
         const int x0 = __shfl_sync(kFullMask, x, 0);
-        const i64 ks = KS[S[x0]];
-        const bool ok = !valid || lane == 0 ||
-                        refine_commit_ok(kpre, extpre, ks, kx, ix, lam);
+        const auto ks = load_strength<Directed>(KS, KSstr, S[x0]);
+        const bool ok =
+            !valid || lane == 0 ||
+            refine_commit_ok<Directed>(kpre, extpre, ks, kx, ix, lam);
         const unsigned fail = __ballot_sync(kFullMask, !ok);
         const int p = fail ? __ffs(fail) - 1 : size;
         if (valid && lane >= 1 && lane < p) r[x] = x0;
@@ -712,46 +739,61 @@ __global__ void __launch_bounds__(kCommitBlock) tree_commit_large_kernel(
     const int* __restrict__ large_list, const int* __restrict__ tree_offset,
     const int* __restrict__ sorted_vals, const i64* __restrict__ khat,
     const i64* __restrict__ ext, const i64* __restrict__ inner,
-    const int* __restrict__ S, const i64* __restrict__ KS, double lam,
-    int* __restrict__ r, Control* ctl) {
+    const int* __restrict__ S, const i64* __restrict__ KS,
+    const Strength* __restrict__ kstr, const Strength* __restrict__ KSstr,
+    double lam, int* __restrict__ r, Control* ctl) {
     using Scan = cub::BlockScan<i64, kCommitBlock>;
     __shared__ typename Scan::TempStorage tmp;
     __shared__ int s_fail;
     const int tid = threadIdx.x;
     const i64 count = ctl->tree_list_count[kTreeLarge];
+    const bool directed = kstr != nullptr;
     for (i64 i = blockIdx.x; i < count; i += gridDim.x) {
         const int t = large_list[i];
         const int o = tree_offset[t];
         const int size = tree_offset[t + 1] - o;
         const int x0 = sorted_vals[o];
-        const i64 ks = KS[S[x0]];
-        i64 carry_k = 0, carry_d = 0;
+        const Strength ks = directed ? KSstr[S[x0]] : Strength{KS[S[x0]], 0};
+        Strength carry{};
+        i64 carry_d = 0;
         for (int c0 = 0; c0 < size; c0 += kCommitBlock) {
             const int j = c0 + tid;
             const bool valid = j < size;
             int x = -1;
-            i64 kx = 0, dx = 0, ix = 0;
+            Strength kx{};
+            i64 dx = 0, ix = 0;
             if (valid) {
                 x = sorted_vals[o + j];
-                kx = khat[x];
+                kx = directed ? kstr[x] : Strength{khat[x], 0};
                 ix = inner[x];
                 dx = ext[x] - 2 * ix;
             }
             if (tid == 0) s_fail = INT_MAX;
-            i64 ek, ed, tk, td;
-            Scan(tmp).ExclusiveSum(kx, ek, tk);
+            Strength es{}, ts{};
+            i64 ed, td;
+            Scan(tmp).ExclusiveSum(kx.total, es.total, ts.total);
+            if (directed) {
+                __syncthreads();
+                Scan(tmp).ExclusiveSum(kx.out, es.out, ts.out);
+            }
             __syncthreads();
             Scan(tmp).ExclusiveSum(dx, ed, td);
-            const i64 kpre = carry_k + ek, extpre = carry_d + ed;
-            if (valid && j >= 1 &&
-                !refine_commit_ok(kpre, extpre, ks, kx, ix, lam))
-                atomicMin(&s_fail, j);
+            const Strength kpre{carry.total + es.total, carry.out + es.out};
+            const i64 extpre = carry_d + ed;
+            if (valid && j >= 1) {
+                const bool ok = directed ? refine_commit_ok<true>(
+                                               kpre, extpre, ks, kx, ix, lam)
+                                         : refine_commit_ok<false>(
+                                               kpre, extpre, ks, kx, ix, lam);
+                if (!ok) atomicMin(&s_fail, j);
+            }
             __syncthreads();
             const int f = s_fail;
             if (valid && j >= 1 && j < f) r[x] = x0;
             __syncthreads();
             if (f != INT_MAX) break;  // block-uniform
-            carry_k += tk;
+            carry.total += ts.total;
+            carry.out += ts.out;
             carry_d += td;
         }
         if (tid == 0 && x0 != t) atomicOr(&ctl->flags, kFlagForestInvariant);
@@ -775,44 +817,59 @@ __global__ void giant_tree_meta_kernel(const int* __restrict__ large_list,
     }
 }
 
-__global__ void giant_tree_prep_kernel(int t, int o, int size,
-                                       const int* __restrict__ sorted_vals,
-                                       const i64* __restrict__ khat,
-                                       const i64* __restrict__ ext,
-                                       const i64* __restrict__ inner,
-                                       i64* __restrict__ k_in,
-                                       i64* __restrict__ d_in, Control* ctl) {
+__global__ void giant_tree_prep_kernel(
+    int t, int o, int size, const int* __restrict__ sorted_vals,
+    const i64* __restrict__ khat, const Strength* __restrict__ kstr,
+    const i64* __restrict__ ext, const i64* __restrict__ inner,
+    i64* __restrict__ k_in, i64* __restrict__ ko_in, i64* __restrict__ d_in,
+    Control* ctl) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         ctl->giant_min_fail = size;
         if (sorted_vals[o] != t) atomicOr(&ctl->flags, kFlagForestInvariant);
     }
+    const bool directed = kstr != nullptr;
     const int stride = static_cast<int>(gridDim.x * blockDim.x);
     for (int j = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
          j < size; j += stride) {
         const int x = sorted_vals[o + j];
         const i64 ix = inner[x];
-        k_in[j] = khat[x];
+        if (directed) {
+            const Strength kx = kstr[x];
+            k_in[j] = kx.total;
+            ko_in[j] = kx.out;
+        } else {
+            k_in[j] = khat[x];
+        }
         d_in[j] = ext[x] - 2 * ix;
     }
 }
 
 __global__ void giant_tree_find_fail_kernel(
     int o, int size, const int* __restrict__ sorted_vals,
-    const i64* __restrict__ kpre, const i64* __restrict__ extpre,
-    const i64* __restrict__ khat, const i64* __restrict__ inner,
-    const int* __restrict__ S, const i64* __restrict__ KS, double lam,
-    Control* ctl) {
+    const i64* __restrict__ kpre, const i64* __restrict__ kpre_out,
+    const i64* __restrict__ extpre, const i64* __restrict__ khat,
+    const Strength* __restrict__ kstr, const i64* __restrict__ inner,
+    const int* __restrict__ S, const i64* __restrict__ KS,
+    const Strength* __restrict__ KSstr, double lam, Control* ctl) {
     __shared__ int s_min[kWarpsPerBlock];
     const int tid = threadIdx.x;
     const int lane = tid & (kWarp - 1), wib = tid / kWarp;
-    const i64 ks = KS[S[sorted_vals[o]]];
+    const bool directed = kstr != nullptr;
+    const int s0 = S[sorted_vals[o]];
+    const Strength ks = directed ? KSstr[s0] : Strength{KS[s0], 0};
     int best = size;
     const int stride = static_cast<int>(gridDim.x * blockDim.x);
     for (int j = static_cast<int>(blockIdx.x * blockDim.x + tid); j < size;
          j += stride) {
         if (j < 1) continue;
         const int x = sorted_vals[o + j];
-        if (!refine_commit_ok(kpre[j], extpre[j], ks, khat[x], inner[x], lam)) {
+        const Strength kp{kpre[j], directed ? kpre_out[j] : 0};
+        const Strength kx = directed ? kstr[x] : Strength{khat[x], 0};
+        const bool ok =
+            directed
+                ? refine_commit_ok<true>(kp, extpre[j], ks, kx, inner[x], lam)
+                : refine_commit_ok<false>(kp, extpre[j], ks, kx, inner[x], lam);
+        if (!ok) {
             if (j < best) best = j;
         }
     }
@@ -863,6 +920,8 @@ struct RefineParams {
     double lam = 0.0;   // lambda_hat = gamma / 2m_hat
     u64 ctx_order = 0;  // ctx(seed64, ORDER, it, l, 0, 0)
     TreeClasses trees;
+    const Strength* kstr = nullptr;
+    const Strength* KSstr = nullptr;
 };
 
 inline void refine_check_cub(std::size_t need, std::size_t have,
@@ -876,7 +935,7 @@ inline void refine_check_cub(std::size_t need, std::size_t have,
 // and ctl->n_next without a host sync (except reading giant-tree counts when
 // n > kGiantTreeSize). `pre` (COMPACT) and R1-R8 run as one call list, R9's
 // calls go to `tail` (AGGREGATE stage 1) or launch.
-template <WKind K>
+template <bool Directed, WKind K>
 void run_refine(const i64* indptr, const int* indices, EdgeW<K> w,
                 const i64* khat, const int* S, const i64* KS, i64 n, i64 C,
                 const RefineParams& rp, const RefineBufs& rb, int* cmap,
@@ -903,30 +962,33 @@ void run_refine(const i64* indptr, const int* indices, EdgeW<K> w,
     // rb.inner and rb.r (free during R2) carry heavy best_key / best_u.
     c[k++].set(true, refine_ext_u_kernel<K>,
                dim3(grid_occ(refine_ext_u_kernel<K>, n, kWarpsPerBlock)),
-               dim3(kBlock), 0, indptr, indices, w, khat, S, KS, n, C, C_dev,
-               rp.lam, split_heavy, rb.ext, rb.U, rb.cid, ctl);
+               dim3(kBlock), 0, indptr, indices, w, khat, S, KS, rp.kstr,
+               rp.KSstr, n, C, C_dev, rp.lam, split_heavy, rb.ext, rb.U, rb.cid,
+               ctl);
     if (split_heavy) {
         c[k++].set(true, refine_ext_u_heavy_kernel,
                    dim3(grid_occ(refine_ext_u_heavy_kernel, ntiles, 1)),
                    dim3(kBlock), 0, indptr, indices, rw, S, n, nnz, C, C_dev,
                    rb.ext);
         c[k++].set(true, refine_ext_u_heavy_finish_kernel, dim3(gi),
-                   dim3(kBlock), 0, indptr, khat, S, KS, rb.ext, n, C, C_dev,
-                   rp.lam, rb.U, rb.cid);
+                   dim3(kBlock), 0, indptr, khat, S, KS, rp.kstr, rp.KSstr,
+                   rb.ext, n, C, C_dev, rp.lam, rb.U, rb.cid);
     }
-    c[k++].set(true, refine_choose_kernel<K>,
-               dim3(grid_occ(refine_choose_kernel<K>, n, kWarpsPerBlock)),
-               dim3(kBlock), 0, indptr, indices, w, khat, S, rb.U, rb.cid, n,
-               rp.lam, split_heavy, rb.hn, rb.root, rb.inner, rb.r);
+    c[k++].set(
+        true, refine_choose_kernel<K, Directed>,
+        dim3(grid_occ(refine_choose_kernel<K, Directed>, n, kWarpsPerBlock)),
+        dim3(kBlock), 0, indptr, indices, w, khat, rp.kstr, S, rb.U, rb.cid, n,
+        rp.lam, split_heavy, rb.hn, rb.root, rb.inner, rb.r);
     if (split_heavy) {
         c[k++].set(true, refine_choose_heavy_maxkey_kernel,
                    dim3(grid_occ(refine_choose_heavy_maxkey_kernel, ntiles, 1)),
-                   dim3(kBlock), 0, indptr, indices, rw, khat, S, rb.U, rb.cid,
-                   n, nnz, rp.lam, rb.inner);
+                   dim3(kBlock), 0, indptr, indices, rw, khat, rp.kstr, S, rb.U,
+                   rb.cid, n, nnz, rp.lam, rb.inner);
         c[k++].set(true, refine_choose_heavy_minu_kernel,
                    dim3(grid_occ(refine_choose_heavy_minu_kernel, ntiles, 1)),
-                   dim3(kBlock), 0, indptr, indices, rw, khat, S, rb.U, rb.cid,
-                   n, nnz, rp.lam, static_cast<const i64*>(rb.inner), rb.r);
+                   dim3(kBlock), 0, indptr, indices, rw, khat, rp.kstr, S, rb.U,
+                   rb.cid, n, nnz, rp.lam, static_cast<const i64*>(rb.inner),
+                   rb.r);
         c[k++].set(true, refine_choose_heavy_finish_kernel, dim3(gi),
                    dim3(kBlock), 0, indptr, rb.U, n,
                    static_cast<const i64*>(rb.inner),
@@ -956,15 +1018,17 @@ void run_refine(const i64* indptr, const int* indices, EdgeW<K> w,
                    rb.cid, rb.tree_offset, n, nnz, rp.ctx_order, rb.inner);
     }
     // R8 classes over device-resident counts (impossible classes disabled)
-    c[k++].set(n >= 2, tree_commit_thread_kernel,
-               dim3(grid_occ(tree_commit_thread_kernel, n / 2 + 1, kBlock)),
-               dim3(kBlock), 0, rb.tree_list, rb.tree_offset, rb.members,
-               rb.flipped, khat, rb.ext, rb.inner, S, KS, rp.lam, rp.ctx_order,
-               rb.r, ctl);
-    c[k++].set(n > tc.thread, tree_commit_warp_kernel,
+    c[k++].set(
+        n >= 2, tree_commit_thread_kernel<Directed>,
+        dim3(grid_occ(tree_commit_thread_kernel<Directed>, n / 2 + 1, kBlock)),
+        dim3(kBlock), 0, rb.tree_list, rb.tree_offset, rb.members, rb.flipped,
+        khat, rb.ext, rb.inner, S, KS, rp.kstr, rp.KSstr, rp.lam, rp.ctx_order,
+        rb.r, ctl);
+    c[k++].set(n > tc.thread, tree_commit_warp_kernel<Directed>,
                dim3(grid_rows(n / (tc.thread + 1) + 1)), dim3(kBlock), 0,
                rb.tree_list, n, rb.tree_offset, rb.members, rb.flipped, khat,
-               rb.ext, rb.inner, S, KS, rp.lam, rp.ctx_order, rb.r, ctl);
+               rb.ext, rb.inner, S, KS, rp.kstr, rp.KSstr, rp.lam, rp.ctx_order,
+               rb.r, ctl);
     c.resize(static_cast<std::size_t>(k));
     launch_chain(c, graph, s);
     if (n > tc.warp) {  // trees larger than a warp can exist
@@ -1011,7 +1075,7 @@ void run_refine(const i64* indptr, const int* indices, EdgeW<K> w,
             tree_commit_large_kernel<<<grid_for(seg_count, 1, kCommitBlock),
                                        kCommitBlock, 0, s>>>(
                 rb.large_list, rb.tree_offset, rb.sort_vals_b, khat, rb.ext,
-                rb.inner, S, KS, rp.lam, rb.r, ctl);
+                rb.inner, S, KS, rp.kstr, rp.KSstr, rp.lam, rb.r, ctl);
             CUDA_CHECK_LAST_ERROR(tree_commit_large_kernel);
         }
         if (n_giant > 0) {
@@ -1046,21 +1110,28 @@ void run_refine(const i64* indptr, const int* indices, EdgeW<K> w,
                 const unsigned gs = grid_items(size);
                 i64* k_buf = reinterpret_cast<i64*>(rb.sort_keys_a + o);
                 i64* d_buf = reinterpret_cast<i64*>(rb.sort_keys_b + o);
+                i64* ko_buf = Directed ? rb.kout_buf + o : nullptr;
                 giant_tree_prep_kernel<<<gs, kBlock, 0, s>>>(
-                    t, o, size, rb.sort_vals_b, khat, rb.ext, rb.inner, k_buf,
-                    d_buf, ctl);
+                    t, o, size, rb.sort_vals_b, khat, rp.kstr, rb.ext, rb.inner,
+                    k_buf, ko_buf, d_buf, ctl);
                 CUDA_CHECK_LAST_ERROR(giant_tree_prep_kernel);
                 tb = cub_bytes;
                 cuda_check(cub::DeviceScan::ExclusiveSum(cub, tb, k_buf, k_buf,
                                                          size, s),
                            "leiden: giant-tree kpre scan");
+                if constexpr (Directed) {
+                    tb = cub_bytes;
+                    cuda_check(cub::DeviceScan::ExclusiveSum(cub, tb, ko_buf,
+                                                             ko_buf, size, s),
+                               "leiden: giant-tree kpre_out scan");
+                }
                 tb = cub_bytes;
                 cuda_check(cub::DeviceScan::ExclusiveSum(cub, tb, d_buf, d_buf,
                                                          size, s),
                            "leiden: giant-tree extpre scan");
                 giant_tree_find_fail_kernel<<<gs, kBlock, 0, s>>>(
-                    o, size, rb.sort_vals_b, k_buf, d_buf, khat, rb.inner, S,
-                    KS, rp.lam, ctl);
+                    o, size, rb.sort_vals_b, k_buf, ko_buf, d_buf, khat,
+                    rp.kstr, rb.inner, S, KS, rp.KSstr, rp.lam, ctl);
                 CUDA_CHECK_LAST_ERROR(giant_tree_find_fail_kernel);
                 giant_tree_scatter_kernel<<<gs, kBlock, 0, s>>>(
                     o, rb.sort_vals_b, rb.r, ctl);

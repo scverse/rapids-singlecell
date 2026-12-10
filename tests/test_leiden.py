@@ -119,7 +119,7 @@ def assert_same(a, b):
         assert x.n_clusters == y.n_clusters
 
 
-def _fp64_modularity(adjacency, labels, resolution, *, use_weights=True):
+def _fp64_modularity(adjacency, labels, resolution, *, use_weights=True, directed=False):
     """Q with resolution, float64 on the host; diagonal and non-positive entries ignored."""
     m = sparse.coo_matrix(adjacency)
     w = m.data.astype(np.float64)
@@ -130,7 +130,8 @@ def _fp64_modularity(adjacency, labels, resolution, *, use_weights=True):
     two_m = w.sum()
     inner = w[labels[row] == labels[col]].sum()
     volumes = np.bincount(labels, weights=np.bincount(row, w, m.shape[0]))
-    return inner / two_m - resolution * ((volumes / two_m) ** 2).sum()
+    incoming = np.bincount(labels, weights=np.bincount(col, w, m.shape[0])) if directed else volumes
+    return inner / two_m - resolution * ((volumes / two_m) * (incoming / two_m)).sum()
 
 
 def _disconnected(adjacency, labels):
@@ -802,6 +803,8 @@ def test_native_rejects_wrong_cuda_device():
         with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
             _leiden._ld.canonicalize(a1.indptr, indices=a1.indices, data=a1.data)
         with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
+            _leiden._ld.symmetrize_directed(a1.indptr, indices=a1.indices, data=a1.data, use_weights=True)
+        with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
             _leiden._ld.narrow_indices(src1, dst=dst0, n=n)
         with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
             _leiden._ld.narrow_indices(src0, dst=dst1, n=n)
@@ -837,6 +840,18 @@ def test_native_rejects_wrong_cuda_device():
                 use_weights=True,
                 check=info0,
                 initial_membership=init1,
+                resolutions=[1.0],
+                seeds=[0],
+                n_iterations=2,
+            )
+        with pytest.raises(ValueError, match="CUDA device 1, expected current device 0"):
+            _leiden._ld.leiden(
+                a0.indptr,
+                indices=a0.indices,
+                data=a0.data,
+                use_weights=True,
+                check=info0,
+                incoming=a1.data,
                 resolutions=[1.0],
                 seeds=[0],
                 n_iterations=2,
@@ -1109,7 +1124,7 @@ BOTH = ("rsc", "cugraph")
 @pytest.mark.parametrize(
     ("flavors", "kwargs", "error", "match"),
     [
-        (BOTH, {"directed": True}, ValueError, r"Cannot use flavor=.*directed"),
+        (("cugraph",), {"directed": True}, ValueError, r"Cannot use flavor=.*directed"),
         (BOTH, {"partition_type": object}, ValueError, "Do not pass in partition_type"),
         (("foo",), {}, ValueError, _FLAVOR_MSG),
         (("foo",), {"use_dask": True}, ValueError, _FLAVOR_MSG),
@@ -1977,6 +1992,603 @@ def test_native_leiden_rejects_bad_weights_when_zero_counted(bad_val, dtype):
 
 
 @needs_native
+@pytest.mark.parametrize("reverse", [False, True])
+def test_directed_orientation(reverse):
+    # Reversing two of these arcs leaves an identical undirected cycle.
+    rows, cols = ([0, 0, 3, 2], [1, 2, 1, 3]) if reverse else ([0, 0, 1, 3], [1, 2, 3, 2])
+    a = sparse.csr_matrix((np.ones(4), (rows, cols)), shape=(4, 4))
+    a.setdiag(2)
+    adata = AnnData(shape=(4, 0))
+    adata.obsp["connectivities"] = cpx_sparse.csr_matrix(a)
+    adata.uns["neighbors"] = {"connectivities_key": "connectivities", "params": {}}
+    rsc.tl.leiden(adata, directed=True, rng=0)
+    expected = [0, 1, 0, 1] if reverse else [0, 0, 1, 1]
+    np.testing.assert_array_equal(adata.obs["leiden"].cat.codes, expected)
+    assert adata.uns["leiden"]["modularity"] == pytest.approx(1 / 8)
+    assert adata.uns["leiden"]["params"]["directed"] is True
+
+
+@needs_native
+@pytest.mark.parametrize("use_weights", [True, False])
+def test_directed_modularity(use_weights):
+    a = _graph("pbmc68k")
+    back = sparse.tril(a, k=-1, format="csr")
+    back.data[::3] = 0
+    back.eliminate_zeros()
+    arcs = sparse.triu(a, k=1, format="csr") + back.multiply(0.125)
+    arcs.setdiag(4)
+    resolutions = [0.5, 1.5]
+    parts = native(arcs, resolutions, directed=True, use_weights=use_weights)
+    assert_same(parts, native(cpx_sparse.csr_matrix(arcs), resolutions, directed=True, use_weights=use_weights))
+    for res, part in zip(resolutions, parts, strict=True):
+        expected = _fp64_modularity(arcs, part.membership, res, directed=True, use_weights=use_weights)
+        assert part.modularity == pytest.approx(expected, rel=0, abs=1e-9)
+        assert _disconnected(arcs, part.membership) == 0
+
+
+@needs_native
+@pytest.mark.parametrize("use_weights", [True, False])
+def test_directed_subnormal_weights(use_weights):
+    a = sparse.csr_matrix(np.array([[0, 1, 0, 0], [0, 0, 0, 3], [2, 0, 0, 0], [0, 0, 4, 0]], dtype=np.float32))
+    tiny = a * np.finfo(np.float32).smallest_subnormal
+    tiny.setdiag(-0.0)
+    expected = native(a, directed=True, use_weights=use_weights)
+    assert_same(native(tiny, directed=True, use_weights=use_weights), expected)
+    assert_same(native(cpx_sparse.csr_matrix(tiny), directed=True, use_weights=use_weights), expected)
+
+
+@needs_native
+def test_directed_symmetric_graph():
+    a = _graph("rings")
+    expected = native(a)
+    assert_same(native(a, directed=True), expected)
+    assert_same(native(cpx_sparse.csr_matrix(a), directed=True), expected)
+
+
+@needs_native
+@pytest.mark.parametrize("idx_dtype", [cp.int32, cp.int64])
+def test_directed_asymmetric_hash_collision(idx_dtype):
+    """Exact symmetry check catches hash-colliding asymmetric graphs under directed=True.
+
+    One upper-triangle entry (0, 1) and one lower-triangle entry (3, 2) satisfy
+    2 * n_upper == n_counted and h_fwd == h_rev, so only ingest_verify_sym_kernel
+    can detect the asymmetry (tested for both int32 fast32 and int64 paths).
+    """
+    indptr = cp.array([0, 1, 1, 1, 2], dtype=idx_dtype)
+    indices = cp.array([1, 2], dtype=idx_dtype)
+    data = cp.array([111.0, 0.03318995589630412], dtype=cp.float64)
+    info = _leiden._ld.ingest_check(
+        indptr, indices=indices, data=data, use_weights=True, stream=cp.cuda.get_current_stream().ptr
+    )
+    assert info["h_fwd"] == info["h_rev"]
+    assert info["nnz_counted"] == 2
+    assert not info["symmetric"]
+    a = _with_index_dtypes(
+        sparse.csr_matrix((data.get(), indices.get(), indptr.get()), shape=(4, 4)), idx_dtype, idx_dtype
+    )
+    host_parts = native(a, [1.0], directed=True)
+    gpu_parts = native(cpx_sparse.csr_matrix(a), [1.0], directed=True)
+    assert_same(host_parts, gpu_parts)
+    part = host_parts[0]
+    expected_q = _fp64_modularity(a, part.membership, 1.0, directed=True)
+    assert part.modularity == pytest.approx(expected_q, rel=0, abs=1e-12)
+    assert part.modularity > 0
+    assert _disconnected(a, part.membership) == 0
+
+
+@needs_native
+@pytest.mark.parametrize("directed", [True, False])
+def test_directed_negative_zero_resolution(directed):
+    """resolution=-0.0 produces bitwise identical labels and modularity to resolution=+0.0."""
+    a = _graph("rings")
+    arcs = sparse.triu(a, k=1, format="csr") + sparse.tril(a, k=-1, format="csr").multiply(0.25)
+    arcs.sort_indices()
+    mat = arcs if directed else a
+    pos_host = native(mat, [0.0], directed=directed)
+    neg_host = native(mat, [-0.0], directed=directed)
+    assert_same(neg_host, pos_host)
+    mat_gpu = cpx_sparse.csr_matrix(mat)
+    assert_same(native(mat_gpu, [-0.0], directed=directed), pos_host)
+
+
+@needs_native
+def test_symmetrize_directed_rejects_malformed_csr():
+    """Direct symmetrize_directed validates device placement, CSR bounds, canonical order, and weights."""
+    stream = cp.cuda.get_current_stream().ptr
+    cases = [
+        # Out-of-bounds column index (>= n and < 0)
+        (cp.array([0, 1, 1], dtype=cp.int32), cp.array([2], dtype=cp.int32), cp.array([1.0], dtype=cp.float32)),
+        (cp.array([0, 1, 1], dtype=cp.int32), cp.array([-1], dtype=cp.int32), cp.array([1.0], dtype=cp.float32)),
+        # Non-monotone indptr, bad start, bad end, empty bad indptr
+        (cp.array([0, 2, 1], dtype=cp.int32), cp.array([1], dtype=cp.int32), cp.array([1.0], dtype=cp.float32)),
+        (cp.array([1, 1], dtype=cp.int32), cp.empty(0, dtype=cp.int32), cp.empty(0, dtype=cp.float32)),
+        (cp.array([0, 0], dtype=cp.int32), cp.array([0], dtype=cp.int32), cp.array([1.0], dtype=cp.float32)),
+        (cp.array([1], dtype=cp.int32), cp.empty(0, dtype=cp.int32), cp.empty(0, dtype=cp.float32)),
+        # Non-canonical unsorted row and duplicate column
+        (
+            cp.array([0, 2, 2, 2], dtype=cp.int32),
+            cp.array([2, 1], dtype=cp.int32),
+            cp.array([1.0, 1.0], dtype=cp.float32),
+        ),
+        (
+            cp.array([0, 2, 2], dtype=cp.int32),
+            cp.array([1, 1], dtype=cp.int32),
+            cp.array([1.0, 1.0], dtype=cp.float32),
+        ),
+        # Mixed host/device arrays and malformed host NumPy CSR
+        (np.array([0, 1, 1], dtype=np.int32), cp.array([1], dtype=cp.int32), cp.array([1.0], dtype=cp.float32)),
+        (np.array([0, 1, 1], dtype=np.int32), np.array([2], dtype=np.int32), np.array([1.0], dtype=np.float32)),
+        # Negative and non-finite weights (float32 and float64)
+        (cp.array([0, 1, 1], dtype=cp.int32), cp.array([1], dtype=cp.int32), cp.array([-1.0], dtype=cp.float32)),
+        (cp.array([0, 1, 1], dtype=cp.int32), cp.array([1], dtype=cp.int32), cp.array([-2.0], dtype=cp.float64)),
+        (cp.array([0, 1, 1], dtype=cp.int32), cp.array([1], dtype=cp.int32), cp.array([np.nan], dtype=cp.float32)),
+        (cp.array([0, 1, 1], dtype=cp.int32), cp.array([1], dtype=cp.int32), cp.array([np.inf], dtype=cp.float64)),
+    ]
+    for indptr, indices, data in cases:
+        with pytest.raises(ValueError):
+            _leiden._ld.symmetrize_directed(indptr, indices=indices, data=data, use_weights=True, stream=stream)
+    # Valid host NumPy arrays are accepted in place when the GPU supports pageable access, else rejected.
+    h_ip = np.array([0, 1, 1], dtype=np.int32)
+    h_ix = np.array([1], dtype=np.int32)
+    h_w = np.array([1.0], dtype=np.float32)
+    pageable = bool(
+        cp.cuda.runtime.deviceGetAttribute(cp.cuda.runtime.cudaDevAttrPageableMemoryAccess, cp.cuda.Device().id)
+    )
+    if pageable:
+        got = _leiden._ld.symmetrize_directed(h_ip, indices=h_ix, data=h_w, use_weights=True, stream=stream)
+        ref = _leiden._ld.symmetrize_directed(
+            cp.asarray(h_ip), indices=cp.asarray(h_ix), data=cp.asarray(h_w), use_weights=True, stream=stream
+        )
+        for g, r in zip(got[:4], ref[:4], strict=True):
+            np.testing.assert_array_equal(cp.asnumpy(g), cp.asnumpy(r))
+        assert got[4:] == ref[4:]
+    else:
+        with pytest.raises(ValueError):
+            _leiden._ld.symmetrize_directed(h_ip, indices=h_ix, data=h_w, use_weights=True, stream=stream)
+
+
+@needs_native
+def test_directed_reciprocal_weights_at_float64_limit():
+    a = sparse.csr_matrix([[0, 1.0, 0], [0.75, 0, 0.5], [0.25, 0, 0]])
+    # Both orientations fit in float64 individually. Adding the reciprocal
+    # weights before quantizing would overflow.
+    large = a * np.finfo(np.float64).max
+    expected = native(a, [1, 32], directed=True)
+    assert_same(native(large, [1, 32], directed=True), expected)
+    assert_same(native(cpx_sparse.csr_matrix(large), [1, 32], directed=True), expected)
+
+
+@needs_native
+@pytest.mark.parametrize("device", [False, True])
+def test_directed_prescaled_duplicate_subnormals_parity(device):
+    """Splitting a subnormal edge into duplicates preserves directed partition parity."""
+    big = float(np.ldexp(1.0, 1023))
+    med = float(2.5 * np.ldexp(1.0, 970))
+    s = float(np.nextafter(0.0, 1.0))
+
+    canonical = sparse.csr_matrix(
+        (
+            np.array([big, med, big, 2.0 * s, 2.0 * s, med], dtype=np.float64),
+            np.array([1, 4, 0, 3, 2, 0], dtype=np.int32),
+            np.array([0, 2, 3, 4, 5, 6], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+    split = sparse.csr_matrix(
+        (
+            np.array([big, med, big, s, s, 2.0 * s, med], dtype=np.float64),
+            np.array([1, 4, 0, 3, 3, 2, 0], dtype=np.int32),
+            np.array([0, 2, 3, 5, 6, 7], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+
+    def _run(mat):
+        adata = AnnData(shape=(5, 0))
+        adata.obsp["connectivities"] = cpx_sparse.csr_matrix(mat) if device else mat
+        return rsc.tl.leiden(
+            adata,
+            use="obsp.connectivities",
+            resolution=2,
+            directed=True,
+            random_state=42,
+            out=True,
+        )
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        labels_canonical = _run(canonical)
+        labels_split = _run(split)
+    assert not [w for w in record if "not symmetric" in str(w.message)]
+    assert np.array_equal(labels_split.to_numpy(), labels_canonical.to_numpy())
+
+
+@needs_native
+@pytest.mark.parametrize("device", [False, True])
+def test_directed_prescaled_stored_order_duplicate_sum_parity(device, monkeypatch):
+    """Prescaled directed duplicates sum in stored order with lossy tracking active and no warnings."""
+    big = float(np.ldexp(1.0, 1023))
+    med = float(2.5 * np.ldexp(1.0, 970))
+    w_small = float(np.ldexp(1.0, -801))
+    w_mid = float(np.ldexp(1.0, -800))
+    w_hi = float(np.ldexp(1.0, -747))
+    expected_sum = float(np.nextafter(w_hi, np.inf))
+    s = float(np.nextafter(0.0, 1.0))
+
+    def _run(mat):
+        adata = AnnData(shape=(mat.shape[0], 0))
+        adata.obsp["connectivities"] = cpx_sparse.csr_matrix(mat) if device else mat
+        rsc.tl.leiden(
+            adata,
+            use="obsp.connectivities",
+            resolution=2,
+            directed=True,
+            random_state=42,
+        )
+        return adata.obs["leiden"].to_numpy(), adata.uns["leiden"]["modularity"]
+
+    # Round 7/8 reproducer: 2->3 as 4 duplicates crossing 2^-800 vs single nextafter(2^-747, +inf),
+    # paired with a reciprocal subnormal edge (5, 6)/(6, 5) = DBL_TRUE_MIN so lossy_threshold > 0
+    # is genuinely active during _canonicalize, tested both with and without the reciprocal 3->2 arc.
+    orig_canonicalize = _leiden._ld.canonicalize
+    seen_lossy: list[float] = []
+
+    def _spy_canonicalize(*args, **kwargs):
+        seen_lossy.append(float(kwargs.get("lossy_threshold", 0.0)))
+        return orig_canonicalize(*args, **kwargs)
+
+    monkeypatch.setattr(_leiden._ld, "canonicalize", _spy_canonicalize)
+
+    for with_reciprocal in (False, True):
+        if with_reciprocal:
+            dup_data = [big, med, big, w_small, w_small, w_mid, w_hi, expected_sum, med, s, s]
+            dup_idx = [1, 4, 0, 3, 3, 3, 3, 2, 0, 6, 5]
+            dup_ptr = [0, 2, 3, 7, 8, 9, 10, 11]
+            ref_data = [big, med, big, expected_sum, expected_sum, med, s, s]
+            ref_idx = [1, 4, 0, 3, 2, 0, 6, 5]
+            ref_ptr = [0, 2, 3, 4, 5, 6, 7, 8]
+        else:
+            dup_data = [big, med, big, w_small, w_small, w_mid, w_hi, med, s, s]
+            dup_idx = [1, 4, 0, 3, 3, 3, 3, 0, 6, 5]
+            dup_ptr = [0, 2, 3, 7, 7, 8, 9, 10]
+            ref_data = [big, med, big, expected_sum, med, s, s]
+            ref_idx = [1, 4, 0, 3, 0, 6, 5]
+            ref_ptr = [0, 2, 3, 4, 4, 5, 6, 7]
+        dup_mat = sparse.csr_matrix(
+            (
+                np.array(dup_data, dtype=np.float64),
+                np.array(dup_idx, dtype=np.int32),
+                np.array(dup_ptr, dtype=np.int32),
+            ),
+            shape=(7, 7),
+        )
+        ref_mat = sparse.csr_matrix(
+            (
+                np.array(ref_data, dtype=np.float64),
+                np.array(ref_idx, dtype=np.int32),
+                np.array(ref_ptr, dtype=np.int32),
+            ),
+            shape=(7, 7),
+        )
+        seen_lossy.clear()
+        csr_dup = cpx_sparse.csr_matrix(dup_mat) if device else dup_mat
+        graph, info, _ = _leiden._ingest(csr_dup, use_weights=True, host_input=False, directed=True)
+        assert seen_lossy and all(t > 0.0 for t in seen_lossy)
+        shift = int(dup_mat.nnz).bit_length() + 2
+        expected_scaled = float(np.ldexp(expected_sum, -shift))
+        indptr = cp.asnumpy(graph.indptr)
+        indices = cp.asnumpy(graph.indices)
+        data = cp.asnumpy(graph.data)
+        row2 = slice(int(indptr[2]), int(indptr[3]))
+        pos_23 = int(indptr[2]) + int(np.flatnonzero(indices[row2] == 3)[0])
+        assert float.hex(float(data[pos_23])) == float.hex(expected_scaled)
+        if with_reciprocal:
+            assert getattr(graph, "incoming", None) is None
+            assert info["nnz_counted"] == ref_mat.nnz
+            row3 = slice(int(indptr[3]), int(indptr[4]))
+            pos_32 = int(indptr[3]) + int(np.flatnonzero(indices[row3] == 2)[0])
+            assert float.hex(float(data[pos_32])) == float.hex(expected_scaled)
+        else:
+            assert getattr(graph, "incoming", None) is not None
+            assert info["nnz_counted"] == 2 * ref_mat.nnz
+            incoming = cp.asnumpy(graph.incoming)
+            assert float(incoming[pos_23]) == 0.0
+
+        seen_lossy.clear()
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            labels_dup, q_dup = _run(dup_mat)
+            labels_ref, q_ref = _run(ref_mat)
+        assert seen_lossy and all(t > 0.0 for t in seen_lossy)
+        assert not [w for w in record if "not symmetric" in str(w.message)]
+        assert np.array_equal(labels_dup, labels_ref)
+        assert float.hex(q_dup) == float.hex(q_ref)
+
+    # Asymmetric directed subnormal: 2->3 = s + s vs 2s, 3->2 = 3s must not warn or diverge.
+    asym_dup = sparse.csr_matrix(
+        (
+            np.array([big, med, big, s, s, 3.0 * s, med], dtype=np.float64),
+            np.array([1, 4, 0, 3, 3, 2, 0], dtype=np.int32),
+            np.array([0, 2, 3, 5, 6, 7], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+    asym_ref = sparse.csr_matrix(
+        (
+            np.array([big, med, big, 2.0 * s, 3.0 * s, med], dtype=np.float64),
+            np.array([1, 4, 0, 3, 2, 0], dtype=np.int32),
+            np.array([0, 2, 3, 4, 5, 6], dtype=np.int32),
+        ),
+        shape=(5, 5),
+    )
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        labels_asym_dup, q_asym_dup = _run(asym_dup)
+        labels_asym_ref, q_asym_ref = _run(asym_ref)
+    assert not [w for w in record if "not symmetric" in str(w.message)]
+    assert np.array_equal(labels_asym_dup, labels_asym_ref)
+    assert float.hex(q_asym_dup) == float.hex(q_asym_ref)
+
+
+@needs_native
+@pytest.mark.parametrize("directed", [False, True])
+def test_resolution_negative_zero(directed):
+    """Public leiden accepts resolution=-0.0 identically to resolution=0.0."""
+    a = _graph("rings")
+    arcs = sparse.triu(a, k=1, format="csr") + sparse.tril(a, k=-1, format="csr").multiply(0.25)
+    arcs.sort_indices()
+    mat = arcs if directed else a
+
+    for csr in (mat, cpx_sparse.csr_matrix(mat)):
+        adata_pos = AnnData(shape=(mat.shape[0], 0))
+        adata_pos.obsp["connectivities"] = csr
+        rsc.tl.leiden(adata_pos, use="obsp.connectivities", resolution=0.0, directed=directed, random_state=42)
+
+        adata_neg = AnnData(shape=(mat.shape[0], 0))
+        adata_neg.obsp["connectivities"] = csr
+        rsc.tl.leiden(adata_neg, use="obsp.connectivities", resolution=-0.0, directed=directed, random_state=42)
+
+        assert np.array_equal(adata_neg.obs["leiden"].to_numpy(), adata_pos.obs["leiden"].to_numpy())
+        assert float.hex(adata_neg.uns["leiden"]["modularity"]) == float.hex(adata_pos.uns["leiden"]["modularity"])
+
+
+@needs_native
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("device", [False, True])
+def test_directed_complex_pack_fallback(dtype, device, monkeypatch):
+    a = _graph("rings")
+    back = sparse.tril(a, k=-1, format="csr")
+    back.data[::2] = 0
+    back.eliminate_zeros()
+    arcs = (sparse.triu(a, k=1, format="csr") + back.multiply(0.25)).astype(dtype)
+    arcs.setdiag(dtype(2.0))
+    arcs.sort_indices()
+    resolutions = [0.5, 1.5]
+    expected = native(arcs, resolutions, directed=True)
+    monkeypatch.setattr(_leiden, "_DIRECTED_PACK_THRESHOLD", 0)
+    host_pack_calls = 0
+    orig_csr = sparse.csr_matrix
+
+    def spy_csr(*args, **kwargs):
+        nonlocal host_pack_calls
+        if args and isinstance(args[0], tuple) and np.iscomplexobj(args[0][0]):
+            host_pack_calls += 1
+        return orig_csr(*args, **kwargs)
+
+    monkeypatch.setattr(sparse, "csr_matrix", spy_csr)
+    mat = cpx_sparse.csr_matrix(arcs) if device else arcs
+    assert_same(native(mat, resolutions, directed=True), expected)
+    assert host_pack_calls >= 2
+    if not device:
+        # Cover host-return branch directly (even on non-ATS GPUs).
+        host_sym = _leiden._symmetrize(
+            SimpleNamespace(indptr=arcs.indptr, indices=arcs.indices, data=arcs.data, nnz=arcs.nnz, host=True),
+            arcs.shape[0],
+            float(arcs.data.max()),
+            directed=True,
+        )
+        assert host_sym.host is True
+        assert isinstance(host_sym.incoming, np.ndarray)
+        # Also verify end-to-end through the public rsc.tl.leiden API with host scipy.sparse input.
+        adata = AnnData(shape=(arcs.shape[0], 0))
+        adata.obsp["connectivities"] = arcs
+        adata.uns["neighbors"] = {"connectivities_key": "connectivities", "params": {}}
+        rsc.tl.leiden(adata, resolution=resolutions, directed=True, rng=_LegacyRng(3))
+        for res, exp in zip(resolutions, expected, strict=True):
+            assert adata.uns["leiden"]["modularity"][resolutions.index(res)] == pytest.approx(
+                exp.modularity, rel=0, abs=0
+            )
+            np.testing.assert_array_equal(adata.obs[f"leiden_{res}"].cat.codes, exp.membership)
+
+
+@needs_native
+def test_directed_int64_indices_hub_and_determinism(monkeypatch):
+    a = _graph("rings")
+    arcs = sparse.triu(a, k=1, format="csr") + sparse.tril(a, k=-1, format="csr").multiply(0.5)
+    arcs64 = _with_index_dtypes(arcs, np.int64, np.int64)
+    expected = native(arcs, [0.5, 1.5], directed=True)
+    assert_same(native(arcs64, [0.5, 1.5], directed=True), expected)
+    assert_same(native(cpx_sparse.csr_matrix(arcs64), [0.5, 1.5], directed=True), expected)
+    # Hub with out-degree 0 and in-degree > 1024: only crosses HEAVY_ROW_DEG after adding in-edges.
+    n = _leiden._ld.HEAVY_ROW_DEG + 100
+    leaves = np.arange(1, n, dtype=np.int32)
+    nxt = np.roll(leaves, -1)
+    rows = np.concatenate([leaves, leaves])
+    cols = np.concatenate([np.zeros_like(leaves), nxt])
+    vals = np.concatenate([np.full(leaves.size, 0.5, dtype=np.float32), np.ones(leaves.size, dtype=np.float32)])
+    hub = sparse.csr_matrix((vals, (rows, cols)), shape=(n, n))
+    hub.sort_indices()
+    _, info_sym, _ = _leiden._ingest(hub, use_weights=True, host_input=False, directed=True)
+    assert info_sym["has_heavy"] is True
+    parts = native(hub, [0.5, 1.0], directed=True)
+    assert_same(parts, native(hub, [0.5, 1.0], directed=True))
+    for res, part in zip([0.5, 1.0], parts, strict=True):
+        assert part.modularity == pytest.approx(_fp64_modularity(hub, part.membership, res, directed=True), abs=1e-9)
+        assert _disconnected(hub, part.membership) == 0
+    monkeypatch.setattr(_leiden, "_DIRECTED_PACK_THRESHOLD", 0)
+    _, info_pack, _ = _leiden._ingest(hub, use_weights=True, host_input=False, directed=True)
+    assert info_pack["has_heavy"] is True
+    assert_same(native(hub, [0.5, 1.0], directed=True), parts)
+
+
+@needs_native
+def test_directed_misaligned_cupy_sparse_inputs():
+    """1-byte-offset misaligned CuPy CSR/CSC with a one-way edge and directed=True."""
+
+    def misaligned(arr: np.ndarray, *, offset: int = 1, reverse: bool = False) -> cp.ndarray:
+        src = np.ascontiguousarray(arr[::-1] if reverse else arr)
+        buf = cp.empty(src.nbytes + offset + 16, dtype=cp.uint8)
+        buf[offset : offset + src.nbytes] = cp.asarray(src.ravel().view(np.uint8))
+        view = buf[offset : offset + src.nbytes].view(src.dtype).reshape(src.shape)
+        if reverse:
+            view = view[::-1]
+        assert view.data.ptr % view.dtype.itemsize != 0
+        if src.size > 1:
+            assert view.flags.c_contiguous is (not reverse)
+        return view
+
+    # Directed graph with one-way edges (0 -> 1 and 2 -> 0) and asymmetric weights.
+    adj_csr = sparse.csr_matrix(
+        [
+            [0.0, 4.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 1.0],
+            [3.0, 1.0, 0.0, 5.0],
+            [0.0, 2.0, 1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    adj_csc = adj_csr.tocsc()
+    resolutions = [0.5, 1.0]
+    ref_parts = native(cpx_sparse.csr_matrix(adj_csr), resolutions, directed=True)
+    adata = AnnData(
+        np.zeros((4, 2), dtype=np.float32),
+        obs=pd.DataFrame({"g": pd.Categorical(["a", "a", "b", "b"])}),
+    )
+    ref_restricted = rsc.tl.leiden(
+        adata,
+        adjacency=cpx_sparse.csr_matrix(adj_csr),
+        directed=True,
+        restrict_to=("g", ["a"]),
+        out=True,
+    )
+
+    for reverse in (False, True):
+        for sp_cls, host_mat in ((cpx_sparse.csr_matrix, adj_csr), (cpx_sparse.csc_matrix, adj_csc)):
+            mat = sp_cls((4, 4), dtype=cp.float64)
+            mat.data = misaligned(host_mat.data.astype(np.float64), reverse=reverse)
+            mat.indices = misaligned(host_mat.indices.astype(np.int32), reverse=reverse)
+            mat.indptr = misaligned(host_mat.indptr.astype(np.int32), reverse=reverse)
+            assert_same(native(mat, resolutions, directed=True), ref_parts)
+            got_res = rsc.tl.leiden(
+                adata,
+                adjacency=mat,
+                directed=True,
+                restrict_to=("g", ["a"]),
+                out=True,
+            )
+            np.testing.assert_array_equal(got_res.to_numpy(), ref_restricted.to_numpy())
+
+
+@needs_native
+def test_directed_native_binding_rejects_misaligned_incoming():
+    """Directed native bindings reject misaligned incoming weights and CSR pointers."""
+    ld = _leiden._ld
+
+    def misaligned_gpu(arr: np.ndarray, *, offset: int = 1) -> cp.ndarray:
+        src = np.ascontiguousarray(arr)
+        buf = cp.empty(src.nbytes + offset + 16, dtype=cp.uint8)
+        buf[offset : offset + src.nbytes] = cp.asarray(src.ravel().view(np.uint8))
+        view = buf[offset : offset + src.nbytes].view(src.dtype).reshape(src.shape)
+        assert view.data.ptr % view.dtype.itemsize != 0
+        return view
+
+    indptr = cp.array([0, 1, 2], dtype=cp.int32)
+    indices = cp.array([1, 0], dtype=cp.int32)
+    stream = cp.cuda.get_current_stream().ptr
+
+    for dtype in (np.float64, np.float32):
+        data = cp.array([2.0, 1.0], dtype=dtype)
+        incoming_ok = cp.array([1.0, 2.0], dtype=dtype)
+        incoming_mis = misaligned_gpu(np.array([1.0, 2.0], dtype=dtype))
+
+        # symmetrize_directed rejects misaligned CSR pointers before launching kernels
+        with pytest.raises(ValueError, match="aligned"):
+            ld.symmetrize_directed(
+                misaligned_gpu(np.array([0, 1, 2], dtype=np.int32)),
+                indices=indices,
+                data=data,
+                use_weights=True,
+                stream=stream,
+            )
+        with pytest.raises(ValueError, match="aligned"):
+            ld.symmetrize_directed(
+                indptr,
+                indices=misaligned_gpu(np.array([1, 0], dtype=np.int32)),
+                data=data,
+                use_weights=True,
+                stream=stream,
+            )
+        with pytest.raises(ValueError, match="aligned"):
+            ld.symmetrize_directed(
+                indptr,
+                indices=indices,
+                data=misaligned_gpu(np.array([2.0, 1.0], dtype=dtype)),
+                use_weights=True,
+                stream=stream,
+            )
+
+        info = ld.ingest_check(indptr, indices=indices, data=data, use_weights=True, stream=stream)
+        req = ld.leiden(
+            indptr,
+            indices=indices,
+            data=data,
+            use_weights=True,
+            check=info,
+            resolutions=[1.0],
+            seeds=[0],
+            n_iterations=2,
+            stream=stream,
+            incoming=incoming_ok,
+        )["required_bytes"]
+
+        # Sizing path rejects misaligned incoming
+        with pytest.raises(ValueError, match="aligned"):
+            ld.leiden(
+                indptr,
+                indices=indices,
+                data=data,
+                use_weights=True,
+                check=info,
+                resolutions=[1.0],
+                seeds=[0],
+                n_iterations=2,
+                stream=stream,
+                incoming=incoming_mis,
+            )
+
+        # Execution path rejects misaligned incoming before launching quantize_degrees_kernel
+        ws_ok = cp.empty(req, dtype=cp.uint8)
+        labels_ok = np.empty((1, 2), dtype=np.int32)
+        with _leiden._ArenaBlocks() as arena, pytest.raises(ValueError, match="aligned"):
+            ld.leiden(
+                indptr,
+                indices=indices,
+                data=data,
+                use_weights=True,
+                check=info,
+                workspace=ws_ok,
+                labels_out=labels_ok,
+                resolutions=[1.0],
+                seeds=[0],
+                n_iterations=2,
+                stream=stream,
+                arena_alloc=arena.alloc,
+                arena_free=arena.free,
+                incoming=incoming_mis,
+            )
+
+
+@needs_native
 def test_explicit_zeros_self_loops_and_unweighted():
     """Stored zeros and the diagonal change nothing; use_weights=False equals
     weight 1 on every stored nonzero (explicit zeros stay uncounted)."""
@@ -2514,6 +3126,124 @@ def test_canonicalize_explicit_stream_memory_async_pool():
                 np.testing.assert_array_equal(cp.asnumpy(null_ix), exp_ix)
                 np.testing.assert_array_equal(cp.asnumpy(null_dat), exp_dat)
                 del out_ip, out_ix, out_dat, null_ip, null_ix, null_dat, ip_d, ix_d, dat_d
+            s_prep.synchronize()
+            s_exec.synchronize()
+            s_other.synchronize()
+            cp.cuda.Stream.null.synchronize()
+        finally:
+            pool.free_all_blocks()
+
+
+@needs_native
+def test_symmetrize_directed_explicit_stream_memory_async_pool():
+    """symmetrize_directed scopes internal CuPy allocations to its explicit stream under MemoryAsyncPool."""
+    pool = cp.cuda.MemoryAsyncPool()
+    s_prep = cp.cuda.Stream(non_blocking=True)
+    s_exec = cp.cuda.Stream(non_blocking=True)
+    s_other = cp.cuda.Stream(non_blocking=True)
+
+    def assert_sym_result(res, *, exp_ip, exp_ix, exp_out, exp_in, exp_meta):
+        out_ip, out_ix, out_dat, out_in = (cp.asnumpy(x) for x in res[:4])
+        np.testing.assert_array_equal(out_ip, exp_ip)
+        assert res[4:] == exp_meta
+        for v in range(len(exp_ip) - 1):
+            lo, hi = int(out_ip[v]), int(out_ip[v + 1])
+            order = np.argsort(out_ix[lo:hi])
+            np.testing.assert_array_equal(out_ix[lo:hi][order], exp_ix[lo:hi])
+            np.testing.assert_array_equal(out_dat[lo:hi][order], exp_out[lo:hi])
+            np.testing.assert_array_equal(out_in[lo:hi][order], exp_in[lo:hi])
+
+    cases = [
+        # Minimal 2-vertex directed graph (0 -> 1, Round 10 reproducer; float32 stage 1 + stage 2).
+        (
+            np.array([0, 1, 1], dtype=np.int64),
+            np.array([1], dtype=np.int32),
+            np.array([1.5], dtype=np.float32),
+            np.array([0, 1, 2], dtype=np.int64),
+            np.array([1, 0], dtype=np.int32),
+            np.array([1.5, 0.0], dtype=np.float32),
+            np.array([0.0, 1.5], dtype=np.float32),
+            (1.5, False, False),
+        ),
+        # Asymmetric multi-vertex directed graph (float64; reciprocal, one-way, self-loop, and zero entries).
+        (
+            np.array([0, 3, 6, 7, 7], dtype=np.int64),
+            np.array([0, 1, 2, 0, 2, 3, 3], dtype=np.int32),
+            np.array([5.0, 2.0, 1.5, 0.5, 0.0, 3.0, 4.0], dtype=np.float64),
+            np.array([0, 2, 4, 6, 8], dtype=np.int64),
+            np.array([1, 2, 0, 3, 0, 3, 1, 2], dtype=np.int32),
+            np.array([2.0, 1.5, 0.5, 3.0, 0.0, 4.0, 0.0, 0.0], dtype=np.float64),
+            np.array([0.5, 0.0, 2.0, 0.0, 1.5, 0.0, 3.0, 4.0], dtype=np.float64),
+            (4.0, False, False),
+        ),
+        # Empty directed graph with n > 0, nnz == 0 (early empty-result path).
+        (
+            np.array([0, 0, 0, 0], dtype=np.int64),
+            np.array([], dtype=np.int32),
+            np.array([], dtype=np.float32),
+            np.array([0, 0, 0, 0], dtype=np.int64),
+            np.array([], dtype=np.int32),
+            np.array([], dtype=np.float32),
+            np.array([], dtype=np.float32),
+            (0.0, True, False),
+        ),
+        # Empty directed graph with n == 0, nnz == 0 (early empty-result path).
+        (
+            np.array([0], dtype=np.int64),
+            np.array([], dtype=np.int32),
+            np.array([], dtype=np.float64),
+            np.array([0], dtype=np.int64),
+            np.array([], dtype=np.int32),
+            np.array([], dtype=np.float64),
+            np.array([], dtype=np.float64),
+            (0.0, True, False),
+        ),
+        # Self-loop-only directed graph (n > 0, nnz > 0, out_nnz == 0 after stage 1).
+        (
+            np.array([0, 1, 2], dtype=np.int64),
+            np.array([0, 1], dtype=np.int32),
+            np.array([1.0, 2.0], dtype=np.float32),
+            np.array([0, 0, 0], dtype=np.int64),
+            np.array([], dtype=np.int32),
+            np.array([], dtype=np.float32),
+            np.array([], dtype=np.float32),
+            (0.0, True, False),
+        ),
+    ]
+    with cp.cuda.using_allocator(pool.malloc):
+        try:
+            for ip_h, ix_h, dat_h, exp_ip, exp_ix, exp_out, exp_in, exp_meta in cases:
+                with s_prep:
+                    ip_d = cp.asarray(ip_h)
+                    ix_d = cp.asarray(ix_h)
+                    dat_d = cp.asarray(dat_h)
+                s_prep.synchronize()
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    with s_other:
+                        res_exec = _leiden._ld.symmetrize_directed(
+                            ip_d, indices=ix_d, data=dat_d, use_weights=True, stream=s_exec.ptr
+                        )
+                        assert cp.cuda.get_current_stream().ptr == s_other.ptr
+                assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+                s_exec.synchronize()
+                assert_sym_result(
+                    res_exec, exp_ip=exp_ip, exp_ix=exp_ix, exp_out=exp_out, exp_in=exp_in, exp_meta=exp_meta
+                )
+                # Also verify stream=0 (legacy NULL stream) while s_other is current.
+                with warnings.catch_warnings(record=True) as caught_null:
+                    warnings.simplefilter("always")
+                    with s_other:
+                        res_null = _leiden._ld.symmetrize_directed(
+                            ip_d, indices=ix_d, data=dat_d, use_weights=True, stream=0
+                        )
+                        assert cp.cuda.get_current_stream().ptr == s_other.ptr
+                assert not [w for w in caught_null if issubclass(w.category, DeprecationWarning)]
+                cp.cuda.Stream.null.synchronize()
+                assert_sym_result(
+                    res_null, exp_ip=exp_ip, exp_ix=exp_ix, exp_out=exp_out, exp_in=exp_in, exp_meta=exp_meta
+                )
+                del res_exec, res_null, ip_d, ix_d, dat_d
             s_prep.synchronize()
             s_exec.synchronize()
             s_other.synchronize()

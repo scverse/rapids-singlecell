@@ -22,15 +22,20 @@ constexpr int kMoveLightBlocksPerSm = 4;
 #else
 constexpr int kMoveLightBlocksPerSm = 5;
 #endif
+template <bool kDirected>
+constexpr int kMoveLightMinBlocks =
+    kDirected ? (kMoveLightBlocksPerSm > 4 ? 4 : kMoveLightBlocksPerSm)
+              : kMoveLightBlocksPerSm;
 constexpr int kMoveMidSlots = 256;      // per warp: 3 KB
 constexpr int kMoveMidBlock = 128;      // mid kernel: 4-warp blocks (13 KB)
 constexpr int kMoveBlockSlots = 2048;   // per block: 24 KB
 constexpr int kMoveXlCap = kHubRowCap;  // distinct keys per pass (load 0.75)
-constexpr int kMoveSmemIds = 4096;      // M0 block-privatised histogram
-constexpr i64 kNoScore = LLONG_MIN;     // "no candidate" (scores > -2^63)
-constexpr int kDeferIdle = -1;          // deferred-activation slot: unused
-constexpr int kDeferMulti = -2;         //   two movers with different targets
-constexpr int kEmptySlot = -1;          // free hash-table slot
+constexpr int kMoveSmemIds = 4096;      // M0 block-privatised histogram (48 KB)
+constexpr int kMoveSmemIdsDirected = 2048;  // M0 directed smem (40 KB)
+constexpr i64 kNoScore = LLONG_MIN;         // "no candidate" (scores > -2^63)
+constexpr int kDeferIdle = -1;              // deferred-activation slot: unused
+constexpr int kDeferMulti = -2;  //   two movers with different targets
+constexpr int kEmptySlot = -1;   // free hash-table slot
 
 enum : int { kMoveErrLabel = 1, kMoveErrBucket = 2 };
 
@@ -77,9 +82,9 @@ constexpr u32 kMoveIdMask = 0x7fffffffu;
 
 // Fixed point (numerics.cuh): node weights k_hat are exact int64 counts, and
 // so are the edge weights of level 0 (coarse levels read each edge weight as
-// one fp32 rounding of its exact sum); with Mult mu = make_mult(k_hat_v,
-// lambda_hat), pen(K, mu) is lambda_hat * k_hat_v * K in the same units,
-// exactly. Every decision compares int64 values only.
+// one fp32 rounding of its exact sum); for the undirected score with Mult mu =
+// make_mult(k_hat_v, lambda_hat), pen(K, mu) is lambda_hat * k_hat_v * K in the
+// same units, exactly. Every decision compares int64 values only.
 
 // move_score: the local-moving score of moving v into a community c != d (v's
 // current community), from w_vc = W(v, c) (the summed weight between v and the
@@ -93,15 +98,12 @@ constexpr u32 kMoveIdMask = 0x7fffffffu;
 // gamma * degreeV * volD / vol(V)). Staying in d scores move_score(W(v, d),
 // K_d - k_v, mu) (ParallelLeiden.hpp:36-37, modularityThreshold) and an empty
 // community move_score(0, 0, mu) = 0, so Delta H(v -> c) = score(c) - stay.
-__device__ __forceinline__ i64 move_score(i64 w_vc, i64 K_c, Mult mu) {
-    return w_vc - pen(K_c, mu);
-}
+// For directed modularity the penalty pairs outgoing vertex strength with
+// incoming community strength and vice versa.
 
 // move_decide_final: DECIDE(v), the local-moving decision for vertex v in
 // community d. Inputs:
-//   own   = W(v, d), the weight between v and the other members of d;
-//   Kd    = the summed node weight of d (v included); kv = v's node weight;
-//   mu    = make_mult(kv, lambda_hat);
+//   stay  = score of v in its current community with v excluded;
 //   bg/bc = the best move_score over the neighbouring communities c != d and
 //           its id; among equal scores bc is the smallest id; (kNoScore,
 //           INT_MAX) if v has no neighbouring community other than d;
@@ -110,18 +112,16 @@ __device__ __forceinline__ i64 move_score(i64 w_vc, i64 K_c, Mult mu) {
 // (id | kMoveFreshBit). Empty-community ids: id v if csize[v] == 0, else id
 // n + v if csize[n + v] == 0 (no other vertex can claim n + v); if neither is
 // free, an empty community is not an option for v in this sub-round.
-// Implemented: the argmax of the scores stay = move_score(own, Kd - kv, mu)
-// (d), bg (bc) and 0 (an empty community); v leaves d only for a score
-// strictly above stay, Traag, Waltman & van Eck 2019 (arXiv:1810.08473),
-// Algorithm A.2 lines 17-18 ("Perform only strictly positive node
-// movements"). The empty community needs 0 > stay and 0 > bg, so ties go to
-// d, then to bc: NetworKit ParallelLeiden.cpp:237-239 ("if (0 > modThreshold
-// || maxDelta > modThreshold)", "if (0 > maxDelta) // move node to empty
-// community"). Ties depend on the inputs only.
+// Implemented: the argmax of the scores stay (d), bg (bc) and 0 (an empty
+// community); v leaves d only for a score strictly above stay, Traag, Waltman
+// & van Eck 2019 (arXiv:1810.08473), Algorithm A.2 lines 17-18 ("Perform only
+// strictly positive node movements"). The empty community needs 0 > stay and
+// 0 > bg, so ties go to d, then to bc: NetworKit ParallelLeiden.cpp:237-239
+// ("if (0 > modThreshold || maxDelta > modThreshold)", "if (0 > maxDelta) //
+// move node to empty community"). Ties depend on the inputs only.
 __device__ __forceinline__ u32
-move_decide_final(int v, int d, i64 n, i64 own, i64 Kd, i64 kv, Mult mu, i64 bg,
-                  int bc, const int* __restrict__ csize) {
-    const i64 stay = move_score(own, Kd - kv, mu);
+move_decide_final(int v, int d, i64 n, i64 stay, i64 bg, int bc,
+                  const int* __restrict__ csize) {
     if (bg < 0 && stay < 0) {  // an empty community (score 0) is the best
         const int s0 = csize[v], s1 = csize[n + v];
         if (s0 == 0) return static_cast<u32>(v) | kMoveFreshBit;
@@ -174,20 +174,33 @@ __device__ __forceinline__ void move_list_append(int* list, int* count, bool mv,
 
 // M0: K[c] = sum of k_hat, csize[c] = |{v : P[v] == c}| for c < id_bound
 // (zeroed by the caller); resets the other csize and the deferred slots.
-template <bool kSmem>
+template <bool kSmem, bool kDirected>
 __global__ void __launch_bounds__(kBlock)
     move_level_init_kernel(const int* __restrict__ P,
                            const i64* __restrict__ khat, i64 n, i64 id_bound,
                            i64* __restrict__ Kc, int* __restrict__ csize,
-                           int* __restrict__ defer_slot,
-                           int* __restrict__ err) {
+                           int* __restrict__ defer_slot, int* __restrict__ err,
+                           const Strength* __restrict__ kstr,
+                           Strength* __restrict__ Kstr) {
     extern __shared__ __align__(16) unsigned char move_init_smem[];
-    i64* sK = reinterpret_cast<i64*>(move_init_smem);
-    int* sC = reinterpret_cast<int*>(sK + (kSmem ? id_bound : 0));
+    i64* sK = nullptr;
+    Strength* sKs = nullptr;
+    int* sC = nullptr;
     if constexpr (kSmem) {
-        for (i64 c = threadIdx.x; c < id_bound; c += blockDim.x) {
-            sK[c] = 0;
-            sC[c] = 0;
+        if constexpr (kDirected) {
+            sKs = reinterpret_cast<Strength*>(move_init_smem);
+            sC = reinterpret_cast<int*>(sKs + id_bound);
+            for (i64 c = threadIdx.x; c < id_bound; c += blockDim.x) {
+                sKs[c] = {0, 0};
+                sC[c] = 0;
+            }
+        } else {
+            sK = reinterpret_cast<i64*>(move_init_smem);
+            sC = reinterpret_cast<int*>(sK + id_bound);
+            for (i64 c = threadIdx.x; c < id_bound; c += blockDim.x) {
+                sK[c] = 0;
+                sC[c] = 0;
+            }
         }
         __syncthreads();
     }
@@ -199,10 +212,16 @@ __global__ void __launch_bounds__(kBlock)
          base < n; base += stride) {
         const i64 v = base + lane;
         int c = -1;
-        i64 k = 0;
+        i64 k = 0, ko = 0;
         if (v < n) {
             c = P[v];
-            k = khat[v];
+            if constexpr (kDirected) {
+                const Strength kv = kstr[v];
+                k = kv.total;
+                ko = kv.out;
+            } else {
+                k = khat[v];
+            }
             if (c < 0 || c >= id_bound) {
                 bad = 1;
                 c = -1;
@@ -213,14 +232,29 @@ __global__ void __launch_bounds__(kBlock)
         }
         const unsigned m = __match_any_sync(kFullMask, c);
         const i64 sum = warp_group_sum(k, m);
+        const i64 out = kDirected ? warp_group_sum(ko, m) : 0;
         if (c >= 0 && lane == __ffs(m) - 1) {
             if constexpr (kSmem) {
-                atomicAdd(reinterpret_cast<u64*>(&sK[c]),
-                          static_cast<u64>(sum));
+                if constexpr (kDirected) {
+                    atomicAdd(reinterpret_cast<u64*>(&sKs[c].total),
+                              static_cast<u64>(sum));
+                    atomicAdd(reinterpret_cast<u64*>(&sKs[c].out),
+                              static_cast<u64>(out));
+                } else {
+                    atomicAdd(reinterpret_cast<u64*>(&sK[c]),
+                              static_cast<u64>(sum));
+                }
                 atomicAdd(&sC[c], __popc(m));
             } else {
-                atomicAdd(reinterpret_cast<u64*>(&Kc[c]),
-                          static_cast<u64>(sum));
+                if constexpr (kDirected) {
+                    atomicAdd(reinterpret_cast<u64*>(&Kstr[c].total),
+                              static_cast<u64>(sum));
+                    atomicAdd(reinterpret_cast<u64*>(&Kstr[c].out),
+                              static_cast<u64>(out));
+                } else {
+                    atomicAdd(reinterpret_cast<u64*>(&Kc[c]),
+                              static_cast<u64>(sum));
+                }
                 atomicAdd(&csize[c], __popc(m));
             }
         }
@@ -230,8 +264,15 @@ __global__ void __launch_bounds__(kBlock)
         __syncthreads();
         for (i64 c = threadIdx.x; c < id_bound; c += blockDim.x) {
             if (sC[c]) {
-                atomicAdd(reinterpret_cast<u64*>(&Kc[c]),
-                          static_cast<u64>(sK[c]));
+                if constexpr (kDirected) {
+                    atomicAdd(reinterpret_cast<u64*>(&Kstr[c].total),
+                              static_cast<u64>(sKs[c].total));
+                    atomicAdd(reinterpret_cast<u64*>(&Kstr[c].out),
+                              static_cast<u64>(sKs[c].out));
+                } else {
+                    atomicAdd(reinterpret_cast<u64*>(&Kc[c]),
+                              static_cast<u64>(sK[c]));
+                }
                 atomicAdd(&csize[c], sC[c]);
             }
         }
@@ -439,11 +480,43 @@ struct MoveEvalBase {
     int* movers;
     i64 n;
     double lam;
+    const Strength* kstr;
+    const Strength* Kstr;
 };
 
 template <typename W>
 struct MoveEval : MoveEvalBase {
     W w;
+};
+
+// Fixed-point insertion score W(v, c) minus its modularity penalty. The
+// home community is scored after removing v. Both null models have a
+// nonnegative penalty, so weight outside the home community bounds every
+// competing score and the same pruning test applies.
+template <bool kDirected>
+struct MoveScore {
+    PenaltyMult<kDirected> mu;
+    Strength remaining;  // home community excluding this vertex
+
+    __device__ __forceinline__ void load(const MoveEvalBase& a, int v, int d) {
+        const auto kv = load_strength<kDirected>(a.khat, a.kstr, v);
+        remaining = load_strength<kDirected>(a.Kc, a.Kstr, d) - kv;
+        mu = make_mult<kDirected>(kv, a.lam);
+    }
+
+    // Each lane evaluates a different candidate; only src scores staying.
+    __device__ __forceinline__ void broadcast(int src) {
+        mu = warp_broadcast(mu, src);
+    }
+
+    __device__ __forceinline__ i64 target(i64 weight, const MoveEvalBase& a,
+                                          int c) const {
+        return weight - pen(load_strength<kDirected>(a.Kc, a.Kstr, c), mu);
+    }
+
+    __device__ __forceinline__ i64 stay(i64 own) const {
+        return own - pen(remaining, mu);
+    }
 };
 
 // Vertices per warp of a group prefetch (layout only).
@@ -452,21 +525,6 @@ __device__ __forceinline__ int move_vpw(i64 cnt, i64 nwarps) {
     if (rounds < 1) return 1;
     const i64 v = (cnt + nwarps * rounds - 1) / (nwarps * rounds);
     return v < 1 ? 1 : (v > kWarp ? kWarp : static_cast<int>(v));
-}
-
-// move_stays: exact pruning for the common case. Given own = W(v, d),
-// oth = W(v, V \ d) (v's total weight to vertices outside d), Kd and kv, return
-// true only if move_decide_final would return d whatever the neighbouring
-// communities' weights and sizes are (it runs before the per-community sums
-// exist). Returning false is always correct, only slower.
-// Implemented: move_score(own, Kd - kv, mu) >= oth. Every other option scores
-// at most oth: move_score(w_vc, K_c, mu) <= w_vc <= oth (pen >= 0) and an
-// empty community 0 <= oth, and DECIDE leaves d only for a strictly higher
-// score (Traag et al. 2019, Algorithm A.2 line 18; NetworKit
-// ParallelLeiden.cpp:237). The bound is attained (w_vc = oth, K_c = 0).
-__device__ __forceinline__ bool move_stays(i64 own, i64 oth, i64 Kd, i64 kv,
-                                           Mult mu) {
-    return move_score(own, Kd - kv, mu) >= oth;
 }
 
 template <WKind K>
@@ -490,22 +548,19 @@ __device__ __forceinline__ void move_light_entry(const MoveEval<EdgeW<K>>& a,
     }
 }
 
-// DECIDE of the vertex held by lane `src` (pk, pKd: its k_hat and K_d) from
-// every lane's row entry (c, x); lane src updates res.
-template <WKind K, bool kPrune>
+// DECIDE of the vertex held by lane src from the row entries (c, x).
+template <WKind K, bool kPrune, bool kDirected>
 __device__ __forceinline__ void move_light_decide(const MoveEval<EdgeW<K>>& a,
                                                   i64* s_w, int lane, int src,
                                                   int v, int d, int c, i64 x,
-                                                  Mult pm, i64 pk, i64 pKd,
+                                                  MoveScore<kDirected> score,
                                                   u32& res) {
-    Mult mu;
-    mu.M = __shfl_sync(kFullMask, pm.M, src);
-    mu.sh = __shfl_sync(kFullMask, pm.sh, src);
+    score.broadcast(src);
     if constexpr (kPrune) {
         const i64 own = warp_sum(c == d ? x : 0ll);
         const i64 oth = warp_sum(c != d ? x : 0ll);  // x = 0 if c < 0
         bool stays = false;
-        if (lane == src) stays = move_stays(own, oth, pKd, pk, mu);
+        if (lane == src) stays = score.stay(own) >= oth;
         if (__shfl_sync(kFullMask, stays, src)) return;  // res = d
     }
     const unsigned m = __match_any_sync(kFullMask, c);
@@ -519,7 +574,7 @@ __device__ __forceinline__ void move_light_decide(const MoveEval<EdgeW<K>>& a,
         if (c == d) {
             own = sum;
         } else {
-            bg = move_score(sum, a.Kc[c], mu);
+            bg = score.target(sum, a, c);
             bc = c;
         }
     }
@@ -527,13 +582,13 @@ __device__ __forceinline__ void move_light_decide(const MoveEval<EdgeW<K>>& a,
     own = warp_sum(own);
     move_warp_argmax(bg, bc);
     if (lane == src)
-        res = move_decide_final(v, d, a.n, own, pKd, pk, mu, bg, bc, a.csize);
+        res = move_decide_final(v, d, a.n, score.stay(own), bg, bc, a.csize);
 }
 
 // light: warp per vertex, one entry per lane, match_any groups and a group
 // prefetch; two vertices per step keep both rows' dependent loads in flight.
-template <WKind K, bool kPrune>
-__global__ void __launch_bounds__(kBlock, kMoveLightBlocksPerSm)
+template <WKind K, bool kPrune, bool kDirected>
+__global__ void __launch_bounds__(kBlock, kMoveLightMinBlocks<kDirected>)
     move_eval_light_kernel(MoveEval<EdgeW<K>> a, const int* __restrict__ list,
                            const int* __restrict__ count, int cap, MoveAct t) {
     __shared__ i64 s_w[kWarpsPerBlock][kWarp];
@@ -546,16 +601,14 @@ __global__ void __launch_bounds__(kBlock, kMoveLightBlocksPerSm)
     const int vpw = move_vpw(cnt, nw);
     for (i64 base = gw * vpw; base < cnt; base += nw * vpw) {
         int pv = -1, pd = 0;
-        i64 pb = 0, pe = 0, pk = 0, pKd = 0;
-        Mult pm{0ull, 0};
+        i64 pb = 0, pe = 0;
+        MoveScore<kDirected> prefetched{};
         if (lane < vpw && base + lane < cnt) {
             pv = list[base + lane];
             pb = a.indptr[pv];
             pe = a.indptr[pv + 1];
             pd = a.P[pv];
-            pk = a.khat[pv];
-            pKd = a.Kc[pd];
-            pm = make_mult(pk, a.lam);
+            prefetched.load(a, pv, pd);
         }
         u32 res = static_cast<u32>(pd);
         unsigned todo = __ballot_sync(kFullMask, pv >= 0);
@@ -577,11 +630,11 @@ __global__ void __launch_bounds__(kBlock, kMoveLightBlocksPerSm)
             i64 x1, x2;
             move_light_entry(a, v1, b1, e1, lane, u1, c1, x1);
             move_light_entry(a, v2, b2, e2, lane, u2, c2, x2);
-            move_light_decide<K, kPrune>(a, s_w[wib], lane, s1, v1, d1, c1, x1,
-                                         pm, pk, pKd, res);
+            move_light_decide<K, kPrune, kDirected>(
+                a, s_w[wib], lane, s1, v1, d1, c1, x1, prefetched, res);
             if (s2 >= 0)
-                move_light_decide<K, kPrune>(a, s_w[wib], lane, s2, v2, d2, c2,
-                                             x2, pm, pk, pKd, res);
+                move_light_decide<K, kPrune, kDirected>(
+                    a, s_w[wib], lane, s2, v2, d2, c2, x2, prefetched, res);
             if (act) {  // activation by the movers (rows in registers)
                 const u32 r1 = __shfl_sync(kFullMask, res, s1);
                 if (r1 != static_cast<u32>(d1))  // warp-uniform
@@ -604,7 +657,7 @@ __global__ void __launch_bounds__(kBlock, kMoveLightBlocksPerSm)
 }
 
 // mid: warp per vertex, 256-slot table per warp.
-template <WKind K>
+template <WKind K, bool kDirected>
 __global__ void __launch_bounds__(kMoveMidBlock, 7)
     move_eval_mid_kernel(MoveEval<EdgeW<K>> a, const int* __restrict__ list,
                          const int* __restrict__ count, int cap, bool prune,
@@ -629,16 +682,14 @@ __global__ void __launch_bounds__(kMoveMidBlock, 7)
     const int vpw = move_vpw(cnt, nw);
     for (i64 base = gw * vpw; base < cnt; base += nw * vpw) {
         int pv = -1, pd = 0;
-        i64 pb = 0, pe = 0, pk = 0, pKd = 0;
-        Mult pm{0ull, 0};
+        i64 pb = 0, pe = 0;
+        MoveScore<kDirected> prefetched{};
         if (lane < vpw && base + lane < cnt) {
             pv = list[base + lane];
             pb = a.indptr[pv];
             pe = a.indptr[pv + 1];
             pd = a.P[pv];
-            pk = a.khat[pv];
-            pKd = a.Kc[pd];
-            pm = make_mult(pk, a.lam);
+            prefetched.load(a, pv, pd);
         }
         u32 res = static_cast<u32>(pd);
         unsigned todo = __ballot_sync(kFullMask, pv >= 0);
@@ -649,9 +700,8 @@ __global__ void __launch_bounds__(kMoveMidBlock, 7)
             const i64 b = __shfl_sync(kFullMask, pb, src);
             const i64 e = __shfl_sync(kFullMask, pe, src);
             const int d = __shfl_sync(kFullMask, pd, src);
-            Mult mu;
-            mu.M = __shfl_sync(kFullMask, pm.M, src);
-            mu.sh = __shfl_sync(kFullMask, pm.sh, src);
+            auto score = prefetched;
+            score.broadcast(src);
             if (prune) {  // first pass: own / oth only
                 i64 own = 0, oth = 0;
                 for (i64 j = b + lane; j < e; j += kWarp) {
@@ -667,7 +717,7 @@ __global__ void __launch_bounds__(kMoveMidBlock, 7)
                 own = warp_sum(own);
                 oth = warp_sum(oth);
                 bool stays = false;
-                if (lane == src) stays = move_stays(own, oth, pKd, pk, mu);
+                if (lane == src) stays = score.stay(own) >= oth;
                 if (__shfl_sync(kFullMask, stays, src)) continue;  // res = d
             }
             const int tsize = move_table_size(e - b, kMoveMidSlots);
@@ -707,7 +757,7 @@ __global__ void __launch_bounds__(kMoveMidBlock, 7)
                 if (c == d) {
                     own = sum;
                 } else {
-                    const i64 g = move_score(sum, a.Kc[c], mu);
+                    const i64 g = score.target(sum, a, c);
                     if (move_better(g, c, bg, bc)) {
                         bg = g;
                         bc = c;
@@ -717,7 +767,7 @@ __global__ void __launch_bounds__(kMoveMidBlock, 7)
             own = warp_sum(own);
             move_warp_argmax(bg, bc);
             if (lane == src)
-                res = move_decide_final(v, d, a.n, own, pKd, pk, mu, bg, bc,
+                res = move_decide_final(v, d, a.n, score.stay(own), bg, bc,
                                         a.csize);
             __syncwarp();  // the scan finishes before the next claims
             if (act) {     // activation by a mover (its row is cached)
@@ -781,7 +831,7 @@ using MoveHubScan = cub::BlockScan<int, kBlock, cub::BLOCK_SCAN_WARP_SCANS>;
 // starts at 1, and a pass that overflows stops and is redone split: into
 // ceil(deg / safe_cap) passes the first time, else twice as many. The argmax
 // and W(v, d) carry across passes, so npass never changes the result.
-template <WKind K>
+template <WKind K, bool kDirected>
 __global__ void __launch_bounds__(kBlock, 3)
     move_eval_block_kernel(MoveEval<EdgeW<K>> a, const int* __restrict__ list,
                            const int* __restrict__ count, int cap, int pass_cap,
@@ -809,14 +859,14 @@ __global__ void __launch_bounds__(kBlock, 3)
         const int v = list[i];
         const i64 b = a.indptr[v], e = a.indptr[v + 1];
         const int d = a.P[v];
-        const i64 kv = a.khat[v];
-        const Mult mu = make_mult(kv, a.lam);
+        MoveScore<kDirected> score;
+        score.load(a, v, d);
         const i64 deg = e - b;
         const int tsize = move_table_size(
             deg < pass_cap ? deg : static_cast<i64>(pass_cap), kMoveBlockSlots);
         const u32 mask = static_cast<u32>(tsize - 1);
-        u64 npass = 1;  // a hub's neighbours often sit in few communities
         const int safe_cap = (pass_cap * 3) / 4 > 0 ? (pass_cap * 3) / 4 : 1;
+        u64 npass = 1;  // a hub's neighbours often sit in few communities
         const u64 deg_pass = static_cast<u64>((deg + safe_cap - 1) / safe_cap);
         if (prune) {  // first pass: own / oth only
             i64 own = 0, oth = 0;
@@ -844,7 +894,7 @@ __global__ void __launch_bounds__(kBlock, 3)
                     o += s_g[q];
                     t += s_w[q][0];
                 }
-                stays = move_stays(o, t, a.Kc[d], kv, mu);
+                stays = score.stay(o) >= t;
                 s_ovf = stays ? 1 : 0;
             }
             __syncthreads();
@@ -922,7 +972,7 @@ __global__ void __launch_bounds__(kBlock, 3)
                 if (c == d) {
                     s_own = sum;
                 } else {
-                    const i64 sc = move_score(sum, a.Kc[c], mu);
+                    const i64 sc = score.target(sum, a, c);
                     if (move_better(sc, c, g, cc)) {
                         g = sc;
                         cc = c;
@@ -948,8 +998,8 @@ __global__ void __launch_bounds__(kBlock, 3)
             ++p;
         }
         if (tid == 0) {
-            const u32 res = move_decide_final(v, d, a.n, s_own, a.Kc[d], kv, mu,
-                                              rg, rc, a.csize);
+            const u32 res = move_decide_final(v, d, a.n, score.stay(s_own), rg,
+                                              rc, a.csize);
             a.dest[v] = t.stamp_hi(k) | static_cast<u64>(res);
             if (res != static_cast<u32>(d))
                 a.movers[atomicAdd(t.mover_count(k), 1)] = v;
@@ -1219,9 +1269,17 @@ __global__ void __launch_bounds__(kBlock)
             const MoveHubMeta m = meta[i];
             int skip = m.skip;
             if (prune && !skip) {
-                const i64 kv = a.khat[m.v];
-                const Mult mu = make_mult(kv, a.lam);
-                if (move_stays(m.own, m.oth, a.Kc[m.d], kv, mu)) {
+                i64 stay = 0;
+                if (a.kstr) {
+                    MoveScore<true> score;
+                    score.load(a, m.v, m.d);
+                    stay = score.stay(m.own);
+                } else {
+                    MoveScore<false> score;
+                    score.load(a, m.v, m.d);
+                    stay = score.stay(m.own);
+                }
+                if (stay >= m.oth) {
                     skip = 1;
                     meta[i].skip = 1;
                     meta[i].res = static_cast<u32>(m.d);
@@ -1363,8 +1421,14 @@ __global__ void __launch_bounds__(kBlock, 3)
         const int v = m.v, d = m.d;
         const i64 row_b = a.indptr[v];
         const u64 nb = static_cast<u64>(m.nb);
-        const i64 kv = a.khat[v];
-        const Mult mu = make_mult(kv, a.lam);
+        const bool directed = a.kstr != nullptr;
+        DirectedMult dmu{};
+        Mult mu{};
+        if (directed) {
+            dmu = make_mult<true>(a.kstr[v], a.lam);
+        } else {
+            mu = make_mult(a.khat[v], a.lam);
+        }
         const i64 len = hi - lo;
         const int tsize = move_table_size(
             len < pass_cap ? len : static_cast<i64>(pass_cap), kMoveBlockSlots);
@@ -1430,7 +1494,8 @@ __global__ void __launch_bounds__(kBlock, 3)
                 if (c == d) {
                     s_own = sum;
                 } else {
-                    const i64 sc = move_score(sum, a.Kc[c], mu);
+                    const i64 sc = directed ? (sum - pen(a.Kstr[c], dmu))
+                                            : (sum - pen(a.Kc[c], mu));
                     if (move_better(sc, c, g, cc)) {
                         g = sc;
                         cc = c;
@@ -1504,10 +1569,18 @@ __global__ void __launch_bounds__(kBlock)
             cc = lane < kWarpsPerBlock ? s_c[lane] : INT_MAX;
             move_warp_argmax(g, cc);
             if (lane == 0) {
-                const i64 kv = a.khat[m.v];
-                const Mult mu = make_mult(kv, a.lam);
-                const u32 res = move_decide_final(
-                    m.v, m.d, a.n, m.own, a.Kc[m.d], kv, mu, g, cc, a.csize);
+                i64 stay = 0;
+                if (a.kstr) {
+                    MoveScore<true> score;
+                    score.load(a, m.v, m.d);
+                    stay = score.stay(m.own);
+                } else {
+                    MoveScore<false> score;
+                    score.load(a, m.v, m.d);
+                    stay = score.stay(m.own);
+                }
+                const u32 res =
+                    move_decide_final(m.v, m.d, a.n, stay, g, cc, a.csize);
                 meta[i].res = res;
                 a.dest[m.v] = t.stamp_hi(k) | static_cast<u64>(res);
                 if (res != static_cast<u32>(m.d))
@@ -1564,12 +1637,14 @@ __global__ void __launch_bounds__(kBlock)
 
 // M3, thread per mover: K_hat / csize moves aggregated per source and target
 // (match_any); a move into an empty community stores (k_v, 1). P[v] <- c_v.
+template <bool kDirected>
 __global__ void __launch_bounds__(kBlock)
     move_apply_kernel(const i64* __restrict__ khat, int* __restrict__ P,
                       i64* __restrict__ Kc, int* __restrict__ csize,
                       const i64* __restrict__ dest,
-                      const int* __restrict__ movers, MoveAct t,
-                      int mover_cap) {
+                      const int* __restrict__ movers, MoveAct t, int mover_cap,
+                      const Strength* __restrict__ kstr,
+                      Strength* __restrict__ Kstr) {
     const int* __restrict__ mover_count = t.mover_count(t.sweep());
     const int lane = threadIdx.x & (kWarp - 1);
     const i64 cnt = min(*mover_count, mover_cap);
@@ -1580,20 +1655,35 @@ __global__ void __launch_bounds__(kBlock)
         const i64 i = base + lane;
         int v = -1, d = -1, c = -1;
         bool fresh = false;
-        i64 k = 0;
+        i64 k = 0, ko = 0;
         if (i < cnt) {
             v = movers[i];
             d = P[v];
             const u32 code = static_cast<u32>(dest[v]);
             c = static_cast<int>(code & kMoveIdMask);
             fresh = (code & kMoveFreshBit) != 0;
-            k = khat[v];
+            if constexpr (kDirected) {
+                const Strength kv = kstr[v];
+                k = kv.total;
+                ko = kv.out;
+            } else {
+                k = khat[v];
+            }
         }
         {
             const unsigned m = __match_any_sync(kFullMask, d);
             const i64 s = warp_group_sum(k, m);
+            const i64 so = kDirected ? warp_group_sum(ko, m) : 0;
             if (d >= 0 && lane == __ffs(m) - 1) {
-                atomicAdd(reinterpret_cast<u64*>(&Kc[d]), static_cast<u64>(-s));
+                if constexpr (kDirected) {
+                    atomicAdd(reinterpret_cast<u64*>(&Kstr[d].total),
+                              static_cast<u64>(-s));
+                    atomicAdd(reinterpret_cast<u64*>(&Kstr[d].out),
+                              static_cast<u64>(-so));
+                } else {
+                    atomicAdd(reinterpret_cast<u64*>(&Kc[d]),
+                              static_cast<u64>(-s));
+                }
                 atomicSub(&csize[d], __popc(m));
             }
         }
@@ -1601,13 +1691,26 @@ __global__ void __launch_bounds__(kBlock)
             const int ca = fresh ? -1 : c;
             const unsigned m = __match_any_sync(kFullMask, ca);
             const i64 s = warp_group_sum(k, m);
+            const i64 so = kDirected ? warp_group_sum(ko, m) : 0;
             if (ca >= 0 && lane == __ffs(m) - 1) {
-                atomicAdd(reinterpret_cast<u64*>(&Kc[ca]), static_cast<u64>(s));
+                if constexpr (kDirected) {
+                    atomicAdd(reinterpret_cast<u64*>(&Kstr[ca].total),
+                              static_cast<u64>(s));
+                    atomicAdd(reinterpret_cast<u64*>(&Kstr[ca].out),
+                              static_cast<u64>(so));
+                } else {
+                    atomicAdd(reinterpret_cast<u64*>(&Kc[ca]),
+                              static_cast<u64>(s));
+                }
                 atomicAdd(&csize[ca], __popc(m));
             }
         }
         if (fresh) {
-            Kc[c] = k;
+            if constexpr (kDirected) {
+                Kstr[c] = {k, ko};
+            } else {
+                Kc[c] = k;
+            }
             csize[c] = 1;
         }
         if (v >= 0) P[v] = c;
@@ -1620,7 +1723,9 @@ __global__ void move_compact_kernel(const int* __restrict__ rank,
                                     const int* __restrict__ csize,
                                     const i64* __restrict__ Kc, i64 n,
                                     int* __restrict__ P, i64* __restrict__ KS,
-                                    Control* ctl, MovePhaseGate gate) {
+                                    const Strength* __restrict__ Kstr,
+                                    Strength* __restrict__ KSstr, Control* ctl,
+                                    MovePhaseGate gate) {
     if (gate.st) {  // uniform over the grid
         __shared__ int done;
         if (threadIdx.x == 0) done = move_phase_done(gate, ctl);
@@ -1633,7 +1738,12 @@ __global__ void move_compact_kernel(const int* __restrict__ rank,
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < 2 * n; i += stride) {
-        if (csize[i] > 0) KS[rank[i]] = Kc[i];
+        if (csize[i] > 0) {
+            if (KSstr)
+                KSstr[rank[i]] = Kstr[i];
+            else
+                KS[rank[i]] = Kc[i];
+        }
         if (i < n) P[i] = rank[P[i]];
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) ctl->move_C = rank[2 * n];
@@ -1687,6 +1797,7 @@ struct MoveParams {
     int first_chunk = kSweepChunk;
     bool defer_rest = false;  // TOP: continue_local_move launches the rest
     int prune = -1;  // M2 pruning: -1 heuristic (move_prune), 0 off, 1 on
+    const Strength* kstr = nullptr;  // directed: vertex (total, out) strengths
 };
 
 struct MoveStats {
@@ -1743,21 +1854,33 @@ inline void finish_local_move(MoveRun& mr, const Control& h) {
     if (mr.len > 0) move_fold_chunk(mr, h);
 }
 
+template <bool kDirected>
 inline void run_level_init(const int* P, const i64* khat, i64 n, i64 id_bound,
-                           const MoveBufs& mb, int* err, cudaStream_t s) {
-    cuda_check(cudaMemsetAsync(mb.K, 0, id_bound * sizeof(i64), s),
-               "leiden: clear K_hat");
+                           const MoveBufs& mb, const Strength* kstr, int* err,
+                           cudaStream_t s) {
+    if constexpr (kDirected) {
+        cuda_check(cudaMemsetAsync(mb.Kstr, 0, id_bound * sizeof(Strength), s),
+                   "leiden: clear Kstr");
+    } else {
+        cuda_check(cudaMemsetAsync(mb.K, 0, id_bound * sizeof(i64), s),
+                   "leiden: clear K_hat");
+    }
     cuda_check(cudaMemsetAsync(mb.csize, 0, id_bound * sizeof(int), s),
                "leiden: clear csize");
     const unsigned g = grid_items(n);
-    if (id_bound <= kMoveSmemIds) {
+    constexpr int kSmemCap = kDirected ? kMoveSmemIdsDirected : kMoveSmemIds;
+    if (id_bound <= kSmemCap) {
+        constexpr std::size_t kEntry =
+            kDirected ? sizeof(Strength) : sizeof(i64);
         const std::size_t smem =
-            static_cast<std::size_t>(id_bound) * (sizeof(i64) + sizeof(int));
-        move_level_init_kernel<true><<<g, kBlock, smem, s>>>(
-            P, khat, n, id_bound, mb.K, mb.csize, mb.defer_slot, err);
+            static_cast<std::size_t>(id_bound) * (kEntry + sizeof(int));
+        move_level_init_kernel<true, kDirected>
+            <<<g, kBlock, smem, s>>>(P, khat, n, id_bound, mb.K, mb.csize,
+                                     mb.defer_slot, err, kstr, mb.Kstr);
     } else {
-        move_level_init_kernel<false><<<g, kBlock, 0, s>>>(
-            P, khat, n, id_bound, mb.K, mb.csize, mb.defer_slot, err);
+        move_level_init_kernel<false, kDirected>
+            <<<g, kBlock, 0, s>>>(P, khat, n, id_bound, mb.K, mb.csize,
+                                  mb.defer_slot, err, kstr, mb.Kstr);
     }
     CUDA_CHECK_LAST_ERROR(move_level_init_kernel);
 }
@@ -1781,31 +1904,34 @@ inline MoveBuckets move_buckets(const MoveBufs& mb, Control* ctl, i64 n,
 
 // M2 calls for sub-round r, one per class (absent classes disabled).
 // When has_hub is true, slots c[3..9] hold the 7-stage multi-CTA hub chain.
-template <WKind K>
+template <WKind K, bool kDirected>
 void move_eval_calls(KernelCall* c, const MoveEval<EdgeW<K>>& a,
                      const MoveBuckets& B, int r, const i64 (&cc)[kNumClasses],
                      int xl_cap, bool prune, const MoveAct& t,
                      const HubScratch& hs, MoveHubHdr* hub_hdr, bool has_hub) {
     if (prune) {
-        c[0].set(cc[kClassLight] > 0, move_eval_light_kernel<K, true>,
-                 dim3(grid_occ(move_eval_light_kernel<K, true>, cc[kClassLight],
-                               kWarpsPerBlock)),
+        c[0].set(cc[kClassLight] > 0,
+                 move_eval_light_kernel<K, true, kDirected>,
+                 dim3(grid_occ(move_eval_light_kernel<K, true, kDirected>,
+                               cc[kClassLight], kWarpsPerBlock)),
                  dim3(kBlock), 0, a, B.list(r, kClassLight),
                  B.count(r, kClassLight), B.cap[kClassLight], t);
     } else {
-        c[0].set(cc[kClassLight] > 0, move_eval_light_kernel<K, false>,
-                 dim3(grid_occ(move_eval_light_kernel<K, false>,
+        c[0].set(cc[kClassLight] > 0,
+                 move_eval_light_kernel<K, false, kDirected>,
+                 dim3(grid_occ(move_eval_light_kernel<K, false, kDirected>,
                                cc[kClassLight], kWarpsPerBlock)),
                  dim3(kBlock), 0, a, B.list(r, kClassLight),
                  B.count(r, kClassLight), B.cap[kClassLight], t);
     }
-    c[1].set(cc[kClassMid] > 0, move_eval_mid_kernel<K>,
-             dim3(grid_occ(move_eval_mid_kernel<K>, cc[kClassMid],
+    c[1].set(cc[kClassMid] > 0, move_eval_mid_kernel<K, kDirected>,
+             dim3(grid_occ(move_eval_mid_kernel<K, kDirected>, cc[kClassMid],
                            kMoveMidBlock / kWarp, kMoveMidBlock)),
              dim3(kMoveMidBlock), 0, a, B.list(r, kClassMid),
              B.count(r, kClassMid), B.cap[kClassMid], prune, t);
-    c[2].set(cc[kClassBlock] > 0, move_eval_block_kernel<K>,
-             dim3(grid_occ(move_eval_block_kernel<K>, cc[kClassBlock], 1)),
+    c[2].set(cc[kClassBlock] > 0, move_eval_block_kernel<K, kDirected>,
+             dim3(grid_occ(move_eval_block_kernel<K, kDirected>,
+                           cc[kClassBlock], 1)),
              dim3(kBlock), 0, a, B.list(r, kClassBlock),
              B.count(r, kClassBlock), B.cap[kClassBlock], xl_cap, prune, t);
     if (has_hub) {
@@ -1914,7 +2040,7 @@ inline void move_launch_chunks(MoveRun& mr, MoveLaunch& ml, int first,
 }
 
 // LOCAL_MOVE of a level (launch only), P ids in [0, id_bound) -> [0, 2n).
-template <WKind K>
+template <bool kDirected, WKind K>
 MoveRun run_local_move(const i64* indptr, const int* indices, EdgeW<K> w,
                        const i64* khat, int* P, i64 n,
                        const i64 (&class_count)[kNumClasses],
@@ -1935,11 +2061,13 @@ MoveRun run_local_move(const i64* indptr, const int* indices, EdgeW<K> w,
     const MoveBuckets B = move_buckets(mb, ctl, n, class_count);
     cuda_check(cudaMemsetAsync(&ctl->move_err, 0, sizeof(int), s),
                "leiden: clear move errors");
-    run_level_init(P, khat, n, id_bound, mb, &ctl->move_err, s);  // M0
+    run_level_init<kDirected>(P, khat, n, id_bound, mb, prm.kstr,
+                              &ctl->move_err, s);  // M0
 
     const unsigned g_items = grid_items(n);
     MoveEval<EdgeW<K>> a{{indptr, indices, khat, P, mb.K, mb.csize, mb.dest,
-                          mb.movers, n, prm.lam},
+                          mb.movers, n, prm.lam, kDirected ? prm.kstr : nullptr,
+                          kDirected ? mb.Kstr : nullptr},
                          w};
     // activity bitmaps in the rank buffer: R(s) = bm[s % 2], A(s) = R(s - 1)
     const i64 words = (n + 31) / 32;
@@ -1976,11 +2104,11 @@ MoveRun run_local_move(const i64* indptr, const int* indices, EdgeW<K> w,
     for (int r = 0; r < S; ++r) {
         KernelCall* cr = c + kSweepHead + per * r;
         t.r = r;
-        move_eval_calls<K>(cr, a, B, r, class_count, prm.xl_cap, prune, t, hs,
-                           hub_hdr, has_hub);
-        cr[per - 1].set(true, move_apply_kernel, dim3(g_items), dim3(kBlock), 0,
-                        khat, P, mb.K, mb.csize, mb.dest, mb.movers, t,
-                        static_cast<int>(n));
+        move_eval_calls<K, kDirected>(cr, a, B, r, class_count, prm.xl_cap,
+                                      prune, t, hs, hub_hdr, has_hub);
+        cr[per - 1].set(true, move_apply_kernel<kDirected>, dim3(g_items),
+                        dim3(kBlock), 0, khat, P, mb.K, mb.csize, mb.dest,
+                        mb.movers, t, static_cast<int>(n), prm.kstr, mb.Kstr);
     }
     c[ncalls - 1].set(true, move_sweep_end_kernel, dim3(1), dim3(kWarp), 0, st);
     if (ml.graph && ml.deps.size() != static_cast<std::size_t>(ncalls))
@@ -2007,7 +2135,7 @@ inline void launch_compact(int* P, i64 n, const MoveBufs& mb, i64* KS,
                            void* cub, std::size_t cub_bytes, Control* ctl,
                            cudaStream_t s,
                            std::vector<KernelCall>* defer = nullptr,
-                           MovePhaseGate gate = {}) {
+                           MovePhaseGate gate = {}, Strength* KSstr = nullptr) {
     if (n == 0) {
         cuda_check(cudaMemsetAsync(&ctl->move_C, 0, sizeof(i64), s),
                    "leiden: compact empty");
@@ -2019,7 +2147,7 @@ inline void launch_compact(int* P, i64 n, const MoveBufs& mb, i64* KS,
     scan_calls(c.data(), ScanUsed{mb.csize, n2}, mb.rank, n2 + 1, cub,
                cub_bytes);
     c[3].set(true, move_compact_kernel, dim3(grid_items(n2)), dim3(kBlock), 0,
-             mb.rank, mb.csize, mb.K, n, P, KS, ctl, gate);
+             mb.rank, mb.csize, mb.K, n, P, KS, mb.Kstr, KSstr, ctl, gate);
     if (defer) {
         defer->insert(defer->end(), c.begin(), c.end());
     } else {

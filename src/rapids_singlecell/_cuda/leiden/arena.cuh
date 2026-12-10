@@ -29,16 +29,17 @@ inline std::size_t align_up(std::size_t x, std::size_t a = kAlign) {
 
 // Control block, read back through a pinned buffer.
 enum : u32 {
-    kFlagNegative = 1u << 0,      // w < 0 (use_weights)
-    kFlagNonFinite = 1u << 1,     // NaN / Inf (use_weights)
-    kFlagNonCanonical = 1u << 2,  // u_j <= u_{j-1} within a row
-    kFlagAsymmetric = 1u << 3,    // h_fwd != h_rev
-    kFlagBadIndex = 1u << 4,      // column index outside [0, n)
-    kFlagBadIndptr = 1u << 5,     // indptr not monotone / wrong ends
-    kFlagUnitZero = 1u << 6,      // unit weights with off-diagonal zeros
-    kFlagRowTooLong = 1u << 7,    // a row with >= 2^31 stored entries
-    kFlagBadLabel = 1u << 8,      // community id out of range
-    kFlagHasHeavy = 1u << 26,     // internal: >= 1 row with deg > kHeavyRowDeg
+    kFlagNegative = 1u << 0,          // w < 0 (use_weights)
+    kFlagNonFinite = 1u << 1,         // NaN / Inf (use_weights)
+    kFlagNonCanonical = 1u << 2,      // u_j <= u_{j-1} within a row
+    kFlagAsymmetric = 1u << 3,        // h_fwd != h_rev
+    kFlagBadIndex = 1u << 4,          // column index outside [0, n)
+    kFlagBadIndptr = 1u << 5,         // indptr not monotone / wrong ends
+    kFlagUnitZero = 1u << 6,          // unit weights with off-diagonal zeros
+    kFlagRowTooLong = 1u << 7,        // a row with >= 2^31 stored entries
+    kFlagBadLabel = 1u << 8,          // community id out of range
+    kFlagDirectedExactF32 = 1u << 9,  // directed sym weights exact in fp32
+    kFlagHasHeavy = 1u << 26,  // internal: >= 1 row with deg > kHeavyRowDeg
 };
 
 constexpr int kMaxSubrounds = kNumSubrounds;
@@ -128,6 +129,7 @@ struct LayoutParams {
     i64 n = 0;    // level-0 vertices (one copy)
     i64 nnz = 0;  // stored entries of the input
     WKind wkind = WKind::F32;
+    bool directed = false;
     bool host_input = false;   // host arrays: level-0 device copies
     bool idx64_input = false;  // int64 indices: int32 level-0 copy
     int replicas = 1;
@@ -223,7 +225,8 @@ inline std::size_t cub_temp_bytes(i64 n_u) {
 
 // LOCAL_MOVE + COMPACT; community ids lie in [0, 2 n_U).
 struct MoveBufs {
-    i64* K = nullptr;           // [2 n_U] community volumes
+    i64* K = nullptr;           // [2 n_U] community volumes (undirected)
+    Strength* Kstr = nullptr;   // [2 n_U] interleaved {total, out} (directed)
     int* csize = nullptr;       // [2 n_U] vertices per community
     int* rank = nullptr;        // [2 n_U + 2] COMPACT ranks / activity bitmaps
     int* defer_slot = nullptr;  // [n_U] deferred activation target
@@ -233,8 +236,11 @@ struct MoveBufs {
     int* movers = nullptr;          // [n_U]
     unsigned char* desc = nullptr;  // MoveState
 
-    void carve(Carver& c, i64 n_u, int S) {
-        K = c.take<i64>(2 * n_u);
+    void carve(Carver& c, i64 n_u, int S, bool directed) {
+        if (directed)
+            Kstr = c.take<Strength>(2 * n_u);
+        else
+            K = c.take<i64>(2 * n_u);
         csize = c.take<int>(2 * n_u);
         rank = c.take<int>(2 * n_u + 2);
         defer_slot = c.take<int>(n_u);
@@ -263,12 +269,15 @@ struct RefineBufs {
     u64* sort_keys_b = nullptr;
     int* sort_vals_a = nullptr;
     int* sort_vals_b = nullptr;
+    i64* kout_buf =
+        nullptr;  // aliases tree_list + large_list (giant-tree commit)
     int* tree_list = nullptr;   // thread class front, warp class back
     int* large_list = nullptr;  // trees > 32
 
     void carve(Carver& c, i64 n_u) {
-        tree_list = c.take<int>(n_u);
-        large_list = c.take<int>(n_u);
+        kout_buf = c.take<i64>(n_u);
+        tree_list = reinterpret_cast<int*>(kout_buf);
+        large_list = tree_list + n_u;
         ext = c.take<i64>(n_u);
         inner = c.take<i64>(n_u);
         U = c.take<unsigned char>(n_u);
@@ -288,18 +297,19 @@ struct RefineBufs {
 };
 
 struct AggregateBufs {
-    int* member_count = nullptr;   // [n_U + 2]
-    int* member_start = nullptr;   // [n_U + 2]
-    int* members = nullptr;        // [n_U]
-    i64* window = nullptr;         // [n_U + 2] sum of member degrees
-    i64* window_offset = nullptr;  // [n_U + 2]
-    i64* cdeg = nullptr;           // [n_U + 2] coarse row lengths
-    int* clist = nullptr;          // [n_U] warp class front, block class back
-    int* clist_wide = nullptr;     // [n_U] wide-warp class
-    i64* khat_next = nullptr;      // [n_U + 2] member sums of k_hat
-    i64* indptr_next = nullptr;    // [n_U + 2] scan of cdeg
+    int* member_count = nullptr;    // [n_U + 2]
+    int* member_start = nullptr;    // [n_U + 2]
+    int* members = nullptr;         // [n_U]
+    i64* window = nullptr;          // [n_U + 2] sum of member degrees
+    i64* window_offset = nullptr;   // [n_U + 2]
+    i64* cdeg = nullptr;            // [n_U + 2] coarse row lengths
+    int* clist = nullptr;           // [n_U] warp class front, block class back
+    int* clist_wide = nullptr;      // [n_U] wide-warp class
+    i64* khat_next = nullptr;       // [n_U + 2] member sums of k_hat (undir)
+    Strength* kstr_next = nullptr;  // [n_U + 2] member sums of Strength (dir)
+    i64* indptr_next = nullptr;     // [n_U + 2] scan of cdeg
 
-    void carve(Carver& c, i64 n_u) {
+    void carve(Carver& c, i64 n_u, bool directed) {
         member_count = c.take<int>(n_u + 2);
         member_start = c.take<int>(n_u + 2);
         members = c.take<int>(n_u);
@@ -308,7 +318,10 @@ struct AggregateBufs {
         cdeg = c.take<i64>(n_u + 2);
         clist = c.take<int>(n_u);
         clist_wide = c.take<int>(n_u);
-        khat_next = c.take<i64>(n_u + 2);
+        if (directed)
+            kstr_next = c.take<Strength>(n_u + 2);
+        else
+            khat_next = c.take<i64>(n_u + 2);
         indptr_next = c.take<i64>(n_u + 2);
     }
 };
@@ -319,6 +332,7 @@ struct FinalBufs {
     int* flags = nullptr;   // [n_U + 2]
     int* rank = nullptr;    // [n_U + 2]
     i64* K = nullptr;
+    Strength* Kstr = nullptr;
     double* t = nullptr;
     int* rep = nullptr;  // replica mask of each community (R > 1)
     int* size = nullptr;
@@ -329,11 +343,14 @@ struct FinalBufs {
     int* vals_out = nullptr;
     int* label_of = nullptr;
 
-    void carve(Carver& c, i64 n_u) {
+    void carve(Carver& c, i64 n_u, bool directed) {
         parent = c.take<int>(n_u);
         flags = c.take<int>(n_u + 2);
         rank = c.take<int>(n_u + 2);
-        K = c.take<i64>(n_u);
+        if (directed)
+            Kstr = c.take<Strength>(n_u);
+        else
+            K = c.take<i64>(n_u);
         t = c.take<double>(n_u);
         rep = c.take<int>(n_u);
         size = c.take<int>(n_u);
@@ -350,42 +367,55 @@ struct PersistBufs {
     int* P0 = nullptr;  // [n_U] partition carried across iterations
     int* Pa = nullptr;  // [n_U] ping-pong partitions of the levels
     int* Pb = nullptr;
-    i64* KS = nullptr;  // [n_U] K_S after COMPACT
+    i64* KS = nullptr;          // [n_U] K_S after COMPACT (undirected)
+    Strength* KSstr = nullptr;  // [n_U] interleaved {KS, KSout} (directed)
 
-    void carve(Carver& c, i64 n_u) {
+    void carve(Carver& c, i64 n_u, bool directed) {
         P0 = c.take<int>(n_u);
         Pa = c.take<int>(n_u);
         Pb = c.take<int>(n_u);
-        KS = c.take<i64>(n_u);
+        if (directed)
+            KSstr = c.take<Strength>(n_u);
+        else
+            KS = c.take<i64>(n_u);
     }
 };
 
 struct Level0Bufs {
-    i64* indptr = nullptr;   // [n + 1]
-    int* indices = nullptr;  // [nnz] (null: device int32 input read in place)
-    float* wf32 = nullptr;   // [nnz] fp32 copy of host input
-    i64* wq = nullptr;       // [nnz] W0q
-    i64* khat = nullptr;     // [n]
+    i64* indptr = nullptr;     // [n + 1]
+    int* indices = nullptr;    // [nnz] (null: device int32 input read in place)
+    float* wf32 = nullptr;     // [nnz] fp32 copy (host input or directed exact)
+    u32* wu32 = nullptr;       // [nnz] 4-byte uint32 materialised weights
+    i64* wq = nullptr;         // [nnz] W0q
+    i64* khat = nullptr;       // [n] (undirected)
+    Strength* kstr = nullptr;  // [n] (directed)
 
     void carve(Carver& c, const LayoutParams& p) {
         const bool need_idx = p.idx64_input || p.host_input;
         indptr = c.take<i64>(p.n + 1);
         indices = need_idx ? c.take<int>(p.nnz) : nullptr;
-        wf32 = (p.host_input && p.wkind == WKind::F32) ? c.take<float>(p.nnz)
-                                                       : nullptr;
+        wf32 = ((p.host_input || p.directed) && p.wkind == WKind::F32)
+                   ? c.take<float>(p.nnz)
+                   : nullptr;
+        wu32 = p.wkind == WKind::U32 ? c.take<u32>(p.nnz) : nullptr;
         wq = p.wkind == WKind::I64 ? c.take<i64>(p.nnz) : nullptr;
-        khat = c.take<i64>(p.n);
+        if (p.directed)
+            kstr = c.take<Strength>(p.n);
+        else
+            khat = c.take<i64>(p.n);
     }
 };
 
 // Replica union: vertex r n + v, edges shifted by r n. An I64 layout also
 // serves F32 resolutions, so its union carries both weight arrays.
 struct UnionBufs {
-    i64* indptr = nullptr;   // [R n + 1]
-    int* indices = nullptr;  // [R nnz]
-    float* wf32 = nullptr;   // [R nnz]
-    i64* wq = nullptr;       // [R nnz]
-    i64* khat = nullptr;     // [R n]
+    i64* indptr = nullptr;     // [R n + 1]
+    int* indices = nullptr;    // [R nnz]
+    float* wf32 = nullptr;     // [R nnz]
+    u32* wu32 = nullptr;       // [R nnz]
+    i64* wq = nullptr;         // [R nnz]
+    i64* khat = nullptr;       // [R n] (undirected)
+    Strength* kstr = nullptr;  // [R n] (directed)
 
     void carve(Carver& c, const LayoutParams& p) {
         if (p.replicas <= 1) return;
@@ -393,9 +423,14 @@ struct UnionBufs {
         const bool i64w = p.wkind == WKind::I64;
         indptr = c.take<i64>(nu + 1);
         indices = c.take<int>(eu);
-        wf32 = (i64w || p.wkind == WKind::F32) ? c.take<float>(eu) : nullptr;
+        if (p.wkind == WKind::F32 || (!p.directed && i64w))
+            wf32 = c.take<float>(eu);
+        wu32 = p.wkind == WKind::U32 ? c.take<u32>(eu) : nullptr;
         wq = i64w ? c.take<i64>(eu) : nullptr;
-        khat = c.take<i64>(nu);
+        if (p.directed)
+            kstr = c.take<Strength>(nu);
+        else
+            khat = c.take<i64>(nu);
     }
 };
 
@@ -537,10 +572,10 @@ inline void carve_prefix(Layout& L, Carver& c, i64 n_u, int S) {
         fn(g);
         phase = std::max(phase, g.used() - start);
     };
-    group([&](Carver& g) { L.move.carve(g, n_u, S); });
+    group([&](Carver& g) { L.move.carve(g, n_u, S, L.p.directed); });
     group([&](Carver& g) { L.refine.carve(g, n_u); });
-    group([&](Carver& g) { L.aggregate.carve(g, n_u); });
-    group([&](Carver& g) { L.final_.carve(g, n_u); });
+    group([&](Carver& g) { L.aggregate.carve(g, n_u, L.p.directed); });
+    group([&](Carver& g) { L.final_.carve(g, n_u, L.p.directed); });
     c.off = start + phase;
 }
 
@@ -550,7 +585,7 @@ inline Layout make_layout(const LayoutParams& p, void* base) {
     L.p = p;
     Carver c{static_cast<char*>(base), 0};
     carve_prefix(L, c, p.n_union(), p.subrounds);
-    L.persist.carve(c, p.n_union());
+    L.persist.carve(c, p.n_union(), p.directed);
     L.l0.carve(c, p);
     L.uni.carve(c, p);
     const std::size_t ab = arena_bytes(p);
