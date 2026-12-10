@@ -47,7 +47,7 @@ For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocess
 
 - Preprocess with `calculate_qc_metrics`, `filter_cells`, `filter_genes`, `normalize_total` (`exclude_highly_expressed=False`), `normalize_shifted_clr`, `log1p`, `sqrt`, `scale`, `regress_out` and `pca` (default solver `covariance_eigh`). Supported HVG flavors are `seurat`, `cell_ranger`, `seurat_v3`, `seurat_v3_paper` and `poisson_gene_selection`.
 - Use `score_genes`, `score_genes_cell_cycle` and `rsc.get.aggregate` on Dask input. For `rank_genes_groups`, choose `t-test`, `t-test_overestim_var` or `wilcoxon_binned` for out-of-core ranking. Distributed `logreg` requires each worker's input partitions to fit together in memory. GSVA rejects Dask arrays. Use in-memory input or backed AnnData for GSVA.
-- `rsc.tl.leiden(..., use_dask=True)` distributes clustering, but it only pays off above about 10 million cells.
+- `rsc.tl.leiden(..., use_dask=True)` selects the deprecated cuGraph backend. Native Leiden runs on one GPU and supports RMM managed memory for larger graphs.
 - Keep a large PCA embedding chunked. Call `.compute()` on `obsm["X_pca"]` only when the full cell-by-component result fits on the client GPU.
 - Stop and reduce the data for steps without Dask support.
   Never materialize the full matrix or fall back to CPU silently.

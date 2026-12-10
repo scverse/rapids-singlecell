@@ -166,7 +166,7 @@ The functions below support Dask-backed `AnnData` objects with GPU array chunks:
 
 - {func}`~rapids_singlecell.tl.score_genes`
 - {func}`~rapids_singlecell.tl.score_genes_cell_cycle`
-- {func}`~rapids_singlecell.tl.leiden` (set `use_dask=True` to distribute graph clustering)
+- {func}`~rapids_singlecell.tl.leiden` (`use_dask=True` is deprecated; graphs larger than one GPU's memory can run in RMM managed memory)
 - `tl.louvain` (deprecated; set `use_dask=True` to distribute graph clustering)
 - {func}`~rapids_singlecell.tl.rank_genes_groups` (methods: `logreg`, `t-test`, `t-test_overestim_var`, `wilcoxon_binned`; exact `wilcoxon` is not supported)
 
