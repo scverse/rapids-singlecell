@@ -2762,6 +2762,16 @@ inline nb::dict call_leiden_mg(
     in.nnz = nnz_total;
     in.use_weights = use_weights;
     in.info = info_from_dict(check);
+    throw_structure_errors(in.info.flags);
+    if (in.info.flags & (kFlagNegative | kFlagNonFinite))
+        throw std::invalid_argument(
+            "leiden: adjacency weights must be finite and non-negative");
+    if (in.info.flags & (kFlagNonCanonical | kFlagAsymmetric))
+        throw std::invalid_argument(
+            "leiden: input must be canonical and symmetric (run canonicalize / "
+            "A + A.T first)");
+    if (in.info.n_counted < 0 || in.info.n_counted >= kMaxCountedEntries)
+        throw std::invalid_argument("leiden: nnz_counted out of range");
     in.gammas = resolutions;
     in.seeds.assign(seeds.begin(), seeds.end());
     in.init = init ? init->data() : nullptr;

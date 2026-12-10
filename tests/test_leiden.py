@@ -3961,6 +3961,7 @@ def test_multi_gpu_true_splits_out_of_memory(partitions, monkeypatch, first_root
 
 @needs_native
 @pytest.mark.two_gpus
+@pytest.mark.timeout(120)
 def test_nccl_nonblocking_bitwise_parity():
     """NCCL_COMM_BLOCKING=0 with RSC_LEIDEN_MG_BACKEND=nccl matches 1-GPU bitwise."""
     if not _leiden._ld.nccl_available():
@@ -4501,6 +4502,7 @@ def test_exceeds_single_gpu_vram_borderline_eviction(monkeypatch):
 
 @needs_native
 @pytest.mark.two_gpus
+@pytest.mark.timeout(120)
 def test_nccl_single_rank_failure_aborts_peer_promptly(tmp_path):
     """A single-rank exception during NCCL execution aborts peers promptly without hanging."""
     if not _leiden._ld.nccl_available():
@@ -4710,6 +4712,138 @@ def test_multi_gpu_native_bindings_reject_misaligned_pointers():
                         arena_alloc=arena.alloc,
                         arena_free=arena.free,
                     )
+
+
+@needs_native
+@pytest.mark.two_gpus
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_multi_gpu_native_leiden_mg_rejects_flagged_invalid_weights_when_nnz_counted_zero(dtype, monkeypatch):
+    """leiden_mg(validated=False) validates ingest flags before workspace sizing and nnz_counted == 0."""
+    n = 64
+    devices = [0, 1]
+
+    def sync_devices():
+        for dev in devices:
+            with cp.cuda.Device(dev):
+                cp.cuda.get_current_stream().synchronize()
+
+    def make_sym_pair(weight):
+        ip = np.zeros(n + 1, dtype=np.int64)
+        ip[1:33] = 1
+        ip[33:] = 2
+        ix = np.array([32, 0], dtype=np.int32)
+        da = np.array([weight, weight], dtype=dtype)
+        return SimpleNamespace(indptr=ip, indices=ix, data=da, nnz=2, host=True)
+
+    with cp.cuda.Device(0):
+        ws0 = cp.empty(1 << 20, dtype=cp.uint8)
+    with cp.cuda.Device(1):
+        ws1 = cp.empty(1 << 20, dtype=cp.uint8)
+    labels = np.empty((1, n), dtype=np.int32)
+
+    def assert_rejected(parts, info, match):
+        sync_devices()
+        common = {
+            "indices": parts.indices,
+            "data": parts.data,
+            "devices": parts.devices,
+            "bounds": parts.bounds,
+            "use_weights": True,
+            "check": info,
+            "peer": False,
+            "resolutions": [1.0],
+            "seeds": [0],
+            "n_iterations": 2,
+            "validated": False,
+        }
+        # Sizing path (workspaces=[]) rejects before computing layout.
+        with pytest.raises(ValueError, match=match):
+            _leiden._ld.leiden_mg(parts.indptrs, **common, workspaces=[])
+        # Execution path rejects before workspace checks, resource lease, and nnz_counted == 0 shortcut.
+        with _leiden._ArenaBlocks() as arena, pytest.raises(ValueError, match=match):
+            _leiden._ld.leiden_mg(
+                parts.indptrs,
+                **common,
+                workspaces=[ws0, ws1],
+                labels_out=labels,
+                arena_alloc=arena.alloc,
+                arena_free=arena.free,
+            )
+
+    # Negative, NaN, and -Inf weights produce nnz_counted == 0 with genuine ingest error flags;
+    # +Inf produces nnz_counted > 0 with kFlagNonFinite. All must raise ValueError on both paths.
+    for bad_val, expect_zero_counted in (
+        (-1.0, True),
+        (np.nan, True),
+        (-np.inf, True),
+        (np.inf, False),
+    ):
+        parts, info = _leiden._ingest_host_parts(make_sym_pair(bad_val), n, 2, devices, use_weights=True)
+        if expect_zero_counted:
+            assert info["nnz_counted"] == 0
+        else:
+            assert info["nnz_counted"] > 0
+        assert info["neg"] or info["nonfinite"]
+        assert_rejected(parts, info, "finite and non-negative")
+
+    # Asymmetric graph (genuine kFlagAsymmetric) rejected on both sizing and execution paths.
+    asym_ip = np.zeros(n + 1, dtype=np.int64)
+    asym_ip[1:] = 1
+    asym_g = SimpleNamespace(
+        indptr=asym_ip,
+        indices=np.array([32], dtype=np.int32),
+        data=np.array([1.0], dtype=dtype),
+        nnz=1,
+        host=True,
+    )
+    parts_asym, info_asym = _leiden._ingest_host_parts(asym_g, n, 2, devices, use_weights=True)
+    assert not info_asym["symmetric"]
+    assert_rejected(parts_asym, info_asym, "canonical and symmetric")
+
+    # Flagged kFlagAsymmetric with nnz_counted == 0 also rejected before empty-graph shortcut.
+    info_asym_zero = {**info_asym, "nnz_counted": 0}
+    assert_rejected(parts_asym, info_asym_zero, "canonical and symmetric")
+
+    # Duplicate self-loops produce nnz_counted == 0 with genuine kFlagNonCanonical.
+    dup_ip = np.zeros(n + 1, dtype=np.int64)
+    dup_ip[1:] = 2
+    dup_g = SimpleNamespace(
+        indptr=dup_ip,
+        indices=np.array([0, 0], dtype=np.int32),
+        data=np.array([0.0, 0.0], dtype=dtype),
+        nnz=2,
+        host=True,
+    )
+    parts_dup, info_dup = _leiden._ingest_host_parts(dup_g, n, 2, devices, use_weights=True)
+    assert info_dup["nnz_counted"] == 0
+    assert not info_dup["canonical"]
+    assert_rejected(parts_dup, info_dup, "canonical and symmetric")
+
+    # Valid graph still succeeds cleanly afterwards (confirming no leaked/poisoned multi-GPU state).
+    monkeypatch.setenv("RSC_LEIDEN_MG_BACKEND", "host")
+    parts_ok, checks_ok = _leiden._split_rows(make_sym_pair(1.0), 2, devices, owned=False, check_weights=True)
+    info_ok = _leiden._ld.merge_ingest_checks(checks_ok)
+    sync_devices()
+    with _leiden._ArenaBlocks() as arena:
+        out = _leiden._ld.leiden_mg(
+            parts_ok.indptrs,
+            indices=parts_ok.indices,
+            data=parts_ok.data,
+            devices=parts_ok.devices,
+            bounds=parts_ok.bounds,
+            use_weights=True,
+            check=info_ok,
+            workspaces=[ws0, ws1],
+            peer=False,
+            labels_out=labels,
+            resolutions=[1.0],
+            seeds=[0],
+            n_iterations=2,
+            arena_alloc=arena.alloc,
+            arena_free=arena.free,
+            validated=False,
+        )
+    assert out["status"] == "ok"
 
 
 # ---------- quality ----------
