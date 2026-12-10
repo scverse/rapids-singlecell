@@ -822,7 +822,18 @@ def _as_csr(adjacency, *, use_weights: bool = True):
                 if np.any(~np.isfinite(data)) or np.any(data < 0):
                     msg = "adjacency weights must be finite and non-negative."
                     raise ValueError(msg)
-                data = data.astype(np.float64)
+                with np.errstate(over="ignore", under="ignore"):
+                    cast_data = data.astype(np.float64)
+                if np.any((data > 0) & (cast_data == 0)):
+                    msg = (
+                        "Extended-precision graph weights underflowed to zero when "
+                        "converted to float64 (outside float64 range)."
+                    )
+                    raise ValueError(msg)
+                if np.any(~np.isfinite(cast_data)):
+                    msg = "Extended-precision graph weights overflowed float64 range when converted to float64."
+                    raise ValueError(msg)
+                data = cast_data
             else:
                 data = (data != 0).astype(np.float32)
         else:

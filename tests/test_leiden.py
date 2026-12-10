@@ -1388,6 +1388,55 @@ def test_longdouble_weights_validated_before_narrowing():
         rsc.tl.leiden(adata, use="obsp.f64", out=True),
     )
 
+    if np.longdouble("1e-400") > 0:
+        tiny_underflow = np.longdouble("1e-400")
+        adata.obsp["connectivities"] = sparse.csr_matrix(
+            (
+                np.array([tiny_underflow, tiny_underflow], dtype=np.longdouble),
+                np.array([1, 0], dtype=np.int32),
+                np.array([0, 1, 2]),
+            ),
+            shape=(2, 2),
+        )
+        with pytest.raises(ValueError, match="underflowed.*float64"):
+            rsc.tl.leiden(adata, use="obsp.connectivities", out=True)
+        unweighted_tiny = rsc.tl.leiden(adata, use="obsp.connectivities", use_weights=False, out=True)
+        assert unweighted_tiny.tolist() == ["0", "0"]
+
+    if np.isfinite(np.longdouble("1e400")):
+        huge_overflow = np.longdouble("1e400")
+        adata.obsp["connectivities"] = sparse.csr_matrix(
+            (
+                np.array([huge_overflow, huge_overflow], dtype=np.longdouble),
+                np.array([1, 0], dtype=np.int32),
+                np.array([0, 1, 2]),
+            ),
+            shape=(2, 2),
+        )
+        with pytest.raises(ValueError, match="overflowed.*float64"):
+            rsc.tl.leiden(adata, use="obsp.connectivities", out=True)
+        unweighted_huge = rsc.tl.leiden(adata, use="obsp.connectivities", use_weights=False, out=True)
+        assert unweighted_huge.tolist() == ["0", "0"]
+
+    # Explicit zeros (0.0 and -0.0) alongside positive representable weights succeed cleanly.
+    pos_with_zeros_ld = sparse.csr_matrix(
+        (
+            np.array(
+                [np.longdouble("0.0"), np.longdouble("1e-100"), np.longdouble("1e-100"), np.longdouble("-0.0")],
+                dtype=np.longdouble,
+            ),
+            np.array([0, 1, 0, 1], dtype=np.int32),
+            np.array([0, 2, 4]),
+        ),
+        shape=(2, 2),
+    )
+    adata.obsp["ld_zeros"] = pos_with_zeros_ld
+    adata.obsp["f64_zeros"] = pos_with_zeros_ld.astype(np.float64)
+    pd.testing.assert_extension_array_equal(
+        rsc.tl.leiden(adata, use="obsp.ld_zeros", out=True),
+        rsc.tl.leiden(adata, use="obsp.f64_zeros", out=True),
+    )
+
 
 @needs_native
 @pytest.mark.parametrize("device", [False, True])
