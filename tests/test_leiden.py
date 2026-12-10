@@ -486,7 +486,7 @@ def test_host_zero_copy_misaligned_scipy_csr():
         ),
         shape=(2, 2),
     )
-    aligned_graph, aligned_info, _ = _leiden._ingest(a, use_weights=True, host_input=True)
+    aligned_graph, aligned_info, *_ = _leiden._ingest(a, use_weights=True, host_input=True)
     assert aligned_info["nnz_counted"] == 2
     assert aligned_graph.indptr is a.indptr
     assert aligned_graph.indices is a.indices
@@ -497,7 +497,7 @@ def test_host_zero_copy_misaligned_scipy_csr():
     a.data = weights
     a.indices = misaligned_host(np.array([1, 0], dtype=np.int32))
     a.indptr = misaligned_host(np.array([0, 1, 2], dtype=np.int32))
-    graph, info, _ = _leiden._ingest(a, use_weights=True, host_input=True)
+    graph, info, *_ = _leiden._ingest(a, use_weights=True, host_input=True)
     assert info["nnz_counted"] == 2
     assert graph.indptr.flags.aligned
     assert graph.indices.flags.aligned

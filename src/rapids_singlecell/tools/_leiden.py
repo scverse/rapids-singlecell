@@ -4,6 +4,7 @@ import atexit
 import math
 import traceback
 import warnings
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from numbers import Integral, Real
 from pathlib import Path
@@ -46,9 +47,8 @@ from ._clustering import (
 from ._utils import _use_graph
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from anndata import AnnData
+    from mudata import MuData
 
     from rapids_singlecell._utils._random import RNGLike, SeedLike
     from rapids_singlecell.get._utils import AdRef, GraphAcc
@@ -83,8 +83,8 @@ _CLUSTERING_ARGS = {
 @deprecated_arg("obsp", DEPR_OBSP)
 @deprecated_copy
 def leiden(
-    adata: AnnData,
-    resolution: float | Sequence[float] = 1.0,
+    adata: AnnData | MuData,
+    resolution: float | Sequence[float] | Mapping[str, float] = 1.0,
     *,
     restrict_to: tuple[str, Sequence[str]] | None = None,
     rng: SeedLike | RNGLike | None = None,
@@ -95,7 +95,8 @@ def leiden(
     theta: float | None = None,
     dtype: str | np.dtype = np.float32,
     use_dask: bool = False,
-    use: GraphAcc | str | None = None,
+    use: GraphAcc | str | Sequence[GraphAcc | str] | Mapping[str, GraphAcc | str | None] | None = None,
+    layer_weights: Sequence[float] | Mapping[str, float] | None = None,
     out: AdRef | str | bool = False,
     # deprecated
     key_added: str | None = None,
@@ -104,7 +105,7 @@ def leiden(
     obsp: str | None = None,
     copy: bool = False,
     **clustering_args,
-) -> AnnData | pd.Categorical | dict[float, pd.Categorical] | None:
+) -> AnnData | MuData | pd.Categorical | dict[float, pd.Categorical] | None:
     """Cluster cells into subgroups using the Leiden algorithm :cite:p:`Traag2019`.
 
     Leiden is an improved version of the Louvain algorithm :cite:p:`Blondel2008`
@@ -114,13 +115,19 @@ def leiden(
     Parameters
     ----------
     adata
-        Annotated data matrix.
+        Annotated data matrix, or a MuData object whose selected modalities
+        share the same cells in the same order.
     resolution
         A parameter value controlling the coarseness of the clustering (called
         gamma in the modularity formula). Higher values lead to more clusters.
-        If a list of values is given, the clustering runs for each of them and
-        writes one column per value. Each value must be finite and in
-        ``[0, 2**20]``, and no two values may name the same column.
+        On a single graph, passing a sequence performs a resolution sweep: it
+        runs a separate clustering for each value and writes one column per
+        value (no two values may name the same column).
+        In multiplex mode (multiple graphs in ``use``), a sequence does **not**
+        run a resolution sweep; instead it supplies one per-layer resolution for
+        a single joint partition (a scalar applies the same value to every
+        layer, and for MuData a mapping keys resolutions by modality name).
+        Each value must be finite and in ``[0, 2**20]``.
     restrict_to
         Restrict the clustering to the categories within the key for sample
         annotation, tuple needs to contain ``(obs_key, list_of_categories)``.
@@ -134,7 +141,20 @@ def leiden(
         ``flavor='rsc'`` sums duplicate entries, clusters
         an asymmetric matrix as A + A.T (with a warning) and ignores the
         diagonal (self-loops; stored diagonal weights are still validated when
-        ``use_weights=True``).
+        ``use_weights=True``). For multiplex Leiden, pass a sequence of at
+        least two graph accessors or paths, e.g. ``["obsp.expression", "obsp.spatial"]``.
+        With MuData, a mapping selects each modality's graph by accessor or
+        ``.obsp`` key, e.g. ``use={"rna": None, "atac": None}`` uses their
+        default connectivities. Omitting ``use`` clusters the joint graph of
+        the MuData object.
+    layer_weights
+        Multipliers for the graphs in ``use``, in the same order or keyed by
+        modality. Defaults to one per graph. Multiplex Leiden finds one partition
+        by maximizing the weighted sum of the layers' unnormalized modularity
+        objectives, using each graph's own strengths and resolution. Weights
+        must be finite and non-negative, with at least one positive weight;
+        zero-weight layers are excluded from the union graph (their modularities
+        are still reported).
     directed
         Must not be ``True``: the graph is treated as undirected.
     use_weights
@@ -147,14 +167,16 @@ def leiden(
         previous one :cite:p:`Traag2019`. ``-1`` iterates until an iteration
         moves no cell or improves the modularity by less than 1e-6, then runs
         a last one (at most 20 in all). Values above 20 behave like ``-1``,
-        with a warning.
+        with a warning. On multiple layers, ``-1`` stops when an iteration
+        leaves the partition unchanged or improves the normalized joint quality
+        by at most ``1e-6 * max(abs(best_Q), 1e-12)`` (capped at 20 iterations).
         ``flavor='cugraph'`` ignores it and runs up to 100 levels.
     flavor
         Which implementation to use. ``'rsc'`` (default) is the native CUDA
         implementation of rapids-singlecell, bitwise reproducible for a given
         seed; ``'cugraph'`` (deprecated) uses :func:`cugraph.leiden` and,
         if it runs out of memory on one GPU, reruns in CUDA managed memory
-        (slower, with a warning). ``'rsc'`` needs about 140 bytes of
+        (slower, with a warning). On a single graph, ``'rsc'`` needs about 140 bytes of
         device memory per cell plus what its coarser levels hold, allocated
         as they need it: on k-NN graphs 14-18 bytes per stored entry at the
         peak (about 22 at 100M cells), in all 2.5-3.5x the float32 CSR.
@@ -177,8 +199,8 @@ def leiden(
     dtype
         Weight dtype of the cuGraph graph (``'float32'`` or ``'float64'``).
         Only used by the deprecated ``flavor='cugraph'``; the native
-        implementation reads float32 or float64 weights and rounds them to one
-        64-bit fixed-point grid.
+        implementation reads float32 or float64 weights. On a single graph,
+        it rounds them to one 64-bit fixed-point grid.
     use_dask
         Deprecated. If ``True``, run cuGraph's Dask implementation on all GPUs
         (this implies ``flavor='cugraph'``).
@@ -223,14 +245,30 @@ def leiden(
         ``n_iterations``, and ``random_state`` (if applicable).
     ``adata.uns['leiden' | key_added]['modularity']`` : :class:`float`
         The modularity of the returned clustering with the resolution as
-        gamma (a list for several resolutions), computed exactly without
-        self-loops and with the weights rounded to one 64-bit fixed-point
-        grid, which differs from float64 sums only for weights spanning many
-        orders of magnitude or a resolution near ``2**20``
+        gamma (a list for several resolutions). On one graph it is computed
+        exactly without self-loops and with the weights rounded to one 64-bit
+        fixed-point grid, which differs from float64 sums only for weights
+        spanning many orders of magnitude or a resolution near ``2**20``
         (``flavor='cugraph'``: cuGraph's value). Use
         :func:`scanpy.metrics.modularity` for the score with gamma = 1 (it
-        counts self-loops).
+        counts self-loops). For multiplex Leiden this is a list of per-layer
+        modularities in input order. The unnormalized weighted sum optimized by
+        the algorithm is recorded in ``adata.uns[key_added]['quality']``.
     """
+    is_multiplex = isinstance(use, Mapping | Sequence) and not isinstance(use, str)
+    if is_multiplex:
+        if directed:
+            msg = "directed=True is not supported for multiplex/multilayer Leiden."
+            raise ValueError(msg)
+        if use_dask:
+            msg = "Multiplex Leiden does not support `use_dask=True`; it runs on one GPU with flavor='rsc'."
+            raise ValueError(msg)
+        if flavor == "cugraph":
+            msg = "Multiplex Leiden requires flavor='rsc' on one GPU."
+            raise ValueError(msg)
+        if theta is not None:
+            msg = "Multiplex Leiden does not support `theta`; use `beta` instead."
+            raise ValueError(msg)
     flavor = _validate_flavor(
         flavor,
         directed=directed,
@@ -239,12 +277,11 @@ def leiden(
         clustering_args=clustering_args,
     )
     dtype = _check_dtype(dtype)
+    if is_multiplex and np.dtype(dtype) != np.float32:
+        msg = "Multiplex Leiden does not support non-default `dtype`; it runs in float64 precision."
+        raise ValueError(msg)
     use_weights = bool(use_weights)  # the bindings take a Python bool
     _validate_n_iterations(n_iterations, flavor=flavor)
-    resolutions = _validate_resolutions(resolution)
-    if out is True and len(set(resolutions)) != len(resolutions):
-        msg = "out=True requires distinct numeric resolutions for the returned dict."
-        raise ValueError(msg)
     rng = np.random.default_rng(rng)
     meta_random_state = {"random_state": rng.arg} if isinstance(rng, _LegacyRng) else {}
 
@@ -252,6 +289,32 @@ def leiden(
     key = _out_key(out, key_added, kind="obs", default="leiden")
     if restrict_to is not None and out is False and key == "leiden":
         key = "leiden_R"
+    if is_multiplex:
+        if adjacency is not None or obsp is not None or neighbors_key is not None:
+            raise TypeError("Pass multiplex graphs through `use` alone.")
+        return _leiden_layers(
+            adata,
+            use,
+            resolution,
+            layer_weights,
+            use_weights=use_weights,
+            restrict_to=restrict_to,
+            key=key,
+            out=out,
+            rng=rng,
+            n_iterations=n_iterations,
+            meta_random_state=meta_random_state,
+            **clustering_args,
+        )
+    if layer_weights is not None:
+        raise ValueError("`layer_weights` requires multiple graphs in `use`.")
+    if isinstance(resolution, Mapping):
+        raise ValueError("A resolution mapping requires a mapping of modalities in `use`.")
+    resolutions = _validate_resolutions(resolution)
+    if out is True and len(set(resolutions)) != len(resolutions):
+        msg = "out=True requires distinct numeric resolutions for the returned dict."
+        raise ValueError(msg)
+    restrict_indices = None
     adjacency = _use_graph(adata, use, adjacency=adjacency, obsp=obsp, neighbors_key=neighbors_key)
     if adata is not None:
         shape = getattr(adjacency, "shape", None)
@@ -326,18 +389,7 @@ def leiden(
         raise
     labels = {}
     for res, part in zip(resolutions, parts, strict=True):
-        if restrict_to is not None:
-            groups = _rename_groups(
-                adata,
-                restrict_key=restrict_key,
-                restrict_categories=restrict_categories,
-                restrict_indices=restrict_indices,
-                groups=part.membership,
-            )
-            cat = pd.Categorical(values=groups.astype("U"), categories=natsorted(map(str, np.unique(groups))))
-        else:
-            # The codes are size-ordered, so this equals the natsorted strings.
-            cat = pd.Categorical.from_codes(part.membership, categories=[str(i) for i in range(part.n_clusters)])
+        cat = _leiden_labels(adata, part, restrict_to=restrict_to, indices=restrict_indices)
         # Column names preserve the spelling of a resolution (e.g. 1 and 1.0).
         labels[res if out is True else f"{res}"] = cat
     params = {"n_iterations": n_iterations, **meta_random_state}
@@ -351,6 +403,222 @@ def leiden(
     return _cluster_labels(
         (key, key), resolutions, labels, out=out, adata=adata, params=params, modularities=[p.modularity for p in parts]
     )
+
+
+def _leiden_labels(adata, part, *, restrict_to, indices):
+    if restrict_to is None:
+        # The codes are size-ordered, so this equals the natsorted strings.
+        return pd.Categorical.from_codes(part.membership, categories=[str(i) for i in range(part.n_clusters)])
+    groups = _rename_groups(
+        adata,
+        restrict_key=restrict_to[0],
+        restrict_categories=restrict_to[1],
+        restrict_indices=indices,
+        groups=part.membership,
+    )
+    return pd.Categorical(values=groups.astype("U"), categories=natsorted(map(str, np.unique(groups))))
+
+
+def _validate_restrict_graph(graph, expected_shape: tuple[int, int]) -> None:
+    if isinstance(graph, DaskArray):
+        msg = "flavor='rsc' does not support Dask arrays as adjacency input."
+        raise TypeError(msg)
+    is_sparse = cpx_sparse.issparse(graph) or sparse.issparse(graph)
+    if is_sparse and graph.format not in ("csr", "csc"):
+        msg = f"flavor='rsc' only supports CSR and CSC sparse matrices, got '{graph.format}'."
+        raise ValueError(msg)
+    if getattr(graph, "shape", None) != expected_shape:
+        msg = f"adjacency must have shape {expected_shape} to match adata.n_obs, got {getattr(graph, 'shape', None)}."
+        raise ValueError(msg)
+    if is_sparse:
+        _validate_compressed_sparse(graph)
+
+
+def _restrict_graph(graph, indices, *, wide_int: bool = False):
+    _validate_restrict_graph(graph, (len(indices), len(indices)))
+    if cpx_sparse.issparse(graph):
+        with cp.cuda.Device(graph.data.device.id):
+            csr = _as_contiguous_cupy_sparse(graph, match_index_dtype=True, wide_int=wide_int)
+            if csr.format != "csr":
+                csr = csr.tocsr()
+            idx = cp.asarray(indices)
+            return csr[idx, :][:, idx]
+    if sparse.issparse(graph):
+        csr = graph.tocsr() if graph.format == "csc" else graph
+        return csr[indices, :][:, indices]
+    if isinstance(graph, cp.ndarray):
+        graph = _as_aligned_contiguous_cupy(graph)
+        with cp.cuda.Device(graph.device.id):
+            idx = cp.asarray(indices)
+            return graph[idx, :][:, idx]
+    return graph[indices, :][:, indices]
+
+
+def _as_finite_float(value: object) -> float | None:
+    if not isinstance(value, Real) or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _layer_values(value, use, *, name: str):
+    if isinstance(value, Mapping):
+        if not isinstance(use, Mapping) or value.keys() != use.keys():
+            raise ValueError(f"`{name}` must have the same modality keys as `use`.")
+        return [value[k] for k in use]
+    values = [value] * len(use) if isinstance(value, Real) else list(value)
+    if len(values) != len(use):
+        raise ValueError(f"`{name}` needs one value per layer ({len(use)} layers).")
+    return values
+
+
+def _multiplex_graph_key(graph):
+    from rapids_singlecell.get._out import _resolve_obs
+    from rapids_singlecell.get._utils import A, GraphAcc
+
+    if A is None and isinstance(graph, str) and graph.startswith("obsp."):
+        return graph.removeprefix("obsp.")
+    if graph is None:
+        raise TypeError("Each graph in a multiplex sequence must be an `obsp` accessor or path.")
+    return _resolve_obs(graph, kinds=(GraphAcc,)).k
+
+
+def _leiden_layers(
+    adata,
+    use,
+    resolution,
+    layer_weights,
+    *,
+    use_weights,
+    restrict_to,
+    key,
+    out,
+    rng,
+    n_iterations,
+    meta_random_state,
+    beta=0.0,
+    initial_membership=None,
+    objective_function="modularity",
+):
+    from ._leiden_multiplex import leiden_multiplex
+
+    if len(use) < 2:
+        raise ValueError("Multiplex Leiden needs at least two graphs in `use`.")
+    if _ld is None or not hasattr(_ld, "multiplex_leiden"):
+        msg = "Multiplex Leiden requires native multiplex bindings in `_leiden_cuda`."
+        raise NotImplementedError(msg)
+    _validate_rsc_options(beta, objective_function)
+    resolutions = _validate_resolutions(_layer_values(resolution, use, name="resolution"), multiplex=True)
+    raw_weights = _layer_values(1.0 if layer_weights is None else layer_weights, use, name="layer_weights")
+    weights: list[float] = []
+    for raw_w in raw_weights:
+        w = _as_finite_float(raw_w)
+        if w is None or w < 0.0:
+            raise ValueError("`layer_weights` must be finite and non-negative, with at least one positive value.")
+        weights.append(w)
+    if not any(weights):
+        raise ValueError("`layer_weights` must be finite and non-negative, with at least one positive value.")
+    names, graphs = [], []
+    if isinstance(use, Mapping):
+        if not isinstance(getattr(adata, "mod", None), Mapping):
+            raise TypeError("A mapping in `use` requires a MuData object.")
+        for name, graph in use.items():
+            mod = adata.mod[name]
+            if not mod.obs_names.equals(adata.obs_names):
+                raise ValueError(
+                    f"Modality {name!r} must contain the same cells in the same order as the MuData object."
+                )
+            names.append(name)
+            if graph is None and "neighbors" not in mod.uns and "connectivities" in mod.obsp:
+                graph = "connectivities"
+            if graph is None:
+                graphs.append(_use_graph(mod))
+            elif isinstance(graph, str) and (graph in mod.obsp or "." not in graph):
+                graphs.append(mod.obsp[graph])
+            else:
+                graphs.append(mod.obsp[_multiplex_graph_key(graph)])
+    else:
+        names = [_multiplex_graph_key(graph) for graph in use]
+        graphs = [adata.obsp[name] for name in names]
+
+    if adata is not None:
+        expected_shape = (adata.n_obs, adata.n_obs)
+        for g in graphs:
+            shape = getattr(g, "shape", None)
+            if shape is not None and (len(shape) != 2 or shape[0] != shape[1]):
+                msg = f"adjacency must be square, but has shape {shape}."
+                raise ValueError(msg)
+            if shape != expected_shape:
+                msg = f"adjacency must have shape {expected_shape} to match adata.n_obs, got {shape}."
+                raise ValueError(msg)
+
+    indices = None
+    if restrict_to is not None:
+        _validate_restrict_graph(graphs[0], (adata.n_obs, adata.n_obs))
+        source = _input_device(graphs[0])
+        with cp.cuda.Device(source) if source is not None else nullcontext():
+            g0 = graphs[0]
+            if cpx_sparse.issparse(g0):
+                g0 = _as_contiguous_cupy_sparse(g0, match_index_dtype=True, wide_int=True)
+                if g0.format == "csc":
+                    g0 = g0.tocsr()
+            elif sparse.issparse(g0) and g0.format == "csc":
+                g0 = g0.tocsr()
+            elif isinstance(g0, cp.ndarray):
+                g0 = _as_aligned_contiguous_cupy(g0)
+            graphs[0], indices = _restrict_adjacency(
+                adata,
+                restrict_to[0],
+                restrict_categories=restrict_to[1],
+                adjacency=g0,
+            )
+        graphs[1:] = [_restrict_graph(g, indices, wide_int=True) for g in graphs[1:]]
+        if initial_membership is not None:
+            init_arr = (
+                initial_membership if isinstance(initial_membership, cp.ndarray) else np.asarray(initial_membership)
+            )
+            if init_arr.ndim == 1 and init_arr.shape[0] == adata.n_obs and graphs[0].shape[0] != adata.n_obs:
+                if isinstance(init_arr, cp.ndarray):
+                    init_arr = _as_aligned_contiguous_cupy(init_arr)
+                    with cp.cuda.Device(init_arr.device.id):
+                        initial_membership = init_arr[cp.asarray(indices)]
+                else:
+                    initial_membership = init_arr[indices]
+    try:
+        part = leiden_multiplex(
+            graphs,
+            resolutions,
+            weights,
+            use_weights=use_weights,
+            n_iterations=-1 if n_iterations > _N_ITER_WARN else n_iterations,
+            rng=rng,
+            initial_membership=initial_membership,
+            compute_quality=out is not True,
+        )
+    except BaseException as err:
+        traceback.clear_frames(err.__traceback__)
+        del graphs
+        raise
+    labels = _leiden_labels(adata, part, restrict_to=restrict_to, indices=indices)
+    logg.info(f"    finished multiplex Leiden with {part.n_clusters} clusters")
+    if out is True:
+        return labels
+    adata.obs[key] = labels
+    adata.uns[key] = {
+        "params": {
+            "layers": names,
+            "resolution": resolutions,
+            "layer_weights": weights,
+            "n_iterations": n_iterations,
+            **meta_random_state,
+        },
+        "modularity": part.modularity,
+        "quality": part.quality,
+    }
+    return None
 
 
 def _validate_flavor(
@@ -409,21 +677,34 @@ def _validate_n_iterations(n_iterations: int, *, flavor: Literal["rsc", "cugraph
         warnings.warn(msg, UserWarning, skip_file_prefixes=_SKIP)
 
 
-def _validate_resolutions(resolution: float | Sequence[float]) -> list[float]:
+def _validate_resolutions(resolution: float | Sequence[float], *, multiplex: bool = False) -> list[float]:
     resolutions = [resolution] if isinstance(resolution, Real) else list(resolution)
     if not resolutions:
         msg = "resolution must be a number or a non-empty sequence of numbers."
         raise ValueError(msg)
-    if not all(
-        isinstance(res, Real) and not isinstance(res, bool) and math.isfinite(res) and 0 <= res <= _MAX_RESOLUTION
-        for res in resolutions
-    ):
-        msg = f"resolution must be finite and in [0, 2**20], but {resolution!r} was passed."
-        raise ValueError(msg)
-    if len({f"{res}" for res in resolutions}) < len(resolutions):  # each writes the obs column f"{key}_{res}"
+    parsed: list[float] = []
+    for res in resolutions:
+        val = _as_finite_float(res)
+        if val is None or not (0.0 <= val <= _MAX_RESOLUTION):
+            msg = f"resolution must be finite and in [0, 2**20], but {resolution!r} was passed."
+            raise ValueError(msg)
+        parsed.append(val)
+    if not multiplex and len({f"{res}" for res in resolutions}) < len(resolutions):  # each writes f"{key}_{res}"
         msg = f"resolution must not repeat a value, but {resolution!r} was passed."
         raise ValueError(msg)
-    return resolutions
+    return parsed if multiplex else resolutions
+
+
+def _validate_rsc_options(beta: float, objective_function: str) -> None:
+    if objective_function.lower() != "modularity":
+        msg = "flavor='rsc' supports objective_function='modularity' (CPM: planned)."
+        raise NotImplementedError(msg)
+    if not (math.isfinite(beta) and beta >= 0):
+        msg = f"beta must be finite and >= 0, but {beta!r} was passed."
+        raise ValueError(msg)
+    if beta > 0:
+        msg = "flavor='rsc' merges along the best edge (beta=0); randomized refinement (beta > 0) is planned."
+        raise NotImplementedError(msg)
 
 
 def _leiden_rsc(
@@ -438,15 +719,7 @@ def _leiden_rsc(
     objective_function: str = "modularity",
 ) -> list[SimpleNamespace]:
     """Run every resolution in one native call (`_leiden_cuda.leiden`)."""
-    if objective_function.lower() != "modularity":
-        msg = "flavor='rsc' supports objective_function='modularity' (CPM: planned)."
-        raise NotImplementedError(msg)
-    if not (math.isfinite(beta) and beta >= 0):
-        msg = f"beta must be finite and >= 0, but {beta!r} was passed."
-        raise ValueError(msg)
-    if beta > 0:
-        msg = "flavor='rsc' merges along the best edge (beta=0); randomized refinement (beta > 0) is planned."
-        raise NotImplementedError(msg)
+    _validate_rsc_options(beta, objective_function)
     if n_iterations > _N_ITER_WARN:  # warned about in `leiden`
         n_iterations = -1
     home = cp.cuda.Device().id
@@ -460,7 +733,7 @@ def _leiden_rsc(
         graph, info = None, {"nnz_counted": 0}
         if csr.nnz:
             host_input = _HOST_ZERO_COPY and source is None and _reads_host_memory(home)
-            graph, info, use_weights = _ingest(csr, use_weights=use_weights, host_input=host_input)
+            graph, info, use_weights, _ = _ingest(csr, use_weights=use_weights, host_input=host_input)
         del csr
         membership = _compact_initial_membership(initial_membership, n)
     if info["nnz_counted"] == 0:
@@ -753,12 +1026,17 @@ def _validate_compressed_sparse(mat) -> None:
             raise ValueError(msg)
 
 
-def _as_contiguous_cupy_sparse(mat, *, match_index_dtype: bool = False):
+def _as_contiguous_cupy_sparse(mat, *, match_index_dtype: bool = False, wide_int: bool = False):
     """Ensure a CuPy CSR/CSC matrix has aligned, C-contiguous backing arrays on its owning device."""
     with cp.cuda.Device(mat.data.device.id):
         data = _as_aligned_contiguous_cupy(mat.data)
         if data.dtype not in (cp.float32, cp.float64):
-            data = data.astype(cp.float32)
+            target_dtype = (
+                cp.float64
+                if (wide_int and data.dtype.kind in ("i", "u") and not np.can_cast(data.dtype, np.float32))
+                else cp.float32
+            )
+            data = data.astype(target_dtype)
         indices = _as_aligned_contiguous_cupy(mat.indices)
         indptr = _as_aligned_contiguous_cupy(mat.indptr)
         if match_index_dtype and indptr.dtype != indices.dtype:
@@ -776,7 +1054,7 @@ def _as_contiguous_cupy_sparse(mat, *, match_index_dtype: bool = False):
         return out
 
 
-def _as_csr(adjacency, *, use_weights: bool = True):
+def _as_csr(adjacency, *, use_weights: bool = True, wide_int: bool = False):
     """CSR with float weights, kept on the host or device it lives on."""
     if isinstance(adjacency, DaskArray):
         msg = "flavor='rsc' does not support Dask arrays as adjacency input."
@@ -789,14 +1067,20 @@ def _as_csr(adjacency, *, use_weights: bool = True):
             _validate_compressed_sparse(adjacency)
             if cpx_sparse.issparse(adjacency):
                 with cp.cuda.Device(adjacency.data.device.id):
-                    csr = _as_contiguous_cupy_sparse(adjacency, match_index_dtype=True).tocsr()
+                    csr = _as_contiguous_cupy_sparse(adjacency, match_index_dtype=True, wide_int=wide_int).tocsr()
             else:
                 csr = adjacency.tocsr()
         else:
             csr = adjacency
     elif isinstance(adjacency, cp.ndarray):
         adjacency = _as_aligned_contiguous_cupy(adjacency)
-        csr = cpx_sparse.csr_matrix(adjacency if adjacency.dtype.kind in "fc" else adjacency.astype(cp.float32))
+        if adjacency.dtype.kind in "fc":
+            target_dtype = adjacency.dtype
+        elif wide_int and adjacency.dtype.kind in ("i", "u") and not np.can_cast(adjacency.dtype, np.float32):
+            target_dtype = cp.float64
+        else:
+            target_dtype = cp.float32
+        csr = cpx_sparse.csr_matrix(adjacency.astype(target_dtype, copy=False))
     else:
         csr = sparse.csr_matrix(np.asarray(adjacency))
     if len(csr.shape) != 2 or csr.shape[0] != csr.shape[1]:
@@ -811,7 +1095,7 @@ def _as_csr(adjacency, *, use_weights: bool = True):
             and _is_aligned_contiguous_cupy(csr.data)
         )
     ):
-        csr = _as_contiguous_cupy_sparse(csr, match_index_dtype=True)
+        csr = _as_contiguous_cupy_sparse(csr, match_index_dtype=True, wide_int=wide_int)
     if not csr.indices.size and (csr.data.size or csr.indptr.any()):
         msg = "leiden: an empty CSR must have no stored entries and an all-zero indptr"
         raise ValueError(msg)
@@ -837,7 +1121,12 @@ def _as_csr(adjacency, *, use_weights: bool = True):
             else:
                 data = (data != 0).astype(np.float32)
         else:
-            data = data.astype(np.float32)
+            target_dtype = (
+                np.float64
+                if (wide_int and data.dtype.kind in ("i", "u") and not np.can_cast(data.dtype, np.float32))
+                else np.float32
+            )
+            data = data.astype(target_dtype)
         # Sparse astype may coalesce duplicates before we validate or count them.
         csr = type(csr)((data, csr.indices, csr.indptr), shape=csr.shape)
     return csr
@@ -878,6 +1167,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
     with _lease_pinned(cp.cuda.Device().id) as pinned:
         fixed = set()
         asymmetric_underflow = False
+        scale_exp = 0
         while True:
             graph.nnz = int(graph.indices.shape[0])
             info = _ld.ingest_check(
@@ -899,7 +1189,7 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                 if 0 < counted < graph.nnz and _ld.n_replicas(graph.nnz, n) < _ld.n_replicas(counted, n):
                     graph = _drop_ignored_entries(graph, counted)
                     continue
-                return graph, info, use_weights
+                return graph, info, use_weights, scale_exp
             if problem in fixed:  # each fix-up runs at most once
                 msg = f"The adjacency is still not {problem} after fixing it."
                 raise RuntimeError(msg)
@@ -916,7 +1206,10 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                     graph = _drop_ignored_entries(graph, info["nnz_counted"])
                     graph.nnz = int(graph.indices.shape[0])
                 if graph.nnz:
-                    graph, asymmetric_underflow = _canonicalize(graph, info["wmax"], pinned_ptr=pinned.ptr)
+                    graph, asymmetric_underflow, can_scale_exp = _canonicalize(
+                        graph, info["wmax"], pinned_ptr=pinned.ptr
+                    )
+                    scale_exp += can_scale_exp
             else:
                 asymmetric_underflow = False
                 msg = "adjacency is not symmetric; clustering A + A.T instead."
@@ -926,7 +1219,8 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                 if info["nnz_counted"] < graph.nnz:
                     graph = _drop_ignored_entries(graph, info["nnz_counted"])
                     graph.nnz = int(graph.indices.shape[0])
-                graph = _symmetrize(graph, n, info["wmax"])
+                graph, sym_scale_exp = _symmetrize(graph, n, info["wmax"])
+                scale_exp += sym_scale_exp
 
 
 def _nonzero_mask(data: np.ndarray | cp.ndarray) -> np.ndarray | cp.ndarray:
@@ -1043,21 +1337,22 @@ def _canonicalize(
     max_weight: float = 0.0,
     *,
     pinned_ptr: int,
-) -> tuple[SimpleNamespace, bool]:
+) -> tuple[SimpleNamespace, bool, int]:
     """Sort rows and sum duplicates (fp64, stored order) on the device."""
     stream = cp.cuda.get_current_stream().ptr
     indptr_in = cp.asarray(graph.indptr)
     indices_in = cp.asarray(graph.indices)
     raw_data = cp.asarray(graph.data)
+    scale_exp = 0
     scale = 1.0
     lossy_threshold = 0.0
     if raw_data.dtype == np.float64 and graph.nnz > 1 and max_weight >= np.finfo(np.float64).max / (4.0 * graph.nnz):
         # Power-of-two scaling with conservative headroom keeps counted FP64
         # duplicate sums finite under sequential rounding without altering
         # modularity or fixed-point quantization.
-        shift = int(graph.nnz).bit_length() + 2
-        scale = float(np.ldexp(1.0, -shift))
-        candidate = float(np.ldexp(np.finfo(np.float64).tiny, shift))
+        scale_exp = int(graph.nnz).bit_length() + 2
+        scale = float(np.ldexp(1.0, -scale_exp))
+        candidate = float(np.ldexp(np.finfo(np.float64).tiny, scale_exp))
         if bool(cp.any((raw_data > 0.0) & (raw_data < candidate))):
             lossy_threshold = candidate
     res = _ld.canonicalize(
@@ -1082,10 +1377,10 @@ def _canonicalize(
     else:
         indptr, indices, out_data = res
         asymmetric_underflow = False
-    return SimpleNamespace(indptr=indptr, indices=indices, data=out_data, host=False), asymmetric_underflow
+    return SimpleNamespace(indptr=indptr, indices=indices, data=out_data, host=False), asymmetric_underflow, scale_exp
 
 
-def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> SimpleNamespace:
+def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> tuple[SimpleNamespace, int]:
     """A + A.T (two-operand sums: deterministic) on the device, or on the host for host input and graphs too large for cupyx."""
     host = graph.host or 2 * graph.nnz >= 2**31  # cupyx indexes up to 2 * nnz entries with int32
     if host:
@@ -1095,6 +1390,7 @@ def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> SimpleName
         xp, sp = cp, cpx_sparse
         data = graph.data
         indices, indptr = (x.astype(cp.int32, copy=False) for x in (graph.indices, graph.indptr))
+    scale_exp = 0
     if data.dtype == np.float32:
         if max_weight > np.finfo(np.float32).max / 2:
             data = data.astype(np.float64)
@@ -1103,15 +1399,19 @@ def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> SimpleName
         # power-of-two fixed-point quantization (shifting s0 by +1).
         min_pos = float(np.nextafter(0.0, 1.0))
         data = xp.maximum(data * 0.5, min_pos)
+        scale_exp = 1
     a = sp.csr_matrix((data, indices, indptr), shape=(n, n))
     a = (a + a.T).tocsr()
     if host and not graph.host:
-        return _to_device(a)
-    return SimpleNamespace(
-        indptr=xp.ascontiguousarray(a.indptr),
-        indices=xp.ascontiguousarray(a.indices),
-        data=xp.ascontiguousarray(a.data),
-        host=graph.host,
+        return _to_device(a), scale_exp
+    return (
+        SimpleNamespace(
+            indptr=xp.ascontiguousarray(a.indptr),
+            indices=xp.ascontiguousarray(a.indices),
+            data=xp.ascontiguousarray(a.data),
+            host=graph.host,
+        ),
+        scale_exp,
     )
 
 
