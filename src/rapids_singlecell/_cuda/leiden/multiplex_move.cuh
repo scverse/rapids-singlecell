@@ -77,7 +77,7 @@ struct MpxDevBuf {
                 try {
                     nb::gil_scoped_acquire gil;
                     try {
-                        MpxCupyStreamScope stream_scope(stream);
+                        CupyStreamScope stream_scope(stream);
                         obj.reset();
                     } catch (...) {
                         obj.reset();
@@ -102,7 +102,7 @@ struct MpxDevBuf {
                        "MpxDevBuf: sync before regrow");
         }
         nb::gil_scoped_acquire gil;
-        MpxCupyStreamScope stream_scope(stream);
+        CupyStreamScope stream_scope(stream);
         obj.reset();
         ptr = nullptr;
         cap = 0;

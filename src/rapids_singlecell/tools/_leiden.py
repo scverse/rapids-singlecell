@@ -434,11 +434,11 @@ def _validate_restrict_graph(graph, expected_shape: tuple[int, int]) -> None:
         _validate_compressed_sparse(graph)
 
 
-def _restrict_graph(graph, indices):
+def _restrict_graph(graph, indices, *, wide_int: bool = False):
     _validate_restrict_graph(graph, (len(indices), len(indices)))
     if cpx_sparse.issparse(graph):
         with cp.cuda.Device(graph.data.device.id):
-            csr = _as_contiguous_cupy_sparse(graph, match_index_dtype=True)
+            csr = _as_contiguous_cupy_sparse(graph, match_index_dtype=True, wide_int=wide_int)
             if csr.format != "csr":
                 csr = csr.tocsr()
             idx = cp.asarray(indices)
@@ -562,7 +562,7 @@ def _leiden_layers(
         with cp.cuda.Device(source) if source is not None else nullcontext():
             g0 = graphs[0]
             if cpx_sparse.issparse(g0):
-                g0 = _as_contiguous_cupy_sparse(g0, match_index_dtype=True)
+                g0 = _as_contiguous_cupy_sparse(g0, match_index_dtype=True, wide_int=True)
                 if g0.format == "csc":
                     g0 = g0.tocsr()
             elif sparse.issparse(g0) and g0.format == "csc":
@@ -575,7 +575,7 @@ def _leiden_layers(
                 restrict_categories=restrict_to[1],
                 adjacency=g0,
             )
-        graphs[1:] = [_restrict_graph(g, indices) for g in graphs[1:]]
+        graphs[1:] = [_restrict_graph(g, indices, wide_int=True) for g in graphs[1:]]
         if initial_membership is not None:
             init_arr = (
                 initial_membership if isinstance(initial_membership, cp.ndarray) else np.asarray(initial_membership)
@@ -1026,12 +1026,17 @@ def _validate_compressed_sparse(mat) -> None:
             raise ValueError(msg)
 
 
-def _as_contiguous_cupy_sparse(mat, *, match_index_dtype: bool = False):
+def _as_contiguous_cupy_sparse(mat, *, match_index_dtype: bool = False, wide_int: bool = False):
     """Ensure a CuPy CSR/CSC matrix has aligned, C-contiguous backing arrays on its owning device."""
     with cp.cuda.Device(mat.data.device.id):
         data = _as_aligned_contiguous_cupy(mat.data)
         if data.dtype not in (cp.float32, cp.float64):
-            data = data.astype(cp.float32)
+            target_dtype = (
+                cp.float64
+                if (wide_int and data.dtype.kind in ("i", "u") and not np.can_cast(data.dtype, np.float32))
+                else cp.float32
+            )
+            data = data.astype(target_dtype)
         indices = _as_aligned_contiguous_cupy(mat.indices)
         indptr = _as_aligned_contiguous_cupy(mat.indptr)
         if match_index_dtype and indptr.dtype != indices.dtype:
@@ -1062,7 +1067,7 @@ def _as_csr(adjacency, *, use_weights: bool = True, wide_int: bool = False):
             _validate_compressed_sparse(adjacency)
             if cpx_sparse.issparse(adjacency):
                 with cp.cuda.Device(adjacency.data.device.id):
-                    csr = _as_contiguous_cupy_sparse(adjacency, match_index_dtype=True).tocsr()
+                    csr = _as_contiguous_cupy_sparse(adjacency, match_index_dtype=True, wide_int=wide_int).tocsr()
             else:
                 csr = adjacency.tocsr()
         else:
@@ -1071,7 +1076,7 @@ def _as_csr(adjacency, *, use_weights: bool = True, wide_int: bool = False):
         adjacency = _as_aligned_contiguous_cupy(adjacency)
         if adjacency.dtype.kind in "fc":
             target_dtype = adjacency.dtype
-        elif wide_int and not np.can_cast(adjacency.dtype, np.float32):
+        elif wide_int and adjacency.dtype.kind in ("i", "u") and not np.can_cast(adjacency.dtype, np.float32):
             target_dtype = cp.float64
         else:
             target_dtype = cp.float32
@@ -1090,7 +1095,7 @@ def _as_csr(adjacency, *, use_weights: bool = True, wide_int: bool = False):
             and _is_aligned_contiguous_cupy(csr.data)
         )
     ):
-        csr = _as_contiguous_cupy_sparse(csr, match_index_dtype=True)
+        csr = _as_contiguous_cupy_sparse(csr, match_index_dtype=True, wide_int=wide_int)
     if not csr.indices.size and (csr.data.size or csr.indptr.any()):
         msg = "leiden: an empty CSR must have no stored entries and an all-zero indptr"
         raise ValueError(msg)
@@ -1117,7 +1122,9 @@ def _as_csr(adjacency, *, use_weights: bool = True, wide_int: bool = False):
                 data = (data != 0).astype(np.float32)
         else:
             target_dtype = (
-                np.float64 if (wide_int and not np.can_cast(csr.dtype, np.float32)) else np.float32
+                np.float64
+                if (wide_int and data.dtype.kind in ("i", "u") and not np.can_cast(data.dtype, np.float32))
+                else np.float32
             )
             data = data.astype(target_dtype)
         # Sparse astype may coalesce duplicates before we validate or count them.

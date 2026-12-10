@@ -6,6 +6,7 @@ import time
 import warnings
 from fractions import Fraction
 from importlib.util import find_spec
+from types import SimpleNamespace
 
 import cupy as cp
 import numpy as np
@@ -2616,6 +2617,15 @@ def test_multiplex_memory_async_pool_explicit_stream():
 
 def test_multiplex_layer_stats_empty_nnz0_explicit_stream_sync():
     """multiplex_layer_stats(n=31, nnz=0) syncs explicit stream so pool reuse never overwrites 99 -> 0."""
+    delay_kernel = cp.RawKernel(
+        r"""
+        extern "C" __global__ void delay_spin(unsigned long long cycles) {
+            unsigned long long start = clock64();
+            while (clock64() - start < cycles) {}
+        }
+        """,
+        "delay_spin",
+    )
     pool = cp.cuda.MemoryPool()
     with cp.cuda.using_allocator(pool.malloc):
         try:
@@ -2627,6 +2637,10 @@ def test_multiplex_layer_stats_empty_nnz0_explicit_stream_sync():
             k_out = cp.full(n, 7.0, dtype=cp.float64)
             cp.cuda.runtime.deviceSynchronize()
 
+            # Queue a real GPU delay kernel on `stream` so any unsynchronized work
+            # (including the empty-layer memset) would remain deferred behind it.
+            with stream:
+                delay_kernel((1,), (1,), (np.uint64(40_000_000),))
             stats = _leiden._ld.multiplex_layer_stats(ip, ix, da, True, k_out, stream.ptr, val_shift=0)
             assert stream.done
             assert stats["volume"] == 0.0
@@ -2653,13 +2667,19 @@ def test_multiplex_layer_stats_empty_nnz0_explicit_stream_sync():
 
 def test_multiplex_fuse_heavy_row_budget_respects_active_limited_pool():
     """Heavy-row fusion budgets against the active MemoryPool limit, not an inactive 600 MiB default pool."""
-    n_leaves = 200_000
+    n_leaves = 100_000
     n = n_leaves + 1
     n_layers = 8
     scales = [float(l + 1) for l in range(n_layers)]
+    limit = 20 * 1024 * 1024
+    # Unchunked heavy-row scratch alone (ka/kb u64 + va/vb f64 + flg i32 + rnk i64 = 44 B/edge)
+    # strictly exceeds `limit`, so crediting the inactive 600 MiB default pool would OOM.
+    unchunked_scratch_bytes = n_leaves * n_layers * 44
+    assert unchunked_scratch_bytes > limit
+
     default_pool = cp.get_default_memory_pool()
     limited_pool = cp.cuda.MemoryPool()
-    limited_pool.set_limit(size=40 * 1024 * 1024)
+    limited_pool.set_limit(size=limit)
 
     # Pre-warm default pool with >= 600 MiB of free cached blocks and build star layer in default pool.
     try:
@@ -2671,7 +2691,7 @@ def test_multiplex_fuse_heavy_row_budget_respects_active_limited_pool():
             del warm
         assert default_pool.free_bytes() >= 600 * 1024 * 1024
 
-        # Symmetric star: hub 0 connected to leaves 1..200_000 (degree 200_000 in each of 8 layers -> 1.6M edges).
+        # Symmetric star: hub 0 connected to leaves 1..100_000 (degree 100_000 in each of 8 layers -> 800k edges).
         indptr = cp.empty(n + 1, dtype=cp.int64)
         indptr[0] = 0
         indptr[1] = n_leaves
@@ -2685,6 +2705,7 @@ def test_multiplex_fuse_heavy_row_budget_respects_active_limited_pool():
 
         with cp.cuda.using_allocator(limited_pool.malloc):
             out_ip, out_ix, out_w = _leiden._ld.multiplex_fuse(layer_tuples, n, 0)
+            assert limited_pool.total_bytes() <= limit
             assert int(out_ip[0]) == 0
             assert int(out_ip[1]) == n_leaves
             assert int(out_ip[-1]) == 2 * n_leaves
@@ -2796,3 +2817,295 @@ def test_multiplex_native_rejects_misaligned_pointers():
     ):
         with pytest.raises(ValueError, match="aligned"):
             ld.multiplex_leiden(ip_a, ix_a, da_a, kn_a, al_a, 0, 0, init_a, lo_a, stream)
+
+
+def test_multiplex_wide_int_cupy_scipy_parity():
+    """Wide integer multiplex weights (> 2**24) stay float64 across SciPy CSR, CuPy CSR/CSC, and restrict_to."""
+
+    def make_cupy_int_sparse(mat: np.ndarray, fmt: str):
+        sp = sparse.csr_matrix(mat) if fmt == "csr" else sparse.csc_matrix(mat)
+        cls = gpu_sparse.csr_matrix if fmt == "csr" else gpu_sparse.csc_matrix
+        out = cls(sp.astype(np.float32))
+        out.data = cp.asarray(sp.data, dtype=mat.dtype)
+        return out
+
+    m = 2**24
+    # Reproducer A: [[0, m+1, 0], [m+1, 0, m], [0, m, 0]] -> [0, 0, 1] on all 4 paths
+    mat_a = np.array([[0, m + 1, 0], [m + 1, 0, m], [0, m, 0]], dtype=np.int32)
+    for make in (
+        sparse.csr_matrix,
+        lambda a: make_cupy_int_sparse(a, "csr"),
+        lambda a: make_cupy_int_sparse(a, "csc"),
+    ):
+        adata = AnnData(np.zeros((3, 1), dtype=np.float32))
+        adata.obsp["g1"] = make(mat_a)
+        adata.obsp["g2"] = make(mat_a)
+        out = rsc.tl.leiden(adata, use=("obsp.g1", "obsp.g2"), resolution=1.5, rng=0, n_iterations=2, out=True)
+        assert out.codes.tolist() == [0, 0, 1]
+
+    mat_a4 = np.zeros((4, 4), dtype=np.int32)
+    mat_a4[:3, :3] = mat_a
+    for fmt in ("csr", "csc"):
+        adata = AnnData(
+            np.zeros((4, 1), dtype=np.float32),
+            obs=pd.DataFrame({"grp": pd.Categorical(["a", "a", "a", "b"])}, index=[f"c{i}" for i in range(4)]),
+        )
+        adata.obsp["g1"] = make_cupy_int_sparse(mat_a4, fmt)
+        adata.obsp["g2"] = make_cupy_int_sparse(mat_a4, fmt)
+        out = rsc.tl.leiden(
+            adata,
+            use=("obsp.g1", "obsp.g2"),
+            resolution=1.5,
+            rng=0,
+            n_iterations=2,
+            restrict_to=("grp", ["a"]),
+            out=True,
+        )
+        assert [s.split(",")[1] for s in list(out)[:3]] == ["0", "0", "1"]
+
+    # Reproducer B: weights 16_777_216 and 16_777_217, resolution=1.35, rng=3
+    mat_b = np.array([[0, 16_777_216, 0], [16_777_216, 0, 16_777_217], [0, 16_777_217, 0]], dtype=np.int32)
+    ref_adata = AnnData(np.zeros((3, 1), dtype=np.float32))
+    ref_adata.obsp["g1"] = sparse.csr_matrix(mat_b)
+    ref_adata.obsp["g2"] = sparse.csr_matrix(mat_b)
+    ref_codes = rsc.tl.leiden(ref_adata, use=("obsp.g1", "obsp.g2"), resolution=1.35, rng=3, out=True).codes.tolist()
+
+    for fmt in ("csr", "csc"):
+        adata = AnnData(np.zeros((3, 1), dtype=np.float32))
+        adata.obsp["g1"] = make_cupy_int_sparse(mat_b, fmt)
+        adata.obsp["g2"] = make_cupy_int_sparse(mat_b, fmt)
+        got = rsc.tl.leiden(adata, use=("obsp.g1", "obsp.g2"), resolution=1.35, rng=3, out=True).codes.tolist()
+        assert got == ref_codes
+
+    mat_b4 = np.zeros((4, 4), dtype=np.int32)
+    mat_b4[:3, :3] = mat_b
+    for fmt in ("csr", "csc"):
+        adata = AnnData(
+            np.zeros((4, 1), dtype=np.float32),
+            obs=pd.DataFrame({"grp": pd.Categorical(["a", "a", "a", "b"])}, index=[f"c{i}" for i in range(4)]),
+        )
+        adata.obsp["g1"] = make_cupy_int_sparse(mat_b4, fmt)
+        adata.obsp["g2"] = make_cupy_int_sparse(mat_b4, fmt)
+        out = rsc.tl.leiden(
+            adata,
+            use=("obsp.g1", "obsp.g2"),
+            resolution=1.35,
+            rng=3,
+            restrict_to=("grp", ["a"]),
+            out=True,
+        )
+        assert [int(s.split(",")[1]) for s in list(out)[:3]] == ref_codes
+
+    # Verify all wide integer dtypes preserve m+1 under wide_int=True, single-graph keeps float32,
+    # and aligned floating-point CuPy CSR stays zero-copy.
+    for dt in (np.int32, np.uint32, np.int64, np.uint64):
+        cupy_csr = make_cupy_int_sparse(mat_a.astype(dt), "csr")
+        wide = _leiden._as_csr(cupy_csr, wide_int=True)
+        assert wide.dtype == np.float64
+        assert float(wide.data[0].item()) == float(m + 1)
+        narrow = _leiden._as_csr(cupy_csr, wide_int=False)
+        assert narrow.dtype == np.float32
+
+    aligned_f64 = gpu_sparse.csr_matrix(sparse.csr_matrix(mat_a.astype(np.float64)))
+    assert _leiden._as_csr(aligned_f64, wide_int=True) is aligned_f64
+
+
+def test_multiplex_native_rejects_strided_misaligned_and_subelement_strides():
+    """Strided misaligned (offset=1, stride=16) and sub-element strided (offset=0, stride=9) views fail cleanly."""
+    ld = _leiden._ld
+    stream = cp.cuda.get_current_stream().ptr
+
+    buf = cp.zeros(128, dtype=cp.uint8)
+    ip64 = cp.array([0, 1, 2], dtype=cp.int64)
+    ix32 = cp.array([1, 0], dtype=cp.int32)
+    da64 = cp.array([1.0, 2.0], dtype=cp.float64)
+    k_out = cp.empty(2, dtype=cp.float64)
+    labels = cp.array([0, 0], dtype=cp.int32)
+    k_raw = cp.array([1.0, 2.0], dtype=cp.float64)
+    k_norm = cp.full((2, 1), 0.5, dtype=cp.float64)
+    alpha = cp.array([1.0], dtype=cp.float64)
+    labels_out = cp.empty(2, dtype=cp.int32)
+
+    # (offset=1, stride=16) and (offset=0, stride=9) on float64
+    f64_mis_strided = cp.ndarray((2,), dtype=cp.float64, memptr=buf.data + 1, strides=(16,))
+    f64_sub_strided = cp.ndarray((2,), dtype=cp.float64, memptr=buf.data, strides=(9,))
+    # (offset=1, stride=8) and (offset=0, stride=5) on int32 (e.g. init_labels)
+    i32_mis_strided = cp.ndarray((2,), dtype=cp.int32, memptr=buf.data + 1, strides=(8,))
+    i32_sub_strided = cp.ndarray((2,), dtype=cp.int32, memptr=buf.data, strides=(5,))
+
+    for bad_f64 in (f64_mis_strided, f64_sub_strided):
+        with pytest.raises(ValueError):
+            ld.multiplex_fuse([(ip64, ix32, bad_f64, True, 1.0, 0)], 2, stream)
+        assert int(cp.arange(4).sum().item()) == 6
+
+        with pytest.raises(ValueError):
+            ld.multiplex_layer_stats(ip64, ix32, bad_f64, True, k_out, stream, val_shift=0)
+        assert int(cp.arange(4).sum().item()) == 6
+
+        with pytest.raises(ValueError):
+            ld.multiplex_layer_stats(ip64, ix32, da64, True, bad_f64, stream, val_shift=0)
+        assert int(cp.arange(4).sum().item()) == 6
+
+        with pytest.raises(ValueError):
+            ld.multiplex_layer_modularity(ip64, ix32, bad_f64, True, labels, 1, k_raw, 3.0, 1.0, stream, val_shift=0)
+        assert int(cp.arange(4).sum().item()) == 6
+
+        with pytest.raises(ValueError):
+            ld.multiplex_leiden(ip64, ix32, bad_f64, k_norm, alpha, 0, 0, None, labels_out, stream)
+        assert int(cp.arange(4).sum().item()) == 6
+
+        with pytest.raises(ValueError):
+            ld.multiplex_leiden(ip64, ix32, da64, k_norm, alpha, 0, 0, bad_f64, labels_out, stream)
+        assert int(cp.arange(4).sum().item()) == 6
+
+    for bad_i32 in (i32_mis_strided, i32_sub_strided):
+        with pytest.raises(ValueError):
+            ld.multiplex_leiden(ip64, ix32, da64, k_norm, alpha, 0, 0, bad_i32, labels_out, stream)
+        assert int(cp.arange(4).sum().item()) == 6
+
+        with pytest.raises(ValueError):
+            ld.multiplex_layer_modularity(ip64, ix32, da64, True, bad_i32, 1, k_raw, 3.0, 1.0, stream, val_shift=0)
+        assert int(cp.arange(4).sum().item()) == 6
+
+
+def test_multiplex_torch_subclass_cross_stream_ordering():
+    """A torch.Tensor subclass in a non-'torch' module still orders on Torch's current stream."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA PyTorch not available")
+
+    class WeightsTensor(torch.Tensor):
+        pass
+
+    WeightsTensor.__module__ = "torchweights"
+
+    launch_s = cp.cuda.Stream(non_blocking=True)
+    torch_s = torch.cuda.Stream()
+    ip2 = cp.array([0, 1, 2], dtype=cp.int64)
+    ix2 = cp.array([1, 0], dtype=cp.int32)
+    da_sub = torch.tensor([1.0, 99.0, 2.0, 99.0], dtype=torch.float64, device="cuda")[::2].as_subclass(WeightsTensor)
+    assert isinstance(da_sub, torch.Tensor)
+    assert type(da_sub).__module__ == "torchweights"
+    assert not da_sub.is_contiguous()
+    cp.cuda.runtime.deviceSynchronize()
+
+    with torch.cuda.stream(torch_s):
+        _ = torch.ones((1024, 1024), device="cuda") @ torch.ones((1024, 1024), device="cuda")
+        f_ip, f_ix, f_w = _leiden._ld.multiplex_fuse([(ip2, ix2, da_sub, True, 1.0, 0)], 2, launch_s.ptr)
+    launch_s.synchronize()
+    torch_s.synchronize()
+    np.testing.assert_array_equal(cp.asnumpy(f_ip), np.array([0, 1, 2], dtype=cp.int64))
+    np.testing.assert_array_equal(cp.asnumpy(f_ix), np.array([1, 0], dtype=cp.int32))
+    np.testing.assert_array_equal(cp.asnumpy(f_w), np.array([1.0, 2.0], dtype=cp.float64))
+
+
+def test_multiplex_unknown_gpu_producer_rejected_and_torch_subclass_dispatch(monkeypatch):
+    """Unknown GPU implicit conversions raise ValueError; torch.Tensor subclasses dispatch via isinstance."""
+    ld = _leiden._ld
+    torch_was_loaded = "torch" in sys.modules
+
+    class ForeignGPUWrapper:
+        __module__ = "cupy_foreign"
+
+        def __init__(self, arr: cp.ndarray):
+            self._arr = arr
+
+        def __dlpack__(self, *args, **kwargs):
+            return self._arr.__dlpack__(*args, **kwargs)
+
+        def __dlpack_device__(self):
+            return self._arr.__dlpack_device__()
+
+        def astype(self, dtype, order="K"):
+            return self._arr.astype(dtype, order=order)
+
+    ip2 = cp.array([0, 1, 2], dtype=cp.int64)
+    ix2 = cp.array([1, 0], dtype=cp.int32)
+    da2 = cp.array([1.0, 1.0], dtype=cp.float64)
+    da2_strided = cp.array([1.0, 99.0, 2.0, 99.0], dtype=cp.float64)[::2]
+    init2_strided = cp.array([0, 0, 1, 0], dtype=cp.int32)[::2]
+    k_norm2 = cp.full((2, 1), 0.5, dtype=cp.float64)
+    alpha = cp.array([1.0], dtype=cp.float64)
+    labels2 = cp.empty(2, dtype=cp.int32)
+
+    with pytest.raises(ValueError, match="Cannot determine producer CUDA stream"):
+        ld.multiplex_fuse([(ip2, ix2, ForeignGPUWrapper(da2_strided), True, 1.0, 0)], 2, 0)
+
+    with pytest.raises(ValueError, match="Cannot determine producer CUDA stream"):
+        ld.multiplex_leiden(ip2, ix2, da2, k_norm2, alpha, 0, 0, ForeignGPUWrapper(init2_strided), labels2, 0)
+
+    if not torch_was_loaded:
+        assert "torch" not in sys.modules
+
+    # Verify isinstance(obj, sys.modules["torch"].Tensor) dispatches to torch's stream even when
+    # type(obj).__module__ == "torchweights" (not "torch").
+    prod_s = cp.cuda.Stream(non_blocking=True)
+    launch_s = cp.cuda.Stream(non_blocking=True)
+    stream_queries: list[int] = []
+
+    class FakeTorchTensor:
+        def __init__(self, arr: cp.ndarray):
+            self._arr = arr
+
+        def numel(self) -> int:
+            return int(self._arr.size)
+
+        def element_size(self) -> int:
+            return int(self._arr.dtype.itemsize)
+
+        def data_ptr(self) -> int:
+            return int(self._arr.data.ptr)
+
+        def __dlpack__(self, *args, **kwargs):
+            return self._arr.__dlpack__(*args, **kwargs)
+
+        def __dlpack_device__(self):
+            return self._arr.__dlpack_device__()
+
+        def to(self, dtype):
+            with prod_s:
+                return FakeTorchTensor(self._arr.astype(dtype, copy=False))
+
+        def contiguous(self):
+            with prod_s:
+                return FakeTorchTensor(cp.ascontiguousarray(self._arr))
+
+    class ForeignTorchWeights(FakeTorchTensor):
+        pass
+
+    ForeignTorchWeights.__module__ = "torchweights"
+
+    fake_torch = SimpleNamespace(
+        Tensor=FakeTorchTensor,
+        float64=cp.float64,
+        int32=cp.int32,
+        cuda=SimpleNamespace(
+            current_stream=lambda dev: stream_queries.append(dev) or SimpleNamespace(cuda_stream=prod_s.ptr)
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    cp.cuda.runtime.deviceSynchronize()
+    with prod_s:
+        poison = cp.full(2, 9.0, dtype=cp.float64)
+        prod_s.synchronize()
+        del poison
+        prod_s.add_callback(lambda _s, _st, _a: time.sleep(0.1), None)
+        f_ip, f_ix, f_w = ld.multiplex_fuse(
+            [(ip2, ix2, ForeignTorchWeights(da2_strided), True, 1.0, 0)],
+            2,
+            launch_s.ptr,
+        )
+    launch_s.synchronize()
+    prod_s.synchronize()
+    assert stream_queries, "Expected torch.cuda.current_stream to be queried for torchweights subclass"
+    np.testing.assert_array_equal(cp.asnumpy(f_ip), np.array([0, 1, 2], dtype=cp.int64))
+    np.testing.assert_array_equal(cp.asnumpy(f_ix), np.array([1, 0], dtype=cp.int32))
+    np.testing.assert_array_equal(cp.asnumpy(f_w), np.array([1.0, 2.0], dtype=cp.float64))
+
+    # Misaligned torch.Tensor is rejected before conversion.
+    buf = cp.zeros(64, dtype=cp.uint8)
+    mis_arr = cp.ndarray((2,), dtype=cp.float64, memptr=buf.data + 1, strides=(16,))
+    with pytest.raises(ValueError, match="aligned"):
+        ld.multiplex_fuse([(ip2, ix2, ForeignTorchWeights(mis_arr), True, 1.0, 0)], 2, launch_s.ptr)
+    assert int(cp.arange(4).sum().item()) == 6

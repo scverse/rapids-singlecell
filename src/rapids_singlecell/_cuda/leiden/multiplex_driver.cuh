@@ -1347,13 +1347,27 @@ __global__ void mpx_validate_fused_inputs_kernel(
 }
 
 inline nb::tuple run_multiplex_leiden(
-    const nb::ndarray<nb::c_contig>& indptr,
-    const nb::ndarray<const int32_t, nb::c_contig>& indices,
-    const nb::ndarray<const double, nb::c_contig>& data,
-    const nb::ndarray<const double, nb::c_contig>& k_norm,
-    const nb::ndarray<const double, nb::c_contig>& alpha, int n_iterations,
-    std::uint64_t seed, nb::object init_labels,
-    nb::ndarray<int32_t, nb::c_contig> labels_out, std::uintptr_t stream) {
+    nb::handle indptr_obj, nb::handle indices_obj, nb::handle data_obj,
+    nb::handle k_norm_obj, nb::handle alpha_obj, int n_iterations,
+    std::uint64_t seed, nb::object init_labels, nb::handle labels_out_obj,
+    std::uintptr_t stream) {
+    auto indptr = mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(
+        indptr_obj, "indptr");
+    auto indices =
+        mpx_cast_ndarray_noconvert<nb::ndarray<const int32_t, nb::c_contig>>(
+            indices_obj, "indices");
+    auto data =
+        mpx_cast_ndarray_noconvert<nb::ndarray<const double, nb::c_contig>>(
+            data_obj, "data");
+    auto k_norm =
+        mpx_cast_ndarray_noconvert<nb::ndarray<const double, nb::c_contig>>(
+            k_norm_obj, "k_norm");
+    auto alpha =
+        mpx_cast_ndarray_noconvert<nb::ndarray<const double, nb::c_contig>>(
+            alpha_obj, "alpha");
+    auto labels_out =
+        mpx_cast_ndarray_noconvert<nb::ndarray<int32_t, nb::c_contig>>(
+            labels_out_obj, "labels_out");
     nb_require(indptr.ndim() == 1 && indptr.size() >= 1,
                "indptr must be 1-D with n + 1 entries");
     const i64 n = static_cast<i64>(indptr.size()) - 1;
@@ -1405,7 +1419,7 @@ inline nb::tuple run_multiplex_leiden(
 
     // Optional init_labels extraction & device validation while GIL is held.
     // Keep any converted temporary array and host staging vector alive past
-    // the final GPU synchronization (destroyed after MpxCupyStreamScope and
+    // the final GPU synchronization (destroyed after CupyStreamScope and
     // MpxDevBufs sync stream s).
     std::optional<nb::ndarray<const int32_t, nb::c_contig>> init_arr_owner;
     std::vector<i64> h_ip;
@@ -1413,7 +1427,7 @@ inline nb::tuple run_multiplex_leiden(
     if (!init_labels.is_none()) {
         init_arr_owner.emplace(mpx_cast_ndarray_track_gpu_convert<
                                nb::ndarray<const int32_t, nb::c_contig>>(
-            init_labels, cur_dev, init_producer_streams));
+            init_labels, cur_dev, init_producer_streams, "init_labels"));
         const auto& init_arr = *init_arr_owner;
         nb_require(
             init_arr.ndim() == 1 && static_cast<i64>(init_arr.size()) == n,
@@ -1428,7 +1442,7 @@ inline nb::tuple run_multiplex_leiden(
         mpx_order_streams_before(init_producer_streams, s);
     }
 
-    MpxCupyStreamScope stream_scope(s);
+    CupyStreamScope stream_scope(s);
     MpxDevBuf init_copy_buf(s);
     const int* d_init = nullptr;
     if (init_arr_owner && n > 0) {
@@ -1779,28 +1793,20 @@ inline nb::tuple run_multiplex_leiden(
 }
 
 inline void register_multiplex_api(nb::module_& m) {
-    nb::class_<MpxCudaStreamProto>(m, "_MpxCudaStreamProto")
-        .def("__cuda_stream__", [](const MpxCudaStreamProto& self) {
-            return nb::make_tuple(0, self.ptr);
-        });
-
-    m.def("multiplex_layer_stats", &run_multiplex_layer_stats,
-          "indptr"_a.noconvert(), "indices"_a.noconvert(), "data"_a.noconvert(),
-          "use_weights"_a, "k_out"_a.noconvert(), "stream"_a = 0,
+    m.def("multiplex_layer_stats", &run_multiplex_layer_stats, "indptr"_a,
+          "indices"_a, "data"_a, "use_weights"_a, "k_out"_a, "stream"_a = 0,
           "val_shift"_a = 0);
 
     m.def("multiplex_fuse", &run_multiplex_fuse_impl, "layer_tuples"_a, "n"_a,
           "stream"_a = 0);
 
     m.def("multiplex_layer_modularity", &run_multiplex_layer_modularity,
-          "indptr"_a.noconvert(), "indices"_a.noconvert(), "data"_a.noconvert(),
-          "use_weights"_a, "labels"_a.noconvert(), "C"_a, "k_raw"_a.noconvert(),
-          "volume"_a, "gamma"_a, "stream"_a = 0, "val_shift"_a = 0);
+          "indptr"_a, "indices"_a, "data"_a, "use_weights"_a, "labels"_a, "C"_a,
+          "k_raw"_a, "volume"_a, "gamma"_a, "stream"_a = 0, "val_shift"_a = 0);
 
-    m.def("multiplex_leiden", &run_multiplex_leiden, "indptr"_a.noconvert(),
-          "indices"_a.noconvert(), "data"_a.noconvert(), "k_norm"_a.noconvert(),
-          "alpha"_a.noconvert(), "n_iterations"_a, "seed"_a,
-          "init_labels"_a.none(), "labels_out"_a.noconvert(), "stream"_a = 0);
+    m.def("multiplex_leiden", &run_multiplex_leiden, "indptr"_a, "indices"_a,
+          "data"_a, "k_norm"_a, "alpha"_a, "n_iterations"_a, "seed"_a,
+          "init_labels"_a.none(), "labels_out"_a, "stream"_a = 0);
 }
 
 }  // namespace leiden

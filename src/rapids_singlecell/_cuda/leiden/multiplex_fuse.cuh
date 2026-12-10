@@ -514,26 +514,180 @@ inline i64 mpx_fuse_chunk_edge_budget(const MpxAllocBudgetInfo& alloc_info) {
     return budget;
 }
 
-inline cudaStream_t mpx_producer_stream_for_obj(nb::handle obj, int dev) {
-    std::string top_mod;
-    nb::object mod_obj = nb::getattr(obj.type(), "__module__", nb::str(""));
-    if (nb::isinstance<nb::str>(mod_obj)) {
-        std::string mod = nb::cast<std::string>(mod_obj);
-        const auto dot = mod.find('.');
-        top_mod = (dot == std::string::npos) ? mod : mod.substr(0, dot);
+inline std::size_t mpx_parse_typestr_itemsize(nb::handle iface,
+                                              nb::handle obj) {
+    if (nb::isinstance<nb::dict>(iface)) {
+        nb::dict d = nb::borrow<nb::dict>(iface);
+        if (d.contains("typestr")) {
+            nb::object ts_obj = d["typestr"];
+            if (nb::isinstance<nb::str>(ts_obj)) {
+                const std::string ts = nb::cast<std::string>(ts_obj);
+                if (ts.size() >= 3) {
+                    std::size_t val = 0;
+                    bool ok = true;
+                    for (std::size_t i = 2; i < ts.size(); ++i) {
+                        if (ts[i] < '0' || ts[i] > '9') {
+                            ok = false;
+                            break;
+                        }
+                        val = val * 10 + static_cast<std::size_t>(ts[i] - '0');
+                    }
+                    if (ok && val > 0) return val;
+                }
+            }
+        }
     }
-    if (top_mod == "torch") {
-        nb::object torch_mod = nb::module_::import_("torch");
+    if (nb::hasattr(obj, "dtype")) {
+        nb::object dt = obj.attr("dtype");
+        if (nb::hasattr(dt, "itemsize")) {
+            return nb::cast<std::size_t>(dt.attr("itemsize"));
+        }
+    }
+    return 0;
+}
+
+inline void mpx_validate_array_interface(nb::dict iface, nb::handle obj,
+                                         const char* name) {
+    if (!iface.contains("shape") || !iface.contains("data")) return;
+    nb::object shape_obj = iface["shape"];
+    nb::object data_obj = iface["data"];
+    if (shape_obj.is_none() || data_obj.is_none()) return;
+
+    i64 total_size = 1;
+    for (nb::handle dim_h : shape_obj) {
+        const i64 d = nb::cast<i64>(dim_h);
+        if (d < 0) {
+            throw nb::value_error(
+                (std::string("leiden: ") + name + " has negative dimension")
+                    .c_str());
+        }
+        if (d == 0) {
+            total_size = 0;
+        } else if (total_size > 0 &&
+                   total_size <= std::numeric_limits<i64>::max() / d) {
+            total_size *= d;
+        }
+    }
+    if (total_size == 0) return;
+
+    const std::size_t itemsize = mpx_parse_typestr_itemsize(iface, obj);
+    if (itemsize <= 1) return;
+
+    if (nb::isinstance<nb::tuple>(data_obj) ||
+        nb::isinstance<nb::list>(data_obj)) {
+        nb::sequence data_seq = nb::borrow<nb::sequence>(data_obj);
+        if (nb::len(data_seq) >= 1 && !data_seq[0].is_none()) {
+            const auto ptr = nb::cast<std::uintptr_t>(data_seq[0]);
+            if ((ptr % itemsize) != 0) {
+                throw nb::value_error(
+                    (std::string("leiden: ") + name +
+                     " buffer must be aligned to its element size (" +
+                     std::to_string(itemsize) + " bytes)")
+                        .c_str());
+            }
+        }
+    }
+
+    if (iface.contains("strides")) {
+        nb::object strides_obj = iface["strides"];
+        if (!strides_obj.is_none()) {
+            for (nb::handle st_h : strides_obj) {
+                const i64 st = nb::cast<i64>(st_h);
+                if (st % static_cast<i64>(itemsize) != 0) {
+                    throw nb::value_error(
+                        (std::string("leiden: ") + name +
+                         " byte strides must be multiples of its element size "
+                         "(" +
+                         std::to_string(itemsize) + " bytes)")
+                            .c_str());
+                }
+            }
+        }
+    }
+}
+
+inline void mpx_validate_raw_array_layout(nb::handle obj, const char* name) {
+    if (obj.is_none()) return;
+    nb::object sys_modules = nb::module_::import_("sys").attr("modules");
+    if (nb::isinstance<nb::dict>(sys_modules)) {
+        nb::dict mods = nb::borrow<nb::dict>(sys_modules);
+        if (mods.contains("torch")) {
+            nb::object torch_mod = mods["torch"];
+            if (!torch_mod.is_none() && nb::hasattr(torch_mod, "Tensor") &&
+                nb::isinstance(obj, torch_mod.attr("Tensor"))) {
+                const i64 numel = nb::cast<i64>(obj.attr("numel")());
+                const std::size_t elem_size =
+                    nb::cast<std::size_t>(obj.attr("element_size")());
+                if (numel > 0 && elem_size > 1) {
+                    const auto ptr =
+                        nb::cast<std::uintptr_t>(obj.attr("data_ptr")());
+                    if ((ptr % elem_size) != 0) {
+                        throw nb::value_error(
+                            (std::string("leiden: ") + name +
+                             " buffer must be aligned to its element size (" +
+                             std::to_string(elem_size) + " bytes)")
+                                .c_str());
+                    }
+                }
+                return;
+            }
+        }
+    }
+    if (nb::hasattr(obj, "__cuda_array_interface__")) {
+        nb::object iface = obj.attr("__cuda_array_interface__");
+        if (nb::isinstance<nb::dict>(iface)) {
+            mpx_validate_array_interface(nb::borrow<nb::dict>(iface), obj,
+                                         name);
+        }
+        return;
+    }
+    if (nb::hasattr(obj, "__array_interface__")) {
+        nb::object iface = obj.attr("__array_interface__");
+        if (nb::isinstance<nb::dict>(iface)) {
+            mpx_validate_array_interface(nb::borrow<nb::dict>(iface), obj,
+                                         name);
+        }
+        return;
+    }
+}
+
+template <typename NdArrayT>
+inline NdArrayT mpx_cast_ndarray_noconvert(nb::handle obj, const char* name) {
+    mpx_validate_raw_array_layout(obj, name);
+    NdArrayT out;
+    if (!nb::try_cast<NdArrayT>(obj, out, /*convert=*/false)) {
+        throw nb::type_error(
+            (std::string("leiden: ") + name +
+             " must be a C-contiguous array of the expected dtype")
+                .c_str());
+    }
+    return out;
+}
+
+inline cudaStream_t mpx_producer_stream_for_obj(nb::handle obj, int dev) {
+    nb::object cp_mod = nb::module_::import_("cupy");
+    if (nb::isinstance(obj, cp_mod.attr("ndarray"))) {
         const auto ptr = nb::cast<std::uintptr_t>(
-            torch_mod.attr("cuda").attr("current_stream")(dev).attr(
-                "cuda_stream"));
+            cp_mod.attr("cuda").attr("get_current_stream")().attr("ptr"));
         return reinterpret_cast<cudaStream_t>(ptr);
     }
-    const auto ptr = nb::cast<std::uintptr_t>(nb::module_::import_("cupy")
-                                                  .attr("cuda")
-                                                  .attr("get_current_stream")()
-                                                  .attr("ptr"));
-    return reinterpret_cast<cudaStream_t>(ptr);
+    nb::object sys_modules = nb::module_::import_("sys").attr("modules");
+    if (nb::isinstance<nb::dict>(sys_modules)) {
+        nb::dict mods = nb::borrow<nb::dict>(sys_modules);
+        if (mods.contains("torch")) {
+            nb::object torch_mod = mods["torch"];
+            if (!torch_mod.is_none() && nb::hasattr(torch_mod, "Tensor") &&
+                nb::isinstance(obj, torch_mod.attr("Tensor"))) {
+                const auto ptr = nb::cast<std::uintptr_t>(
+                    torch_mod.attr("cuda").attr("current_stream")(dev).attr(
+                        "cuda_stream"));
+                return reinterpret_cast<cudaStream_t>(ptr);
+            }
+        }
+    }
+    throw nb::value_error(
+        "Cannot determine producer CUDA stream for implicit GPU conversion; "
+        "pass a contiguous CuPy array or torch.Tensor.");
 }
 
 inline void mpx_record_producer_stream(std::vector<cudaStream_t>& streams,
@@ -545,7 +699,9 @@ inline void mpx_record_producer_stream(std::vector<cudaStream_t>& streams,
 
 template <typename NdArrayT>
 inline NdArrayT mpx_cast_ndarray_track_gpu_convert(
-    nb::handle obj, int cur_dev, std::vector<cudaStream_t>& producer_streams) {
+    nb::handle obj, int cur_dev, std::vector<cudaStream_t>& producer_streams,
+    const char* name) {
+    mpx_validate_raw_array_layout(obj, name);
     NdArrayT out;
     if (nb::try_cast<NdArrayT>(obj, out, /*convert=*/false)) {
         return out;
@@ -582,55 +738,6 @@ inline void mpx_order_streams_before(
         mpx_order_stream_before(prod_s, exec_s);
     }
 }
-
-struct MpxCudaStreamProto {
-    std::uintptr_t ptr = 0;
-};
-
-struct MpxCupyStreamScope {
-    nb::object ext;
-    bool active = false;
-
-    explicit MpxCupyStreamScope(cudaStream_t s) {
-        nb::object cuda_mod = nb::module_::import_("cupy").attr("cuda");
-        const auto cur_ptr = nb::cast<std::uintptr_t>(
-            cuda_mod.attr("get_current_stream")().attr("ptr"));
-        if (reinterpret_cast<cudaStream_t>(cur_ptr) == s) return;
-        const auto s_ptr = reinterpret_cast<std::uintptr_t>(s);
-        nb::object stream_cls = cuda_mod.attr("Stream");
-        if (nb::hasattr(stream_cls, "from_external")) {
-            ext = stream_cls.attr("from_external")(
-                nb::cast(MpxCudaStreamProto{s_ptr}));
-        } else {
-            ext = cuda_mod.attr("ExternalStream")(s_ptr);
-        }
-        ext.attr("__enter__")();
-        active = true;
-    }
-
-    MpxCupyStreamScope(const MpxCupyStreamScope&) = delete;
-    MpxCupyStreamScope& operator=(const MpxCupyStreamScope&) = delete;
-
-    ~MpxCupyStreamScope() {
-        if (!active) return;
-        if (Py_IsInitialized()) {
-            try {
-                nb::gil_scoped_acquire gil;
-                nb::error_scope scope;
-                try {
-                    ext.attr("__exit__")(nb::none(), nb::none(), nb::none());
-                } catch (...) {
-                    PyErr_Clear();
-                }
-                ext.reset();
-            } catch (...) {
-                (void)ext.release();
-            }
-        } else {
-            (void)ext.release();
-        }
-    }
-};
 
 template <bool kWrite>
 __device__ __forceinline__ i64 mpx_kway_merge_row(
@@ -1184,12 +1291,20 @@ __global__ void mpx_fill_k_norm_kernel(const double* __restrict__ k_raw, i64 n,
 // Host helpers for stats, fusion, and per-layer modularity
 // ---------------------------------------------------------------------------
 
-inline nb::dict run_multiplex_layer_stats(
-    const nb::ndarray<nb::c_contig>& indptr,
-    const nb::ndarray<nb::c_contig>& indices,
-    const nb::ndarray<nb::c_contig>& data, bool use_weights,
-    const nb::ndarray<double, nb::c_contig>& k_out, std::uintptr_t stream,
-    int val_shift = 0) {
+inline nb::dict run_multiplex_layer_stats(nb::handle indptr_obj,
+                                          nb::handle indices_obj,
+                                          nb::handle data_obj, bool use_weights,
+                                          nb::handle k_out_obj,
+                                          std::uintptr_t stream,
+                                          int val_shift = 0) {
+    auto indptr = mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(
+        indptr_obj, "indptr");
+    auto indices = mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(
+        indices_obj, "indices");
+    auto data =
+        mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(data_obj, "data");
+    auto k_out = mpx_cast_ndarray_noconvert<nb::ndarray<double, nb::c_contig>>(
+        k_out_obj, "k_out");
     MpxLayerView g =
         make_layer_view(indptr, indices, data, use_weights, 1.0, val_shift);
     nb_require(k_out.ndim() == 1 && static_cast<i64>(k_out.size()) == g.n,
@@ -1199,7 +1314,7 @@ inline nb::dict run_multiplex_layer_stats(
     if (g.n > 0) check_ptr_alignment(k_out.data(), alignof(double), "k_out");
 
     const auto s = (cudaStream_t)stream;
-    MpxCupyStreamScope stream_scope(s);
+    CupyStreamScope stream_scope(s);
     auto empty = nb::module_::import_("cupy").attr("empty");
     nb::object err_o = empty(1, "uint32");
     auto err_buf = nb::cast<nb::ndarray<u32, nb::c_contig>>(err_o);
@@ -1319,11 +1434,11 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
                    "layer tuple must be (indptr, indices, data, weighted, "
                    "scale[, val_shift])");
         auto ip = mpx_cast_ndarray_track_gpu_convert<nb::ndarray<nb::c_contig>>(
-            tup[0], cur_dev, producer_streams);
+            tup[0], cur_dev, producer_streams, "indptr");
         auto ix = mpx_cast_ndarray_track_gpu_convert<nb::ndarray<nb::c_contig>>(
-            tup[1], cur_dev, producer_streams);
+            tup[1], cur_dev, producer_streams, "indices");
         auto da = mpx_cast_ndarray_track_gpu_convert<nb::ndarray<nb::c_contig>>(
-            tup[2], cur_dev, producer_streams);
+            tup[2], cur_dev, producer_streams, "data");
         bool weighted = nb::cast<bool>(tup[3]);
         double scale = nb::cast<double>(tup[4]);
         int val_shift = tup.size() == 6 ? nb::cast<int>(tup[5]) : 0;
@@ -1339,7 +1454,7 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
         mpx_order_streams_before(producer_streams, s);
     }
 
-    MpxCupyStreamScope stream_scope(s);
+    CupyStreamScope stream_scope(s);
     auto empty = nb::module_::import_("cupy").attr("empty");
 
     nb::object err_o = empty(1, "uint32");
@@ -2113,12 +2228,21 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
 // community-vertex keys `sorted_comm_v` (`(P[v] << 32) | v`) and bounds
 // `cstart[0..C), cend[0..C)`.
 inline double run_multiplex_layer_modularity(
-    const nb::ndarray<nb::c_contig>& indptr,
-    const nb::ndarray<nb::c_contig>& indices,
-    const nb::ndarray<nb::c_contig>& data, bool use_weights,
-    const nb::ndarray<const int, nb::c_contig>& labels, i64 C,
-    const nb::ndarray<const double, nb::c_contig>& k_raw, double volume,
-    double gamma, std::uintptr_t stream, int val_shift = 0) {
+    nb::handle indptr_obj, nb::handle indices_obj, nb::handle data_obj,
+    bool use_weights, nb::handle labels_obj, i64 C, nb::handle k_raw_obj,
+    double volume, double gamma, std::uintptr_t stream, int val_shift = 0) {
+    auto indptr = mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(
+        indptr_obj, "indptr");
+    auto indices = mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(
+        indices_obj, "indices");
+    auto data =
+        mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(data_obj, "data");
+    auto labels =
+        mpx_cast_ndarray_noconvert<nb::ndarray<const int, nb::c_contig>>(
+            labels_obj, "labels");
+    auto k_raw =
+        mpx_cast_ndarray_noconvert<nb::ndarray<const double, nb::c_contig>>(
+            k_raw_obj, "k_raw");
     MpxLayerView g =
         make_layer_view(indptr, indices, data, use_weights, 1.0, val_shift);
     nb_require(labels.ndim() == 1 && static_cast<i64>(labels.size()) == g.n,
@@ -2139,7 +2263,7 @@ inline double run_multiplex_layer_modularity(
     }
 
     const auto s = (cudaStream_t)stream;
-    MpxCupyStreamScope stream_scope(s);
+    CupyStreamScope stream_scope(s);
     auto empty = nb::module_::import_("cupy").attr("empty");
 
     nb::object err_o = empty(1, "uint32");

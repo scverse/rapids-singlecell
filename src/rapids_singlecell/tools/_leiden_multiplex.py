@@ -80,7 +80,7 @@ def _ingest_layer(
     source = _input_device(adjacency)
     device_ctx: Any = cp.cuda.Device(device if source is None else source)
     with device_ctx:
-        csr = _as_csr(adjacency, wide_int=True)
+        csr = _as_csr(adjacency, use_weights=use_weights, wide_int=True)
     if not csr.nnz:
         return None, use_weights, 0, 0
     if source not in (None, device):
