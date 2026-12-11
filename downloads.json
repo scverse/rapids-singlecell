@@ -4,19 +4,19 @@
   "packages": {
     "rapids-singlecell": {
       "total": 314930,
-      "last_30_days": 5349
+      "last_30_days": 5189
     },
     "rapids-singlecell-cu12": {
       "total": 20165,
-      "last_30_days": 1963
+      "last_30_days": 1921
     },
     "rapids-singlecell-cu13": {
       "total": 17637,
-      "last_30_days": 1637
+      "last_30_days": 1611
     }
   },
   "combined": {
     "total": 352732,
-    "last_30_days": 8949
+    "last_30_days": 8721
   }
 }
