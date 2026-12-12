@@ -3,20 +3,20 @@
   "source": "https://clickpy.clickhouse.com",
   "packages": {
     "rapids-singlecell": {
-      "total": 315470,
-      "last_30_days": 5359
+      "total": 315766,
+      "last_30_days": 5646
     },
     "rapids-singlecell-cu12": {
-      "total": 20341,
-      "last_30_days": 1842
+      "total": 20383,
+      "last_30_days": 1881
     },
     "rapids-singlecell-cu13": {
-      "total": 17801,
-      "last_30_days": 1533
+      "total": 17860,
+      "last_30_days": 1590
     }
   },
   "combined": {
-    "total": 353612,
-    "last_30_days": 8734
+    "total": 354009,
+    "last_30_days": 9117
   }
 }
