@@ -554,37 +554,6 @@ def test_autocorr_wide_sparse(mode, matrix_type, owner, n_perms, *, monkeypatch,
     np.testing.assert_allclose(df.loc[adata.var_names[1], stat], expected[1], atol=0, rtol=1e-10)
 
 
-@pytest.mark.parametrize("mode", ["moran", "geary"])
-@pytest.mark.parametrize("kind", ["dense", "csr", "graph", "mixed_graph", "managed_allocator"])
-def test_autocorr_managed_inputs(mode, kind):
-    rng = np.random.default_rng(42)
-    x = rng.random((32, 4), dtype=np.float32)
-    graph = sparse.random(32, 32, density=0.25, format="csr", dtype=np.float32, random_state=1)
-    kwargs = {
-        "mode": mode,
-        "n_perms": 17,
-        "seed": 42,
-        "transformation": kind != "mixed_graph",
-        "multi_gpu": False,
-        "copy": True,
-    }
-    expected = spatial_autocorr(AnnData(x, obsp={"spatial_connectivities": graph}), **kwargs)
-    managed = cp.cuda.memory.malloc_managed
-    default = cp.cuda.get_allocator()
-    with cp.cuda.using_allocator(default if kind == "managed_allocator" else managed):
-        if kind == "dense":
-            x = cp.asarray(x)
-        if kind in {"csr", "managed_allocator"}:
-            x = X_to_GPU(sparse.csr_matrix(x))
-        if kind in {"graph", "mixed_graph", "managed_allocator"}:
-            graph = X_to_GPU(graph)
-    if kind == "mixed_graph":
-        graph.data = graph.data.copy()
-    with cp.cuda.using_allocator(managed if kind == "managed_allocator" else default):
-        result = spatial_autocorr(AnnData(x, obsp={"spatial_connectivities": graph}), **kwargs)
-    pd.testing.assert_frame_equal(result, expected)
-
-
 def test_autocorr_rejects_strided_gpu_csr():
     graph = sparse.eye(4, format="csr")
     values = cp.arange(8, dtype=cp.float32)[::2]

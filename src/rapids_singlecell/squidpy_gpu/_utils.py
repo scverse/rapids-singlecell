@@ -13,16 +13,6 @@ from scipy.sparse import issparse, spmatrix
 from rapids_singlecell.get import X_to_CPU, X_to_GPU
 
 
-def _matches_allocator(*arrays: cp.ndarray) -> bool:
-    """Check that reused buffers and new kernel outputs have the same CUDA memory type."""
-    probe = cp.empty(1, dtype=cp.uint8)
-    memory_type = cp.cuda.runtime.pointerGetAttributes(probe.data.ptr).type
-    return all(
-        not array.data.ptr or cp.cuda.runtime.pointerGetAttributes(array.data.ptr).type == memory_type
-        for array in arrays
-    )
-
-
 def _check_precision_issues(score: np.ndarray, dtype: np.dtype) -> None:
     """Raise if a gene in this block has an undefined spatial score."""
     if not np.isfinite(score).all():

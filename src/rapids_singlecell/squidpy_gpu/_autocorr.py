@@ -22,7 +22,7 @@ from rapids_singlecell.preprocessing._utils import _sparse_to_dense
 from rapids_singlecell.tools._rank_genes_groups._utils import _data_device
 
 from ._spatial_data import _extract_adata
-from ._utils import _check_precision_issues, _g_moments, _matches_allocator, _p_value_calc
+from ._utils import _check_precision_issues, _g_moments, _p_value_calc
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -121,7 +121,6 @@ def _gene_blocks(matrix, gene_mask, start, stop, *, width, dtype, low_memory):
         yield from _csr_blocks(matrix, gene_mask, start, stop, width)
         return
 
-    copy_dense = isinstance(matrix, cp.ndarray) and matrix.device.id == device and not _matches_allocator(matrix)
     columns = None if gene_mask is None else np.flatnonzero(gene_mask)
     panel_width = width
     if host_sparse and matrix.format == "csr" and not low_memory:
@@ -140,8 +139,6 @@ def _gene_blocks(matrix, gene_mask, start, stop, *, width, dtype, low_memory):
         panel = X_to_GPU(panel, device=device, dtype=dtype)
         if panel.shape[1] > width:
             yield from _csr_blocks(panel, None, 0, panel.shape[1], width)
-        elif copy_dense:
-            yield cp.array(panel, order="C", copy=True)
         else:
             yield _sparse_to_dense(panel, order="C") if sparse_gpu.issparse(panel) else cp.ascontiguousarray(panel)
 
@@ -304,14 +301,9 @@ def _score_genes(source, gene_mask, adjacency, row_weights, col_weights, *, tota
     n_statistics = 1 if not n_perms else 2 if n_perms == 1 else 4
     results = np.empty((n_statistics, n_genes), dtype=np.float64)
     low_memory = False
-    if isinstance(source, sparse_gpu.csr_matrix):
-        # Stream columns through the current allocator when reusing the CSR
-        # buffers would mix managed and device memory in a single binding.
-        with _data_device(source):
-            low_memory = not _matches_allocator(source.data, source.indices, source.indptr)
     allocator = cp.cuda.get_allocator()
     pool = None
-    if not low_memory and not isinstance(getattr(allocator, "__self__", None), cp.cuda.MemoryPool):
+    if not isinstance(getattr(allocator, "__self__", None), cp.cuda.MemoryPool):
         # Reuse temporaries without synchronizing cudaFree between scoring blocks.
         pool = cp.cuda.MemoryPool(allocator)
         with _data_device(source):
@@ -396,9 +388,6 @@ def spatial_autocorr(
         adata
             In-memory AnnData or a SpatialData object containing an in-memory table.
             GPU CSR expression and connectivity matrices require contiguous data, indices, and indptr arrays.
-            When inputs and the active CuPy allocator use different CUDA memory types
-            (managed or device), expression data is copied in gene blocks and the
-            connectivity matrix may require a copy.
         table_key
             Key in ``SpatialData.tables``; required for SpatialData input.
             All reads and writes use this table; ignored for AnnData input.
@@ -489,8 +478,6 @@ def spatial_autocorr(
     if sparse.issparse(weights):
         weights = weights.tocsr()
     adj = sparse_gpu.csr_matrix(X_to_GPU(weights, device=cp.cuda.Device().id, dtype=compute_dtype))
-    if isinstance(weights, sparse_gpu.csr_matrix) and not _matches_allocator(adj.data, adj.indices, adj.indptr):
-        adj = adj.copy()
     if transformation:
         normalized = cp.empty_like(adj.data)
         _ac.normalize(adj.indptr, adj.data, out=normalized, stream=cp.cuda.get_current_stream().ptr)
