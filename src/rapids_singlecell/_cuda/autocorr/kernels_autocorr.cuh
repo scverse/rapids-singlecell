@@ -1,11 +1,12 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <cfloat>
 
-// Permuting the rows of W permutes its spatial lag z = W x and row sums r.
-// With x translated by a per-gene offset, the change from the observed score
-// needs only sum_i x_i (z_pi(i) - z_i) and sum_i x_i^e (r_pi(i) - r_i),
-// where e is one for Moran and two for Geary.
+// Permuting the rows of W permutes its spatial lag z and row sums r.
+// Moran uses sum_i x_i (z_pi(i) - z_i) with z = W (x - mean).
+// Geary uses the uncentered lag and also needs sum_i x_i^2 (r_pi(i) - r_i)
+// for nonuniform row sums.
 
 constexpr int AUTOCORR_ROUNDS = 6;
 constexpr int AUTOCORR_BATCH = 16;
@@ -236,6 +237,30 @@ __global__ void autocorr_observed_kernel(
     if (threadIdx.x < 4 * 32 && gene < n_genes)
         atomicAdd(&stats[(threadIdx.x / 32) * n_genes + gene],
                   block_sums[threadIdx.x]);
+}
+
+// Center once before shuffling. Reducing the lag and its mean correction
+// separately for each permutation can break exact ties through cancellation.
+__global__ void autocorr_center_lag_kernel(const double* row,
+                                           const double* stats, int n,
+                                           int n_genes, double* lag) {
+    const int gene = blockIdx.z * 32 + (threadIdx.x & 31);
+    if (gene >= n_genes) return;
+    const int warps = blockDim.x / 32;
+    const int stride = gridDim.x * warps;
+    const double mean = stats[gene] / n;
+    // Same launch as observed: thread-local sum, then block and global adds.
+    // RMS bounds mean absolute expression even for signed, zero-mean genes.
+    const int depth = (n - 1) / stride + 1 + warps + gridDim.x;
+    const double mean_error =
+        depth * DBL_EPSILON * sqrt(stats[n_genes + gene] / n);
+    for (long long i = blockIdx.x * warps + threadIdx.x / 32; i < n;
+         i += stride) {
+        const long long index = i * n_genes + gene;
+        const double centered = lag[index] - row[i] * mean;
+        lag[index] =
+            fabs(centered) <= fabs(row[i]) * mean_error ? 0.0 : centered;
+    }
 }
 
 // sum w, sum w^2 and sum_ij w_ij w_ji of a canonical CSR matrix (sorted,

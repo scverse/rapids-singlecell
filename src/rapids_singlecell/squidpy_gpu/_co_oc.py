@@ -15,7 +15,7 @@ from rapids_singlecell._utils import (
 )
 
 from ._spatial_data import _extract_adata
-from ._utils import _assert_categorical_obs, _assert_spatial_basis
+from ._utils import _assert_categorical_obs, _assert_spatial_basis, _matches_allocator
 
 if TYPE_CHECKING:
     from anndata import AnnData
@@ -121,15 +121,9 @@ def co_occurrence(
     return None
 
 
-def _pointer_memory_type(array: cp.ndarray) -> int:
-    return cp.cuda.runtime.pointerGetAttributes(array.data.ptr).type
-
-
 def _match_allocator(array: cp.ndarray, *, dtype=None, order: str = "K") -> cp.ndarray:
-    if array.data.ptr != 0:
-        probe = cp.empty(1, dtype=cp.uint8)
-        if _pointer_memory_type(array) != _pointer_memory_type(probe):
-            return cp.array(array, dtype=dtype, order=order, copy=True)
+    if not _matches_allocator(array):
+        return cp.array(array, dtype=dtype, order=order, copy=True)
     return cp.asarray(array, dtype=dtype, order=order)
 
 

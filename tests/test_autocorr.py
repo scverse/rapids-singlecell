@@ -359,6 +359,28 @@ def test_autocorr_permutation_ties(mode):
     np.testing.assert_allclose(df["var_sim"], 0, atol=1e-29)
 
 
+@pytest.mark.parametrize("as_sparse", [False, True])
+@pytest.mark.parametrize(("dtype", "n", "imbalance"), [(np.float32, 32, 2**-16), (np.float64, 8192, 2**-39)])
+def test_moran_weighted_ties(dtype, n, imbalance, as_sparse):
+    # Each row has two equally weighted neighbors on opposite sides of the mean.
+    # All centered spatial lags are zero, even though row sums differ.
+    x = np.tile([0, 1.1], n // 2).astype(dtype)[:, None]
+    rows = np.arange(n).repeat(2)
+    cols = (rows + np.tile([1, 2], n)) % n
+    weights = np.arange(1, n + 1, dtype=dtype) / 100
+    graph = sparse.csr_matrix((weights.repeat(2), (rows, cols)), shape=(n, n))
+    adata = AnnData(sparse.csr_matrix(x) if as_sparse else x, obsp={"spatial_connectivities": graph})
+    df = spatial_autocorr(adata, mode="moran", transformation=False, n_perms=127, seed=5, copy=True)
+    np.testing.assert_allclose(df["I"], 0, atol=1e-12)
+    np.testing.assert_array_equal(df["pval_sim"], 1 / 128)
+    np.testing.assert_array_equal(df["var_sim"], 0)
+
+    # A small real imbalance must still change the statistic under permutation.
+    graph.data[0] *= 1 + imbalance
+    df = spatial_autocorr(adata, mode="moran", transformation=False, n_perms=127, seed=5, copy=True)
+    assert df["var_sim"].iloc[0] > 0
+
+
 def test_geary_float32_weighted_ties():
     # Each row connects equally to both expression levels. Moving any row leaves C unchanged.
     x = np.array([0, 1.25, 0, 1.25], dtype=np.float32)
@@ -530,6 +552,37 @@ def test_autocorr_wide_sparse(mode, matrix_type, owner, n_perms, *, monkeypatch,
     stat = "I" if mode == "moran" else "C"
     np.testing.assert_allclose(df.loc[genes, stat], expected[cols], atol=1e-12, rtol=1e-10)
     np.testing.assert_allclose(df.loc[adata.var_names[1], stat], expected[1], atol=0, rtol=1e-10)
+
+
+@pytest.mark.parametrize("mode", ["moran", "geary"])
+@pytest.mark.parametrize("kind", ["dense", "csr", "graph", "mixed_graph", "managed_allocator"])
+def test_autocorr_managed_inputs(mode, kind):
+    rng = np.random.default_rng(42)
+    x = rng.random((32, 4), dtype=np.float32)
+    graph = sparse.random(32, 32, density=0.25, format="csr", dtype=np.float32, random_state=1)
+    kwargs = {
+        "mode": mode,
+        "n_perms": 17,
+        "seed": 42,
+        "transformation": kind != "mixed_graph",
+        "multi_gpu": False,
+        "copy": True,
+    }
+    expected = spatial_autocorr(AnnData(x, obsp={"spatial_connectivities": graph}), **kwargs)
+    managed = cp.cuda.memory.malloc_managed
+    default = cp.cuda.get_allocator()
+    with cp.cuda.using_allocator(default if kind == "managed_allocator" else managed):
+        if kind == "dense":
+            x = cp.asarray(x)
+        if kind in {"csr", "managed_allocator"}:
+            x = X_to_GPU(sparse.csr_matrix(x))
+        if kind in {"graph", "mixed_graph", "managed_allocator"}:
+            graph = X_to_GPU(graph)
+    if kind == "mixed_graph":
+        graph.data = graph.data.copy()
+    with cp.cuda.using_allocator(managed if kind == "managed_allocator" else default):
+        result = spatial_autocorr(AnnData(x, obsp={"spatial_connectivities": graph}), **kwargs)
+    pd.testing.assert_frame_equal(result, expected)
 
 
 def test_autocorr_rejects_strided_gpu_csr():

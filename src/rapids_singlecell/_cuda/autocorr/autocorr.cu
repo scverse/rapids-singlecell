@@ -143,7 +143,7 @@ void def_graph_ops(nb::module_& m) {
            gpu_array_c<const double, Device> col,
            gpu_array_c<T, Device> offsets,
            std::optional<gpu_array_c<double, Device>> lag,
-           gpu_array_c<double, Device> stats, bool geary,
+           gpu_array_c<double, Device> stats, bool geary, bool center_lag,
            std::uintptr_t stream) {
             const int n = x.shape(0), n_genes = x.shape(1);
             const auto warps = gene_warps(x.shape(1));
@@ -155,6 +155,8 @@ void def_graph_ops(nb::module_& m) {
                     (!lag || lag->size() == x.size()) && stats.shape(0) == 4 &&
                     stats.shape(1) == (size_t)n_genes,
                 "observed: expression, graph and gene statistics must match");
+            nb_require(!center_lag || (lag && !geary),
+                       "observed: only Moran permutations use a centered lag");
             const int n_sm = device_attribute(cudaDevAttrMultiProcessorCount);
             const int grid = std::min<long long>(
                 strided_grid((long long)n * 32, AUTOCORR_BLOCK), 16LL * n_sm);
@@ -173,12 +175,19 @@ void def_graph_ops(nb::module_& m) {
                 row.data(), col.data(), offsets.data(), n, n_genes,
                 lag ? lag->data() : nullptr, stats.data());
             CUDA_CHECK_LAST_ERROR(autocorr_observed_kernel);
+            if (center_lag) {
+                autocorr_center_lag_kernel<<<dim3(grid, 1, warps),
+                                             AUTOCORR_BLOCK, 0,
+                                             (cudaStream_t)stream>>>(
+                    row.data(), stats.data(), n, n_genes, lag->data());
+                CUDA_CHECK_LAST_ERROR(autocorr_center_lag_kernel);
+            }
         },
         "indptr"_a.noconvert(), "indices"_a.noconvert(),
         "weights"_a.noconvert(), "x"_a.noconvert(), "row"_a.noconvert(),
         "col"_a.noconvert(), nb::kw_only(), "offsets"_a.noconvert(),
         "lag"_a.noconvert().none(), "stats"_a.noconvert(), "geary"_a,
-        "stream"_a = 0);
+        "center_lag"_a = false, "stream"_a = 0);
 }
 
 template <typename T, typename P, typename Device>
