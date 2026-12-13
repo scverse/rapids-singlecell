@@ -88,7 +88,7 @@ def leiden(
     *,
     restrict_to: tuple[str, Sequence[str]] | None = None,
     rng: SeedLike | RNGLike | None = None,
-    directed: bool | None = None,
+    directed: bool | Sequence[bool] | Mapping[str, bool] | None = None,
     use_weights: bool = True,
     n_iterations: int = 2,
     flavor: Literal["rsc", "cugraph"] = _DEFAULT_FLAVOR,
@@ -156,7 +156,12 @@ def leiden(
         zero-weight layers are excluded from the union graph (their modularities
         are still reported).
     directed
-        Must not be ``True``: the graph is treated as undirected.
+        On a single graph, must not be ``True``: the graph is treated as
+        undirected. In multiplex mode, ``True``, a sequence of booleans, or a
+        modality mapping enables directed modularity (using each layer's
+        outgoing and incoming strengths and weakly connected union communities)
+        for the selected layers; ``False`` or ``None`` (default) treats every
+        layer as undirected.
     use_weights
         If ``True``, use the graph's edge weights. Native Leiden requires every
         stored weight to be finite and non-negative in this mode. If ``False``,
@@ -257,9 +262,6 @@ def leiden(
     """
     is_multiplex = isinstance(use, Mapping | Sequence) and not isinstance(use, str)
     if is_multiplex:
-        if directed:
-            msg = "directed=True is not supported for multiplex/multilayer Leiden."
-            raise ValueError(msg)
         if use_dask:
             msg = "Multiplex Leiden does not support `use_dask=True`; it runs on one GPU with flavor='rsc'."
             raise ValueError(msg)
@@ -269,9 +271,12 @@ def leiden(
         if theta is not None:
             msg = "Multiplex Leiden does not support `theta`; use `beta` instead."
             raise ValueError(msg)
+    elif isinstance(directed, Mapping | Sequence) and not isinstance(directed, str):
+        msg = "Per-layer `directed` requires multiple graphs in `use`."
+        raise ValueError(msg)
     flavor = _validate_flavor(
         flavor,
-        directed=directed,
+        directed=False if is_multiplex else directed,
         use_dask=use_dask,
         theta=theta,
         clustering_args=clustering_args,
@@ -297,6 +302,7 @@ def leiden(
             use,
             resolution,
             layer_weights,
+            directed=directed,
             use_weights=use_weights,
             restrict_to=restrict_to,
             key=key,
@@ -469,7 +475,9 @@ def _layer_values(value, use, *, name: str):
         if not isinstance(use, Mapping) or value.keys() != use.keys():
             raise ValueError(f"`{name}` must have the same modality keys as `use`.")
         return [value[k] for k in use]
-    values = [value] * len(use) if isinstance(value, Real) else list(value)
+    if isinstance(value, str | bytes):
+        raise ValueError(f"`{name}` must be a scalar or sequence with one value per layer.")
+    values = [value] * len(use) if isinstance(value, Real | np.bool_) else list(value)
     if len(values) != len(use):
         raise ValueError(f"`{name}` needs one value per layer ({len(use)} layers).")
     return values
@@ -492,6 +500,7 @@ def _leiden_layers(
     resolution,
     layer_weights,
     *,
+    directed=None,
     use_weights,
     restrict_to,
     key,
@@ -513,6 +522,12 @@ def _leiden_layers(
     _validate_rsc_options(beta, objective_function)
     resolutions = _validate_resolutions(_layer_values(resolution, use, name="resolution"), multiplex=True)
     raw_weights = _layer_values(1.0 if layer_weights is None else layer_weights, use, name="layer_weights")
+    raw_directed = _layer_values(False if directed is None else directed, use, name="directed")
+    directions: list[bool] = []
+    for raw_d in raw_directed:
+        if not isinstance(raw_d, bool | np.bool_):
+            raise ValueError(f"`directed` values must be bool, but {raw_d!r} was passed.")
+        directions.append(bool(raw_d))
     weights: list[float] = []
     for raw_w in raw_weights:
         w = _as_finite_float(raw_w)
@@ -592,6 +607,7 @@ def _leiden_layers(
             graphs,
             resolutions,
             weights,
+            directed=directions,
             use_weights=use_weights,
             n_iterations=-1 if n_iterations > _N_ITER_WARN else n_iterations,
             rng=rng,
@@ -607,14 +623,17 @@ def _leiden_layers(
     if out is True:
         return labels
     adata.obs[key] = labels
+    params = {
+        "layers": names,
+        "resolution": resolutions,
+        "layer_weights": weights,
+        "n_iterations": n_iterations,
+        **meta_random_state,
+    }
+    if any(directions):
+        params["directed"] = directions
     adata.uns[key] = {
-        "params": {
-            "layers": names,
-            "resolution": resolutions,
-            "layer_weights": weights,
-            "n_iterations": n_iterations,
-            **meta_random_state,
-        },
+        "params": params,
         "modularity": part.modularity,
         "quality": part.quality,
     }

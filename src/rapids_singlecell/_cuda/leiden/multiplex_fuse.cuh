@@ -190,11 +190,10 @@ inline void mpx_throw_validation_error(u32 err, const char* fn) {
     }
 }
 
-__global__ void mpx_validate_layer_view_kernel(MpxLayerView g,
-                                               const int* __restrict__ labels,
-                                               i64 C,
-                                               const double* __restrict__ k_raw,
-                                               u32* __restrict__ err_flags) {
+__global__ void mpx_validate_layer_view_kernel(
+    MpxLayerView g, const int* __restrict__ labels, i64 C,
+    const double* __restrict__ k_raw, u32* __restrict__ err_flags,
+    const double* __restrict__ k_in_raw = nullptr) {
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     const i64 tid0 = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
     u32 local_err = 0u;
@@ -212,6 +211,10 @@ __global__ void mpx_validate_layer_view_kernel(MpxLayerView g,
         }
         if (k_raw != nullptr) {
             const double kv = k_raw[v];
+            if (!isfinite(kv) || kv < 0.0) local_err |= kMpxErrKraw;
+        }
+        if (k_in_raw != nullptr) {
+            const double kv = k_in_raw[v];
             if (!isfinite(kv) || kv < 0.0) local_err |= kMpxErrKraw;
         }
     }
@@ -1301,6 +1304,7 @@ __global__ void mpx_layer_comm_terms_kernel(const u64* __restrict__ sorted_keys,
                                             const i64* __restrict__ cstart,
                                             const i64* __restrict__ cend,
                                             const double* __restrict__ k_raw,
+                                            const double* __restrict__ k_in_raw,
                                             i64 C, double volume,
                                             double* __restrict__ terms) {
     const int lane = threadIdx.x & (kWarp - 1);
@@ -1309,15 +1313,20 @@ __global__ void mpx_layer_comm_terms_kernel(const u64* __restrict__ sorted_keys,
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
     for (i64 c = warp0; c < C; c += nwarps) {
         const i64 b = cstart[c], e = cend[c];
-        double sum = 0.0;
+        double sum_out = 0.0;
+        double sum_in = 0.0;
         for (i64 i = b + lane; i < e; i += kWarp) {
             const int v = static_cast<int>(sorted_keys[i] & 0xffffffffull);
-            sum = __dadd_rn(sum, k_raw[v]);
+            sum_out = __dadd_rn(sum_out, k_raw[v]);
+            if (k_in_raw != nullptr) sum_in = __dadd_rn(sum_in, k_in_raw[v]);
         }
-        sum = warp_sum_rn(sum);
+        sum_out = warp_sum_rn(sum_out);
+        if (k_in_raw != nullptr) sum_in = warp_sum_rn(sum_in);
         if (lane == 0) {
-            const double x = __ddiv_rn(sum, volume);
-            terms[c] = __dmul_rn(x, x);
+            const double x = __ddiv_rn(sum_out, volume);
+            const double y =
+                (k_in_raw != nullptr) ? __ddiv_rn(sum_in, volume) : x;
+            terms[c] = __dmul_rn(x, y);
         }
     }
 }
@@ -2286,7 +2295,8 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
 inline double run_multiplex_layer_modularity(
     nb::handle indptr_obj, nb::handle indices_obj, nb::handle data_obj,
     bool use_weights, nb::handle labels_obj, i64 C, nb::handle k_raw_obj,
-    double volume, double gamma, std::uintptr_t stream, int val_shift = 0) {
+    double volume, double gamma, std::uintptr_t stream, int val_shift = 0,
+    nb::object k_in_raw_obj = nb::none()) {
     auto indptr = mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(
         indptr_obj, "indptr");
     auto indices = mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(
@@ -2317,6 +2327,22 @@ inline double run_multiplex_layer_modularity(
         check_ptr_alignment(labels.data(), alignof(int), "labels");
         check_ptr_alignment(k_raw.data(), alignof(double), "k_raw");
     }
+    std::optional<nb::ndarray<const double, nb::c_contig>> k_in_owner;
+    const double* k_in_ptr = nullptr;
+    if (!k_in_raw_obj.is_none()) {
+        k_in_owner.emplace(
+            mpx_cast_ndarray_noconvert<nb::ndarray<const double, nb::c_contig>>(
+                k_in_raw_obj, "k_in_raw"));
+        nb_require(k_in_owner->ndim() == 1 &&
+                       static_cast<i64>(k_in_owner->size()) == g.n,
+                   "k_in_raw must be 1-D of length n");
+        mpx_require_current_device(*k_in_owner, cur_dev, "k_in_raw");
+        if (g.n > 0) {
+            check_ptr_alignment(k_in_owner->data(), alignof(double),
+                                "k_in_raw");
+            k_in_ptr = k_in_owner->data();
+        }
+    }
 
     const auto s = (cudaStream_t)stream;
     CupyStreamScope stream_scope(s);
@@ -2333,7 +2359,7 @@ inline double run_multiplex_layer_modularity(
             const i64 n_chk = std::max<i64>(std::max<i64>(g.n, g.nnz), 1);
             mpx_validate_layer_view_kernel<<<grid_items(n_chk), kBlock, 0, s>>>(
                 g, g.n > 0 ? labels.data() : nullptr, C,
-                g.n > 0 ? k_raw.data() : nullptr, err_buf.data());
+                g.n > 0 ? k_raw.data() : nullptr, err_buf.data(), k_in_ptr);
             CUDA_CHECK_LAST_ERROR(mpx_validate_layer_view_kernel);
             cuda_check(cudaMemcpyAsync(&h_err, err_buf.data(), sizeof(u32),
                                        cudaMemcpyDeviceToHost, s),
@@ -2427,8 +2453,8 @@ inline double run_multiplex_layer_modularity(
                 dk.Current(), g.n, cstart.data(), cend.data());
             CUDA_CHECK_LAST_ERROR(mpx_find_comm_bounds_kernel);
             mpx_layer_comm_terms_kernel<<<grid_rows(C), kBlock, 0, s>>>(
-                dk.Current(), cstart.data(), cend.data(), k_raw.data(), C,
-                volume, terms.data());
+                dk.Current(), cstart.data(), cend.data(), k_raw.data(),
+                k_in_ptr, C, volume, terms.data());
             CUDA_CHECK_LAST_ERROR(mpx_layer_comm_terms_kernel);
             mpx_tree1024_sum_kernel<<<1, kTreeThreads, 0, s>>>(
                 terms.data(), C, out_buf.data() + 1);
