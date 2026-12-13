@@ -2471,4 +2471,179 @@ inline double run_multiplex_layer_modularity(
     return (h_out[0] / volume) - gamma * h_out[1];
 }
 
+__global__ void mpx_layer_cpm_terms_kernel(const i64* __restrict__ cstart,
+                                           const i64* __restrict__ cend, i64 C,
+                                           double* __restrict__ terms) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 c = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; c < C;
+         c += stride) {
+        const i64 sz = cend[c] - cstart[c];
+        terms[c] = (sz > 1) ? __ll2double_rn(sz * (sz - 1)) : 0.0;
+    }
+}
+
+// Compute exact float64 Constant Potts Model quality for one layer:
+//   undirected: 0.5 * (sum_{u!=v, P(u)=P(v)} A_uv - gamma * sum_c n_c*(n_c-1))
+//   directed:   1.0 * (sum_{u!=v, P(u)=P(v)} A_uv - gamma * sum_c n_c*(n_c-1))
+inline double run_multiplex_layer_cpm(
+    nb::handle indptr_obj, nb::handle indices_obj, nb::handle data_obj,
+    bool use_weights, nb::handle labels_obj, i64 C, double gamma, bool directed,
+    std::uintptr_t stream, int val_shift = 0, int scale_exp = 0) {
+    auto indptr = mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(
+        indptr_obj, "indptr");
+    auto indices = mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(
+        indices_obj, "indices");
+    auto data =
+        mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(data_obj, "data");
+    auto labels =
+        mpx_cast_ndarray_noconvert<nb::ndarray<const int, nb::c_contig>>(
+            labels_obj, "labels");
+    MpxLayerView g =
+        make_layer_view(indptr, indices, data, use_weights, 1.0, val_shift);
+    nb_require(labels.ndim() == 1 && static_cast<i64>(labels.size()) == g.n,
+               "labels must be 1-D of length n");
+    nb_require(C >= 0 && (g.n == 0 || C >= 1),
+               "C must be >= 1 when n > 0 (and >= 0 when n == 0)");
+    nb_require(std::isfinite(gamma) && gamma >= 0.0,
+               "gamma must be finite and non-negative");
+    const int cur_dev = current_cuda_device();
+    mpx_require_current_device(labels, cur_dev, "labels");
+    if (g.n > 0) {
+        check_ptr_alignment(labels.data(), alignof(int), "labels");
+    }
+
+    const auto s = (cudaStream_t)stream;
+    CupyStreamScope stream_scope(s);
+    auto empty = nb::module_::import_("cupy").attr("empty");
+
+    nb::object err_o = empty(1, "uint32");
+    auto err_buf = nb::cast<nb::ndarray<u32, nb::c_contig>>(err_o);
+    u32 h_err = 0u;
+    {
+        nb::gil_scoped_release release;
+        run_synced(s, [&] {
+            cuda_check(cudaMemsetAsync(err_buf.data(), 0, sizeof(u32), s),
+                       "multiplex_layer_cpm: clear err");
+            const i64 n_chk = std::max<i64>(std::max<i64>(g.n, g.nnz), 1);
+            mpx_validate_layer_view_kernel<<<grid_items(n_chk), kBlock, 0, s>>>(
+                g, g.n > 0 ? labels.data() : nullptr, C, nullptr,
+                err_buf.data(), nullptr);
+            CUDA_CHECK_LAST_ERROR(mpx_validate_layer_view_kernel);
+            cuda_check(cudaMemcpyAsync(&h_err, err_buf.data(), sizeof(u32),
+                                       cudaMemcpyDeviceToHost, s),
+                       "multiplex_layer_cpm: read err");
+            cuda_check(cudaStreamSynchronize(s),
+                       "multiplex_layer_cpm: sync err");
+        });
+    }
+    mpx_throw_validation_error(h_err, "multiplex_layer_cpm");
+
+    if (g.n == 0) return 0.0;
+
+    nb::object row_l_o = empty(g.n, "float64");
+    nb::object heavy_o = empty(g.n, "int32");
+    nb::object n_heavy_o = empty(1, "int32");
+    nb::object keys_a_o = empty(g.n, "uint64");
+    nb::object keys_b_o = empty(g.n, "uint64");
+    nb::object cstart_o = empty(C, "int64");
+    nb::object cend_o = empty(C, "int64");
+    nb::object terms_o = empty(C, "float64");
+    nb::object out_o = empty(2, "float64");
+
+    auto row_l = nb::cast<nb::ndarray<double, nb::c_contig>>(row_l_o);
+    auto heavy = nb::cast<nb::ndarray<int, nb::c_contig>>(heavy_o);
+    auto n_heavy_arr = nb::cast<nb::ndarray<int, nb::c_contig>>(n_heavy_o);
+    auto ka = nb::cast<nb::ndarray<u64, nb::c_contig>>(keys_a_o);
+    auto kb = nb::cast<nb::ndarray<u64, nb::c_contig>>(keys_b_o);
+    auto cstart = nb::cast<nb::ndarray<i64, nb::c_contig>>(cstart_o);
+    auto cend = nb::cast<nb::ndarray<i64, nb::c_contig>>(cend_o);
+    auto terms = nb::cast<nb::ndarray<double, nb::c_contig>>(terms_o);
+    auto out_buf = nb::cast<nb::ndarray<double, nb::c_contig>>(out_o);
+
+    std::size_t tb = 0;
+    {
+        u64* kp = nullptr;
+        cub::DoubleBuffer<u64> dk(kp, kp);
+        cuda_check(cub::DeviceRadixSort::SortKeys(
+                       nullptr, tb, dk, cub_items(g.n, "cpm sort"), 0, 64),
+                   "multiplex_layer_cpm: sort query");
+    }
+    nb::object cub_o = empty(std::max<std::size_t>(tb, 1), "uint8");
+    auto cub_buf = nb::cast<nb::ndarray<std::uint8_t, nb::c_contig>>(cub_o);
+
+    double h_out[2] = {0.0, 0.0};
+    {
+        nb::gil_scoped_release release;
+        run_synced(s, [&] {
+            if (g.nnz > 0) {
+                cuda_check(
+                    cudaMemsetAsync(n_heavy_arr.data(), 0, sizeof(int), s),
+                    "multiplex_layer_cpm: clear n_heavy");
+                mpx_layer_mod_rows_normal_kernel<<<grid_rows(g.n), kBlock, 0,
+                                                   s>>>(
+                    g, labels.data(), row_l.data(), heavy.data(),
+                    n_heavy_arr.data());
+                CUDA_CHECK_LAST_ERROR(mpx_layer_mod_rows_normal_kernel);
+
+                int h_nh = 0;
+                cuda_check(
+                    cudaMemcpyAsync(&h_nh, n_heavy_arr.data(), sizeof(int),
+                                    cudaMemcpyDeviceToHost, s),
+                    "multiplex_layer_cpm: read n_heavy");
+                cuda_check(cudaStreamSynchronize(s),
+                           "multiplex_layer_cpm: sync heavy");
+                if (h_nh > 0) {
+                    const unsigned gh = grid_resident(h_nh, 1, 1);
+                    mpx_layer_mod_rows_heavy_kernel<<<gh, kTreeThreads, 0, s>>>(
+                        g, labels.data(), heavy.data(), h_nh, row_l.data());
+                    CUDA_CHECK_LAST_ERROR(mpx_layer_mod_rows_heavy_kernel);
+                }
+                mpx_tree1024_sum_kernel<<<1, kTreeThreads, 0, s>>>(
+                    row_l.data(), g.n, out_buf.data());
+                CUDA_CHECK_LAST_ERROR(mpx_tree1024_sum_kernel);
+            } else {
+                cuda_check(
+                    cudaMemsetAsync(out_buf.data(), 0, sizeof(double), s),
+                    "multiplex_layer_cpm: zero observed");
+            }
+
+            mpx_pack_comm_v_kernel<<<grid_items(g.n), kBlock, 0, s>>>(
+                labels.data(), g.n, ka.data());
+            CUDA_CHECK_LAST_ERROR(mpx_pack_comm_v_kernel);
+            cub::DoubleBuffer<u64> dk(ka.data(), kb.data());
+            std::size_t tmp_b = tb;
+            cuda_check(cub::DeviceRadixSort::SortKeys(
+                           cub_buf.data(), tmp_b, dk,
+                           cub_items(g.n, "cpm sort"), 0, 64, s),
+                       "multiplex_layer_cpm: sort keys");
+            cuda_check(
+                cudaMemsetAsync(cstart.data(), 0,
+                                static_cast<std::size_t>(C) * sizeof(i64), s),
+                "multiplex_layer_cpm: clear cstart");
+            cuda_check(
+                cudaMemsetAsync(cend.data(), 0,
+                                static_cast<std::size_t>(C) * sizeof(i64), s),
+                "multiplex_layer_cpm: clear cend");
+            mpx_find_comm_bounds_kernel<<<grid_items(g.n), kBlock, 0, s>>>(
+                dk.Current(), g.n, cstart.data(), cend.data());
+            CUDA_CHECK_LAST_ERROR(mpx_find_comm_bounds_kernel);
+            mpx_layer_cpm_terms_kernel<<<grid_items(C), kBlock, 0, s>>>(
+                cstart.data(), cend.data(), C, terms.data());
+            CUDA_CHECK_LAST_ERROR(mpx_layer_cpm_terms_kernel);
+            mpx_tree1024_sum_kernel<<<1, kTreeThreads, 0, s>>>(
+                terms.data(), C, out_buf.data() + 1);
+            CUDA_CHECK_LAST_ERROR(mpx_tree1024_sum_kernel);
+
+            cuda_check(
+                cudaMemcpyAsync(h_out, out_buf.data(), 2 * sizeof(double),
+                                cudaMemcpyDeviceToHost, s),
+                "multiplex_layer_cpm: read sums");
+            cuda_check(cudaStreamSynchronize(s),
+                       "multiplex_layer_cpm: final sync");
+        });
+    }
+    const double obs = std::ldexp(h_out[0], scale_exp - val_shift);
+    return (obs - gamma * h_out[1]) * (directed ? 1.0 : 0.5);
+}
+
 }  // namespace leiden

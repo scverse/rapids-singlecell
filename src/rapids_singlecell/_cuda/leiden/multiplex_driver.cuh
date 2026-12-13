@@ -1826,6 +1826,11 @@ inline void register_multiplex_api(nb::module_& m) {
           "k_raw"_a, "volume"_a, "gamma"_a, "stream"_a = 0, "val_shift"_a = 0,
           "k_in_raw"_a = nb::none());
 
+    m.def("multiplex_layer_cpm", &run_multiplex_layer_cpm, "indptr"_a,
+          "indices"_a, "data"_a, "use_weights"_a, "labels"_a, "C"_a, "gamma"_a,
+          "directed"_a = false, "stream"_a = 0, "val_shift"_a = 0,
+          "scale_exp"_a = 0);
+
     m.def("multiplex_leiden", &run_multiplex_leiden, "indptr"_a, "indices"_a,
           "data"_a, "k_norm"_a, "alpha"_a, "n_iterations"_a, "seed"_a,
           "init_labels"_a.none(), "labels_out"_a, "stream"_a = 0,

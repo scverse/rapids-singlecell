@@ -324,20 +324,22 @@ __global__ void quality_rows_heavy_kernel(const i64* __restrict__ indptr,
     }
 }
 
-// t_c = (K_c / 2m)^2, grid-wide (the divisions stay off the tree block).
+// t_c = (K_c / 2m)^2 for modularity, or n_c * (n_c - 1) / 2 for CPM.
 __global__ void volume_terms_kernel(const i64* __restrict__ Kc, i64 C,
-                                    i64 two_m, double* __restrict__ t) {
+                                    i64 two_m, bool cpm,
+                                    double* __restrict__ t) {
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 c = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; c < C;
          c += stride)
-        t[c] = volume_term(Kc[c], two_m);
+        t[c] = cpm ? cpm_pair_term(Kc[c]) : volume_term(Kc[c], two_m);
 }
 
 // A block per replica: TREE1024 over its communities' t_c, ascending ids.
 __global__ void __launch_bounds__(kTreeThreads)
     quality_tree_kernel(const double* __restrict__ t,
                         const int* __restrict__ repmask, i64 C, int R,
-                        i64 two_m, double gamma, Control* ctl) {
+                        i64 two_m, double gamma, bool cpm, int scale_s,
+                        Control* ctl) {
     using Scan = cub::BlockScan<int, kTreeThreads>;
     __shared__ typename Scan::TempStorage scan_tmp;
     __shared__ double buf[kTreeThreads];
@@ -345,7 +347,7 @@ __global__ void __launch_bounds__(kTreeThreads)
     const int r = blockIdx.x;
     const int j = threadIdx.x;
     double acc = 0.0;
-    if (two_m > 0) {
+    if (cpm || two_m > 0) {
         if (R == 1) {
             for (i64 c = j; c < C; c += kTreeThreads)
                 acc = __dadd_rn(acc, t[c]);
@@ -373,11 +375,15 @@ __global__ void __launch_bounds__(kTreeThreads)
     if (j == 0) {
         const i64 l = ctl->l_hat[r];
         ctl->sum_t[r] = sum;
-        ctl->q[r] =
-            two_m > 0
-                ? __dsub_rn(__ddiv_rn(__ll2double_rn(l), __ll2double_rn(two_m)),
-                            __dmul_rn(gamma, sum))
-                : 0.0;
+        if (cpm) {
+            const double obs = scalbn(__ll2double_rn(l), -(scale_s + 1));
+            ctl->q[r] = __dsub_rn(obs, __dmul_rn(gamma, sum));
+        } else {
+            ctl->q[r] = two_m > 0 ? __dsub_rn(__ddiv_rn(__ll2double_rn(l),
+                                                        __ll2double_rn(two_m)),
+                                              __dmul_rn(gamma, sum))
+                                  : 0.0;
+        }
     }
 }
 
@@ -387,7 +393,8 @@ inline void run_quality(const i64* indptr, const int* indices, RuntimeEdgeW w,
                         const i64* khat, const int* P, i64 n, int R, i64 C,
                         i64 two_m, double gamma, const FinalBufs& fb,
                         Control* ctl, cudaStream_t s, i64 nnz = 0,
-                        bool has_heavy = false) {
+                        bool has_heavy = false, bool cpm = false,
+                        int scale_s = 0) {
     cuda_check(cudaMemsetAsync(ctl->l_hat, 0, sizeof(ctl->l_hat), s),
                "leiden: clear L_hat");
     if (C > 0) {
@@ -413,13 +420,13 @@ inline void run_quality(const i64* indptr, const int* indices, RuntimeEdgeW w,
             CUDA_CHECK_LAST_ERROR(quality_rows_heavy_kernel);
         }
     }
-    if (C > 0 && two_m > 0) {
+    if (C > 0 && (cpm || two_m > 0)) {
         volume_terms_kernel<<<grid_items(C), kBlock, 0, s>>>(fb.K, C, two_m,
-                                                             fb.t);
+                                                             cpm, fb.t);
         CUDA_CHECK_LAST_ERROR(volume_terms_kernel);
     }
     quality_tree_kernel<<<R, kTreeThreads, 0, s>>>(fb.t, fb.rep, C, R, two_m,
-                                                   gamma, ctl);
+                                                   gamma, cpm, scale_s, ctl);
     CUDA_CHECK_LAST_ERROR(quality_tree_kernel);
 }
 

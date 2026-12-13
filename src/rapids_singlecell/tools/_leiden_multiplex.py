@@ -276,6 +276,87 @@ def _sum_quality_terms(
     return quality
 
 
+def _sum_cpm_quality(weights: Sequence[float], scores: Sequence[float]) -> float:
+    """Sum ``weight * score`` exactly before converting to float64."""
+    total = Fraction(0)
+    for weight, q in zip(weights, scores, strict=True):
+        if weight == 0.0 or q == 0.0:
+            continue
+        if not math.isfinite(q):
+            raise ValueError("Multiplex quality exceeds float64 range. Rescale the layer weights.")
+        total += Fraction(weight) * Fraction(q)
+    try:
+        quality = float(total)
+    except OverflowError as err:
+        raise ValueError("Multiplex quality exceeds float64 range. Rescale the layer weights.") from err
+    if not math.isfinite(quality):
+        raise ValueError("Multiplex quality exceeds float64 range. Rescale the layer weights.")
+    return quality
+
+
+def _compute_cpm_scales(
+    active_edges: list[int],
+    active_null: list[int],
+    *,
+    weights: list[float],
+    min_edges: list[float],
+    shifts: list[int],
+    scale_exps: list[int],
+    resolutions: list[float],
+    directed: list[bool],
+    n: int,
+) -> tuple[list[float], float, int]:
+    """Validate float64 dynamic range for multiplex CPM and return ``(fuse_scales, alpha, b)``."""
+    tiny = float(np.finfo(np.float64).tiny)
+    log_tiny = math.log(tiny)
+    ln2 = math.log(2.0)
+    underflow_msg = "Multiplex edge weights span too wide a range for float64. Rescale the layers or weights."
+
+    exps: list[int] = []
+    for i in active_edges:
+        _, ew = math.frexp(weights[i])
+        exps.append(ew + scale_exps[i] - shifts[i])
+    for i in active_null:
+        mw, ew = math.frexp(weights[i])
+        mg, eg = math.frexp(resolutions[i])
+        _, ep = math.frexp(mw * mg)
+        exps.append(ew + eg + ep + (1 if directed[i] else 0))
+    max_exp = max(exps)
+
+    fuse_scales: list[float] = []
+    for i in active_edges:
+        shift_diff = scale_exps[i] - shifts[i] - max_exp
+        fuse_scale = math.ldexp(weights[i], shift_diff)
+        log_scale = math.log(weights[i]) + shift_diff * ln2
+        min_edge = min_edges[i]
+        if fuse_scale <= 0.0 or not math.isfinite(fuse_scale) or min_edge <= 0.0:
+            raise ValueError(underflow_msg)
+        if math.log(min_edge) + log_scale < log_tiny:
+            raise ValueError(underflow_msg)
+        fuse_scales.append(fuse_scale)
+
+    b = max(n - 1, 0).bit_length()
+    beta_frac = Fraction(0)
+    net_shift = 2 * b - max_exp
+    for i in active_null:
+        log_beta = math.log(weights[i]) + math.log(resolutions[i]) + (ln2 if directed[i] else 0.0) - max_exp * ln2
+        if log_beta < log_tiny:
+            raise ValueError(underflow_msg)
+        term = Fraction(weights[i]) * Fraction(resolutions[i]) * (2 if directed[i] else 1)
+        if net_shift >= 0:
+            term *= 1 << net_shift
+        else:
+            term /= 1 << -net_shift
+        beta_frac += term
+    try:
+        alpha_total = float(beta_frac)
+    except OverflowError as err:
+        raise ValueError(underflow_msg) from err
+    if not math.isfinite(alpha_total):
+        raise ValueError(underflow_msg)
+    return fuse_scales, alpha_total, b
+
+
 def _compute_active_scales(
     active: list[int],
     *,
@@ -343,9 +424,16 @@ def leiden_multiplex(
     n_iterations: int,
     rng: np.random.Generator,
     initial_membership: Any = None,
+    objective_function: str = "modularity",
     compute_quality: bool = True,
 ) -> SimpleNamespace:
-    """Optimize one partition for the layer-weighted sum of RBConfiguration qualities."""
+    """Optimize one partition for the layer-weighted sum of RBConfiguration or CPM qualities."""
+    objective = objective_function.lower()
+    if objective not in ("modularity", "cpm"):
+        msg = f"flavor='rsc' supports objective_function='modularity' or 'cpm', got {objective_function!r}."
+        raise ValueError(msg)
+    is_cpm = objective == "cpm"
+
     n = _validate_layer_shapes(graphs)
     n_layers = len(graphs)
     res_list = _validate_float_sequence(resolutions, n_layers=n_layers, name="resolution")
@@ -409,7 +497,7 @@ def leiden_multiplex(
         volumes.append(float(stats["volume"]))
         min_edges.append(float(stats["min_edge"]))
         min_k_outs.append(float(stats["min_k"]))
-        if is_dir:
+        if is_dir and not is_cpm:
             assert graph_t is not None
             k_in = cp.empty(n, dtype=cp.float64)
             stats_in = _ld.multiplex_layer_stats(
@@ -429,6 +517,112 @@ def leiden_multiplex(
 
     if any(not math.isfinite(v) for v in volumes):
         raise ValueError("Multiplex layer volumes must be finite. Rescale the input weights.")
+
+    labels_out: cp.ndarray
+    if is_cpm:
+        active_edges = [i for i in range(n_layers) if weight_list[i] > 0.0 and volumes[i] > 0.0]
+        active_null = [i for i in range(n_layers) if weight_list[i] > 0.0 and res_list[i] > 0.0]
+        if active_edges:
+            fuse_scales, alpha_total, b = _compute_cpm_scales(
+                active_edges,
+                active_null,
+                weights=weight_list,
+                min_edges=min_edges,
+                shifts=layer_shifts,
+                scale_exps=layer_scale_exps,
+                resolutions=res_list,
+                directed=dir_list,
+                n=n,
+            )
+            layer_tuples = []
+            for i, fuse_scale in zip(active_edges, fuse_scales, strict=True):
+                graph = layer_graphs[i]
+                assert graph is not None
+                layer_tuples.append(
+                    (graph.indptr, graph.indices, graph.data, layer_weighted[i], fuse_scale, layer_shifts[i])
+                )
+                if dir_list[i]:
+                    graph_t = layer_graphs_t[i]
+                    assert graph_t is not None
+                    layer_tuples.append(
+                        (graph_t.indptr, graph_t.indices, graph_t.data, layer_weighted[i], fuse_scale, layer_shifts[i])
+                    )
+            fused_indptr, fused_indices, fused_data = _ld.multiplex_fuse(layer_tuples, n, stream)
+            k_norm = cp.full((n, 1), math.ldexp(1.0, -b), dtype=cp.float64, order="C")
+            alpha_dev = cp.asarray([alpha_total], dtype=cp.float64, order="C")
+            eff_n_iterations = -1 if n_iterations > _N_ITER_WARN else int(n_iterations)
+            seed_raw = _seed_from_rng(rng, allow_none=False)
+            assert seed_raw is not None
+            seed = seed_raw & 0xFFFFFFFF
+            labels_out = cp.empty(n, dtype=cp.int32)
+            n_comms, _ = _ld.multiplex_leiden(
+                fused_indptr,
+                fused_indices,
+                fused_data,
+                k_norm,
+                alpha_dev,
+                eff_n_iterations,
+                seed,
+                init_labels,
+                labels_out,
+                stream,
+                directed=False,
+            )
+            del fused_indptr, fused_indices, fused_data, k_norm, alpha_dev
+        elif init_labels is not None and not active_null:
+            labels_out = init_labels
+            n_comms = int(init_labels.max()) + 1 if n > 0 else 0
+        else:
+            labels_out = cp.arange(n, dtype=cp.int32)
+            n_comms = n
+
+        labels_host = np.asarray(labels_out.get(), dtype=np.int32)
+        modularity: list[float] | None = None
+        quality: float | None = None
+        if compute_quality:
+            modularity = [0.0] * n_layers
+            empty_possible: float | None = None
+            for i, (graph, weighted, val_shift, scale_exp, gamma, is_dir) in enumerate(
+                zip(layer_graphs, layer_weighted, layer_shifts, layer_scale_exps, res_list, dir_list, strict=True)
+            ):
+                if graph is None:
+                    if gamma > 0.0 and n > 0:
+                        if empty_possible is None:
+                            counts = np.bincount(labels_host, minlength=int(n_comms)).astype(np.int64, copy=False)
+                            empty_possible = float(np.sum(counts * (counts - 1), dtype=np.int64))
+                        q_val = -gamma * empty_possible * (1.0 if is_dir else 0.5)
+                        if not math.isfinite(q_val):
+                            raise ValueError("Multiplex quality exceeds float64 range. Rescale the layer weights.")
+                        modularity[i] = float(q_val)
+                    continue
+                q_val = float(
+                    _ld.multiplex_layer_cpm(
+                        graph.indptr,
+                        graph.indices,
+                        graph.data,
+                        weighted,
+                        labels_out,
+                        int(n_comms),
+                        gamma,
+                        is_dir,
+                        stream,
+                        val_shift=val_shift,
+                        scale_exp=scale_exp,
+                    )
+                )
+                if not math.isfinite(q_val):
+                    raise ValueError("Multiplex quality exceeds float64 range. Rescale the layer weights.")
+                modularity[i] = q_val
+            quality = _sum_cpm_quality(weight_list, modularity)
+
+        membership, n_clusters = _size_ordered_codes(labels_host)
+        return SimpleNamespace(
+            membership=membership,
+            modularity=modularity,
+            quality=quality,
+            n_clusters=n_clusters,
+        )
+
     masses = [
         _scaled_mass(w, v, shift, scale_exp)
         for w, v, shift, scale_exp in zip(weight_list, volumes, layer_shifts, layer_scale_exps, strict=True)
@@ -439,7 +633,6 @@ def leiden_multiplex(
     ]
 
     active = [i for i in range(n_layers) if weight_list[i] > 0.0 and volumes[i] > 0.0]
-    labels_out: cp.ndarray
     if active:
         scales, alphas = _compute_active_scales(
             active,
@@ -517,8 +710,8 @@ def leiden_multiplex(
         labels_out = cp.arange(n, dtype=cp.int32)
         n_comms = n
 
-    modularity: list[float] | None = None
-    quality: float | None = None
+    modularity = None
+    quality = None
     if compute_quality:
         modularity = [0.0] * n_layers
         for i, (graph, weighted, val_shift, k_out, k_in, vol, gamma) in enumerate(
