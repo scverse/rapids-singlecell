@@ -1366,7 +1366,20 @@ class PartitionedDriver {
         gamma_ = gamma;
         seed_ = seed;
         s64_ = seed64(seed);
-        if (init) {  // on the root's device
+        i64 C = n_;  // id bound of the current best connected partition
+        double best_Q = -std::numeric_limits<double>::infinity();
+        if (gamma == 0.0) {
+            // Every counted edge belongs inside a component, including
+            // bridges too small to change the rounded score.
+            each_par([&](std::size_t, Part& p) {
+                cuda_check(
+                    cudaMemsetAsync(p.L.persist.P0, 0, n_ * sizeof(int), p.s),
+                    "leiden: initialize connected components");
+            });
+            const DistFrame f0 = make_level0_frame();
+            C = cc_split(f0, f0.P);
+            best_Q = 1.0;   // the empty graph was handled by run()
+        } else if (init) {  // on the root's device
             if (root_) {
                 use(*root_);
                 cuda_check(
@@ -1377,6 +1390,9 @@ class PartitionedDriver {
             std::vector<void*> P0 =
                 ptrs([](Part& p) { return p.L.persist.P0; });
             ex_.bcast(0, P0.data(), n_ * static_cast<i64>(sizeof(int)));
+            const DistFrame f0 = make_level0_frame();
+            C = cc_split(f0, f0.P);
+            best_Q = quality(C);
         } else {
             each_par([&](std::size_t, Part& p) {
                 drv_iota_kernel<<<grid_items(n_), kBlock, 0, p.s>>>(
@@ -1384,38 +1400,67 @@ class PartitionedDriver {
                 CUDA_CHECK_LAST_ERROR(drv_iota_kernel);
             });
         }
-        i64 C = n_;  // id bound of P0
         const int T = dp_.n_iterations;
         int it = 0;
-        double q_prev = -std::numeric_limits<double>::infinity();
         bool stop = false;
-        while (true) {
+        while (gamma > 0.0) {
             const bool final = iteration_final(T, it, stop);
             const bool vcycle = !final || T == 1;
+            const double q_prev = best_Q;
+            const bool has_best = init || it > 0;
+            if (has_best) {
+                // Both copies are local. A rejected iteration can roll back
+                // by swapping pointers without another collective or copy.
+                each_par([&](std::size_t, Part& p) {
+                    const auto& buf = p.L.persist;
+                    cuda_check(
+                        cudaMemcpyAsync(buf.P_best, buf.P0, n_ * sizeof(int),
+                                        cudaMemcpyDeviceToDevice, p.s),
+                        "leiden: save best partition");
+                });
+            }
             bool moved = false;
             i64 Cb = 0;
             iteration(C, it, vcycle, moved, Cb);
-            // Phase 1 fix: free all iteration arena blocks BEFORE cc_split,
-            // quality, and rank_labels.
             each([this](Part& p) {
                 reset_arena(p, "leiden: iteration reset sync");
             });
-            DistFrame f0 = make_level0_frame();
-            C = cc_split(f0, f0.P);
-            ++it;
-            if (!final && T == -1) {  // is the next iteration final?
-                each([this](Part& p) {
-                    reset_arena(p, "leiden: quality reset sync");
-                });
-                const double q = quality(C);
-                stop = until_stable_done(moved, q, q_prev, it,
-                                         kMaxIterUntilStable);
-                q_prev = q;
+            // Without a move the saved partition is already connected.
+            // Otherwise score after CC splitting, breaking ties in favour
+            // of the previous partition just as in the single-GPU driver.
+            i64 candidate_C = C;
+            double candidate_Q = best_Q;
+            if (moved || !has_best) {
+                const DistFrame f0 = make_level0_frame();
+                candidate_C = cc_split(f0, f0.P);
+                candidate_Q = quality(candidate_C);
             }
+            if (!has_best || candidate_Q > best_Q) {
+                C = candidate_C;
+                best_Q = candidate_Q;
+            } else {
+                for (Part& p : parts_)
+                    std::swap(p.L.persist.P0, p.L.persist.P_best);
+            }
+            ++it;
             if (final) break;
+            if (T == -1)
+                stop = until_stable_done(moved, best_Q, q_prev, it,
+                                         kMaxIterUntilStable);
         }
-        each([this](Part& p) { reset_arena(p, "leiden: final reset sync"); });
-        out.modularity = quality(C);
+        out.modularity = best_Q;
+        // The implicit start cannot have positive modularity. Its score
+        // needs just the root's replicated degrees, no edge scan.
+        if (!init && C < n_ && best_Q < 0.0) {
+            const double baseline = quality(n_);
+            if (baseline > best_Q) {
+                out.modularity = baseline;
+                out.n_clusters = n_;
+                if (root_ && labels_out)
+                    std::iota(labels_out, labels_out + n_, 0);
+                return;
+            }
+        }
         if (root_ && labels_out) {  // ranked in place, then to the host
             const auto tr0 = now();
             use(*root_);
@@ -4447,25 +4492,35 @@ class PartitionedDriver {
     // fp64 TREE1024 on root, broadcast via from_root.
     double quality(i64 C) {
         const auto t_q0 = now();
-        each_par([&](std::size_t, Part& p) {
-            quality_rows(p.g0.indptr, p.g0.indices, p.g0.runtime_w(), p.g0.khat,
-                         p.L.persist.P0, n_, 1, C, p.L.final_, p.L.ctl, p.s,
-                         p.g0.nnz, p.g0.heavy_rows > 0, p.v0, p.v1,
-                         /*accum_k=*/false);
-        });
-        std::vector<std::vector<i64>> lh;
-        read_values(1, [](Part& p) { return &p.L.ctl->l_hat[0]; }, lh);
-        std::size_t idx = 0;
-        const i64 L = sum_values([&](Part&) { return lh[idx++][0]; });
+        i64 L = 0;
+        if (C != n_) {
+            each_par([&](std::size_t, Part& p) {
+                quality_rows(p.g0.indptr, p.g0.indices, p.g0.runtime_w(),
+                             p.g0.khat, p.L.persist.P0, n_, 1, C, p.L.final_,
+                             p.L.ctl, p.s, p.g0.nnz, p.g0.heavy_rows > 0, p.v0,
+                             p.v1, /*accum_k=*/false);
+                if (p.global == 0)
+                    quality_volumes(p.g0.khat, p.L.persist.P0, n_, C,
+                                    p.L.final_, p.L.ctl, p.s);
+            });
+            std::vector<std::vector<i64>> lh;
+            read_values(1, [](Part& p) { return &p.L.ctl->l_hat[0]; }, lh);
+            std::size_t idx = 0;
+            L = sum_values([&](Part&) { return lh[idx++][0]; });
+        }
         u64 q_bits = 0;
         if (root_) {
             Part& r = *root_;
             use(r);
-            drv_set_i64_kernel<<<1, 1, 0, r.s>>>(&r.L.ctl->l_hat[0], L);
-            CUDA_CHECK_LAST_ERROR(drv_set_i64_kernel);
-            quality_volumes(r.g0.khat, r.L.persist.P0, n_, C, r.L.final_,
-                            r.L.ctl, r.s);
-            quality_tree(C, 1, r.q.two_m_hat, gamma_, r.L.final_, r.L.ctl, r.s);
+            if (C == n_) {
+                singleton_quality(r.g0.khat, n_, r.q.two_m_hat, gamma_,
+                                  r.L.final_, r.L.ctl, r.s);
+            } else {
+                drv_set_i64_kernel<<<1, 1, 0, r.s>>>(&r.L.ctl->l_hat[0], L);
+                CUDA_CHECK_LAST_ERROR(drv_set_i64_kernel);
+                quality_tree(C, 1, r.q.two_m_hat, gamma_, r.L.final_, r.L.ctl,
+                             r.s);
+            }
             const double q = read(r).q[0];
             std::memcpy(&q_bits, &q, sizeof(double));
         }

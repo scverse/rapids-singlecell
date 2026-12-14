@@ -1117,9 +1117,9 @@ class MgResourcePool {
                     active_devices_.insert(uniq[reserved]);
                 }
                 auto it = pool_.find(devices);
-                if (it != pool_.end() && !it->second.empty()) {
-                    r = std::move(it->second.back());
-                    it->second.pop_back();
+                if (it != pool_.end()) {
+                    r = std::move(it->second);
+                    pool_.erase(it);
                 }
             } catch (...) {
                 for (std::size_t k = 0; k < reserved; ++k) {
@@ -1149,12 +1149,13 @@ class MgResourcePool {
             std::lock_guard<std::mutex> lock(mu_);
             const PartResources* raw = r.get();
             try {
-                auto& vec = pool_[raw->dev];
-                if (vec.size() < 4) {
-                    vec.push_back(std::move(r));
-                } else {
-                    overflow = std::move(r);
+                if (pool_.size() < kMaxIdleResources) {
+                    // Insert the key first so allocation failure cannot
+                    // destroy GPU resources under the pool lock.
+                    auto [it, inserted] = pool_.try_emplace(raw->dev);
+                    if (inserted) it->second = std::move(r);
                 }
+                overflow = std::move(r);
             } catch (...) {
                 // Allocation failure while returning to pool: drop the
                 // resource outside the lock while keeping active_devices_
@@ -1188,10 +1189,14 @@ class MgResourcePool {
         cv_.notify_all();
     }
 
+    std::size_t idle_count() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return pool_.size();
+    }
+
     bool has_device(int device) {
         std::lock_guard<std::mutex> lock(mu_);
         for (const auto& kv : pool_) {
-            if (kv.second.empty()) continue;
             if (device < 0 || std::find(kv.first.begin(), kv.first.end(),
                                         device) != kv.first.end()) {
                 return true;
@@ -1204,14 +1209,12 @@ class MgResourcePool {
         std::lock_guard<std::mutex> lock(mu_);
         std::size_t total = 0;
         for (const auto& kv : pool_) {
-            for (const auto& r : kv.second) {
-                if (!r) continue;
-                std::lock_guard<std::mutex> nlk(r->nccl_mu);
-                for (std::size_t i = 0;
-                     i < r->dev.size() && i < r->nccl_vram.size(); ++i) {
-                    if (device < 0 || r->dev[i] == device) {
-                        total += r->nccl_vram[i];
-                    }
+            const auto& r = kv.second;
+            std::lock_guard<std::mutex> nlk(r->nccl_mu);
+            for (std::size_t i = 0;
+                 i < r->dev.size() && i < r->nccl_vram.size(); ++i) {
+                if (device < 0 || r->dev[i] == device) {
+                    total += r->nccl_vram[i];
                 }
             }
         }
@@ -1229,7 +1232,6 @@ class MgResourcePool {
             std::set<int> need;
             std::size_t n_dead = 0;
             for (const auto& kv : pool_) {
-                if (kv.second.empty()) continue;
                 if (device >= 0 && std::find(kv.first.begin(), kv.first.end(),
                                              device) == kv.first.end()) {
                     continue;
@@ -1243,7 +1245,7 @@ class MgResourcePool {
                 }
                 if (any_active) continue;
                 need.insert(kv.first.begin(), kv.first.end());
-                n_dead += kv.second.size();
+                ++n_dead;
             }
             if (n_dead == 0) return false;
             reserved.assign(need.begin(), need.end());
@@ -1259,10 +1261,6 @@ class MgResourcePool {
                 throw;
             }
             for (auto it = pool_.begin(); it != pool_.end();) {
-                if (it->second.empty()) {
-                    it = pool_.erase(it);
-                    continue;
-                }
                 if (device >= 0 && std::find(it->first.begin(), it->first.end(),
                                              device) == it->first.end()) {
                     ++it;
@@ -1276,7 +1274,7 @@ class MgResourcePool {
                     }
                 }
                 if (all_ours) {
-                    for (auto& r : it->second) dead.push_back(std::move(r));
+                    dead.push_back(std::move(it->second));
                     it = pool_.erase(it);
                 } else {
                     ++it;
@@ -1303,7 +1301,6 @@ class MgResourcePool {
             auto collect_devices = [&]() {
                 std::set<int> need;
                 for (const auto& kv : pool_) {
-                    if (kv.second.empty()) continue;
                     if (device < 0 ||
                         std::find(kv.first.begin(), kv.first.end(), device) !=
                             kv.first.end()) {
@@ -1341,7 +1338,7 @@ class MgResourcePool {
                     if (device < 0 ||
                         std::find(kv.first.begin(), kv.first.end(), device) !=
                             kv.first.end()) {
-                        n_dead += kv.second.size();
+                        ++n_dead;
                     }
                 }
                 dead.reserve(n_dead);
@@ -1353,14 +1350,14 @@ class MgResourcePool {
             }
             if (device < 0) {
                 for (auto& kv : pool_) {
-                    for (auto& r : kv.second) dead.push_back(std::move(r));
+                    dead.push_back(std::move(kv.second));
                 }
                 pool_.clear();
             } else {
                 for (auto it = pool_.begin(); it != pool_.end();) {
                     if (std::find(it->first.begin(), it->first.end(), device) !=
                         it->first.end()) {
-                        for (auto& r : it->second) dead.push_back(std::move(r));
+                        dead.push_back(std::move(it->second));
                         it = pool_.erase(it);
                     } else {
                         ++it;
@@ -1383,8 +1380,10 @@ class MgResourcePool {
     std::mutex mu_;
     std::condition_variable cv_;
     std::set<int> active_devices_;
-    std::map<std::vector<int>, std::vector<std::unique_ptr<PartResources>>>
-        pool_;
+    // Device leases serialize overlapping tuples, so at most one resource
+    // can be idle per key. Bound the total across all orders and subsets.
+    static constexpr std::size_t kMaxIdleResources = 4;
+    std::map<std::vector<int>, std::unique_ptr<PartResources>> pool_;
 };
 
 inline MgResourcePool& mg_resource_pool() {
@@ -2987,6 +2986,8 @@ inline void register_mg(nb::module_& m) {
     m.def("nccl_available", []() {
         return NcclApi::instance().loaded.load(std::memory_order_acquire);
     });
+    m.def("_test_mg_cache_size",
+          []() { return mg_resource_pool().idle_count(); });
     m.def("_test_nccl_msg_indicates_oom", [](const std::string& msg) {
         return NcclApi::msg_indicates_oom(msg.c_str());
     });
