@@ -224,26 +224,19 @@ with rapids-singlecell, GPU dependencies and JupyterLab.
 ```{note}
 We no longer publish the CUDA 12 and 13 images or their dependency images on GitHub Container Registry (GHCR).
 If you use `ghcr.io/scverse/rapids-singlecell-cu12:latest` or `ghcr.io/scverse/rapids-singlecell-cu13:latest`,
-replace the full image reference with a versioned NGC image below.
+switch to the NGC image below.
 The `rapids-singlecell-cu12` and `rapids-singlecell-cu13` Python packages remain supported.
 ```
 
-Choose a tag from NGC that matches your host CPU and NVIDIA driver.
-The examples use x86-64. For Arm hosts such as NVIDIA Grace, replace `x86_64` with `aarch64`.
-Blackwell GPUs require the CUDA 13 image.
+In the NGC catalog, choose a tag that matches your CPU architecture (`x86_64` or `aarch64`)
+and a CUDA version supported by your NVIDIA driver (`cu12` or `cu13`).
+Blackwell GPUs require `cu13`.
 
-`````{tab-set}
-````{tab-item} CUDA 13
+Replace `<tag>` with the full tag from NGC, then use the same image for Docker or Apptainer.
+
 ```bash
-image=nvcr.io/nvidia/clara/rapids-singlecell:0.18.1-1-x86_64-cu13
+image="nvcr.io/nvidia/clara/rapids-singlecell:<tag>"
 ```
-````
-````{tab-item} CUDA 12
-```bash
-image=nvcr.io/nvidia/clara/rapids-singlecell:0.18.1-1-x86_64-cu12
-```
-````
-`````
 
 ### Run with Docker
 
