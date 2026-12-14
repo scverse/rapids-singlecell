@@ -23,6 +23,7 @@ from ._leiden import (
     _ingest,
     _input_device,
     _reads_host_memory,
+    _retry_ingest_oom,
     _size_ordered_codes,
 )
 
@@ -69,6 +70,7 @@ def _validate_layer_shapes(graphs: Sequence[Any]) -> int:
     return n
 
 
+@_retry_ingest_oom
 def _ingest_layer(
     adjacency: Any,
     *,

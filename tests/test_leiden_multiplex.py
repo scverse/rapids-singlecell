@@ -276,6 +276,60 @@ def test_multiplex_warm_start_small_layer_gain(n_iterations):
     assert adata.uns["leiden"]["quality"] == 0.0
 
 
+def test_multiplex_weak_clique_reorders_communities():
+    # Merging the independent triangle reranks the two pairs in the strong
+    # layer. Their unchanged penalties must sum to the same value as before.
+    strong = np.zeros((11, 11))
+    for start, size, weight in [(0, 4, 1), (4, 2, 1), (6, 2, 6)]:
+        strong[start : start + size, start : start + size] = weight
+    weak = np.zeros_like(strong)
+    weak[8:, 8:] = 1
+    np.fill_diagonal(strong, 0)
+    np.fill_diagonal(weak, 0)
+
+    def run(iterations):
+        return leiden_multiplex(
+            [sparse.csr_matrix(strong), sparse.csr_matrix(weak)],
+            [1, 1],
+            [1e20, 1],
+            initial_membership=[0] * 4 + [1, 1, 2, 2, 3, 4, 5],
+            use_weights=True,
+            n_iterations=iterations,
+            rng=np.random.default_rng(0),
+        )
+
+    initial, result = run(0), run(-1)
+    np.testing.assert_array_equal(result.membership, [0] * 4 + [2, 2, 3, 3, 1, 1, 1])
+    assert result.modularity[0] == initial.modularity[0]
+    assert result.modularity[1] > initial.modularity[1]
+    assert result.quality >= initial.quality
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_multiplex_many_layers_preserve_warm_start(reverse):
+    # Each small penalty is lost when added to the first one individually.
+    # Their sum makes merging the two singleton communities unfavorable.
+    n_layers = 2049
+    k_norm = cp.full((2, n_layers), 0.5, dtype=cp.float64)
+    alpha = np.full(n_layers, 3.5 * 2.0**-55)
+    alpha[0] = 2 - 3 * 2.0**-44
+    assert alpha[0] + (n_layers - 1) * alpha[1] > 2
+    labels = cp.empty(2, dtype=cp.int32)
+    _leiden._ld.multiplex_leiden(
+        cp.array([0, 1, 2], dtype=cp.int64),
+        cp.array([1, 0], dtype=cp.int32),
+        cp.array([0.5, 0.5], dtype=cp.float64),
+        k_norm,
+        alpha[::-1].copy() if reverse else alpha,
+        1,
+        0,
+        cp.array([0, 1], dtype=cp.int32),
+        labels,
+        cp.cuda.get_current_stream().ptr,
+    )
+    np.testing.assert_array_equal(labels.get(), [0, 1])
+
+
 def test_multiplex_batched_moves_recover_planted_groups():
     planted = np.repeat(np.arange(6), 16)
     vertices = np.arange(planted.size)
@@ -3182,3 +3236,46 @@ def test_multiplex_unknown_gpu_producer_rejected_and_torch_subclass_dispatch(mon
     with pytest.raises(ValueError, match="aligned"):
         ld.multiplex_fuse([(ip2, ix2, ForeignTorchWeights(mis_arr), True, 1.0, 0)], 2, launch_s.ptr)
     assert int(cp.arange(4).sum().item()) == 6
+
+
+@pytest.mark.parametrize(("scale", "weight"), [(1.0, 1e20), (2.0**996, 1e30)])
+def test_multiplex_one_active_community_per_layer(scale, weight):
+    # Both layers have Q = 1 - gamma, even though the partition has two
+    # communities. A tiny residual here would dominate the weighted quality.
+    triangle = sparse.csr_matrix(([1.0, 1.0, 1.1], ([0, 0, 1], [1, 3, 3])), shape=(5, 5))
+    pair = sparse.csr_matrix(([1.0, 1.0], ([2, 4], [4, 2])), shape=(5, 5))
+    adata = AnnData(shape=(5, 0), obsp={"triangle": (triangle + triangle.T) * scale, "pair": pair * scale})
+    initial = [0, 0, 1, 0, 1]
+    rsc.tl.leiden(
+        adata,
+        use=["obsp.triangle", "obsp.pair"],
+        layer_weights=[weight, 1.0],
+        initial_membership=initial,
+        n_iterations=-1,
+        rng=0,
+    )
+    np.testing.assert_array_equal(adata.obs["leiden"].cat.codes, initial)
+    np.testing.assert_array_equal(adata.uns["leiden"]["modularity"], [0.0, 0.0])
+    assert adata.uns["leiden"]["quality"] == 0.0
+
+
+def test_multiplex_layer_stats_rejects_overlapping_output():
+    ip = cp.array([0, 1, 2], dtype=cp.int64)
+    ix = cp.array([1, 0], dtype=cp.int32)
+    weights = cp.ones(3, dtype=cp.float64)
+    for output in (weights[:2], weights[1:], ip[:2].view(cp.float64)):
+        with pytest.raises(ValueError, match="overlap"):
+            _leiden._ld.multiplex_layer_stats(ip, ix, weights[:2], True, output, 0)
+
+
+@pytest.mark.parametrize("xp", [np, cp], ids=["cpu", "gpu"])
+def test_multiplex_native_rejects_narrowing_init_labels(xp):
+    ip = cp.array([0, 1, 2], dtype=cp.int64)
+    ix = cp.array([1, 0], dtype=cp.int32)
+    data = cp.full(2, 0.5, dtype=cp.float64)
+    k_norm = data.reshape(2, 1)
+    alpha = cp.ones(1, dtype=cp.float64)
+    init = xp.array([0, 2**32], dtype=xp.int64)
+    labels = cp.empty(2, dtype=cp.int32)
+    with pytest.raises(ValueError, match="init_labels.*int32"):
+        _leiden._ld.multiplex_leiden(ip, ix, data, k_norm, alpha, 0, 0, init, labels, 0)

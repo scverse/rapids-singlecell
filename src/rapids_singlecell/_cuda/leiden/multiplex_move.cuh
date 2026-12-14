@@ -1027,6 +1027,13 @@ __device__ __forceinline__ int mpx_comm_role(u64 round_ctx, int c) {
         fmix32(static_cast<u32>(c) ^ static_cast<u32>(round_ctx)) & 1u);
 }
 
+// Both edge weights and null penalties can involve a serial sum over
+// layers. Its roundoff bound grows with the number of terms (two per
+// directed layer). Keep the usual safety margin for short sums.
+__device__ __forceinline__ double mpx_gain_tolerance(double magnitude, int L) {
+    return static_cast<double>(L > 64 ? L : 64) * DBL_EPSILON * magnitude;
+}
+
 __device__ __forceinline__ bool mpx_gain_better(double d1, int c1, double d2,
                                                 int c2) {
     if (d1 != d2) return d1 > d2;
@@ -1241,7 +1248,7 @@ __device__ __forceinline__ bool mpx_batch_receiver_pass_scale(
                            incoming_rest_f64, alpha, extra_pen, extra_mag);
     const double adj_d = __dsub_rn(gain, extra_pen);
     const double adj_mag = __dadd_rn(mag, extra_mag);
-    return adj_d > 64.0 * DBL_EPSILON * adj_mag;
+    return adj_d > mpx_gain_tolerance(adj_mag, L);
 }
 
 // Conservative exact-monotonic batch receiver check for non-winner donor v ->
@@ -1299,7 +1306,7 @@ __device__ __forceinline__ bool mpx_batch_move_pass_scales(
     }
     const double adj_d = __dsub_rn(prop_gain[v], extra_pen);
     const double adj_mag = __dadd_rn(prop_mag[v], extra_mag);
-    return adj_d > 64.0 * DBL_EPSILON * adj_mag;
+    return adj_d > mpx_gain_tolerance(adj_mag, L);
 }
 
 __device__ __forceinline__ bool mpx_batch_winner_half_ok(
@@ -1399,7 +1406,7 @@ __global__ void __launch_bounds__(kWarps* kWarp) mpx_move_decide_warp_kernel(
                 const double d = mpx_move_delta(
                     vals[slot], e_s, v, s, t, cs, L, k_acc, k_norm, k_sub, K,
                     K_f64, K_top_v_p1, K_top_val, K_rest_f64, alpha, mag);
-                if (d > 64.0 * DBL_EPSILON * mag &&
+                if (d > mpx_gain_tolerance(mag, L) &&
                     (best_t < 0 || mpx_gain_better(d, t, best_d, best_t))) {
                     best_d = d;
                     best_mag = mag;
@@ -1427,7 +1434,7 @@ __global__ void __launch_bounds__(kWarps* kWarp) mpx_move_decide_warp_kernel(
                 const double d_emp = mpx_move_delta(
                     0.0, e_s, v, s, -1, cs, L, k_acc, k_norm, k_sub, K, K_f64,
                     K_top_v_p1, K_top_val, K_rest_f64, alpha, mag);
-                if (d_emp > 64.0 * DBL_EPSILON * mag &&
+                if (d_emp > mpx_gain_tolerance(mag, L) &&
                     (best_t < 0 || d_emp > best_d)) {
                     int t_emp = -1;
                     if (csize[v] == 0)
@@ -1610,7 +1617,7 @@ __global__ void mpx_move_decide_hub_block_kernel(
             const double d = mpx_move_delta(u_w[i], e_s, v, s, t, cs, L, k_acc,
                                             k_norm, k_sub, K, K_f64, K_top_v_p1,
                                             K_top_val, K_rest_f64, alpha, mag);
-            if (d > 64.0 * DBL_EPSILON * mag &&
+            if (d > mpx_gain_tolerance(mag, L) &&
                 (best_t < 0 || mpx_gain_better(d, t, best_d, best_t))) {
                 best_d = d;
                 best_mag = mag;
@@ -1646,7 +1653,7 @@ __global__ void mpx_move_decide_hub_block_kernel(
                 const double d_emp = mpx_move_delta(
                     0.0, e_s, v, s, -1, cs, L, k_acc, k_norm, k_sub, K, K_f64,
                     K_top_v_p1, K_top_val, K_rest_f64, alpha, mag);
-                if (d_emp > 64.0 * DBL_EPSILON * mag &&
+                if (d_emp > mpx_gain_tolerance(mag, L) &&
                     (best_t < 0 || d_emp > best_d)) {
                     int t_emp = -1;
                     if (csize[v] == 0)
