@@ -5,6 +5,7 @@ import sys
 import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 from threading import Barrier, Event
 from types import SimpleNamespace
 
@@ -1900,6 +1901,16 @@ def test_duplicate_large_fp64_self_loops(device):
 
 
 @needs_native
+def test_gpu_widening_preserves_positive_edges():
+    """The large second weight requires double precision for A + A.T."""
+    data = np.array([1e-40, 3e38], dtype=np.float32)
+    a = sparse.csr_matrix((data, ([0, 2], [1, 3])), shape=(4, 4))
+    with pytest.warns(UserWarning, match="not symmetric"):
+        part = native(cpx_sparse.csr_matrix(a), 0.0)[0]
+    np.testing.assert_array_equal(part.membership, [0, 0, 1, 1])
+
+
+@needs_native
 @pytest.mark.parametrize("use_weights", [True, False])
 def test_gpu_fp32_subnormal_edges_preserved(use_weights):
     """Positive FP32 subnormal edges are not flushed to zero on GPU."""
@@ -2456,6 +2467,36 @@ def test_arena_blocks(monkeypatch, request):
 
 
 @needs_native
+@pytest.mark.parametrize("cached", [True, False])
+def test_ingest_oom_retries_only_after_eviction(monkeypatch, cached):
+    device = cp.cuda.Device().id
+    monkeypatch.setattr(_leiden, "_HOST_ZERO_COPY", False)
+    monkeypatch.setattr(_leiden, "_WORKSPACE_CACHE", {})
+    monkeypatch.setattr(_leiden, "_ARENA_CACHE", {})
+    if cached:
+        _leiden._WORKSPACE_CACHE[device] = cp.empty(32, dtype=cp.uint8)
+    upload = _leiden._to_device
+    attempts = []
+
+    def upload_with_oom(csr):
+        if not attempts:
+            partial = cp.empty(32, dtype=cp.uint8)
+            attempts.append(weakref.ref(partial))
+            raise cp.cuda.memory.OutOfMemoryError(1024, 0)
+        assert device not in _leiden._WORKSPACE_CACHE
+        assert attempts[0]() is None
+        return upload(csr)
+
+    monkeypatch.setattr(_leiden, "_to_device", upload_with_oom)
+    graph = _graph("rings")
+    if cached:
+        assert native(graph, 0.0)[0].n_clusters == 1
+    else:
+        with pytest.raises(MemoryError):
+            native(graph, 0.0)
+
+
+@needs_native
 @pytest.mark.parametrize("site", ["resize", "fresh"])
 def test_workspace_oom_evicts_idle_arena_and_retries(monkeypatch, site):
     """Workspace OOM drops idle arena blocks and retries once at both allocation sites."""
@@ -2834,3 +2875,25 @@ def test_cugraph_helpers():
     groups = _leiden._vertex_groups(frame, 6)
     assert groups[[0, 2, 4]].tolist() == [1, 0, 1]
     assert len({groups[1], groups[3], groups[5], 0, 1}) == 5
+
+
+@needs_native
+@pytest.mark.parametrize("sweep", [True, False])
+def test_fraction_resolution_serializable(tmp_path, sweep):
+    graph = _graph("rings")
+    adata = AnnData(shape=(graph.shape[0], 0), obsp={"g": graph})
+    resolution = [Fraction(1, 3), Fraction(1, 2)] if sweep else Fraction(1, 2)
+    rsc.tl.leiden(adata, use="obsp.g", resolution=resolution)
+    expected = [1 / 3, 0.5] if sweep else 0.5
+    assert adata.uns["leiden"]["params"]["resolution"] == expected
+    assert list(adata.obs) == ([f"leiden_{1 / 3}", "leiden_0.5"] if sweep else ["leiden"])
+    adata.write_h5ad(tmp_path / "out.h5ad")
+
+
+def test_fraction_resolution_validation():
+    with pytest.raises(ValueError, match="finite"):
+        _leiden._validate_resolutions(2**20 + Fraction(1, 2**50))
+    with pytest.raises(ValueError, match="underflow"):
+        _leiden._validate_resolutions(Fraction(1, 10**330))
+    with pytest.raises(ValueError, match="repeat"):
+        _leiden._validate_resolutions([Fraction(1, 2), 0.5])
