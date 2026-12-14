@@ -422,6 +422,12 @@ def leiden(
 def _leiden_labels(adata, part, *, restrict_to, indices):
     if restrict_to is None:
         # The codes are size-ordered, so this equals the natsorted strings.
+        # CPM can produce many thousands of categories. When pandas uses
+        # Arrow strings, cast the whole range without building Python strings.
+        # For small partitions the setup costs more than the conversion.
+        if part.n_clusters >= 128 and getattr(pd.api.types.pandas_dtype(str), "storage", None) == "pyarrow":
+            names = pd.array(np.arange(part.n_clusters), dtype=str)
+            return pd.Categorical.from_codes(part.membership, categories=names)
         return pd.Categorical.from_codes(part.membership, categories=[str(i) for i in range(part.n_clusters)])
     groups = _rename_groups(
         adata,

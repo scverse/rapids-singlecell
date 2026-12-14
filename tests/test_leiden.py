@@ -193,6 +193,16 @@ def test_return_labels(adata_neighbors, monkeypatch):
     assert "leiden" not in adata_neighbors.uns
 
 
+@pytest.mark.parametrize("n", [127, 128, 10_001])
+def test_leiden_label_categories(n):
+    codes = np.arange(n, dtype=np.int32)[::-1]
+    part = SimpleNamespace(n_clusters=n, membership=codes)
+    actual = _leiden._leiden_labels(None, part, restrict_to=None, indices=None)
+    expected = pd.Categorical.from_codes(codes, categories=[str(i) for i in range(n)])
+    pd.testing.assert_extension_array_equal(actual, expected)
+    pd.testing.assert_index_equal(actual.categories, expected.categories, exact=True)
+
+
 def test_restricted_output_key_is_literal(adata_neighbors, monkeypatch):
     pytest.importorskip("anndata.acc")
     _record_flavor_calls(monkeypatch)
