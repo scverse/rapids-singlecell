@@ -347,13 +347,15 @@ struct FinalBufs {
 };
 
 struct PersistBufs {
-    int* P0 = nullptr;  // [n_U] partition carried across iterations
-    int* Pa = nullptr;  // [n_U] ping-pong partitions of the levels
+    int* P0 = nullptr;      // [n_U] partition carried across iterations
+    int* P_best = nullptr;  // [n] best connected partition across iterations
+    int* Pa = nullptr;      // [n_U] ping-pong partitions of the levels
     int* Pb = nullptr;
     i64* KS = nullptr;  // [n_U] K_S after COMPACT
 
-    void carve(Carver& c, i64 n_u) {
+    void carve(Carver& c, i64 n_u, i64 n) {
         P0 = c.take<int>(n_u);
+        P_best = c.take<int>(n);
         Pa = c.take<int>(n_u);
         Pb = c.take<int>(n_u);
         KS = c.take<i64>(n_u);
@@ -550,7 +552,7 @@ inline Layout make_layout(const LayoutParams& p, void* base) {
     L.p = p;
     Carver c{static_cast<char*>(base), 0};
     carve_prefix(L, c, p.n_union(), p.subrounds);
-    L.persist.carve(c, p.n_union());
+    L.persist.carve(c, p.n_union(), p.n);
     L.l0.carve(c, p);
     L.uni.carve(c, p);
     const std::size_t ab = arena_bytes(p);

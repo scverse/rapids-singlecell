@@ -1368,8 +1368,8 @@ inline nb::tuple run_multiplex_leiden(
     nb::handle k_norm_obj, nb::handle alpha_obj, int n_iterations,
     std::uint64_t seed, nb::object init_labels, nb::handle labels_out_obj,
     std::uintptr_t stream, bool directed = false) {
-    auto indptr = mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(
-        indptr_obj, "indptr");
+    auto indptr =
+        mpx_cast_ndarray_noconvert<any_ro_array>(indptr_obj, "indptr");
     auto indices =
         mpx_cast_ndarray_noconvert<nb::ndarray<const int32_t, nb::c_contig>>(
             indices_obj, "indices");
@@ -1779,7 +1779,10 @@ inline nb::tuple run_multiplex_leiden(
                 const bool same =
                     has_best && mpx_partitions_equal(P_cand, P_best, n, ws, s);
 
-                if (!has_best || Q_new > best_Q) {
+                // A positive local gain in a small layer can disappear
+                // when the global edge and null sums round to a tie.
+                // Keep those moves without extending convergence.
+                if (!has_best || (!same && Q_new >= best_Q)) {
                     cuda_check(cudaMemcpyAsync(
                                    P_best, P_cand,
                                    static_cast<std::size_t>(n) * sizeof(int),

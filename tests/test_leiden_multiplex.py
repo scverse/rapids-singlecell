@@ -149,6 +149,12 @@ def test_positive_layer_cannot_silently_underflow(layers):
     with pytest.raises(ValueError, match="Rescale"):
         leiden_multiplex([wide, atac], [1, 1], [1, 1], use_weights=True, n_iterations=2, rng=np.random.default_rng(0))
     leiden_multiplex([wide, atac], [0, 0], [1, 1], use_weights=True, n_iterations=2, rng=np.random.default_rng(0))
+    # Scaling by gamma brings the penalty into range only after a subnormal square.
+    wide = sparse.csr_matrix(([1.0, 1.0, 1e-155, 1e-155], ([0, 1, 2, 3], [1, 0, 3, 2])), shape=(4, 4))
+    with pytest.raises(ValueError, match="Rescale"):
+        leiden_multiplex(
+            [wide, wide], [2**20, 2**20], [1, 1], use_weights=True, n_iterations=2, rng=np.random.default_rng(0)
+        )
     # Inter-layer weight ratio 1e-160 is linear in alpha and must still pass.
     leiden_multiplex([rna, atac], [1, 1], [1.0, 1e-160], use_weights=True, n_iterations=2, rng=np.random.default_rng(0))
 
@@ -215,6 +221,31 @@ def test_multiplex_fraction_weights(layers):
     np.testing.assert_array_equal(labels.codes, [0, 0, 1, 1])
 
 
+@pytest.mark.parametrize("name", ["layer_weights", "resolution"])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_multiplex_fraction_underflow(layers, name, sign):
+    rna, atac = layers
+    adata = AnnData(shape=(4, 0), obsp={"rna": rna, "atac": atac})
+    with pytest.raises(ValueError, match="underflow"):
+        rsc.tl.leiden(adata, use=["obsp.rna", "obsp.atac"], **{name: [Fraction(sign, 10**330), 1]})
+
+
+def test_multiplex_read_only_host_csr(layers):
+    rna, atac = layers
+    adata = AnnData(shape=(4, 0), obsp={"rna": rna, "atac": atac})
+    use = ["obsp.rna", "obsp.atac"]
+    rsc.tl.leiden(adata, use=use, rng=0)
+    expected = adata.obs["leiden"].cat.codes.to_numpy()
+    quality = adata.uns["leiden"]["quality"]
+    arrays = (rna.indptr, rna.indices, rna.data)
+    for array in arrays:
+        array.flags.writeable = False
+    rsc.tl.leiden(adata, use=use, rng=0)
+    np.testing.assert_array_equal(adata.obs["leiden"].cat.codes, expected)
+    assert adata.uns["leiden"]["quality"] == quality
+    assert all(not array.flags.writeable for array in arrays)
+
+
 def test_small_layer_retains_its_edge():
     # The strong layer favors two singletons. Merging the other pair improves
     # only the weak layer, whose edges follow the strong ones in sorted order.
@@ -224,6 +255,25 @@ def test_small_layer_retains_its_edge():
     rsc.tl.leiden(adata, use=["obsp.left", "obsp.right"], layer_weights=[1, 1e-20], resolution=[3, 1], rng=2)
     np.testing.assert_array_equal(adata.obs["leiden"].cat.codes, [1, 2, 0, 0])
     np.testing.assert_array_equal(adata.uns["leiden"]["modularity"], [-1.5, 0])
+
+
+@pytest.mark.parametrize("n_iterations", [1, 2, -1])
+def test_multiplex_warm_start_small_layer_gain(n_iterations):
+    # The left pair is already optimal. Merging the right pair raises the
+    # quality from -1 to 0 even though both fused scores round to zero.
+    left = sparse.csr_matrix(([1.0, 1.0], ([0, 1], [1, 0])), shape=(4, 4))
+    right = sparse.csr_matrix(([1.0, 1.0], ([2, 3], [3, 2])), shape=(4, 4))
+    adata = AnnData(shape=(4, 0), obsp={"left": left, "right": right})
+    rsc.tl.leiden(
+        adata,
+        use=["obsp.left", "obsp.right"],
+        layer_weights=[1e20, 1],
+        initial_membership=[0, 0, 1, 2],
+        n_iterations=n_iterations,
+        rng=2,
+    )
+    np.testing.assert_array_equal(adata.obs["leiden"].cat.codes, [0, 0, 1, 1])
+    assert adata.uns["leiden"]["quality"] == 0.0
 
 
 def test_multiplex_batched_moves_recover_planted_groups():
@@ -585,12 +635,11 @@ def test_multiplex_n_iterations_convergence_and_local_restrict(layers):
     pd.testing.assert_series_equal(adata_gpu.obs["leiden_R"], adata.obs["leiden_R"])
 
 
-def test_single_graph_int_stays_float32_and_multiplex_widens():
+def test_wide_integer_precision_depends_on_use_weights():
     mat = sparse.csr_matrix([[0, 1], [1, 0]], dtype=np.int64)
-    assert _leiden._as_csr(mat).dtype == np.float32
-    assert _leiden._as_csr(cp.array([[0, 1], [1, 0]], dtype=cp.int64)).dtype == np.float32
-    assert _leiden._as_csr(mat, wide_int=True).dtype == np.float64
-    assert _leiden._as_csr(cp.array([[0, 1], [1, 0]], dtype=cp.int64), wide_int=True).dtype == np.float64
+    for graph in (mat, cp.asarray(mat.toarray())):
+        assert _leiden._as_csr(graph, use_weights=True).dtype == np.float64
+        assert _leiden._as_csr(graph, use_weights=False).dtype == np.float32
 
 
 def test_multiplex_empty_positive_layers_honor_initial_membership(layers):
@@ -2904,18 +2953,18 @@ def test_multiplex_wide_int_cupy_scipy_parity():
         )
         assert [int(s.split(",")[1]) for s in list(out)[:3]] == ref_codes
 
-    # Verify all wide integer dtypes preserve m+1 under wide_int=True, single-graph keeps float32,
+    # Weighted graphs preserve m+1, unweighted graphs use float32,
     # and aligned floating-point CuPy CSR stays zero-copy.
     for dt in (np.int32, np.uint32, np.int64, np.uint64):
         cupy_csr = make_cupy_int_sparse(mat_a.astype(dt), "csr")
-        wide = _leiden._as_csr(cupy_csr, wide_int=True)
+        wide = _leiden._as_csr(cupy_csr, use_weights=True)
         assert wide.dtype == np.float64
         assert float(wide.data[0].item()) == float(m + 1)
-        narrow = _leiden._as_csr(cupy_csr, wide_int=False)
+        narrow = _leiden._as_csr(cupy_csr, use_weights=False)
         assert narrow.dtype == np.float32
 
     aligned_f64 = gpu_sparse.csr_matrix(sparse.csr_matrix(mat_a.astype(np.float64)))
-    assert _leiden._as_csr(aligned_f64, wide_int=True) is aligned_f64
+    assert _leiden._as_csr(aligned_f64, use_weights=True) is aligned_f64
 
 
 def test_multiplex_native_rejects_strided_misaligned_and_subelement_strides():
@@ -3391,6 +3440,17 @@ def test_multiplex_directed_hub_tier_and_subfloor_residuals():
     assert res_sub.quality == pytest.approx(2.0 * rb_sub, rel=1e-12, abs=1e-12)
 
 
+def test_multiplex_directed_subnormal_strength_product():
+    # The penalty on edge 2 -> 3 is normal after applying gamma, but the
+    # intermediate strength product loses enough precision to flip the gain.
+    h, gamma = 1e307, 2**20
+    k = np.sqrt(h / gamma)
+    graph = sparse.csr_matrix(([h, k, k, 1 - 5e-12], ([0, 2, 0, 2], [1, 1, 3, 3])), shape=(4, 4))
+    adata = AnnData(shape=(4, 0), obsp={"a": graph, "b": graph})
+    with pytest.raises(ValueError, match="Rescale"):
+        rsc.tl.leiden(adata, use=["obsp.a", "obsp.b"], directed=True, resolution=gamma, rng=0)
+
+
 def test_multiplex_directed_extreme_weights_and_low_level_guards():
     # Extreme reciprocal 1e308 directed edges stay finite without overflow.
     edge = sparse.csr_matrix(([1e308, 1e308], ([0, 1], [1, 0])), shape=(2, 2), dtype=np.float64)
@@ -3492,6 +3552,25 @@ def _cpm_layer_quality(mat, labels: np.ndarray, gamma: float, *, directed: bool)
     counts = np.bincount(labels).astype(np.float64)
     possible = float(np.sum(counts * (counts - 1.0)))
     return (observed - gamma * possible) * (1.0 if directed else 0.5)
+
+
+def test_multiplex_cpm_large_undirected_edge():
+    # Twice the edge weight exceeds float64, while the undirected score fits.
+    edge = sparse.csr_matrix([[0.0, 1e308], [1e308, 0.0]])
+    adata = AnnData(shape=(2, 0), obsp={"g": edge, "empty": sparse.csr_matrix((2, 2))})
+    rsc.tl.leiden(adata, use=["obsp.g", "obsp.empty"], resolution=0.0, objective_function="cpm", rng=0)
+    assert adata.uns["leiden"]["modularity"] == [1e308, 0.0]
+    assert adata.uns["leiden"]["quality"] == 1e308
+
+
+def test_multiplex_cpm_readonly_csr():
+    edge = sparse.csr_matrix([[0.0, 1.0], [1.0, 0.0]])
+    for array in (edge.indptr, edge.indices, edge.data):
+        array.flags.writeable = False
+    adata = AnnData(shape=(2, 0), obsp={"a": edge, "b": edge})
+    rsc.tl.leiden(adata, use=["obsp.a", "obsp.b"], resolution=0.25, objective_function="cpm", rng=0)
+    assert adata.uns["leiden"]["modularity"] == [0.75, 0.75]
+    assert adata.uns["leiden"]["quality"] == 1.5
 
 
 def test_multiplex_cpm_undirected_exact_quality_and_scaling():
