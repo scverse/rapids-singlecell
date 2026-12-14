@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+from itertools import product
+
 import cupy as cp
 import numpy as np
 import pandas as pd
 import pytest
 from anndata import AnnData
+from cupyx.scipy import sparse as gpu_sparse
 from scipy import sparse
 from scipy.spatial.distance import cdist
+from sklearn.metrics.pairwise import cosine_distances
 from statsmodels.stats.multitest import multipletests
 
-from rapids_singlecell.ptg import DistanceTest
+from rapids_singlecell.ptg import Distance, DistanceTest
 
 
 def _statistic(metric, cells, mask):
@@ -17,12 +21,10 @@ def _statistic(metric, cells, mask):
     if metric == "euclidean":
         return np.linalg.norm(left.mean(axis=0) - right.mean(axis=0))
     between = cdist(left, right, "cityblock").mean()
-    if metric == "mean_pairwise":
-        return between
     return 2 * between - cdist(left, left, "cityblock").mean() - cdist(right, right, "cityblock").mean()
 
 
-@pytest.mark.parametrize("metric", ["edistance", "mean_pairwise", "euclidean"])
+@pytest.mark.parametrize("metric", ["edistance", "euclidean"])
 def test_permutation_matches_cpu(metric):
     # Interleave unequal groups and leave a categorical level unused.
     labels = np.array(["b", "ctrl", "a", "ctrl"] * 4)
@@ -60,12 +62,11 @@ def test_permutation_matches_cpu(metric):
     assert result.loc["ctrl", "distance"] == 0
 
 
-@pytest.mark.parametrize("metric", ["edistance", "mean_pairwise"])
-def test_nonzero_ties(metric):
+def test_nonzero_ties():
     # All off-diagonal cell distances equal sqrt(2), independent of labeling.
     adata = AnnData(X=cp.eye(20))
     adata.obs["group"] = ["target"] * 7 + ["ctrl"] * 13
-    tied = DistanceTest(metric, layer_key="X", n_perms=64)(adata, "group", "ctrl", False)
+    tied = DistanceTest("edistance", layer_key="X", n_perms=64)(adata, "group", "ctrl", False)
     assert tied.loc["target", "distance"] > 0
     assert tied.loc["target", "pvalue"] == 1 / 64
 
@@ -82,8 +83,6 @@ def test_permutation_ties_and_nonfinite_distances():
 
 
 def test_cosine_distance_with_zero_cells():
-    from sklearn.metrics.pairwise import cosine_distances
-
     counts = sparse.csr_matrix([[0, 0], [0, 0], [0, 1], [1, 0], [1, 1]])
     adata = AnnData(X=counts)
     adata.obs["group"] = ["a", "control", "a", "control", "control"]
@@ -98,8 +97,6 @@ def test_cosine_distance_with_zero_cells():
 def test_permutation_input_errors():
     with pytest.raises(ValueError, match="n_perms"):
         DistanceTest("edistance", n_perms=0)
-    with pytest.raises(ValueError, match="classifier_cp"):
-        DistanceTest("classifier_cp")
     adata = AnnData(shape=(2, 2))
     adata.obs["group"] = ["ctrl", "test"]
     test = DistanceTest("euclidean")
@@ -107,12 +104,64 @@ def test_permutation_input_errors():
         test(adata, "group", "missing")
     with pytest.raises(ValueError, match="precomputed"):
         test.test_precomputed(adata, "group", "ctrl")
+    complex_adata = AnnData(X=np.array([[1 + 2j, 0], [0, 1 - 1j], [2 + 0j, 1]]))
+    complex_adata.obs["group"] = ["a", "ctrl", "ctrl"]
+    with pytest.raises(ValueError, match="Unsupported dtype"):
+        DistanceTest("edistance", layer_key="X", n_perms=5).test_precomputed(complex_adata, "group", "ctrl", False)
 
 
 @pytest.mark.parametrize("precision", ["float16", "float32"])
 def test_edistance_permutation_precision(precision):
     with pytest.raises(ValueError, match="permutation tests use float64"):
         DistanceTest("edistance", precision=precision)
+
+
+@pytest.mark.parametrize("precision", ["float16", "float32", "float64"])
+def test_wasserstein_permutation_precision(precision):
+    with pytest.raises(ValueError, match="precision='auto'"):
+        DistanceTest("wasserstein", precision=precision)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "as_sparse"),
+    [
+        (np.int32, False),
+        (np.int32, True),
+        (np.float16, False),
+        (np.float32, False),
+        (np.float32, True),
+        (np.float64, False),
+        (np.float64, True),
+    ],
+)
+def test_wasserstein_permutation_dtype_and_contrast_parity(dtype, as_sparse):
+    rng = np.random.default_rng(23)
+    raw = rng.integers(0, 8, size=(12, 4)) if np.issubdtype(dtype, np.integer) else rng.normal(size=(12, 4))
+    X = raw.astype(dtype)
+    labels = np.array(["a", "ref"] * 6)
+    adata = AnnData(sparse.csr_matrix(X) if as_sparse else X)
+    adata.obs["group"] = labels
+
+    test = DistanceTest("wasserstein", layer_key="X", precision="auto", n_perms=7, random_state=5)
+    result = test(adata, "group", "ref", False).loc["a"]
+    contrasts = Distance.create_contrasts(adata, "group", "ref")
+    contrast_result = test.contrast_distances(adata, contrasts, show_progressbar=False).iloc[0]
+
+    distance = Distance("wasserstein")
+    shuffle = np.random.default_rng(5)
+    membership = labels == "a"
+    scores = [distance(X[membership], X[~membership])]
+    for _ in range(test.n_perms):
+        mask = shuffle.permutation(membership)
+        scores.append(distance(X[mask], X[~mask]))
+    observed = scores[0]
+    threshold = observed + 100 * np.finfo(float).eps * abs(observed)
+    expected_pval = max(1, np.count_nonzero(np.asarray(scores[1:]) > threshold)) / test.n_perms
+
+    assert result["distance"] == observed
+    assert result["pvalue"] == expected_pval
+    assert contrast_result["wasserstein"] == observed
+    assert contrast_result["pvalue"] == expected_pval
 
 
 @pytest.mark.parametrize("dtype,as_sparse", [(np.uint64, False), (np.int64, True)])
@@ -144,13 +193,10 @@ def test_edistance_permutations_preserve_large_count_differences(dtype, as_spars
     ("metric", "options", "n"),
     [
         ("edistance", {"cell_wise_metric": "cityblock", "max_distance_memory": 512}, 31),
-        ("mmd", {"kernel": "rbf"}, 1025),
-        ("ks_test", {}, 31),
+        ("wasserstein", {}, 31),
     ],
 )
 def test_sparse_xy_does_not_densify_pooled_features(monkeypatch, metric, options, n):
-    from cupyx.scipy import sparse as gpu_sparse
-
     data = sparse.random(n, 23, density=0.2, format="csr", random_state=13)
     labels = np.where(np.arange(n) % 3 == 1, "target", "ref")
     test = DistanceTest(metric, layer_key="X", n_perms=7, random_state=5, **options)
@@ -172,14 +218,25 @@ def test_sparse_xy_does_not_densify_pooled_features(monkeypatch, metric, options
 
 
 @pytest.mark.parametrize("nonfinite", [np.nan, np.inf])
-def test_xy_edistance_with_nonfinite_cell(nonfinite):
-    cells = np.array([[2.0, 3], [0, 7], [nonfinite, 2], [0, 1]])
+@pytest.mark.parametrize("nonfinite_index", [0, 2])
+def test_edistance_with_nonfinite_cell(nonfinite, nonfinite_index):
+    cells = np.array([[2.0, 3], [0, 7], [1, 2], [0, 1]])
+    cells[nonfinite_index, 0] = nonfinite
+    groups = ["ref", "ref", "a", "ref"] if nonfinite_index == 0 else ["a", "ref", "ref", "ref"]
+    contrasts = pd.DataFrame({"group": ["a"], "reference": ["ref"]})
+    test = DistanceTest("edistance", layer_key="X", n_perms=7)
     for matrix in (cells, sparse.csr_matrix(cells)):
         data = AnnData(matrix)
-        data.obs["group"] = ["a", "ref", "ref", "ref"]
-        result = DistanceTest("edistance", layer_key="X", n_perms=7).test_xy(data, "group", "ref", False)
-        assert result.loc["a", ["distance", "pvalue", "pvalue_adj"]].isna().all()
-        np.testing.assert_array_equal(result.loc["ref", ["distance", "pvalue", "pvalue_adj"]], [0, 1, 1])
+        data.obs["group"] = groups
+        for result in (
+            test(data, "group", "ref", False),
+            test.test_precomputed(data, "group", "ref", False),
+            test.test_xy(data, "group", "ref", False),
+        ):
+            assert result.loc["a", ["distance", "pvalue", "pvalue_adj"]].isna().all()
+            np.testing.assert_array_equal(result.loc["ref", ["distance", "pvalue", "pvalue_adj"]], [0, 1, 1])
+        contrast_res = test.contrast_distances(data, contrasts, show_progressbar=False)
+        assert contrast_res.loc[0, ["edistance", "pvalue", "pvalue_adj"]].isna().all()
 
 
 @pytest.mark.parametrize("case", ["ties", "near_constant", "singleton"])
@@ -213,25 +270,8 @@ def test_xy_edistance_matches_direct_distances_and_preserves_gpu_draws(case):
             cp.testing.assert_array_equal(rng.integers(2**31, size=17), next_draws)
 
 
-def test_nonlinear_mmd_uncached_matches_cached(monkeypatch):
-    cells = sparse.random(59, 13, density=0.2, format="csr", random_state=23)
-    target = np.arange(cells.shape[0]) % 3 == 0
-    test = DistanceTest("mmd", kernel="rbf", n_perms=13)
-    expected = test._xy_distances(cells, target, np.random.default_rng(11))
-    test.max_distance_memory = 128
-
-    def unexpected_cache(*args):
-        pytest.fail("The kernel matrix exceeds the configured cache budget")
-
-    monkeypatch.setattr(test, "_quadratic_distances", unexpected_cache)
-    actual = test._xy_distances(cells, target, np.random.default_rng(11))
-    np.testing.assert_allclose(actual, expected, rtol=1e-11, atol=1e-12)
-
-
 @pytest.mark.parametrize("gpu", [False, True])
 def test_edistance_permutations_sum_unsorted_duplicate_counts(gpu):
-    from cupyx.scipy import sparse as gpu_sparse
-
     indices = np.tile([1, 0, 1], 7)
     a = sparse.csr_matrix((np.arange(21, dtype=float), indices, np.arange(0, 22, 3)), shape=(7, 2))
     test = DistanceTest("edistance", layer_key="X", n_perms=29)
@@ -287,8 +327,6 @@ def test_gpu_sampler_redraws_tied_cutoff(monkeypatch):
 
 
 def test_small_group_sampler_uniform_over_all_draws():
-    from itertools import product
-
     # Enumerate every 4-draw sequence containing at least two distinct cells.
     draws = np.array([p for p in product(range(4), repeat=4) if len(set(p)) >= 2])
     batches = iter([cp.zeros_like(cp.asarray(draws)), cp.asarray(draws)])
@@ -341,24 +379,22 @@ def test_compact_indices_preserve_cupy_draws_across_batches(k, legacy_bytes):
 
 
 def test_gpu_rng_reaches_scalar_metric():
-    from rapids_singlecell.ptg import Distance
-
     rng = np.random.default_rng(19)
     X = cp.asarray(rng.normal(size=(17, 5)))
     group = np.arange(len(X)) < 7
     adata = AnnData(X)
     adata.obs["group"] = np.where(group, "target", "ref")
-    test = DistanceTest("ks_test", layer_key="X", random_state=cp.random.default_rng(9), n_perms=31)
+    test = DistanceTest("wasserstein", layer_key="X", random_state=cp.random.default_rng(9), n_perms=31)
     result = test(adata, "group", "ref", False).loc["target"]
     _, masks = next(test._permutation_batches(group, cp.random.default_rng(9), bytes_per_row=100))
-    distance = Distance("ks_test")
+    distance = Distance("wasserstein")
     scores = np.array([distance(X[mask], X[~mask]) for mask in masks])
     assert result["distance"] == pytest.approx(scores[0])
     assert result["pvalue"] == max(1, np.count_nonzero(scores[1:] > scores[0])) / test.n_perms
 
 
-@pytest.mark.parametrize(("metric", "n_target"), [("edistance", 12), ("mean_pairwise", 500), ("mmd", 12)])
-def test_imbalanced_permutations_against_precomputed_reference(metric, n_target):
+@pytest.mark.parametrize("n_target", [12, 500])
+def test_imbalanced_permutations_against_precomputed_reference(n_target):
     n = 512
     rng = np.random.default_rng(14)
     cells = rng.normal(size=(n, 4))
@@ -366,19 +402,14 @@ def test_imbalanced_permutations_against_precomputed_reference(metric, n_target)
     adata = AnnData(X=cells)
     adata.obs["group"] = np.where(target, "target", "control")
     n_perms = 67
-    kwargs = {"kernel": "rbf", "gamma": 0.5} if metric == "mmd" else {}
-    test = DistanceTest(metric, n_perms=n_perms, layer_key="X", random_state=12, **kwargs)
+    test = DistanceTest("edistance", n_perms=n_perms, layer_key="X", random_state=12)
     actual = test(adata, "group", "control", False).loc["target"]
     matrix = cdist(cells, cells)
-    if metric == "mmd":
-        matrix = np.exp(-0.5 * matrix**2)
 
     def score(mask):
         cross = matrix[np.ix_(mask, ~mask)].mean()
-        if metric == "mean_pairwise":
-            return cross
         within = matrix[np.ix_(mask, mask)].mean() + matrix[np.ix_(~mask, ~mask)].mean()
-        return 2 * cross - within if metric == "edistance" else within - 2 * cross
+        return 2 * cross - within
 
     rng = np.random.default_rng(12)
     observed = score(target)

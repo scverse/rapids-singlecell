@@ -38,14 +38,13 @@ def _as_gpu_data(data: pd.DataFrame | _MatrixLike) -> _GPUMatrixLike:
 def _subset_data(data, mask: np.ndarray):
     if isinstance(data, pd.DataFrame):
         return data.iloc[mask]
-    if isinstance(data, cp.ndarray) or cp_sparse.issparse(data):
-        return data[cp.asarray(mask)]
+    if isinstance(data, cp.ndarray):
+        with data.device:
+            return data[cp.asarray(mask)]
+    if cp_sparse.issparse(data):
+        with data.data.device:
+            return data[cp.asarray(mask)]
     return data[mask]
-
-
-def _check_n_bootstrap(n_bootstrap: int) -> None:
-    if n_bootstrap < 1:
-        raise ValueError("n_bootstrap must be a positive integer.")
 
 
 # Re-export for backwards compatibility

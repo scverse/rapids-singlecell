@@ -47,11 +47,6 @@
 ```
 <!-- panache-ignore-format-end -->
 
-For sparse expression data, linear MMD computes group means directly from the stored counts.
-Mean pairwise distance and nonlinear MMD process blocks of cells, and
-negative-binomial likelihood fits blocks of genes. Metrics such as the KS
-test and Mahalanobis distance still need dense data for the active group pair.
-
 ## DistanceTest
 
 <!-- panache-ignore-format-start -->
@@ -111,7 +106,7 @@ test = rsc.ptg.DistanceTest(
 results = test.contrast_distances(adata, global_contrasts)
 ```
 
-For E-distance and mean pairwise tests, `max_distance_memory` sets a byte
+For E-distance tests, `max_distance_memory` sets a byte
 budget for cached cell distances or a tile. By default, the test uses up to
 half of available GPU memory for distances. With RMM, this includes reusable
 space in the active pool.

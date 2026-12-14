@@ -9,6 +9,7 @@ from scipy import sparse
 from scipy.spatial.distance import cdist
 from statsmodels.stats.multitest import multipletests
 
+from rapids_singlecell.pertpy_gpu import _reference_energy
 from rapids_singlecell.ptg import Distance, DistanceTest
 
 
@@ -160,8 +161,6 @@ def test_empty_and_nonfinite_contrast_families():
 
 
 def test_repeated_energy_contrasts_reuse_reference(monkeypatch):
-    from rapids_singlecell.pertpy_gpu import _reference_energy
-
     rng = np.random.default_rng(93)
     groups = rng.permutation(["ref"] * 523 + ["a"] * 19 + ["b"] + ["c"] * 9)
     adata = AnnData(rng.normal(size=(len(groups), 4)))
@@ -190,3 +189,77 @@ def test_repeated_energy_contrasts_reuse_reference(monkeypatch):
         assert row.edistance == pytest.approx(score, abs=1e-12)
         assert row.pvalue == max(1, greater) / test.n_perms
     assert shuffle.bit_generator.state == expected_rng.bit_generator.state
+
+
+def test_repeated_energy_contrasts_recompute_budget_for_larger_target(monkeypatch):
+    rng = np.random.default_rng(101)
+    groups = rng.permutation(["ref"] * 520 + ["t0"] * 1 + ["t1"] * 60)
+    adata = AnnData(rng.normal(size=(len(groups), 4)))
+    adata.obs["drug"] = groups
+    contrasts = pd.DataFrame({"drug": ["t0", "t1"], "reference": "ref"})
+
+    builds = 0
+    orig_init = _reference_energy.ReferenceEnergy.__init__
+    orig_scores = _reference_energy.ReferenceEnergy.scores
+    score_budgets = []
+
+    def count_init(self, *args, **kwargs):
+        nonlocal builds
+        builds += 1
+        orig_init(self, *args, **kwargs)
+
+    def record_scores(self, *args, **kwargs):
+        score_budgets.append(kwargs.get("max_distance_memory"))
+        return orig_scores(self, *args, **kwargs)
+
+    monkeypatch.setattr(_reference_energy.ReferenceEnergy, "__init__", count_init)
+    monkeypatch.setattr(_reference_energy.ReferenceEnergy, "scores", record_scores)
+
+    test = DistanceTest("edistance", layer_key="X", n_perms=31, random_state=17)
+    orig_budget = test._distance_budget
+    requested_budgets = []
+
+    def record_budget(distance_bytes, feature_bytes):
+        avail, budget = orig_budget(distance_bytes, feature_bytes)
+        requested_budgets.append((distance_bytes, budget))
+        return avail, budget
+
+    monkeypatch.setattr(test, "_distance_budget", record_budget)
+    actual = test.contrast_distances(adata, contrasts, show_progressbar=False)
+
+    assert builds == 1
+    assert len(requested_budgets) == 2
+    assert requested_budgets[1][0] > requested_budgets[0][0]
+    assert requested_budgets[1][1] > requested_budgets[0][1]
+    assert score_budgets == [requested_budgets[0][1], requested_budgets[1][1]]
+
+    expected_rng = np.random.default_rng(17)
+    for row in actual.itertuples():
+        keep = (groups == row.drug) | (groups == "ref")
+        membership = groups[keep] == row.drug
+        matrix = cdist(adata.X[keep], adata.X[keep])
+        score = _energy(matrix, membership)
+        cutoff = score + 100 * np.finfo(float).eps * abs(score)
+        greater = sum(_energy(matrix, expected_rng.permutation(membership)) > cutoff for _ in range(test.n_perms))
+        assert row.edistance == pytest.approx(score, abs=1e-12)
+        assert row.pvalue == max(1, greater) / test.n_perms
+
+
+@pytest.mark.parametrize("nonfinite", [np.nan, np.inf])
+@pytest.mark.parametrize("max_distance_memory", [None, 128 << 10])
+def test_reference_energy_with_nonfinite_cell(nonfinite, max_distance_memory):
+    rng = np.random.default_rng(77)
+    X = rng.normal(size=(524, 3))
+    groups = np.array(["ref"] * 512 + ["a"] * 7 + ["b"] * 5)
+    X[0, 0] = nonfinite
+    adata = AnnData(X)
+    adata.obs["group"] = groups
+    contrasts = pd.DataFrame({"group": ["a", "b"], "reference": "ref"})
+
+    engine = _reference_energy.ReferenceEnergy(X[:512], max_distance_memory=max_distance_memory)
+    assert float(engine.offset) == 0.0
+
+    test = DistanceTest("edistance", layer_key="X", n_perms=7, max_distance_memory=max_distance_memory)
+    result = test.contrast_distances(adata, contrasts, show_progressbar=False)
+    assert result[["edistance", "pvalue", "pvalue_adj"]].isna().all().all()
+    assert not result[["significant", "significant_adj"]].any().any()

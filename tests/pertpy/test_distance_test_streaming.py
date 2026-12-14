@@ -5,9 +5,11 @@ import numpy as np
 import pandas as pd
 import pytest
 from anndata import AnnData
+from cuml.metrics import pairwise_distances
 from scipy import sparse
 from scipy.spatial.distance import cdist
 
+from rapids_singlecell.pertpy_gpu import _pairwise_permutation, _reference_energy
 from rapids_singlecell.ptg import DistanceTest
 
 
@@ -19,10 +21,8 @@ def test_invalid_distance_memory(budget):
 
 @pytest.mark.parametrize("cap", [None, 1 << 20])
 def test_rmm_distance_cache_uses_available_pool_memory(monkeypatch, cap):
-    import rmm
-    from rmm.allocators.cupy import rmm_cupy_allocator
-
-    from rapids_singlecell.pertpy_gpu import _pairwise_permutation
+    rmm = pytest.importorskip("rmm")
+    rmm_cupy_allocator = pytest.importorskip("rmm.allocators.cupy").rmm_cupy_allocator
 
     rng = np.random.default_rng(27)
     cells = rng.normal(size=(80, 3))
@@ -50,8 +50,6 @@ def test_rmm_distance_cache_uses_available_pool_memory(monkeypatch, cap):
 
 
 def test_resident_allocation_failure_streams_same_shuffles(monkeypatch):
-    from rapids_singlecell.pertpy_gpu import _pairwise_permutation
-
     n = 65
     cells = np.random.default_rng(34).normal(size=(n, 3))
     labels = np.arange(n) % 2 == 0
@@ -101,19 +99,16 @@ def test_large_cupy_key_partitions_preserve_shuffles(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("metric", "ground", "n_target", "offdiagonal"),
+    ("ground", "n_target", "offdiagonal"),
     [
-        ("edistance", "euclidean", 19, False),
-        ("edistance", "wide_counts", 1, True),
-        ("edistance", "cosine", 32, True),
-        ("edistance", "kldivergence", 22, False),
-        ("edistance", "kldivergence", 27, True),
-        ("mean_pairwise", "kldivergence", 7, False),
+        ("euclidean", 19, False),
+        ("wide_counts", 1, True),
+        ("cosine", 32, True),
+        ("kldivergence", 22, False),
+        ("kldivergence", 27, True),
     ],
 )
-def test_tiled_permutation_scores_match_every_shuffle(monkeypatch, metric, ground, n_target, offdiagonal):
-    from rapids_singlecell.pertpy_gpu import _pairwise_permutation
-
+def test_tiled_permutation_scores_match_every_shuffle(monkeypatch, ground, n_target, offdiagonal):
     rng = np.random.default_rng(24)
     n = 39
     target = rng.permutation(n) < n_target
@@ -130,8 +125,6 @@ def test_tiled_permutation_scores_match_every_shuffle(monkeypatch, metric, groun
         matrix = 1 - unit @ unit.T
         cells = sparse.csr_matrix(cells)
     elif ground == "kldivergence":
-        from cuml.metrics import pairwise_distances
-
         cells /= cells.sum(axis=1, keepdims=True)
         matrix = cp.asarray(pairwise_distances(cp.asarray(cells), metric=ground)).get()
         assert not np.allclose(matrix, matrix.T)
@@ -141,8 +134,6 @@ def test_tiled_permutation_scores_match_every_shuffle(monkeypatch, metric, groun
 
     def score(labels):
         cross = matrix[np.ix_(labels, ~labels)].mean()
-        if metric == "mean_pairwise":
-            return cross
         between = 2 * cross if offdiagonal else cross + matrix[np.ix_(~labels, labels)].mean()
         for side in (labels, ~labels):
             size = int(side.sum())
@@ -162,7 +153,7 @@ def test_tiled_permutation_scores_match_every_shuffle(monkeypatch, metric, groun
         return check
 
     monkeypatch.setattr(_pairwise_permutation, "cell_distance_blocks", bounded_reader)
-    test = DistanceTest(metric, cell_wise_metric=ground, n_perms=71, max_distance_memory=budget)
+    test = DistanceTest("edistance", cell_wise_metric=ground, n_perms=71, max_distance_memory=budget)
     expected_rng = np.random.default_rng(135)
     actual_rng = np.random.default_rng(135)
     expected = [score(target), *(score(expected_rng.permutation(target)) for _ in range(test.n_perms))]
@@ -185,10 +176,8 @@ def test_tiled_contrast_preserves_tied_zero_scores():
     "ground", ["euclidean", "cityblock", "canberra", "hellinger", "jaccard", "dice", "inner_product"]
 )
 def test_empty_sparse_tiles_match_complete_ground_distances(ground):
-    from rapids_singlecell.pertpy_gpu._pairwise_permutation import cell_distance_blocks
-
     cells = sparse.csr_matrix([[0, 0, 0], [0, 0, 0], [1, 1, 0], [0, 1, 1], [0, 0, 0]], dtype=float)
-    read = cell_distance_blocks(cells, ground)
+    read = _pairwise_permutation.cell_distance_blocks(cells, ground)
     expected = read(0, 5, 0, 5).get()
     for i, end_i, j, end_j in ((0, 2, 2, 5), (2, 5, 0, 2), (0, 2, 0, 2)):
         np.testing.assert_allclose(read(i, end_i, j, end_j).get(), expected[i:end_i, j:end_j], equal_nan=True)
@@ -196,8 +185,6 @@ def test_empty_sparse_tiles_match_complete_ground_distances(ground):
 
 @pytest.mark.parametrize("automatic", [False, True])
 def test_oversized_reference_contrasts_preserve_public_cupy_stream(monkeypatch, automatic):
-    from rapids_singlecell.pertpy_gpu import _reference_energy
-
     rng = np.random.default_rng(12)
     groups = rng.permutation(["reference"] * 512 + ["a"] * 7 + ["b"] * 11)
     adata = AnnData(rng.normal(size=(len(groups), 3)))

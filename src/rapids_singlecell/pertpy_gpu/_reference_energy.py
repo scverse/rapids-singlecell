@@ -5,6 +5,7 @@ from math import isqrt
 import cupy as cp
 import numpy as np
 from cuml.metrics import pairwise_distances
+from sklearn import config_context  # type: ignore[import-untyped]
 
 _PAIRWISE_SCRATCH = 128 << 20
 
@@ -71,12 +72,13 @@ _selected_feature_rows = cp.RawKernel(  # type: ignore[attr-defined]
 def _distances(x, y):
     # Limit additional cuML output storage even for a reference of tens of thousands.
     rows = max(1, _PAIRWISE_SCRATCH // (8 * len(y)))
-    if rows >= len(x):
-        return cp.asarray(pairwise_distances(x, y, metric="euclidean"), order="C")
-    out = cp.empty((len(x), len(y)), dtype=cp.float64)
-    for start in range(0, len(x), rows):
-        out[start : start + rows] = pairwise_distances(x[start : start + rows], y, metric="euclidean")
-    return out
+    with config_context(assume_finite=True):
+        if rows >= len(x):
+            return cp.asarray(pairwise_distances(x, y, metric="euclidean"), order="C")
+        out = cp.empty((len(x), len(y)), dtype=cp.float64)
+        for start in range(0, len(x), rows):
+            out[start : start + rows] = pairwise_distances(x[start : start + rows], y, metric="euclidean")
+        return out
 
 
 def offdiagonal_energy(cross, within, other, small, large, *, offset):
@@ -113,6 +115,7 @@ class ReferenceEnergy:
     def __init__(self, reference, *, max_distance_memory=None):
         self.reference = cp.asarray(reference, dtype=cp.float64, order="C")
         self.max_distance_memory = max_distance_memory
+        self._oom_budget = None
         m = len(self.reference)
         self.rr = None
         rr_bytes = 8 * m**2
@@ -121,22 +124,26 @@ class ReferenceEnergy:
                 self.rr = _distances(self.reference, self.reference)
             except MemoryError:
                 # The reference can outgrow available VRAM after choosing the budget.
-                self.max_distance_memory = max(8, min(_PAIRWISE_SCRATCH, rr_bytes // 4))
+                self._oom_budget = self.max_distance_memory = max(8, min(_PAIRWISE_SCRATCH, rr_bytes // 4))
         if self.rr is not None:
-            self.offset = self.rr[0, 1].copy() if m > 1 else cp.asarray(0.0)
+            offset = self.rr[0, 1].copy() if m > 1 else cp.asarray(0.0)
+            self.offset = cp.where(cp.isfinite(offset), offset, 0.0)
             self.rr -= self.offset
             cp.fill_diagonal(self.rr, 0)
             self.marginal = self.rr.sum(axis=1)
         else:
-            self.offset = _distances(self.reference[:1], self.reference[1:2])[0, 0] if m > 1 else cp.asarray(0.0)
+            offset = _distances(self.reference[:1], self.reference[1:2])[0, 0] if m > 1 else cp.asarray(0.0)
+            self.offset = cp.where(cp.isfinite(offset), offset, 0.0)
             self.marginal, _ = _tile_marginals(self.reference, self.reference, self.offset, self.max_distance_memory)
         self.total = self.marginal.sum()
 
-    def scores(self, target, membership, batches, n_perms, *, statistic="contrast"):
+    def scores(self, target, membership, batches, n_perms, *, statistic="contrast", max_distance_memory=None):
         m, t = len(self.reference), len(target)
         k, large = sorted((m, t))
         target = cp.asarray(target, dtype=cp.float64, order="C")
-        budget = self.max_distance_memory
+        budget = self.max_distance_memory if max_distance_memory is None else max_distance_memory
+        if self._oom_budget is not None:
+            budget = self._oom_budget if budget is None else min(budget, self._oom_budget)
         tr_bytes, tt_bytes = 8 * m * t, 8 * t**2
         scratch = min(max(tr_bytes, tt_bytes), _PAIRWISE_SCRATCH)
         tr = tt = None
@@ -147,7 +154,9 @@ class ReferenceEnergy:
             except MemoryError:
                 # The retained marginals suffice for another target or a streamed retry.
                 self.rr = tr = None
-                self.max_distance_memory = budget = max(8, min(_PAIRWISE_SCRATCH, max(tr_bytes, tt_bytes) // 4))
+                self._oom_budget = self.max_distance_memory = budget = max(
+                    8, min(_PAIRWISE_SCRATCH, max(tr_bytes, tt_bytes) // 4)
+                )
         if tr is not None and tt is not None:
             tr -= self.offset
             tt -= self.offset
@@ -156,7 +165,7 @@ class ReferenceEnergy:
             kernel = _selected_rows
             inputs = (np.int32(t), self.rr, tr, tt)
         else:
-            available = budget if self.rr is None else budget - self.rr.nbytes
+            available = budget if self.rr is None else max(8, budget - self.rr.nbytes)
             target_cross, ref_cross = _tile_marginals(target, self.reference, self.offset, available)
             within_target, _ = _tile_marginals(target, target, self.offset, available)
             kernel = _selected_feature_rows
@@ -181,15 +190,12 @@ class ReferenceEnergy:
             within = parts.sum(axis=1)
             rows = marginal[selected].sum(axis=1)
             cross = rows - within
-            if statistic == "mean_pairwise":
-                batch = cross / (k * large) + self.offset
+            other = total - 2 * rows + within
+            if statistic == "edistance":
+                # The V statistic includes zero diagonals in the within-group averages.
+                batch = 2 * cross / (k * large) - within / k**2 - other / large**2
+                batch += self.offset * (1 / k + 1 / large)
             else:
-                other = total - 2 * rows + within
-                if statistic == "edistance":
-                    # The V statistic includes zero diagonals in the within-group averages.
-                    batch = 2 * cross / (k * large) - within / k**2 - other / large**2
-                    batch += self.offset * (1 / k + 1 / large)
-                else:
-                    batch = offdiagonal_energy(cross, within, other, k, large, offset=self.offset)
+                batch = offdiagonal_energy(cross, within, other, k, large, offset=self.offset)
             scores[start : start + len(selected)] = batch
         return scores.get()

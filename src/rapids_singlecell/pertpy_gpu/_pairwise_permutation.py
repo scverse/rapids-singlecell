@@ -7,6 +7,7 @@ from math import isqrt
 import cupy as cp
 import numpy as np
 from cuml.metrics import pairwise_distances
+from sklearn import config_context  # type: ignore[import-untyped]
 
 from ._metrics._base_metric import _as_gpu_data, _is_sparse
 from ._reference_energy import offdiagonal_energy
@@ -72,7 +73,8 @@ def cell_distance_blocks(cells, metric):
             if sparse and (not left.nnz or not right.nnz):
                 left = _append_zero_feature(left)
                 right = left if same else _append_zero_feature(right)
-            result = cp.asarray(pairwise_distances(left, right, metric=metric))
+            with config_context(assume_finite=True):
+                result = cp.asarray(pairwise_distances(left, right, metric=metric))
             if metric == "cosine":
                 zeros = cp.asarray((left != 0).sum(axis=1)).ravel() == 0
                 result[zeros, :] = 1
@@ -108,14 +110,18 @@ def tiled_scores(read, membership, batches, *, n_perms, block_size, symmetric, s
     step = min(n, block_size)
     scores = cp.empty(n_perms + 1, dtype=cp.float64)
     # An off-diagonal shift keeps equidistant cells exactly tied in the U statistic.
-    offset = read(0, 1, 1, 2)[0, 0].copy() if statistic == "contrast" else 0.0
+    if statistic == "contrast":
+        offset = read(0, 1, 1, 2)[0, 0].copy()
+        offset = cp.where(cp.isfinite(offset), offset, 0.0)
+    else:
+        offset = 0.0
     rows = cp.zeros(n, dtype=cp.float64)
     cols = rows if symmetric else cp.zeros_like(rows)
     for start, masks in _mask_windows(batches, n):
-        # wᵀDw gives the biased E statistic directly. For U and the directed
-        # cross mean, reduce a binary indicator against D and its row/column sums.
+        # wᵀDw gives the biased E statistic directly. For the off-diagonal
+        # contrast statistic, reduce a binary indicator against D and its row/column sums.
         quadratic = cp.zeros(len(masks), dtype=cp.float64)
-        if statistic != "edistance" and k > m:
+        if statistic == "contrast" and k > m:
             masks = ~masks
         for i in range(0, n, step):
             si = slice(i, min(n, i + step))
@@ -127,7 +133,7 @@ def tiled_scores(read, membership, batches, *, n_perms, block_size, symmetric, s
                     if i == j:
                         cp.fill_diagonal(tile, 0)
                 mirror = symmetric and i != j
-                if start == 0 and statistic != "edistance":
+                if start == 0 and statistic == "contrast":
                     rows[si] += tile.sum(axis=1)
                     if mirror or not symmetric:
                         cols[sj] += tile.sum(axis=0)
@@ -159,10 +165,8 @@ def tiled_scores(read, membership, batches, *, n_perms, block_size, symmetric, s
             if not symmetric:
                 selected_cols += weights @ cols[s]
         cross = (selected_rows if k <= m else selected_cols) - quadratic
-        if statistic == "contrast":
-            other = rows.sum() - selected_rows - selected_cols + quadratic
-            batch = offdiagonal_energy(cross, quadratic, other, min(k, m), max(k, m), offset=offset)
-        else:
-            batch = cross / (k * m)
-        scores[start : start + len(masks)] = batch
+        other = rows.sum() - selected_rows - selected_cols + quadratic
+        scores[start : start + len(masks)] = offdiagonal_energy(
+            cross, quadratic, other, min(k, m), max(k, m), offset=offset
+        )
     return scores.get()

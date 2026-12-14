@@ -35,7 +35,7 @@ class DistanceTest:
     correction
         Multiple-testing method accepted by statsmodels.
     cell_wise_metric
-        cuML pairwise metric for the precomputed energy and mean pairwise tests.
+        cuML pairwise metric for the precomputed energy test.
         Defaults to Euclidean distance.
     max_distance_memory
         Maximum bytes for cached cell distances or one streamed distance tile.
@@ -47,10 +47,11 @@ class DistanceTest:
         such as ``cupy.random.default_rng(0)`` to sample labels on the GPU.
         An explicit NumPy or CuPy generator advances across calls.
     alpha
-        Deprecated alias for `padj_threshold`.
+        Deprecated alias for ``padj_threshold``.
     **kwargs
         Options forwarded to the distance metric. E-distance permutation tests use
         float64 for both ``precision="auto"`` and ``precision="float64"``.
+        Wasserstein permutation tests use ``precision="auto"``.
 
     Notes
     -----
@@ -61,9 +62,9 @@ class DistanceTest:
     reported raw and adjusted p-values are both set to one. Nonfinite
     statistics produce missing p-values and are excluded from the correction.
     The single-reference E-test includes the diagonal when averaging within-group distances.
-    The E-test and mean-pairwise test cache distances that fit and stream
-    larger comparisons in tiles. Consecutive Euclidean E-contrasts can share
-    a reference distance matrix or its row sums.
+    The E-test caches distances that fit and streams larger comparisons in
+    tiles. Consecutive Euclidean E-contrasts can share a reference distance
+    matrix or its row sums.
     """
 
     def __init__(
@@ -81,8 +82,6 @@ class DistanceTest:
         alpha: float | None = None,
         **kwargs,
     ):
-        if metric == "classifier_cp":
-            raise ValueError("classifier_cp requires a multiclass one-sided comparison.")
         if isinstance(n_perms, bool) or not isinstance(n_perms, int | np.integer) or n_perms < 1:
             raise ValueError("n_perms must be a positive integer.")
         if alpha is not None:
@@ -90,8 +89,6 @@ class DistanceTest:
             padj_threshold = alpha
         if not 0 < padj_threshold < 1:
             raise ValueError("padj_threshold must be between 0 and 1.")
-        if metric == "mean_pairwise" and cell_wise_metric is not None:
-            kwargs["cell_wise_metric"] = cell_wise_metric
         if max_distance_memory is not None and (
             not isinstance(max_distance_memory, int | np.integer) or max_distance_memory < 8
         ):
@@ -100,18 +97,20 @@ class DistanceTest:
         self.distance = Distance(metric, layer_key=layer_key, obsm_key=obsm_key, **kwargs)
         if metric == "edistance" and kwargs.get("precision") in ("float16", "float32"):
             raise ValueError("E-distance permutation tests use float64. Use precision='auto' or 'float64'.")
+        if metric == "wasserstein" and kwargs.get("precision") not in (None, "auto"):
+            raise ValueError("Wasserstein permutation tests use precision='auto'.")
         self.layer_key = self.distance.layer_key
         self.obsm_key = self.distance.obsm_key
         self.metric = metric
         self.n_perms = n_perms
         self.padj_threshold = padj_threshold
         self.correction = correction
-        self.cell_wise_metric = cell_wise_metric or "euclidean"
+        self.cell_wise_metric = "euclidean" if cell_wise_metric is None else cell_wise_metric
         self.random_state = random_state
 
     def __call__(self, adata: AnnData, groupby: str, contrast: str, show_progressbar: bool = True) -> pd.DataFrame:  # noqa: FBT001, FBT002
         """Return distance, raw and adjusted p-values and significance flags for each group."""
-        if self.metric in ("edistance", "mean_pairwise"):
+        if self.metric == "edistance":
             return self.test_precomputed(adata, groupby, contrast, show_progressbar)
         return self.test_xy(adata, groupby, contrast, show_progressbar)
 
@@ -125,7 +124,7 @@ class DistanceTest:
 
     def test_precomputed(self, adata: AnnData, groupby: str, contrast: str, verbose: bool = True) -> pd.DataFrame:  # noqa: FBT001, FBT002
         """Reuse cell distances across permutations, tiling comparisons that exceed the memory budget."""
-        if self.metric not in ("edistance", "mean_pairwise"):
+        if self.metric != "edistance":
             raise ValueError(f"Metric {self.metric} does not accept precomputed distances.")
         return self._test(adata, groupby, contrast, verbose, self._precomputed_distances)
 
@@ -161,11 +160,11 @@ class DistanceTest:
             ((target, *levels), (reference, *levels)) if splits else (target, reference)
             for target, reference, *levels in distinct
         ]
-        compute = self._xy_distances
-        if self.metric == "edistance":
-            compute = partial(self._precomputed_distances, exclude_diagonal=True)
-        elif self.metric == "mean_pairwise":
-            compute = self._precomputed_distances
+        compute = (
+            partial(self._precomputed_distances, exclude_diagonal=True)
+            if self.metric == "edistance"
+            else self._xy_distances
+        )
         group_rows = BaseMetric._contrast_indices(adata.obs, contrasts, groupby, splits)
         stats = self._test_pairs(adata, group_rows, pairs, compute, show_progressbar, correct_reference=False)
         result = contrasts.copy()
@@ -202,12 +201,12 @@ class DistanceTest:
         is_reference = np.zeros(len(pairs), dtype=bool)
         share_reference = (
             compute != self._xy_distances
-            and self.metric in ("edistance", "mean_pairwise")
+            and self.metric == "edistance"
             and self.cell_wise_metric in ("euclidean", "l2")
             and isinstance(embedding, np.ndarray | cp.ndarray)
             and embedding.dtype in (np.float32, np.float64)
         )
-        statistic = "contrast" if self.metric == "edistance" and not correct_reference else self.metric
+        statistic = "contrast" if not correct_reference else "edistance"
         cache = None
         available = budget = 0
         for i, (target_key, ref_key) in enumerate(tqdm(pairs, disable=not show_progressbar)):
@@ -229,7 +228,7 @@ class DistanceTest:
             repeats = cache is not None or (i + 1 < len(pairs) and pairs[i + 1][1] == ref_key)
             big, small = max(len(target), len(reference)), min(len(target), len(reference))
             imbalanced = share_reference and big >= 512 and small * 8 <= big
-            if imbalanced and cache is None:
+            if imbalanced:
                 square = 8 * len(membership) ** 2
                 scratch = min(square, 128 << 20) if repeats and statistic == "contrast" else 0
                 available, budget = self._distance_budget(square + scratch, len(membership) * embedding.shape[1] * 8)
@@ -255,7 +254,12 @@ class DistanceTest:
                 # Draw in original target order, also when using the target as the large reference.
                 batches = self._permutation_batches(membership, rng, bytes_per_row=32 * small, as_indices=True)
                 scores = engine.scores(
-                    _subset_data(embedding, side), labels, batches, self.n_perms, statistic=statistic
+                    _subset_data(embedding, side),
+                    labels,
+                    batches,
+                    self.n_perms,
+                    statistic=statistic,
+                    max_distance_memory=budget,
                 )
                 del engine
             else:
@@ -368,14 +372,11 @@ class DistanceTest:
 
     def _xy_distances(self, cells, membership, rng):
         from ._metrics._base_metric import _as_gpu_data, _is_sparse
-        from ._metrics._group_metric import _as_dense, _as_group
         from ._metrics._pseudobulk import PseudobulkMetric
 
         n = len(membership)
         sparse = _is_sparse(cells)
         if self.metric == "edistance":
-            from sklearn import config_context  # type: ignore[import-untyped]
-
             from ._metrics._edistance import _float_dtype
             from ._pairwise_permutation import cell_distance_blocks, tiled_scores
 
@@ -385,52 +386,40 @@ class DistanceTest:
             feature_bytes = min(128 << 20, 8 * n * cells.shape[1]) if not sparse else 0
             available, budget = self._distance_budget(8 * min(n, 4096) ** 2, feature_bytes)
             feature_rows = min(128 << 20, available) // max(1, 8 * cells.shape[1]) if not sparse else 4096
-            # Propagate NaN/inf to the statistic, as in the direct two-array test.
-            with config_context(assume_finite=True):
-                return tiled_scores(
-                    cell_distance_blocks(cells, "euclidean"),
-                    membership,
-                    self._permutation_batches(membership, rng, bytes_per_row=n),
-                    n_perms=self.n_perms,
-                    block_size=max(1, min(feature_rows, isqrt(budget // 8))),
-                    symmetric=True,
-                    statistic="contrast",
-                )
-        cells = _as_group(cells) if sparse else _as_gpu_data(cells)
-        metric = self.distance._metric_impl
-        pseudobulk = isinstance(metric, PseudobulkMetric)
-        if (pseudobulk or (self.metric == "mmd" and metric.kernel == "linear")) and self._can_batch_means(cells):
-            return self._mean_distances(cells, membership, rng)
-        if self.metric in ("t_test", "sym_kldiv") and self._can_batch_means(cells):
-            return self._moment_distances(cells, membership, rng)
+            return tiled_scores(
+                cell_distance_blocks(cells, "euclidean"),
+                membership,
+                self._permutation_batches(membership, rng, bytes_per_row=n),
+                n_perms=self.n_perms,
+                block_size=max(1, min(feature_rows, isqrt(budget // 8))),
+                symmetric=True,
+                statistic="contrast",
+            )
+        if sparse:
+            if cells.dtype not in (np.float32, np.float64):
+                if self.metric == "wasserstein":
+                    from ._metrics._wasserstein import _result_dtype
 
-        if cells.dtype not in (np.float32, np.float64):
-            cells = cells.astype(cp.float64)
-        # A biased MMD is w.T @ K @ w. Keep a small pooled Gram matrix and
-        # materialize only bounded tiles of sparse features.
-        bytes_per_row = n
-        if self.metric == "mmd" and metric.kernel != "linear" and 8 * n**2 <= (256 << 20):
-            _, budget = self._distance_budget(8 * n**2, 0)
-            if 8 * n**2 <= budget:
-                if sparse:
-                    from ._metrics._distribution import _pairwise_blocks
-
-                    gram = cp.empty((n, n), dtype=cp.float64)
-                    for i, j, block in _pairwise_blocks(cells, cells, metric._kernel_values):
-                        gram[i, j] = block
+                    cells = cells.astype(_result_dtype(cells.dtype))
                 else:
-                    cells = cp.ascontiguousarray(cells)
-                    gram = metric._kernel_values(cells, cells).astype(cp.float64, copy=False)
-                gram -= gram[0, 0].copy()  # The weights sum to zero, including for constant kernels.
-                return self._quadratic_distances(gram, membership, rng)
-            small = min(int(membership.sum()), n - int(membership.sum()))
-            bytes_per_row = 16 * n + 8 * small**2 if self._gather_small_group(n, small) else 25 * n
+                    cells = cells.astype(np.float64)
+            cells = cells.tocsr()
+            if not cells.has_canonical_format:
+                cells = cells.copy()
+                cells.sum_duplicates()
+        cells = _as_gpu_data(cells)
+        metric = self.distance._metric_impl
+        if isinstance(metric, PseudobulkMetric) and self._can_batch_means(cells):
+            return self._mean_distances(cells, membership, rng)
+
+        if self.metric != "wasserstein" and cells.dtype not in (np.float32, np.float64):
+            cells = cells.astype(cp.float64)
         scores = np.empty(self.n_perms + 1)
-        for start, masks in self._permutation_batches(membership, rng, bytes_per_row=bytes_per_row):
+        for start, masks in self._permutation_batches(membership, rng, bytes_per_row=n):
             for i, mask in enumerate(masks, start):
                 left, right = cells[mask], cells[~mask]
                 if sparse and self.metric == "wasserstein":
-                    left, right = _as_dense(left), _as_dense(right)
+                    left, right = left.toarray(), right.toarray()
                 scores[i] = self.distance(left, right)
         return scores
 
@@ -443,7 +432,7 @@ class DistanceTest:
             return bool(finite)
 
         # Preserve scalar accumulation when roundoff in a large common offset
-        # can change tied feature ranks or the ordering of near-zero distances.
+        # can change the ordering of near-zero distances.
         low, high = cells.min(axis=0), cells.max(axis=0)
         if not isinstance(cells, cp.ndarray):
             low, high = low.toarray(), high.toarray()
@@ -464,54 +453,20 @@ class DistanceTest:
             # Sum each side directly: subtracting a group from the pooled sum loses small reference values.
             left = (features @ masks.T.astype(cp.float64)).T / n_group
             right = (features @ (~masks.T).astype(cp.float64)).T / n_ref
-            if self.metric == "mmd":
-                batch = cp.square(left - right).sum(axis=1)
-            else:
-                batch = self.distance._metric_impl._distance_between_pairs(left, right)
-            scores[start : start + len(batch)] = batch
-        return scores.get()
-
-    def _moment_distances(self, cells, membership, rng):
-        n_x = int(membership.sum())
-        n_y = len(membership) - n_x
-        features = cells.astype(cp.float64, copy=False).T
-        if isinstance(features, cp.ndarray):
-            features = features - features.mean(axis=1, keepdims=True)
-            squares = cp.square(features)
-        else:
-            # Leave implicit zeros sparse and coalesce duplicate indices before squaring.
-            features = features.tocsr(copy=True)
-            features.sum_duplicates()
-            squares = features.power(2)
-
-        def moments(mask, count):
-            weights = mask.T.astype(cp.float64)
-            mean = (features @ weights).T / count
-            second = (squares @ weights).T / count
-            var = second - mean**2
-            # Use the direct two-pass variance if subtraction loses significant digits.
-            unstable = ((second != 0) & (var <= np.sqrt(np.finfo(float).eps) * second)) | ~cp.isfinite(var)
-            return mean, var, unstable.any(axis=1)
-
-        scores = cp.empty(self.n_perms + 1, dtype=cp.float64)
-        for start, masks in self._permutation_batches(
-            membership, rng, bytes_per_row=9 * len(membership) + 96 * cells.shape[1]
-        ):
-            x, var_x, bad_x = moments(masks, n_x)
-            y, var_y, bad_y = moments(~masks, n_y)
-            batch = self.distance._metric_impl._from_moments(x - y, var_x, var_y, n_x, n_y)
-            for i in cp.flatnonzero(bad_x | bad_y).get():
-                batch[i] = self.distance(cells[masks[i]], cells[~masks[i]])
+            batch = self.distance._metric_impl._distance_between_pairs(left, right)
             scores[start : start + len(batch)] = batch
         return scores.get()
 
     @staticmethod
     def _available_memory(*, requested_bytes: int, feature_bytes: int = 0):
-        from rmm.allocators.cupy import rmm_cupy_allocator  # type: ignore[import-not-found]
+        try:
+            from rmm.allocators.cupy import rmm_cupy_allocator  # type: ignore[import-not-found]
+        except ImportError:
+            rmm_cupy_allocator = None
 
         free, total = cp.cuda.runtime.memGetInfo()  # type: ignore[attr-defined]
         allocator = cp.cuda.get_allocator()  # type: ignore[attr-defined]
-        if allocator is rmm_cupy_allocator:
+        if rmm_cupy_allocator is not None and allocator is rmm_cupy_allocator:
             # RMM pools can reuse memory hidden from CUDA and impose their own
             # limits. Probe the active resource with headroom for workspaces.
             if requested_bytes > total // 2:
@@ -533,18 +488,28 @@ class DistanceTest:
         return max(8, int(free) // 2)
 
     def _distance_budget(self, distance_bytes, feature_bytes):
-        requested = min(distance_bytes, self.max_distance_memory or distance_bytes)
+        requested = (
+            distance_bytes if self.max_distance_memory is None else min(distance_bytes, self.max_distance_memory)
+        )
         available = self._available_memory(requested_bytes=requested, feature_bytes=feature_bytes)
         return available, min(requested, available)
 
     def _precomputed_distances(self, cells, membership, rng, *, exclude_diagonal=False, memory_budget=None):
+        from ._metrics._edistance import _float_dtype
         from ._pairwise_permutation import cell_distance_blocks, tiled_scores
 
+        if isinstance(cells, pd.DataFrame):
+            cells = cells.to_numpy()
+        _float_dtype(cells.dtype)
         n = len(membership)
         read = cell_distance_blocks(cells, self.cell_wise_metric)
         dense = isinstance(cells, np.ndarray | cp.ndarray)
         feature_bytes = n * cells.shape[1] * 8 if dense else 0
-        available, budget = memory_budget or self._distance_budget(8 * n**2, min(feature_bytes, 128 << 20))
+        available, budget = (
+            memory_budget
+            if memory_budget is not None
+            else self._distance_budget(8 * n**2, min(feature_bytes, 128 << 20))
+        )
         if 8 * n**2 <= budget and feature_bytes <= available:
             try:
                 pairwise = read(0, n, 0, n)
@@ -571,7 +536,7 @@ class DistanceTest:
             block_size=max(1, min(4096, isqrt(budget // 8), feature_rows)),
             symmetric=self.cell_wise_metric
             in ("euclidean", "l2", "sqeuclidean", "cosine", "cityblock", "manhattan", "l1"),
-            statistic="contrast" if exclude_diagonal else self.metric,
+            statistic="contrast" if exclude_diagonal else "edistance",
         )
 
     def _contrast_energy_distances(self, pairwise, membership, rng):
@@ -582,6 +547,7 @@ class DistanceTest:
         # Removing a constant from all off-diagonal entries preserves the U-statistic
         # for nonsingleton groups and gives exactly tied scores for equidistant cells.
         offset = pairwise[0, 1].copy()
+        offset = cp.where(cp.isfinite(offset), offset, 0.0)
         pairwise -= offset
         cp.fill_diagonal(pairwise, 0)
         marginals = cp.stack((pairwise.sum(axis=1), pairwise.sum(axis=0)), axis=1)
@@ -616,40 +582,23 @@ class DistanceTest:
             return self._small_group_distances(pairwise, membership, rng, n_group=n_group, n_reference=n_reference)
         scores = cp.empty(self.n_perms + 1, dtype=cp.float64)
         for start, masks in self._permutation_batches(membership, rng, bytes_per_row=25 * len(membership)):
-            if self.metric != "mean_pairwise":
-                weights = cp.where(masks, 1.0 / n_group, -1.0 / n_reference)
-                batch = ((weights @ pairwise) * weights).sum(axis=1)
-                if self.metric == "edistance":
-                    batch = -batch
-            else:
-                group = masks.astype(cp.float64)
-                batch = ((group @ pairwise) * ~masks).sum(axis=1) / (n_group * n_reference)
+            weights = cp.where(masks, 1.0 / n_group, -1.0 / n_reference)
+            batch = -((weights @ pairwise) * weights).sum(axis=1)
             scores[start : start + len(batch)] = batch
         return scores.get()
 
     def _small_group_distances(self, pairwise, membership, rng, *, n_group, n_reference):
         small = min(n_group, n_reference)
-        is_target = n_group <= n_reference
-        if self.metric == "mean_pairwise":
-            marginal = pairwise.sum(axis=1 if is_target else 0)
-            marginal = cp.where(cp.isfinite(marginal).all(), marginal, cp.nan)
-        else:
-            # After double-centering, the weighted quadratic form uses only the
-            # selected submatrix: w = ±(1/n_group + 1/n_reference) * centered_mask.
-            rows, columns = pairwise.mean(axis=1), pairwise.mean(axis=0)
-            pairwise -= rows[:, None]
-            pairwise -= columns
-            pairwise += rows.mean()
+        # After double-centering, the weighted quadratic form uses only the
+        # selected submatrix: w = ±(1/n_group + 1/n_reference) * centered_mask.
+        rows, columns = pairwise.mean(axis=1), pairwise.mean(axis=0)
+        pairwise -= rows[:, None]
+        pairwise -= columns
+        pairwise += rows.mean()
 
         scores = cp.empty(self.n_perms + 1, dtype=cp.float64)
         bytes_per_row = 8 * small**2 + 32 * small
         for start, indices in self._permutation_batches(membership, rng, bytes_per_row=bytes_per_row, as_indices=True):
             within = pairwise[indices[:, :, None], indices[:, None, :]].sum(axis=(1, 2))
-            if self.metric == "mean_pairwise":
-                batch = (marginal[indices].sum(axis=1) - within) / (n_group * n_reference)
-            else:
-                batch = within * (1 / n_group + 1 / n_reference) ** 2
-                if self.metric == "edistance":
-                    batch = -batch
-            scores[start : start + len(batch)] = batch
+            scores[start : start + len(within)] = -within * (1 / n_group + 1 / n_reference) ** 2
         return scores.get()
