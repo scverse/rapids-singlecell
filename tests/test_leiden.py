@@ -1487,6 +1487,12 @@ def test_wide_integer_weights_preserve_precision(dtype, fmt):
         got = native(mat, 4.0, seed=0)
     assert_same(got, expected)
 
+    expected_directed = native(ref_csr, 4.0, seed=0, directed=True)
+    assert expected_directed[0].n_clusters == 3
+    assert expected_directed[0].membership[2] == expected_directed[0].membership[3]
+    got_directed = native(mat, 4.0, seed=0, directed=True)
+    assert_same(got_directed, expected_directed)
+
 
 @needs_native
 @pytest.mark.parametrize("device", [False, True])
@@ -2806,6 +2812,51 @@ def test_initial_membership_monotonicity():
         part = native(two_edges, 1.5, seed=0, n_iterations=n_iterations, initial_membership=disconn_init)[0]
         assert _disconnected(two_edges, part.membership) == 0
         assert part.modularity == pytest.approx(_fp64_modularity(two_edges, part.membership, 1.5), rel=0, abs=1e-12)
+        assert part.modularity >= q_cc - 1e-12
+
+
+@needs_native
+@pytest.mark.parametrize("device", [False, True])
+def test_directed_initial_membership_monotonicity(device):
+    """Directed warm start and multi-iteration runs never regress below the weakly connected baseline Q."""
+    adj = sparse.csr_matrix(
+        ([2.0, 1.0, 3.0, 2.0, 2.0, 1.0], ([0, 2, 1, 2, 2, 3], [2, 0, 2, 1, 3, 2])),
+        shape=(4, 4),
+        dtype=np.float64,
+    )
+    mat = cpx_sparse.csr_matrix(adj) if device else adj
+    init = np.array([0, 1, 1, 2], dtype=np.int32)
+    q_init = _fp64_modularity(adj, init, 1.3, directed=True)
+    prev_q = q_init
+    for n_iterations in (1, 2, -1):
+        part = native(mat, 1.3, seed=336826, n_iterations=n_iterations, initial_membership=init, directed=True)[0]
+        assert _disconnected(adj, part.membership) == 0
+        assert part.modularity == pytest.approx(
+            _fp64_modularity(adj, part.membership, 1.3, directed=True), rel=0, abs=1e-12
+        )
+        assert part.modularity >= q_init - 1e-12
+        if n_iterations in (1, 2):
+            assert part.modularity >= prev_q - 1e-12
+            prev_q = part.modularity
+
+    # Weakly disconnected initial_membership splits into weakly connected components as baseline.
+    two_arcs = sparse.csr_matrix(
+        ([2.0, 3.0], ([0, 2], [1, 3])),
+        shape=(4, 4),
+        dtype=np.float64,
+    )
+    two_arcs_mat = cpx_sparse.csr_matrix(two_arcs) if device else two_arcs
+    disconn_init = np.array([0, 0, 0, 0], dtype=np.int32)
+    cc_baseline = np.array([0, 0, 1, 1], dtype=np.int32)
+    q_cc = _fp64_modularity(two_arcs, cc_baseline, 1.5, directed=True)
+    for n_iterations in (1, 2, -1):
+        part = native(
+            two_arcs_mat, 1.5, seed=0, n_iterations=n_iterations, initial_membership=disconn_init, directed=True
+        )[0]
+        assert _disconnected(two_arcs, part.membership) == 0
+        assert part.modularity == pytest.approx(
+            _fp64_modularity(two_arcs, part.membership, 1.5, directed=True), rel=0, abs=1e-12
+        )
         assert part.modularity >= q_cc - 1e-12
 
 

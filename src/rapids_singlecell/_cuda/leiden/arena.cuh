@@ -277,7 +277,7 @@ struct RefineBufs {
     void carve(Carver& c, i64 n_u) {
         kout_buf = c.take<i64>(n_u);
         tree_list = reinterpret_cast<int*>(kout_buf);
-        large_list = tree_list + n_u;
+        large_list = tree_list ? tree_list + n_u : nullptr;
         ext = c.take<i64>(n_u);
         inner = c.take<i64>(n_u);
         U = c.take<unsigned char>(n_u);
