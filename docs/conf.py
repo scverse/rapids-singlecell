@@ -74,6 +74,8 @@ myst_url_schemes = ("http", "https", "mailto", "ftp")
 typehints_defaults = "braces"
 
 # scverse core packages, Python, NumPy, SciPy, pandas and Matplotlib come from the registry
+# NVIDIA inventories can take over 20 seconds to respond.
+intersphinx_timeout = 60
 intersphinx_mapping = intersphinx("squidpy", "spatialdata", "pertpy", "decoupler") | {
     "cupy": ("https://docs.cupy.dev/en/stable/", None),
     "cuml": ("https://docs.rapids.ai/api/cuml/stable/", None),

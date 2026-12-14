@@ -66,6 +66,11 @@ def test_start_cluster(client):
     ],
 )
 def test_initial_pool_size(pool_size, options, expected_max):
+    from dask_cuda.utils import has_device_memory_resource
+    from distributed.system import MEMORY_LIMIT
+
+    if expected_max == 0.75 and not has_device_memory_resource():
+        expected_max = int(0.75 * MEMORY_LIMIT)
     client = rsc.dask.start_cluster(gpus=[0], protocol="tcp", gpu_reads=False, pool_size=pool_size, **options)
     with client.cluster as cluster, client:
         assert cluster.rmm_async == (pool_size == "0 B")
@@ -257,7 +262,33 @@ def test_start_cluster_rejected_kwargs(kwargs, match):
         rsc.dask.start_cluster(gpus=[0], gpu_reads=False, **kwargs)
 
 
-def test_pool_size_vs_max_pool_size(monkeypatch):
+@pytest.mark.parametrize(
+    ("options", "expected_pool", "expected_max"),
+    [
+        ({}, None, 750_000_000),
+        ({"rmm_managed_memory": True}, 200_000_000, None),
+        ({"rmm_async": False}, 200_000_000, 750_000_000),
+        ({"pool_size": "0.25", "max_pool_size": 0.5}, 250_000_000, 500_000_000),
+        ({"pool_size": "0 B", "max_pool_size": None}, None, None),
+        ({"pool_size": "1MiB", "max_pool_size": "2GB"}, "1MiB", "2GB"),
+        ({"pool_size": 1, "max_pool_size": "1.0"}, 1, 1_000_000_000),
+    ],
+)
+def test_shared_memory_pool_sizes(monkeypatch, options, expected_pool, expected_max):
+    cluster = Mock(return_value=Mock(worker_spec={0: {}}))
+    monkeypatch.setattr("rapids_singlecell.dask._cluster._warn_if_busy", lambda _: None)
+    monkeypatch.setattr("dask_cuda.utils.has_device_memory_resource", lambda: False)
+    monkeypatch.setattr("distributed.system.MEMORY_LIMIT", 1_000_000_000)
+    monkeypatch.setattr("dask_cuda.LocalCUDACluster", cluster)
+    monkeypatch.setattr("distributed.Client", Mock())
+
+    rsc.dask.start_cluster(gpus=[0], protocol="tcp", gpu_reads=False, **options)
+    assert cluster.call_args.kwargs["rmm_pool_size"] == expected_pool
+    assert cluster.call_args.kwargs["rmm_maximum_pool_size"] == expected_max
+
+
+@pytest.mark.parametrize("dedicated", [True, False])
+def test_pool_size_vs_max_pool_size(monkeypatch, dedicated):
     seen: dict[str, object] = {}
     cluster = Mock(worker_spec={0: {}})
     client = Mock()
@@ -267,12 +298,15 @@ def test_pool_size_vs_max_pool_size(monkeypatch):
         return cluster
 
     monkeypatch.setattr("rapids_singlecell.dask._cluster._warn_if_busy", lambda _: None)
+    monkeypatch.setattr("dask_cuda.utils.has_device_memory_resource", lambda: dedicated)
+    monkeypatch.setattr("dask_cuda.utils.get_device_total_memory", lambda idx=0: 80 * 2**30)
+    monkeypatch.setattr("distributed.system.MEMORY_LIMIT", 1_000_000_000)
     monkeypatch.setattr("dask_cuda.LocalCUDACluster", fake_cluster)
     monkeypatch.setattr("distributed.Client", lambda _: client)
 
     result = rsc.dask.start_cluster(gpus=[0], protocol="tcp", gpu_reads=False, pool_size=0.8)
     assert result is client
-    assert seen["rmm_pool_size"] == 0.8
+    assert seen["rmm_pool_size"] == (0.8 if dedicated else 800_000_000)
     assert seen["rmm_maximum_pool_size"] is None
 
     with pytest.raises(ValueError, match="cannot exceed"):

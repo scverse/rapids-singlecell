@@ -359,6 +359,71 @@ def test_autocorr_permutation_ties(mode):
     np.testing.assert_allclose(df["var_sim"], 0, atol=1e-29)
 
 
+@pytest.mark.parametrize("as_sparse", [False, True])
+@pytest.mark.parametrize(
+    ("dtype", "n", "imbalance"), [(np.float32, 32, 2**-16), (np.float64, 8192, 2**-39), (np.float64, 1030, 2**-39)]
+)
+def test_moran_weighted_ties(dtype, n, imbalance, as_sparse):
+    # Each row has two equally weighted neighbors on opposite sides of the mean.
+    # All centered spatial lags are zero, even though row sums differ.
+    x = np.tile([0, 1.1], n // 2).astype(dtype)[:, None]
+    rows = np.arange(n).repeat(2)
+    cols = (rows + np.tile([1, 2], n)) % n
+    weights = np.arange(1, n + 1, dtype=dtype) / 100
+    graph = sparse.csr_matrix((weights.repeat(2), (rows, cols)), shape=(n, n))
+    adata = AnnData(sparse.csr_matrix(x) if as_sparse else x, obsp={"spatial_connectivities": graph})
+    df = spatial_autocorr(adata, mode="moran", transformation=False, n_perms=127, seed=5, copy=True)
+    np.testing.assert_allclose(df["I"], 0, atol=1e-12)
+    np.testing.assert_array_equal(df["pval_sim"], 1 / 128)
+    np.testing.assert_array_equal(df["var_sim"], 0)
+
+    # A small real imbalance must still change the statistic under permutation.
+    graph.data[0] *= 1 + imbalance
+    df = spatial_autocorr(adata, mode="moran", transformation=False, n_perms=127, seed=5, copy=True)
+    assert df["var_sim"].iloc[0] > 0
+
+
+def test_moran_equal_nonzero_lags():
+    # For [0, 1, 1], W @ x = [2, 4, 4] and row sums are [2, 5, 5].
+    # All centered lags equal 2/3 and must stay tied after rescaling.
+    x = np.array([[0.0], [1.0], [1.0]]) * np.array([1.0, 0.1, 0.3])
+    graph = sparse.csr_matrix([[0.0, 1, 1], [1, 0, 4], [1, 4, 0]])
+    adata = AnnData(x, obsp={"spatial_connectivities": graph})
+    df = spatial_autocorr(adata, mode="moran", transformation=False, n_perms=127, seed=5, copy=True)
+    np.testing.assert_array_equal(df["pval_sim"], 1 / 128)
+    np.testing.assert_array_equal(df["var_sim"], 0)
+    assert df["pval_z_sim"].isna().all()
+
+
+@pytest.mark.parametrize("imbalance", [2**-41, 2**-45])
+def test_moran_small_weight_imbalance(imbalance):
+    from rapids_singlecell._cuda import _autocorr_cuda as _ac
+
+    n = 8192
+    x = (np.arange(n) % 2).astype(np.float64)[:, None]
+    rows = np.arange(n).repeat(2)
+    cols = (rows + np.tile([1, 2], n)) % n
+    graph = sparse.csr_matrix((np.ones(2 * n), (rows, cols)), shape=(n, n))
+    graph[1, 3] += imbalance
+    adata = AnnData(x, obsp={"spatial_connectivities": graph})
+    draws = 127
+    df = spatial_autocorr(adata, mode="moran", transformation=False, n_perms=draws, seed=5, copy=True)
+
+    # The mean is exactly 1/2. Only row 1 has a nonzero centered lag (imbalance / 2).
+    # Score the shuffled graphs directly so the reference never subtracts two near-equal scores.
+    observed = _reference(x, graph, "moran")
+    simulated = []
+    shuffle = cp.empty(n, dtype=cp.int32)
+    for key in np.random.default_rng(5).integers(0, 2**32, (draws, _ac.ROUNDS), dtype=np.uint32):
+        _ac.permutation(cp.asarray(key), out=shuffle)
+        simulated.append(_reference(x, graph[shuffle.get()], "moran"))
+    exceed = np.count_nonzero(simulated >= observed)
+    variance = np.var(simulated)
+    assert variance > 0
+    np.testing.assert_array_equal(df["pval_sim"], (min(exceed, draws - exceed) + 1) / (draws + 1))
+    np.testing.assert_allclose(df["var_sim"], variance, rtol=1e-12, atol=0)
+
+
 def test_geary_float32_weighted_ties():
     # Each row connects equally to both expression levels. Moving any row leaves C unchanged.
     x = np.array([0, 1.25, 0, 1.25], dtype=np.float32)

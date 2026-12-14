@@ -106,6 +106,8 @@ with zarr_kvikio.dask.enable(client):
 
 ## Tuning cluster resources and multi-GPU
 
+On GPUs that share system RAM, such as the NVIDIA GB10, `start_cluster` converts fractions for `pool_size` and `max_pool_size` to bytes using the total system memory available to Dask. Explicit byte sizes still work as usual.
+
 `````{tab-set}
 ````{tab-item} Speed (default)
 Best when working sets fit across GPU VRAM.
