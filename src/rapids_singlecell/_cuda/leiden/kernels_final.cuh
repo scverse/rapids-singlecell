@@ -413,6 +413,21 @@ __global__ void __launch_bounds__(kTreeThreads)
     }
 }
 
+// Singletons have no internal edges. Their community volumes are the
+// already quantized vertex degrees, so no edge pass or label array is needed.
+inline void singleton_quality(const i64* khat, const Strength* kstr, i64 n,
+                              i64 two_m, double gamma, const FinalBufs& fb,
+                              Control* ctl, cudaStream_t s) {
+    cuda_check(cudaMemsetAsync(ctl->l_hat, 0, sizeof(i64), s),
+               "leiden: clear singleton internal weight");
+    volume_terms_kernel<<<grid_items(n), kBlock, 0, s>>>(khat, kstr, n, two_m,
+                                                         fb.t);
+    CUDA_CHECK_LAST_ERROR(volume_terms_kernel);
+    quality_tree_kernel<<<1, kTreeThreads, 0, s>>>(fb.t, nullptr, n, 1, two_m,
+                                                   gamma, ctl);
+    CUDA_CHECK_LAST_ERROR(quality_tree_kernel);
+}
+
 // Q of partition P (compact ids < C; R copies of n vertices, the graph and
 // k_hat the single copy) with one copy's 2m_hat: ctl->l_hat / sum_t / q [r].
 inline void run_quality(const i64* indptr, const int* indices, RuntimeEdgeW w,

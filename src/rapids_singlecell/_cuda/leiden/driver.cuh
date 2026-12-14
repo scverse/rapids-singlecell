@@ -307,7 +307,13 @@ class LeidenDriver {
         double best_Q = -std::numeric_limits<double>::infinity();
         i64 C = n;  // id bound of P0
         double q_prev = -std::numeric_limits<double>::infinity();
-        if (init) {
+        if (gamma == 0.0) {
+            // Every positive bridge improves the objective, even when the
+            // two scores round to the same double. Components are optimal.
+            cuda_check(cudaMemsetAsync(P0, 0, n * sizeof(int), s_),
+                       "leiden: initialize connected components");
+            C = cc_split(g0_, P0);
+        } else if (init) {
             cuda_check(cudaMemcpyAsync(P0, init, n * sizeof(int),
                                        cudaMemcpyDeviceToDevice, s_),
                        "leiden: initial membership");
@@ -326,7 +332,7 @@ class LeidenDriver {
         const int T = dp_.n_iterations;
         int it = 0;
         bool stop = false;
-        while (true) {
+        while (gamma > 0.0) {
             const bool final = iteration_final(T, it, stop);
             const bool vcycle = !final || T == 1;
             bool moved = false;
@@ -397,6 +403,18 @@ class LeidenDriver {
         const Control c = readback();
         out.modularity = has_best ? best_Q : c.q[0];
         out.n_clusters = C;
+        // A batch of individually profitable moves can lose quality. Check
+        // the implicit start lazily: its score can never be positive.
+        if (!init && C < n && out.modularity < 0.0) {
+            singleton_quality(g0_.khat, g0_.kstr, n, two_m, gamma, L_.final_,
+                              L_.ctl, s_);
+            const double baseline = readback().q[0];
+            if (baseline > out.modularity) {
+                std::iota(labels_out, labels_out + n, 0);
+                out.modularity = baseline;
+                out.n_clusters = n;
+            }
+        }
     }
 
    private:
