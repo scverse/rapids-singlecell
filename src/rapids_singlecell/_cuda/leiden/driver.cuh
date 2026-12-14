@@ -296,23 +296,37 @@ class LeidenDriver {
         }
         set_resolution(gamma, seed);
         int* P0 = L_.persist.P0;
+        int* P_best = L_.persist.P_best;
+        bool has_best = false;
+        i64 best_C = n;
+        double best_Q = -std::numeric_limits<double>::infinity();
+        i64 C = n;  // id bound of P0
+        double q_prev = -std::numeric_limits<double>::infinity();
         if (init) {
             cuda_check(cudaMemcpyAsync(P0, init, n * sizeof(int),
                                        cudaMemcpyDeviceToDevice, s_),
                        "leiden: initial membership");
+            best_C = cc_split(g0_, P0);
+            cuda_check(cudaMemcpyAsync(P_best, P0, n * sizeof(int),
+                                       cudaMemcpyDeviceToDevice, s_),
+                       "leiden: save best partition");
+            best_Q = eval_quality(P0, best_C);
+            has_best = true;
+            C = best_C;
+            q_prev = best_Q;
         } else {
             drv_iota_kernel<<<grid_items(n), kBlock, 0, s_>>>(P0, n);
             CUDA_CHECK_LAST_ERROR(drv_iota_kernel);
         }
-        i64 C = n;  // id bound of P0
         const int T = dp_.n_iterations;
         int it = 0;
-        double q_prev = -std::numeric_limits<double>::infinity();
         bool stop = false;
         while (true) {
             const bool final = iteration_final(T, it, stop);
             const bool vcycle = !final || T == 1;
             bool moved = false;
+            bool has_q = false;
+            double Q_cur = 0.0;
             if (it == 0 && R > 1) {
                 drv_replicate_partition_kernel<<<grid_items(n), kBlock, 0,
                                                  s_>>>(P0, n, R);
@@ -329,21 +343,45 @@ class LeidenDriver {
                 for (int r = 1; r < R; ++r)
                     if (c.q[r] > c.q[best]) best = r;  // ties -> lowest r
                 C = compact_slice(P0 + static_cast<i64>(best) * n, n, Cu, P0);
+                Q_cur = c.q[best];
+                has_q = true;
             } else {
                 leiden_iteration(g0_, P0, C, it, vcycle, moved);
                 C = cc_split(g0_, P0);
             }
             ++it;
+            if (!has_q && (has_best || T != 1)) {
+                Q_cur = eval_quality(P0, C);
+                has_q = true;
+            }
+            if (has_q) {
+                if (!has_best || Q_cur > best_Q) {
+                    if (!final) {
+                        cuda_check(
+                            cudaMemcpyAsync(P_best, P0, n * sizeof(int),
+                                            cudaMemcpyDeviceToDevice, s_),
+                            "leiden: save best partition");
+                    }
+                    best_C = C;
+                    best_Q = Q_cur;
+                    has_best = true;
+                } else {
+                    cuda_check(cudaMemcpyAsync(P0, P_best, n * sizeof(int),
+                                               cudaMemcpyDeviceToDevice, s_),
+                               "leiden: restore best partition");
+                    C = best_C;
+                    Q_cur = best_Q;
+                }
+            }
             if (!final && T == -1) {  // is the next iteration final?
-                const double q = quality(P0, C).q[0];
-                stop = until_stable_done(moved, q, q_prev, it,
+                stop = until_stable_done(moved, best_Q, q_prev, it,
                                          kMaxIterUntilStable);
-                q_prev = q;
+                q_prev = best_Q;
             }
             if (final) break;
         }
         L_.arena.reset();
-        launch_quality(P0, C);
+        if (!has_best) launch_quality(P0, C);
         // ranked in place: P0 is rewritten by the next resolution (stream
         // order)
         run_rank_labels(P0, n, C, P0, L_.final_, L_.cub, L_.cub_bytes, L_.ctl,
@@ -352,7 +390,7 @@ class LeidenDriver {
                                    cudaMemcpyDeviceToHost, s_),
                    "leiden: labels to the host");
         const Control c = readback();
-        out.modularity = c.q[0];
+        out.modularity = has_best ? best_Q : c.q[0];
         out.n_clusters = C;
     }
 
@@ -489,6 +527,10 @@ class LeidenDriver {
     Control quality(const int* P, i64 C) {
         launch_quality(P, C);
         return readback();
+    }
+    double eval_quality(const int* P, i64 C) {
+        if (n_ <= 0 || q_.two_m_hat <= 0) return 0.0;
+        return quality(P, C).q[0];
     }
 
     // Ranks P_in[0, n) among the ids its slice uses into P_out; returns C.

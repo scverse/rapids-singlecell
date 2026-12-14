@@ -275,7 +275,7 @@ def leiden(
             _validate_compressed_sparse(adjacency)
             if cpx_sparse.issparse(adjacency):
                 with cp.cuda.Device(adjacency.data.device.id):
-                    adjacency = _as_contiguous_cupy_sparse(adjacency, match_index_dtype=True)
+                    adjacency = _as_contiguous_cupy_sparse(adjacency, match_index_dtype=True, use_weights=use_weights)
                     if adjacency.format == "csc":
                         adjacency = adjacency.tocsr()
             elif adjacency.format == "csc":
@@ -753,12 +753,20 @@ def _validate_compressed_sparse(mat) -> None:
             raise ValueError(msg)
 
 
-def _as_contiguous_cupy_sparse(mat, *, match_index_dtype: bool = False):
+def _target_float_dtype(dtype, *, use_weights: bool, xp):
+    """Choose float64 for integer weights that float32 cannot represent exactly."""
+    dtype = np.dtype(dtype)
+    if use_weights and dtype.kind in ("i", "u") and not np.can_cast(dtype, np.float32):
+        return xp.float64
+    return xp.float32
+
+
+def _as_contiguous_cupy_sparse(mat, *, match_index_dtype: bool = False, use_weights: bool = True):
     """Ensure a CuPy CSR/CSC matrix has aligned, C-contiguous backing arrays on its owning device."""
     with cp.cuda.Device(mat.data.device.id):
         data = _as_aligned_contiguous_cupy(mat.data)
         if data.dtype not in (cp.float32, cp.float64):
-            data = data.astype(cp.float32)
+            data = data.astype(_target_float_dtype(data.dtype, use_weights=use_weights, xp=cp))
         indices = _as_aligned_contiguous_cupy(mat.indices)
         indptr = _as_aligned_contiguous_cupy(mat.indptr)
         if match_index_dtype and indptr.dtype != indices.dtype:
@@ -789,14 +797,18 @@ def _as_csr(adjacency, *, use_weights: bool = True):
             _validate_compressed_sparse(adjacency)
             if cpx_sparse.issparse(adjacency):
                 with cp.cuda.Device(adjacency.data.device.id):
-                    csr = _as_contiguous_cupy_sparse(adjacency, match_index_dtype=True).tocsr()
+                    csr = _as_contiguous_cupy_sparse(adjacency, match_index_dtype=True, use_weights=use_weights).tocsr()
             else:
                 csr = adjacency.tocsr()
         else:
             csr = adjacency
     elif isinstance(adjacency, cp.ndarray):
         adjacency = _as_aligned_contiguous_cupy(adjacency)
-        csr = cpx_sparse.csr_matrix(adjacency if adjacency.dtype.kind in "fc" else adjacency.astype(cp.float32))
+        csr = cpx_sparse.csr_matrix(
+            adjacency
+            if adjacency.dtype.kind in "fc"
+            else adjacency.astype(_target_float_dtype(adjacency.dtype, use_weights=use_weights, xp=cp))
+        )
     else:
         csr = sparse.csr_matrix(np.asarray(adjacency))
     if len(csr.shape) != 2 or csr.shape[0] != csr.shape[1]:
@@ -811,7 +823,7 @@ def _as_csr(adjacency, *, use_weights: bool = True):
             and _is_aligned_contiguous_cupy(csr.data)
         )
     ):
-        csr = _as_contiguous_cupy_sparse(csr, match_index_dtype=True)
+        csr = _as_contiguous_cupy_sparse(csr, match_index_dtype=True, use_weights=use_weights)
     if not csr.indices.size and (csr.data.size or csr.indptr.any()):
         msg = "leiden: an empty CSR must have no stored entries and an all-zero indptr"
         raise ValueError(msg)
@@ -837,7 +849,7 @@ def _as_csr(adjacency, *, use_weights: bool = True):
             else:
                 data = (data != 0).astype(np.float32)
         else:
-            data = data.astype(np.float32)
+            data = data.astype(_target_float_dtype(data.dtype, use_weights=use_weights, xp=np))
         # Sparse astype may coalesce duplicates before we validate or count them.
         csr = type(csr)((data, csr.indices, csr.indptr), shape=csr.shape)
     return csr
