@@ -229,11 +229,10 @@ __global__ void mpx_validate_layer_view_kernel(
     if (local_err) atomicOr(err_flags, local_err);
 }
 
-inline MpxLayerView make_layer_view(const nb::ndarray<nb::c_contig>& indptr,
-                                    const nb::ndarray<nb::c_contig>& indices,
-                                    const nb::ndarray<nb::c_contig>& data,
-                                    bool weighted, double scale = 1.0,
-                                    int val_shift = 0) {
+inline MpxLayerView make_layer_view(const any_ro_array& indptr,
+                                    const any_ro_array& indices,
+                                    const any_ro_array& data, bool weighted,
+                                    double scale = 1.0, int val_shift = 0) {
     nb_require(indptr.ndim() == 1 && indptr.size() >= 1,
                "indptr must be 1-D with n + 1 entries");
     nb_require(indices.ndim() == 1 && data.ndim() == 1 &&
@@ -242,7 +241,7 @@ inline MpxLayerView make_layer_view(const nb::ndarray<nb::c_contig>& indptr,
     nb_require(std::isfinite(scale) && scale >= 0.0,
                "scale must be finite and non-negative");
     const int cur_dev = current_cuda_device();
-    auto check_dev = [&](const nb::ndarray<nb::c_contig>& a, const char* name) {
+    auto check_dev = [&](const any_ro_array& a, const char* name) {
         if (a.device_type() == nb::device::cpu::value) {
             require_pageable_access();
         } else {
@@ -1362,12 +1361,11 @@ inline nb::dict run_multiplex_layer_stats(nb::handle indptr_obj,
                                           nb::handle k_out_obj,
                                           std::uintptr_t stream,
                                           int val_shift = 0) {
-    auto indptr = mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(
-        indptr_obj, "indptr");
-    auto indices = mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(
-        indices_obj, "indices");
-    auto data =
-        mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(data_obj, "data");
+    auto indptr =
+        mpx_cast_ndarray_noconvert<any_ro_array>(indptr_obj, "indptr");
+    auto indices =
+        mpx_cast_ndarray_noconvert<any_ro_array>(indices_obj, "indices");
+    auto data = mpx_cast_ndarray_noconvert<any_ro_array>(data_obj, "data");
     auto k_out = mpx_cast_ndarray_noconvert<nb::ndarray<double, nb::c_contig>>(
         k_out_obj, "k_out");
     MpxLayerView g =
@@ -1490,7 +1488,7 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
     nb_require(n >= 0 && n < kMaxVertices, "n must be in [0, 2^30)");
     const int cur_dev = current_cuda_device();
     std::vector<MpxLayerView> h_layers(static_cast<std::size_t>(L));
-    std::vector<nb::ndarray<nb::c_contig>> kept_arrays;
+    std::vector<any_ro_array> kept_arrays;
     kept_arrays.reserve(static_cast<std::size_t>(L) * 3);
     std::vector<cudaStream_t> producer_streams;
     for (int l = 0; l < L; ++l) {
@@ -1498,11 +1496,11 @@ inline nb::tuple run_multiplex_fuse_impl(const nb::list& layer_tuples, i64 n,
         nb_require(tup.size() == 5 || tup.size() == 6,
                    "layer tuple must be (indptr, indices, data, weighted, "
                    "scale[, val_shift])");
-        auto ip = mpx_cast_ndarray_track_gpu_convert<nb::ndarray<nb::c_contig>>(
+        auto ip = mpx_cast_ndarray_track_gpu_convert<any_ro_array>(
             tup[0], cur_dev, producer_streams, "indptr");
-        auto ix = mpx_cast_ndarray_track_gpu_convert<nb::ndarray<nb::c_contig>>(
+        auto ix = mpx_cast_ndarray_track_gpu_convert<any_ro_array>(
             tup[1], cur_dev, producer_streams, "indices");
-        auto da = mpx_cast_ndarray_track_gpu_convert<nb::ndarray<nb::c_contig>>(
+        auto da = mpx_cast_ndarray_track_gpu_convert<any_ro_array>(
             tup[2], cur_dev, producer_streams, "data");
         bool weighted = nb::cast<bool>(tup[3]);
         double scale = nb::cast<double>(tup[4]);
@@ -2297,12 +2295,11 @@ inline double run_multiplex_layer_modularity(
     bool use_weights, nb::handle labels_obj, i64 C, nb::handle k_raw_obj,
     double volume, double gamma, std::uintptr_t stream, int val_shift = 0,
     nb::object k_in_raw_obj = nb::none()) {
-    auto indptr = mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(
-        indptr_obj, "indptr");
-    auto indices = mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(
-        indices_obj, "indices");
-    auto data =
-        mpx_cast_ndarray_noconvert<nb::ndarray<nb::c_contig>>(data_obj, "data");
+    auto indptr =
+        mpx_cast_ndarray_noconvert<any_ro_array>(indptr_obj, "indptr");
+    auto indices =
+        mpx_cast_ndarray_noconvert<any_ro_array>(indices_obj, "indices");
+    auto data = mpx_cast_ndarray_noconvert<any_ro_array>(data_obj, "data");
     auto labels =
         mpx_cast_ndarray_noconvert<nb::ndarray<const int, nb::c_contig>>(
             labels_obj, "labels");
