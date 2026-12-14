@@ -58,7 +58,7 @@ template <WKind K>
 __global__ void refine_ext_u_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices, EdgeW<K> w,
     const i64* __restrict__ khat, const int* __restrict__ S,
-    const i64* __restrict__ KS, i64 n, i64 C_host,
+    const i64* __restrict__ KS, i64 v0, i64 n_local, i64 C_host,
     const i64* __restrict__ C_dev, double lam, bool split_heavy,
     i64* __restrict__ ext, unsigned char* __restrict__ U, int* __restrict__ SU,
     Control* ctl) {
@@ -67,8 +67,9 @@ __global__ void refine_ext_u_kernel(
     const i64 warp0 =
         static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
-    for (i64 v = warp0; v < n; v += nwarps) {
-        const i64 b = indptr[v], e = indptr[v + 1];
+    for (i64 lv = warp0; lv < n_local; lv += nwarps) {
+        const i64 v = v0 + lv;
+        const i64 b = indptr[lv], e = indptr[lv + 1];
         int s = S[v];
         if (s < 0 || s >= C) {
             if (lane == 0) atomicOr(&ctl->flags, kFlagBadLabel);
@@ -104,8 +105,8 @@ __global__ void refine_ext_u_kernel(
 
 __global__ void refine_ext_u_heavy_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices,
-    RuntimeEdgeW w, const int* __restrict__ S, i64 n, i64 nnz, i64 C_host,
-    const i64* __restrict__ C_dev, i64* __restrict__ ext) {
+    RuntimeEdgeW w, const int* __restrict__ S, i64 v0, i64 n_local, i64 nnz,
+    i64 C_host, const i64* __restrict__ C_dev, i64* __restrict__ ext) {
     __shared__ i64 s_rows[3];
     __shared__ i64 s_w[kWarpsPerBlock];
     const i64 C = C_dev ? *C_dev : C_host;
@@ -116,7 +117,9 @@ __global__ void refine_ext_u_heavy_kernel(
         const i64 e0 = t * kHeavyTile;
         const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
         for_each_heavy_row_in_tile(
-            indptr, n, e0, e1, s_rows, [&](i64 v, i64, i64, i64 sb, i64 se) {
+            indptr, n_local, e0, e1, s_rows,
+            [&](i64 lv, i64, i64, i64 sb, i64 se) {
+                const i64 v = v0 + lv;
                 const int sv = S[v];
                 if (sv < 0 || sv >= C) return;
                 i64 acc = 0;
@@ -144,14 +147,15 @@ __global__ void refine_ext_u_heavy_kernel(
 __global__ void refine_ext_u_heavy_finish_kernel(
     const i64* __restrict__ indptr, const i64* __restrict__ khat,
     const int* __restrict__ S, const i64* __restrict__ KS,
-    const i64* __restrict__ ext, i64 n, i64 C_host,
+    const i64* __restrict__ ext, i64 v0, i64 n_local, i64 C_host,
     const i64* __restrict__ C_dev, double lam, unsigned char* __restrict__ U,
     int* __restrict__ SU) {
     const i64 C = C_dev ? *C_dev : C_host;
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
-    for (i64 v = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; v < n;
-         v += stride) {
-        if (indptr[v + 1] - indptr[v] <= kHeavyRowDeg) continue;
+    for (i64 lv = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         lv < n_local; lv += stride) {
+        if (indptr[lv + 1] - indptr[lv] <= kHeavyRowDeg) continue;
+        const i64 v = v0 + lv;
         const int s = S[v];
         bool u_ok = false;
         if (s >= 0 && s < C)
@@ -167,14 +171,16 @@ template <WKind K>
 __global__ void refine_choose_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices, EdgeW<K> w,
     const i64* __restrict__ khat, const int* __restrict__ S,
-    const unsigned char* __restrict__ U, const int* __restrict__ SU, i64 n,
-    double lam, bool split_heavy, int* __restrict__ hn, int* __restrict__ root,
-    i64* __restrict__ best_key, int* __restrict__ best_u) {
+    const unsigned char* __restrict__ U, const int* __restrict__ SU, i64 v0,
+    i64 n_local, double lam, bool split_heavy, int* __restrict__ hn,
+    int* __restrict__ root, i64* __restrict__ best_key,
+    int* __restrict__ best_u) {
     const int lane = threadIdx.x & (kWarp - 1);
     const i64 warp0 =
         static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
-    for (i64 v = warp0; v < n; v += nwarps) {
+    for (i64 lv = warp0; lv < n_local; lv += nwarps) {
+        const i64 v = v0 + lv;
         if (!U[v]) {
             if (lane == 0) {
                 hn[v] = static_cast<int>(v);
@@ -182,7 +188,7 @@ __global__ void refine_choose_kernel(
             }
             continue;
         }
-        const i64 b = indptr[v], e = indptr[v + 1];
+        const i64 b = indptr[lv], e = indptr[lv + 1];
         if (split_heavy && e - b > kHeavyRowDeg) {
             if (lane == 0) {
                 hn[v] = static_cast<int>(v);
@@ -227,8 +233,8 @@ __global__ void refine_choose_kernel(
 __global__ void refine_choose_heavy_maxkey_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices,
     RuntimeEdgeW w, const i64* __restrict__ khat, const int* __restrict__ S,
-    const unsigned char* __restrict__ U, const int* __restrict__ SU, i64 n,
-    i64 nnz, double lam, i64* __restrict__ best_key) {
+    const unsigned char* __restrict__ U, const int* __restrict__ SU, i64 v0,
+    i64 n_local, i64 nnz, double lam, i64* __restrict__ best_key) {
     __shared__ i64 s_rows[3];
     __shared__ i64 s_bk[kWarpsPerBlock];
     const int tid = threadIdx.x;
@@ -238,7 +244,9 @@ __global__ void refine_choose_heavy_maxkey_kernel(
         const i64 e0 = t * kHeavyTile;
         const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
         for_each_heavy_row_in_tile(
-            indptr, n, e0, e1, s_rows, [&](i64 v, i64, i64, i64 sb, i64 se) {
+            indptr, n_local, e0, e1, s_rows,
+            [&](i64 lv, i64, i64, i64 sb, i64 se) {
+                const i64 v = v0 + lv;
                 if (!U[v]) return;
                 const int sv = S[v];
                 const Mult mq = make_mult(khat[v], lam);
@@ -268,8 +276,8 @@ __global__ void refine_choose_heavy_maxkey_kernel(
 __global__ void refine_choose_heavy_minu_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices,
     RuntimeEdgeW w, const i64* __restrict__ khat, const int* __restrict__ S,
-    const unsigned char* __restrict__ U, const int* __restrict__ SU, i64 n,
-    i64 nnz, double lam, const i64* __restrict__ best_key,
+    const unsigned char* __restrict__ U, const int* __restrict__ SU, i64 v0,
+    i64 n_local, i64 nnz, double lam, const i64* __restrict__ best_key,
     int* __restrict__ best_u) {
     __shared__ i64 s_rows[3];
     __shared__ int s_bu[kWarpsPerBlock];
@@ -280,7 +288,9 @@ __global__ void refine_choose_heavy_minu_kernel(
         const i64 e0 = t * kHeavyTile;
         const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
         for_each_heavy_row_in_tile(
-            indptr, n, e0, e1, s_rows, [&](i64 v, i64, i64, i64 sb, i64 se) {
+            indptr, n_local, e0, e1, s_rows,
+            [&](i64 lv, i64, i64, i64 sb, i64 se) {
+                const i64 v = v0 + lv;
                 if (!U[v]) return;
                 const i64 target = best_key[v];
                 if (target < 0) return;
@@ -310,13 +320,15 @@ __global__ void refine_choose_heavy_minu_kernel(
 }
 
 __global__ void refine_choose_heavy_finish_kernel(
-    const i64* __restrict__ indptr, const unsigned char* __restrict__ U, i64 n,
-    const i64* __restrict__ best_key, const int* __restrict__ best_u,
-    int* __restrict__ hn, int* __restrict__ root) {
+    const i64* __restrict__ indptr, const unsigned char* __restrict__ U, i64 v0,
+    i64 n_local, const i64* __restrict__ best_key,
+    const int* __restrict__ best_u, int* __restrict__ hn,
+    int* __restrict__ root) {
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
-    for (i64 v = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; v < n;
-         v += stride) {
-        if (indptr[v + 1] - indptr[v] <= kHeavyRowDeg || !U[v]) continue;
+    for (i64 lv = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         lv < n_local; lv += stride) {
+        const i64 v = v0 + lv;
+        if (indptr[lv + 1] - indptr[lv] <= kHeavyRowDeg || !U[v]) continue;
         if (best_key[v] >= 0) {
             const int h = best_u[v];
             hn[v] = h;
@@ -331,19 +343,24 @@ template <WKind K>
 __global__ void refine_inner_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices, EdgeW<K> w,
     const int* __restrict__ root, const unsigned char* __restrict__ flipped,
-    const int* __restrict__ rf, const int* __restrict__ tree_offset, i64 n,
-    u64 ctx_order, bool split_heavy, i64* __restrict__ inner) {
+    const int* __restrict__ rf, const int* __restrict__ tree_offset, i64 v0,
+    i64 n_local, u64 ctx_order, bool split_heavy, i64* __restrict__ inner,
+    const unsigned char* __restrict__ multi_flag = nullptr) {
     const int lane = threadIdx.x & (kWarp - 1);
     const i64 warp0 =
         static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
-    for (i64 v = warp0; v < n; v += nwarps) {
+    for (i64 lv = warp0; lv < n_local; lv += nwarps) {
+        const i64 v = v0 + lv;
         const int r0 = root[v];
-        if (tree_offset[r0 + 1] - tree_offset[r0] <= 1) {
+        const bool singleton =
+            multi_flag ? (multi_flag[r0] == 0)
+                       : (tree_offset[r0 + 1] - tree_offset[r0] <= 1);
+        if (singleton) {
             if (lane == 0) inner[v] = 0;
             continue;
         }
-        const i64 b = indptr[v], e = indptr[v + 1];
+        const i64 b = indptr[lv], e = indptr[lv + 1];
         if (split_heavy && e - b > kHeavyRowDeg) {
             if (lane == 0) inner[v] = 0;
             continue;
@@ -369,8 +386,9 @@ __global__ void refine_inner_heavy_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices,
     RuntimeEdgeW w, const int* __restrict__ root,
     const unsigned char* __restrict__ flipped, const int* __restrict__ rf,
-    const int* __restrict__ tree_offset, i64 n, i64 nnz, u64 ctx_order,
-    i64* __restrict__ inner) {
+    const int* __restrict__ tree_offset, i64 v0, i64 n_local, i64 nnz,
+    u64 ctx_order, i64* __restrict__ inner,
+    const unsigned char* __restrict__ multi_flag = nullptr) {
     __shared__ i64 s_rows[3];
     __shared__ i64 s_w[kWarpsPerBlock];
     const int tid = threadIdx.x;
@@ -380,9 +398,14 @@ __global__ void refine_inner_heavy_kernel(
         const i64 e0 = t * kHeavyTile;
         const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
         for_each_heavy_row_in_tile(
-            indptr, n, e0, e1, s_rows, [&](i64 v, i64, i64, i64 sb, i64 se) {
+            indptr, n_local, e0, e1, s_rows,
+            [&](i64 lv, i64, i64, i64 sb, i64 se) {
+                const i64 v = v0 + lv;
                 const int r0 = root[v];
-                if (tree_offset[r0 + 1] - tree_offset[r0] <= 1) return;
+                const bool singleton =
+                    multi_flag ? (multi_flag[r0] == 0)
+                               : (tree_offset[r0 + 1] - tree_offset[r0] <= 1);
+                if (singleton) return;
                 const i64 ov =
                     refine_ord(ctx_order, static_cast<int>(v), flipped[v] != 0);
                 i64 acc = 0;
@@ -410,6 +433,17 @@ __global__ void refine_inner_heavy_kernel(
     }
 }
 
+// Derive initial root from hn after allgather(hn): avoids allgathering root.
+__global__ void forest_init_root_kernel(const int* __restrict__ hn, i64 n,
+                                        int* __restrict__ root) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += stride) {
+        const int v = static_cast<int>(i);
+        root[v] = hn[v] == v ? v : -1;
+    }
+}
+
 // R3: for hn_v != v, chase towards lower f; if the chase moved, root_v and
 // root_now <- now. Roots are never read and -1 never written, and a chase
 // endpoint never moves, so every interleaving gives the same roots.
@@ -430,7 +464,7 @@ __global__ void forest_chase1_kernel(const int* __restrict__ hn, i64 n,
             fnxt = order_f(ctx_order, nxt);
         }
         if (now != v) {
-            root[v] = now;
+            global_store_relaxed(&root[v], now);
             global_store_relaxed(&root[now], now);
         }
     }
@@ -551,6 +585,137 @@ __global__ void tree_scatter_kernel(
     }
 }
 
+// Partitioned R4a: flipped <- (root == -1), clears multi_flag[0..n),
+// tree_count[0..n_local], and tree list counters.
+__global__ void forest_flip_part_kernel(const int* __restrict__ root, i64 n,
+                                        i64 n_local,
+                                        unsigned char* __restrict__ flipped,
+                                        unsigned char* __restrict__ multi_flag,
+                                        int* __restrict__ tree_count,
+                                        Control* ctl) {
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    const i64 lim = n > n_local + 1 ? n : n_local + 1;
+    for (i64 v = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+         v < lim; v += stride) {
+        if (v < n) {
+            flipped[v] = root[v] == -1 ? 1 : 0;
+            multi_flag[v] = 0;
+        }
+        if (v <= n_local) tree_count[v] = 0;
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        for (int c = 0; c < 4; ++c) ctl->tree_list_count[c] = 0;
+        ctl->refine_large_members = 0;
+    }
+}
+
+// Partitioned R4b + R5 count: chases all flipped vertices, marks multi_flag[rv]
+// for every non-root member, and counts sizes only for owned roots in [v0, v1).
+__global__ void forest_chase2_part_kernel(
+    const int* __restrict__ hn, const unsigned char* __restrict__ flipped,
+    i64 n, i64 v0, i64 v1, u64 ctx_order, int* root,
+    unsigned char* __restrict__ multi_flag, int* __restrict__ tree_count,
+    Control* ctl) {
+    const int lane = threadIdx.x & (kWarp - 1);
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 base = static_cast<i64>(blockIdx.x) * blockDim.x +
+                    (threadIdx.x & ~(kWarp - 1));
+         base < n; base += stride) {
+        const i64 i = base + lane;
+        int owned_rv = -1;
+        if (i < n) {
+            const int v = static_cast<int>(i);
+            int rv;
+            if (flipped[v]) {
+                int now = v, nxt = hn[v];
+                i64 onow = refine_ord(ctx_order, now, true);
+                bool fnow = true;
+                while (fnow) {
+                    const bool fnxt = flipped[nxt] != 0;
+                    const i64 onxt = refine_ord(ctx_order, nxt, fnxt);
+                    if (onow <= onxt) break;
+                    now = nxt;
+                    onow = onxt;
+                    fnow = fnxt;
+                    nxt = hn[now];
+                }
+                if (fnow) {
+                    atomicOr(&ctl->flags, kFlagForestInvariant);
+                    rv = v;
+                } else {
+                    rv = root[now];
+                }
+                root[v] = rv;
+            } else {
+                rv = root[v];
+            }
+            if (rv != v) global_store_relaxed_u8(&multi_flag[rv], 1);
+            if (rv >= v0 && rv < v1) owned_rv = rv;
+        }
+        const unsigned gm = __match_any_sync(kFullMask, owned_rv);
+        if (owned_rv >= 0 && lane == __ffs(gm) - 1)
+            atomicAdd(&tree_count[owned_rv - v0], __popc(gm));
+    }
+}
+
+// Partitioned R5 scatter: populates rf[0..n), initializes r[v] = owned ? v : 0,
+// scatters members & classifies owned trees (root in [v0, v1)) without writing
+// a full-N sort buffer.
+__global__ void tree_scatter_part_kernel(
+    const int* __restrict__ root, const unsigned char* __restrict__ flipped,
+    const int* __restrict__ tree_offset, i64 n, i64 v0, i64 v1, TreeClasses tc,
+    int* tree_count, int* __restrict__ members, int* __restrict__ r,
+    int* __restrict__ tree_list, int* __restrict__ large_list,
+    int* __restrict__ rf, Control* ctl) {
+    const i64 n_local = v1 - v0;
+    const int lane = threadIdx.x & (kWarp - 1);
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 base = static_cast<i64>(blockIdx.x) * blockDim.x +
+                    (threadIdx.x & ~(kWarp - 1));
+         base < n; base += stride) {
+        const i64 v = base + lane;
+        int cls = -1;
+        int owned_rv = -1;
+        int o = 0, size = 0;
+        if (v < n) {
+            const int rv = root[v];
+            rf[v] = rv | (flipped[v] ? static_cast<int>(0x80000000u) : 0);
+            if (rv >= v0 && rv < v1) {
+                owned_rv = rv;
+                const i64 lr = rv - v0;
+                o = tree_offset[lr];
+                size = tree_offset[lr + 1] - o;
+                r[v] = static_cast<int>(v);
+            } else {
+                r[v] = 0;
+            }
+        }
+        const int slot =
+            warp_group_scatter(owned_rv >= 0 ? owned_rv - v0 : -1, tree_count);
+        if (slot >= 0) {
+            const int pos = o + slot;
+            members[pos] = static_cast<int>(v);
+            if (owned_rv == v && size >= 2) {
+                cls = size <= tc.thread        ? kTreeThread
+                      : size <= tc.warp        ? kTreeWarp
+                      : size <= kGiantTreeSize ? kTreeLarge
+                                               : kTreeGiant;
+                if (cls == kTreeLarge)
+                    atomicAdd(&ctl->refine_large_members, size);
+            }
+        }
+        int* cnt = ctl->tree_list_count;
+        const int it = warp_append(cls == kTreeThread, &cnt[kTreeThread]);
+        const int iw = warp_append(cls == kTreeWarp, &cnt[kTreeWarp]);
+        const int il = warp_append(cls == kTreeLarge, &cnt[kTreeLarge]);
+        const int ig = warp_append(cls == kTreeGiant, &cnt[kTreeGiant]);
+        if (it >= 0) tree_list[it] = static_cast<int>(v);
+        if (iw >= 0) tree_list[n_local - 1 - iw] = static_cast<int>(v);
+        if (il >= 0) large_list[il] = static_cast<int>(v);
+        if (ig >= 0) large_list[n_local - 1 - ig] = static_cast<int>(v);
+    }
+}
+
 // R8: the members of a tree are visited in sorted order; member x at position
 // j >= 1 joins the community formed by the members at positions < j (the
 // prefix) iff refine_commit_ok holds. kpre = summed node weight of the prefix,
@@ -607,14 +772,14 @@ __global__ void tree_commit_thread_kernel(
     const i64* __restrict__ khat, const i64* __restrict__ ext,
     const i64* __restrict__ inner, const int* __restrict__ S,
     const i64* __restrict__ KS, double lam, u64 ctx_order, int* __restrict__ r,
-    Control* ctl) {
+    Control* ctl, i64 rv0 = 0) {
     const i64 count = ctl->tree_list_count[kTreeThread];
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < count; i += stride) {
         const int t = tree_list[i];
-        const int o = tree_offset[t];
-        const int size = tree_offset[t + 1] - o;
+        const int o = tree_offset[t - rv0];
+        const int size = tree_offset[t - rv0 + 1] - o;
         u64 key[kTinyTree];
         int x[kTinyTree];
 #pragma unroll
@@ -670,7 +835,7 @@ __global__ void tree_commit_warp_kernel(
     const unsigned char* __restrict__ flipped, const i64* __restrict__ khat,
     const i64* __restrict__ ext, const i64* __restrict__ inner,
     const int* __restrict__ S, const i64* __restrict__ KS, double lam,
-    u64 ctx_order, int* __restrict__ r, Control* ctl) {
+    u64 ctx_order, int* __restrict__ r, Control* ctl, i64 rv0 = 0) {
     const int lane = threadIdx.x & (kWarp - 1);
     const i64 warp0 =
         static_cast<i64>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarp;
@@ -678,8 +843,8 @@ __global__ void tree_commit_warp_kernel(
     const i64 count = ctl->tree_list_count[kTreeWarp];
     for (i64 i = warp0; i < count; i += nwarps) {
         const int t = tree_list[n - 1 - i];
-        const int o = tree_offset[t];
-        const int size = tree_offset[t + 1] - o;
+        const int o = tree_offset[t - rv0];
+        const int size = tree_offset[t - rv0 + 1] - o;
         u64 key = kOrdPad;
         int x = -1;
         if (lane < size) {
@@ -763,15 +928,119 @@ __global__ void __launch_bounds__(kCommitBlock) tree_commit_large_kernel(
 __global__ void giant_tree_meta_kernel(const int* __restrict__ large_list,
                                        i64 n, int n_giant,
                                        const int* __restrict__ tree_offset,
-                                       int* __restrict__ meta_out) {
+                                       int* __restrict__ meta_out,
+                                       i64 rv0 = 0) {
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < n_giant; i += stride) {
         const int t = large_list[n - 1 - i];
-        const int o = tree_offset[t];
+        const int o = tree_offset[t - rv0];
         meta_out[3 * i + 0] = t;
         meta_out[3 * i + 1] = o;
-        meta_out[3 * i + 2] = tree_offset[t + 1] - o;
+        meta_out[3 * i + 2] = tree_offset[t - rv0 + 1] - o;
+    }
+}
+
+// Compact-buffer helpers for partitioned large/giant tree sorting.
+__global__ void large_tree_sizes_kernel(const int* __restrict__ large_list,
+                                        int n_large,
+                                        const int* __restrict__ tree_offset,
+                                        i64 rv0, int* __restrict__ sizes) {
+    const int stride = static_cast<int>(gridDim.x * blockDim.x);
+    for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+         i <= n_large; i += stride) {
+        if (i < n_large) {
+            const int t = large_list[i];
+            sizes[i] = tree_offset[t - rv0 + 1] - tree_offset[t - rv0];
+        } else {
+            sizes[i] = 0;
+        }
+    }
+}
+
+__global__ void large_tree_pack_kernel(
+    const int* __restrict__ large_list, int n_large,
+    const int* __restrict__ tree_offset, i64 rv0,
+    const int* __restrict__ compact_offsets, const int* __restrict__ members,
+    const unsigned char* __restrict__ flipped, u64 ctx_order,
+    u64* __restrict__ keys_out, int* __restrict__ vals_out) {
+    for (int i = static_cast<int>(blockIdx.x); i < n_large; i += gridDim.x) {
+        const int t = large_list[i];
+        const int src = tree_offset[t - rv0];
+        const int dst = compact_offsets[i];
+        const int size = compact_offsets[i + 1] - dst;
+        for (int j = threadIdx.x; j < size; j += blockDim.x) {
+            const int v = members[src + j];
+            keys_out[dst + j] =
+                static_cast<u64>(refine_ord(ctx_order, v, flipped[v] != 0));
+            vals_out[dst + j] = v;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kCommitBlock)
+    tree_commit_large_compact_kernel(
+        const int* __restrict__ large_list, int n_large,
+        const int* __restrict__ compact_offsets,
+        const int* __restrict__ sorted_vals, const i64* __restrict__ khat,
+        const i64* __restrict__ ext, const i64* __restrict__ inner,
+        const int* __restrict__ S, const i64* __restrict__ KS, double lam,
+        int* __restrict__ r, Control* ctl) {
+    using Scan = cub::BlockScan<i64, kCommitBlock>;
+    __shared__ typename Scan::TempStorage tmp;
+    __shared__ int s_fail;
+    const int tid = threadIdx.x;
+    for (int i = static_cast<int>(blockIdx.x); i < n_large; i += gridDim.x) {
+        const int t = large_list[i];
+        const int o = compact_offsets[i];
+        const int size = compact_offsets[i + 1] - o;
+        const int x0 = sorted_vals[o];
+        const i64 ks = KS[S[x0]];
+        i64 carry_k = 0, carry_d = 0;
+        for (int c0 = 0; c0 < size; c0 += kCommitBlock) {
+            const int j = c0 + tid;
+            const bool valid = j < size;
+            int x = -1;
+            i64 kx = 0, dx = 0, ix = 0;
+            if (valid) {
+                x = sorted_vals[o + j];
+                kx = khat[x];
+                ix = inner[x];
+                dx = ext[x] - 2 * ix;
+            }
+            if (tid == 0) s_fail = INT_MAX;
+            i64 ek, ed, tk, td;
+            Scan(tmp).ExclusiveSum(kx, ek, tk);
+            __syncthreads();
+            Scan(tmp).ExclusiveSum(dx, ed, td);
+            const i64 kpre = carry_k + ek, extpre = carry_d + ed;
+            if (valid && j >= 1 &&
+                !refine_commit_ok(kpre, extpre, ks, kx, ix, lam))
+                atomicMin(&s_fail, j);
+            __syncthreads();
+            const int f = s_fail;
+            if (valid && j >= 1 && j < f) r[x] = x0;
+            __syncthreads();
+            if (f != INT_MAX) break;
+            carry_k += tk;
+            carry_d += td;
+        }
+        if (tid == 0 && x0 != t) atomicOr(&ctl->flags, kFlagForestInvariant);
+        __syncthreads();
+    }
+}
+
+__global__ void giant_tree_pack_kernel(
+    int src, int size, const int* __restrict__ members,
+    const unsigned char* __restrict__ flipped, u64 ctx_order,
+    u64* __restrict__ keys_out, int* __restrict__ vals_out) {
+    const int stride = static_cast<int>(gridDim.x * blockDim.x);
+    for (int j = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+         j < size; j += stride) {
+        const int v = members[src + j];
+        keys_out[j] =
+            static_cast<u64>(refine_ord(ctx_order, v, flipped[v] != 0));
+        vals_out[j] = v;
     }
 }
 
@@ -872,6 +1141,401 @@ inline void refine_check_cub(std::size_t need, std::size_t have,
                                  what + " exceeds the carved region");
 }
 
+// Appends R1-R8 (small/warp) to `c` and writes section end indices to `ends`:
+//   [start,   ends[0]): R1 (ext, U, SU) over owned rows [v0, v1)
+//   [ends[0], ends[1]): R2 (hn, root)   over owned rows [v0, v1)
+//   [ends[1], ends[2]): R3-R5 + R7      (R7 over owned rows [v0, v1))
+//   [ends[2], c.size()): R8 thread/warp commit
+template <WKind K>
+void refine_calls(const i64* indptr, const int* indices, EdgeW<K> w,
+                  const i64* khat, const int* S, const i64* KS, i64 n, i64 C,
+                  const RefineParams& rp, const RefineBufs& rb, void* cub,
+                  std::size_t cub_bytes, Control* ctl, const i64* C_dev,
+                  std::vector<KernelCall>& c, std::size_t (&ends)[3],
+                  i64 nnz = 0, bool has_heavy = false, i64 v0 = 0,
+                  i64 v1 = -1) {
+    if (v1 < 0) v1 = n;
+    const i64 n_local = v1 - v0;
+    const unsigned gi = grid_items(n);
+    const unsigned gi_local = n_local > 0 ? grid_items(n_local) : 1u;
+    const TreeClasses& tc = rp.trees;
+    const bool split_heavy = has_heavy && nnz > kHeavyRowDeg && n_local > 0;
+    const i64 ntiles = split_heavy ? (nnz + kHeavyTile - 1) / kHeavyTile : 0;
+    const bool has_rows = n_local > 0;
+    std::size_t k = c.size();
+    c.resize(k + (split_heavy ? 24 : 16));
+    const RuntimeEdgeW rw = to_runtime_edge_w(w);
+    // rb.cid (free until R9) carries SU from R1 to R2 and rf from R5 to R7.
+    // rb.inner and rb.r (free during R2) carry heavy best_key / best_u.
+    c[k++].set(has_rows, refine_ext_u_kernel<K>,
+               dim3(has_rows ? grid_occ(refine_ext_u_kernel<K>, n_local,
+                                        kWarpsPerBlock)
+                             : 1u),
+               dim3(kBlock), 0, indptr, indices, w, khat, S, KS, v0, n_local, C,
+               C_dev, rp.lam, split_heavy, rb.ext, rb.U, rb.cid, ctl);
+    if (split_heavy) {
+        c[k++].set(true, refine_ext_u_heavy_kernel,
+                   dim3(grid_occ(refine_ext_u_heavy_kernel, ntiles, 1)),
+                   dim3(kBlock), 0, indptr, indices, rw, S, v0, n_local, nnz, C,
+                   C_dev, rb.ext);
+        c[k++].set(true, refine_ext_u_heavy_finish_kernel, dim3(gi_local),
+                   dim3(kBlock), 0, indptr, khat, S, KS, rb.ext, v0, n_local, C,
+                   C_dev, rp.lam, rb.U, rb.cid);
+    }
+    ends[0] = k;
+    c[k++].set(has_rows, refine_choose_kernel<K>,
+               dim3(has_rows ? grid_occ(refine_choose_kernel<K>, n_local,
+                                        kWarpsPerBlock)
+                             : 1u),
+               dim3(kBlock), 0, indptr, indices, w, khat, S, rb.U, rb.cid, v0,
+               n_local, rp.lam, split_heavy, rb.hn, rb.root, rb.inner, rb.r);
+    if (split_heavy) {
+        c[k++].set(true, refine_choose_heavy_maxkey_kernel,
+                   dim3(grid_occ(refine_choose_heavy_maxkey_kernel, ntiles, 1)),
+                   dim3(kBlock), 0, indptr, indices, rw, khat, S, rb.U, rb.cid,
+                   v0, n_local, nnz, rp.lam, rb.inner);
+        c[k++].set(true, refine_choose_heavy_minu_kernel,
+                   dim3(grid_occ(refine_choose_heavy_minu_kernel, ntiles, 1)),
+                   dim3(kBlock), 0, indptr, indices, rw, khat, S, rb.U, rb.cid,
+                   v0, n_local, nnz, rp.lam, static_cast<const i64*>(rb.inner),
+                   rb.r);
+        c[k++].set(true, refine_choose_heavy_finish_kernel, dim3(gi_local),
+                   dim3(kBlock), 0, indptr, rb.U, v0, n_local,
+                   static_cast<const i64*>(rb.inner),
+                   static_cast<const int*>(rb.r), rb.hn, rb.root);
+    }
+    ends[1] = k;
+    c[k++].set(true, forest_chase1_kernel, dim3(gi), dim3(kBlock), 0, rb.hn, n,
+               rp.ctx_order, rb.root);
+    c[k++].set(true, forest_flip_kernel, dim3(grid_items(n + 1)), dim3(kBlock),
+               0, rb.root, n, rb.flipped, rb.tree_count, ctl);
+    c[k++].set(true, forest_chase2_kernel, dim3(gi), dim3(kBlock), 0, rb.hn,
+               rb.flipped, n, rp.ctx_order, rb.root, rb.tree_count, ctl);
+    scan_calls(&c[k], ScanArray<int, int>{rb.tree_count}, rb.tree_offset, n + 1,
+               cub, cub_bytes);
+    k += 3;
+    c[k++].set(true, tree_scatter_kernel, dim3(gi), dim3(kBlock), 0, rb.root,
+               rb.flipped, rb.tree_offset, n, rp.ctx_order, rp.trees,
+               rb.tree_count, rb.members, rb.r, rb.tree_list, rb.large_list,
+               rb.sort_keys_a, rb.sort_vals_a, rb.cid, ctl);
+    c[k++].set(has_rows, refine_inner_kernel<K>,
+               dim3(has_rows ? grid_occ(refine_inner_kernel<K>, n_local,
+                                        kWarpsPerBlock)
+                             : 1u),
+               dim3(kBlock), 0, indptr, indices, w, rb.root, rb.flipped, rb.cid,
+               rb.tree_offset, v0, n_local, rp.ctx_order, split_heavy, rb.inner,
+               static_cast<const unsigned char*>(nullptr));
+    if (split_heavy) {
+        c[k++].set(true, refine_inner_heavy_kernel,
+                   dim3(grid_occ(refine_inner_heavy_kernel, ntiles, 1)),
+                   dim3(kBlock), 0, indptr, indices, rw, rb.root, rb.flipped,
+                   rb.cid, rb.tree_offset, v0, n_local, nnz, rp.ctx_order,
+                   rb.inner, static_cast<const unsigned char*>(nullptr));
+    }
+    ends[2] = k;
+    // R8 classes over device-resident counts (impossible classes disabled)
+    c[k++].set(n >= 2, tree_commit_thread_kernel,
+               dim3(grid_occ(tree_commit_thread_kernel, n / 2 + 1, kBlock)),
+               dim3(kBlock), 0, rb.tree_list, rb.tree_offset, rb.members,
+               rb.flipped, khat, rb.ext, rb.inner, S, KS, rp.lam, rp.ctx_order,
+               rb.r, ctl, i64{0});
+    c[k++].set(n > tc.thread, tree_commit_warp_kernel,
+               dim3(grid_rows(n / (tc.thread + 1) + 1)), dim3(kBlock), 0,
+               rb.tree_list, n, rb.tree_offset, rb.members, rb.flipped, khat,
+               rb.ext, rb.inner, S, KS, rp.lam, rp.ctx_order, rb.r, ctl,
+               i64{0});
+    c.resize(static_cast<std::size_t>(k));
+}
+
+inline void refine_large(i64 n, const i64* khat, const int* S, const i64* KS,
+                         const RefineParams& rp, const RefineBufs& rb,
+                         void* cub, std::size_t cub_bytes, Control* ctl,
+                         cudaStream_t s, void* pinned = nullptr) {
+    const TreeClasses& tc = rp.trees;
+    if (n <= tc.warp) return;  // no trees larger than a warp can exist
+    int n_large = -1;
+    int n_giant = 0;
+    if (n > kGiantTreeSize) {
+        int counts[4] = {};
+        void* dst = pinned ? pinned : static_cast<void*>(counts);
+        cuda_check(cudaMemcpyAsync(dst, ctl->tree_list_count, sizeof(counts),
+                                   cudaMemcpyDeviceToHost, s),
+                   "leiden: refine tree counts");
+        cuda_check(cudaStreamSynchronize(s), "leiden: refine tree sync");
+        if (pinned) std::memcpy(counts, pinned, sizeof(counts));
+        n_large = counts[kTreeLarge];
+        n_giant = counts[kTreeGiant];
+    }
+    const int seg_count =
+        n_large >= 0 ? n_large
+                     : static_cast<int>(n / (static_cast<i64>(tc.warp) + 1));
+    if (seg_count > 0) {
+        const int* cnt = &ctl->tree_list_count[kTreeLarge];
+        auto begin = thrust::make_transform_iterator(
+            thrust::counting_iterator<int>(0),
+            LargeSegmentBegin{rb.large_list, cnt, rb.tree_offset});
+        auto end = thrust::make_transform_iterator(
+            thrust::counting_iterator<int>(0),
+            LargeSegmentEnd{rb.large_list, cnt, rb.tree_offset});
+        const int items = cub_items(n, "large-tree sort");
+        std::size_t need = 0;
+        cuda_check(
+            cub::DeviceSegmentedSort::SortPairs(
+                nullptr, need, rb.sort_keys_a, rb.sort_keys_b, rb.sort_vals_a,
+                rb.sort_vals_b, items, seg_count, begin, end, s),
+            "leiden: large-tree sort query");
+        refine_check_cub(need, cub_bytes, "the large-tree sort");
+        std::size_t tb = cub_bytes;
+        cuda_check(cub::DeviceSegmentedSort::SortPairs(
+                       cub, tb, rb.sort_keys_a, rb.sort_keys_b, rb.sort_vals_a,
+                       rb.sort_vals_b, items, seg_count, begin, end, s),
+                   "leiden: large-tree sort");
+        tree_commit_large_kernel<<<grid_for(seg_count, 1, kCommitBlock),
+                                   kCommitBlock, 0, s>>>(
+            rb.large_list, rb.tree_offset, rb.sort_vals_b, khat, rb.ext,
+            rb.inner, S, KS, rp.lam, rb.r, ctl);
+        CUDA_CHECK_LAST_ERROR(tree_commit_large_kernel);
+    }
+    if (n_giant > 0) {
+        // Gather (t, o, size) into rb.tree_count (free until R9).
+        giant_tree_meta_kernel<<<grid_items(n_giant), kBlock, 0, s>>>(
+            rb.large_list, n, n_giant, rb.tree_offset, rb.tree_count);
+        CUDA_CHECK_LAST_ERROR(giant_tree_meta_kernel);
+        std::vector<int> h_meta(static_cast<std::size_t>(n_giant) * 3);
+        cuda_check(cudaMemcpyAsync(h_meta.data(), rb.tree_count,
+                                   h_meta.size() * sizeof(int),
+                                   cudaMemcpyDeviceToHost, s),
+                   "leiden: giant tree meta");
+        cuda_check(cudaStreamSynchronize(s), "leiden: giant tree meta sync");
+        for (int g = 0; g < n_giant; ++g) {
+            const int t = h_meta[3 * g + 0];
+            const int o = h_meta[3 * g + 1];
+            const int size = h_meta[3 * g + 2];
+            std::size_t need = 0;
+            cuda_check(
+                cub::DeviceRadixSort::SortPairs(
+                    nullptr, need, rb.sort_keys_a + o, rb.sort_keys_b + o,
+                    rb.sort_vals_a + o, rb.sort_vals_b + o, size, 0, 34, s),
+                "leiden: giant-tree sort query");
+            refine_check_cub(need, cub_bytes, "the giant-tree sort");
+            std::size_t tb = cub_bytes;
+            cuda_check(
+                cub::DeviceRadixSort::SortPairs(
+                    cub, tb, rb.sort_keys_a + o, rb.sort_keys_b + o,
+                    rb.sort_vals_a + o, rb.sort_vals_b + o, size, 0, 34, s),
+                "leiden: giant-tree sort");
+            const unsigned gs = grid_items(size);
+            i64* k_buf = reinterpret_cast<i64*>(rb.sort_keys_a + o);
+            i64* d_buf = reinterpret_cast<i64*>(rb.sort_keys_b + o);
+            giant_tree_prep_kernel<<<gs, kBlock, 0, s>>>(
+                t, o, size, rb.sort_vals_b, khat, rb.ext, rb.inner, k_buf,
+                d_buf, ctl);
+            CUDA_CHECK_LAST_ERROR(giant_tree_prep_kernel);
+            tb = cub_bytes;
+            cuda_check(
+                cub::DeviceScan::ExclusiveSum(cub, tb, k_buf, k_buf, size, s),
+                "leiden: giant-tree kpre scan");
+            tb = cub_bytes;
+            cuda_check(
+                cub::DeviceScan::ExclusiveSum(cub, tb, d_buf, d_buf, size, s),
+                "leiden: giant-tree extpre scan");
+            giant_tree_find_fail_kernel<<<gs, kBlock, 0, s>>>(
+                o, size, rb.sort_vals_b, k_buf, d_buf, khat, rb.inner, S, KS,
+                rp.lam, ctl);
+            CUDA_CHECK_LAST_ERROR(giant_tree_find_fail_kernel);
+            giant_tree_scatter_kernel<<<gs, kBlock, 0, s>>>(o, rb.sort_vals_b,
+                                                            rb.r, ctl);
+            CUDA_CHECK_LAST_ERROR(giant_tree_scatter_kernel);
+        }
+    }
+}
+
+// Partitioned large/giant tree commit: only sorts owned trees (root in [v0,
+// v1)) using compact temporary buffers (0 permanent N-sized sort workspace).
+inline void refine_large_part(i64 n, i64 v0, i64 n_local, const i64* khat,
+                              const int* S, const i64* KS,
+                              const RefineParams& rp, const RefineBufs& rb,
+                              const int* large_list, const int* tree_offset,
+                              void* cub, std::size_t cub_bytes, Control* ctl,
+                              cudaStream_t s, const ArenaGrower* grow = nullptr,
+                              void* pinned = nullptr,
+                              const Control* pre_ctl = nullptr) {
+    const TreeClasses& tc = rp.trees;
+    if (n <= tc.warp || n_local <= 0) return;
+    const Control h = pre_ctl ? *pre_ctl : read_control(ctl, s, pinned);
+    const int n_large = h.tree_list_count[kTreeLarge];
+    const int n_giant = h.tree_list_count[kTreeGiant];
+    const int large_members = h.refine_large_members;
+    if (n_large > 0 && large_members > 0) {
+        const int items = cub_items(large_members, "part large-tree sort");
+        std::size_t seg_need = 0;
+        cuda_check(
+            cub::DeviceSegmentedSort::SortPairs(
+                nullptr, seg_need, static_cast<u64*>(nullptr),
+                static_cast<u64*>(nullptr), static_cast<int*>(nullptr),
+                static_cast<int*>(nullptr), items, n_large,
+                static_cast<int*>(nullptr), static_cast<int*>(nullptr), s),
+            "leiden: part large-tree sort query");
+        std::size_t scan_need = 0;
+        cuda_check(cub::DeviceScan::ExclusiveSum(
+                       nullptr, scan_need, static_cast<int*>(nullptr),
+                       static_cast<int*>(nullptr), n_large + 1, s),
+                   "leiden: part large-tree scan query");
+        const std::size_t need_cub = std::max(seg_need, scan_need) > cub_bytes
+                                         ? std::max(seg_need, scan_need)
+                                         : 0;
+        const std::size_t off_bytes =
+            align_up(static_cast<std::size_t>(n_large + 1) * sizeof(int));
+        const std::size_t k_bytes =
+            align_up(static_cast<std::size_t>(large_members) * sizeof(u64));
+        const std::size_t v_bytes =
+            align_up(static_cast<std::size_t>(large_members) * sizeof(int));
+        const std::size_t total =
+            2 * off_bytes + 2 * k_bytes + 2 * v_bytes + align_up(need_cub);
+        GiantTempBlock tmp(grow, total, s);
+        char* p = tmp.p;
+        int* sizes = reinterpret_cast<int*>(p);
+        p += off_bytes;
+        int* offsets = reinterpret_cast<int*>(p);
+        p += off_bytes;
+        u64* keys_a = reinterpret_cast<u64*>(p);
+        p += k_bytes;
+        u64* keys_b = reinterpret_cast<u64*>(p);
+        p += k_bytes;
+        int* vals_a = reinterpret_cast<int*>(p);
+        p += v_bytes;
+        int* vals_b = reinterpret_cast<int*>(p);
+        p += v_bytes;
+        void* cub_p = need_cub ? static_cast<void*>(p) : cub;
+        std::size_t cub_b = need_cub ? need_cub : cub_bytes;
+
+        large_tree_sizes_kernel<<<grid_items(n_large + 1), kBlock, 0, s>>>(
+            large_list, n_large, tree_offset, v0, sizes);
+        CUDA_CHECK_LAST_ERROR(large_tree_sizes_kernel);
+        std::size_t tb = cub_b;
+        cuda_check(cub::DeviceScan::ExclusiveSum(cub_p, tb, sizes, offsets,
+                                                 n_large + 1, s),
+                   "leiden: part large-tree scan");
+        large_tree_pack_kernel<<<grid_for(n_large, 1, kBlock), kBlock, 0, s>>>(
+            large_list, n_large, tree_offset, v0, offsets, rb.members,
+            rb.flipped, rp.ctx_order, keys_a, vals_a);
+        CUDA_CHECK_LAST_ERROR(large_tree_pack_kernel);
+        tb = cub_b;
+        cuda_check(cub::DeviceSegmentedSort::SortPairs(
+                       cub_p, tb, keys_a, keys_b, vals_a, vals_b, items,
+                       n_large, offsets, offsets + 1, s),
+                   "leiden: part large-tree sort");
+        tree_commit_large_compact_kernel<<<grid_for(n_large, 1, kCommitBlock),
+                                           kCommitBlock, 0, s>>>(
+            large_list, n_large, offsets, vals_b, khat, rb.ext, rb.inner, S, KS,
+            rp.lam, rb.r, ctl);
+        CUDA_CHECK_LAST_ERROR(tree_commit_large_compact_kernel);
+        tmp.release();
+    }
+    if (n_giant > 0) {
+        const std::size_t meta_bytes =
+            static_cast<std::size_t>(n_giant) * 3 * sizeof(int);
+        std::vector<int> h_meta(static_cast<std::size_t>(n_giant) * 3);
+        {
+            GiantTempBlock meta_dev(grow, meta_bytes, s);
+            giant_tree_meta_kernel<<<grid_items(n_giant), kBlock, 0, s>>>(
+                large_list, n_local, n_giant, tree_offset,
+                reinterpret_cast<int*>(meta_dev.p), v0);
+            CUDA_CHECK_LAST_ERROR(giant_tree_meta_kernel);
+            cuda_check(cudaMemcpyAsync(h_meta.data(), meta_dev.p, meta_bytes,
+                                       cudaMemcpyDeviceToHost, s),
+                       "leiden: part giant tree meta");
+            cuda_check(cudaStreamSynchronize(s),
+                       "leiden: part giant tree meta sync");
+            meta_dev.release();
+        }
+        for (int g = 0; g < n_giant; ++g) {
+            const int t = h_meta[3 * g + 0];
+            const int o = h_meta[3 * g + 1];
+            const int size = h_meta[3 * g + 2];
+            std::size_t sort_need = 0;
+            cuda_check(
+                cub::DeviceRadixSort::SortPairs(
+                    nullptr, sort_need, static_cast<u64*>(nullptr),
+                    static_cast<u64*>(nullptr), static_cast<int*>(nullptr),
+                    static_cast<int*>(nullptr), size, 0, 34, s),
+                "leiden: part giant-tree sort query");
+            std::size_t scan_need = 0;
+            cuda_check(cub::DeviceScan::ExclusiveSum(
+                           nullptr, scan_need, static_cast<i64*>(nullptr),
+                           static_cast<i64*>(nullptr), size, s),
+                       "leiden: part giant-tree scan query");
+            const std::size_t need_cub =
+                std::max(sort_need, scan_need) > cub_bytes
+                    ? std::max(sort_need, scan_need)
+                    : 0;
+            const std::size_t k_bytes =
+                align_up(static_cast<std::size_t>(size) * sizeof(u64));
+            const std::size_t v_bytes =
+                align_up(static_cast<std::size_t>(size) * sizeof(int));
+            GiantTempBlock tmp(
+                grow, 2 * k_bytes + 2 * v_bytes + align_up(need_cub), s);
+            char* p = tmp.p;
+            u64* keys_a = reinterpret_cast<u64*>(p);
+            p += k_bytes;
+            u64* keys_b = reinterpret_cast<u64*>(p);
+            p += k_bytes;
+            int* vals_a = reinterpret_cast<int*>(p);
+            p += v_bytes;
+            int* vals_b = reinterpret_cast<int*>(p);
+            p += v_bytes;
+            void* cub_p = need_cub ? static_cast<void*>(p) : cub;
+            std::size_t cub_b = need_cub ? need_cub : cub_bytes;
+
+            const unsigned gs = grid_items(size);
+            giant_tree_pack_kernel<<<gs, kBlock, 0, s>>>(
+                o, size, rb.members, rb.flipped, rp.ctx_order, keys_a, vals_a);
+            CUDA_CHECK_LAST_ERROR(giant_tree_pack_kernel);
+            std::size_t tb = cub_b;
+            cuda_check(
+                cub::DeviceRadixSort::SortPairs(cub_p, tb, keys_a, keys_b,
+                                                vals_a, vals_b, size, 0, 34, s),
+                "leiden: part giant-tree sort");
+            i64* k_buf = reinterpret_cast<i64*>(keys_a);
+            i64* d_buf = reinterpret_cast<i64*>(keys_b);
+            giant_tree_prep_kernel<<<gs, kBlock, 0, s>>>(
+                t, 0, size, vals_b, khat, rb.ext, rb.inner, k_buf, d_buf, ctl);
+            CUDA_CHECK_LAST_ERROR(giant_tree_prep_kernel);
+            tb = cub_b;
+            cuda_check(
+                cub::DeviceScan::ExclusiveSum(cub_p, tb, k_buf, k_buf, size, s),
+                "leiden: part giant-tree kpre scan");
+            tb = cub_b;
+            cuda_check(
+                cub::DeviceScan::ExclusiveSum(cub_p, tb, d_buf, d_buf, size, s),
+                "leiden: part giant-tree extpre scan");
+            giant_tree_find_fail_kernel<<<gs, kBlock, 0, s>>>(
+                0, size, vals_b, k_buf, d_buf, khat, rb.inner, S, KS, rp.lam,
+                ctl);
+            CUDA_CHECK_LAST_ERROR(giant_tree_find_fail_kernel);
+            giant_tree_scatter_kernel<<<gs, kBlock, 0, s>>>(0, vals_b, rb.r,
+                                                            ctl);
+            CUDA_CHECK_LAST_ERROR(giant_tree_scatter_kernel);
+            tmp.release();
+        }
+    }
+}
+
+inline void refine_r9_calls(i64 n, const RefineBufs& rb, int* cmap, void* cub,
+                            std::size_t cub_bytes, Control* ctl,
+                            std::vector<KernelCall>& out,
+                            int* flags_buf = nullptr) {
+    int* fbuf = flags_buf ? flags_buf : rb.tree_count;
+    const std::size_t base = out.size();
+    out.resize(base + 5);
+    out[base + 0].set(true, host_flags_kernel, dim3(grid_items(n + 1)),
+                      dim3(kBlock), 0, rb.r, n, fbuf);
+    scan_calls(&out[base + 1], ScanArray<int, int>{fbuf}, rb.cid, n + 1, cub,
+               cub_bytes);
+    out[base + 4].set(true, cmap_kernel, dim3(grid_items(n)), dim3(kBlock), 0,
+                      rb.r, rb.cid, n, cmap, ctl);
+}
+
 // PLEIDEN_R of a level with move partition S (ids < C) and volumes KS: cmap
 // and ctl->n_next without a host sync (except reading giant-tree counts when
 // n > kGiantTreeSize). `pre` (COMPACT) and R1-R8 run as one call list, R9's
@@ -891,194 +1555,18 @@ void run_refine(const i64* indptr, const int* indices, EdgeW<K> w,
                    "leiden: refine empty");
         return;
     }
-    const unsigned gi = grid_items(n);
-    const TreeClasses& tc = rp.trees;
-    const bool split_heavy = has_heavy && nnz > kHeavyRowDeg;
-    const i64 ntiles = split_heavy ? (nnz + kHeavyTile - 1) / kHeavyTile : 0;
     std::vector<KernelCall> c = std::move(pre);
-    std::size_t k = c.size();
-    c.resize(k + (split_heavy ? 24 : 16));
-    const RuntimeEdgeW rw = to_runtime_edge_w(w);
-    // rb.cid (free until R9) carries SU from R1 to R2 and rf from R5 to R7.
-    // rb.inner and rb.r (free during R2) carry heavy best_key / best_u.
-    c[k++].set(true, refine_ext_u_kernel<K>,
-               dim3(grid_occ(refine_ext_u_kernel<K>, n, kWarpsPerBlock)),
-               dim3(kBlock), 0, indptr, indices, w, khat, S, KS, n, C, C_dev,
-               rp.lam, split_heavy, rb.ext, rb.U, rb.cid, ctl);
-    if (split_heavy) {
-        c[k++].set(true, refine_ext_u_heavy_kernel,
-                   dim3(grid_occ(refine_ext_u_heavy_kernel, ntiles, 1)),
-                   dim3(kBlock), 0, indptr, indices, rw, S, n, nnz, C, C_dev,
-                   rb.ext);
-        c[k++].set(true, refine_ext_u_heavy_finish_kernel, dim3(gi),
-                   dim3(kBlock), 0, indptr, khat, S, KS, rb.ext, n, C, C_dev,
-                   rp.lam, rb.U, rb.cid);
-    }
-    c[k++].set(true, refine_choose_kernel<K>,
-               dim3(grid_occ(refine_choose_kernel<K>, n, kWarpsPerBlock)),
-               dim3(kBlock), 0, indptr, indices, w, khat, S, rb.U, rb.cid, n,
-               rp.lam, split_heavy, rb.hn, rb.root, rb.inner, rb.r);
-    if (split_heavy) {
-        c[k++].set(true, refine_choose_heavy_maxkey_kernel,
-                   dim3(grid_occ(refine_choose_heavy_maxkey_kernel, ntiles, 1)),
-                   dim3(kBlock), 0, indptr, indices, rw, khat, S, rb.U, rb.cid,
-                   n, nnz, rp.lam, rb.inner);
-        c[k++].set(true, refine_choose_heavy_minu_kernel,
-                   dim3(grid_occ(refine_choose_heavy_minu_kernel, ntiles, 1)),
-                   dim3(kBlock), 0, indptr, indices, rw, khat, S, rb.U, rb.cid,
-                   n, nnz, rp.lam, static_cast<const i64*>(rb.inner), rb.r);
-        c[k++].set(true, refine_choose_heavy_finish_kernel, dim3(gi),
-                   dim3(kBlock), 0, indptr, rb.U, n,
-                   static_cast<const i64*>(rb.inner),
-                   static_cast<const int*>(rb.r), rb.hn, rb.root);
-    }
-    c[k++].set(true, forest_chase1_kernel, dim3(gi), dim3(kBlock), 0, rb.hn, n,
-               rp.ctx_order, rb.root);
-    c[k++].set(true, forest_flip_kernel, dim3(grid_items(n + 1)), dim3(kBlock),
-               0, rb.root, n, rb.flipped, rb.tree_count, ctl);
-    c[k++].set(true, forest_chase2_kernel, dim3(gi), dim3(kBlock), 0, rb.hn,
-               rb.flipped, n, rp.ctx_order, rb.root, rb.tree_count, ctl);
-    scan_calls(&c[k], ScanArray<int, int>{rb.tree_count}, rb.tree_offset, n + 1,
-               cub, cub_bytes);
-    k += 3;
-    c[k++].set(true, tree_scatter_kernel, dim3(gi), dim3(kBlock), 0, rb.root,
-               rb.flipped, rb.tree_offset, n, rp.ctx_order, rp.trees,
-               rb.tree_count, rb.members, rb.r, rb.tree_list, rb.large_list,
-               rb.sort_keys_a, rb.sort_vals_a, rb.cid, ctl);
-    c[k++].set(true, refine_inner_kernel<K>,
-               dim3(grid_occ(refine_inner_kernel<K>, n, kWarpsPerBlock)),
-               dim3(kBlock), 0, indptr, indices, w, rb.root, rb.flipped, rb.cid,
-               rb.tree_offset, n, rp.ctx_order, split_heavy, rb.inner);
-    if (split_heavy) {
-        c[k++].set(true, refine_inner_heavy_kernel,
-                   dim3(grid_occ(refine_inner_heavy_kernel, ntiles, 1)),
-                   dim3(kBlock), 0, indptr, indices, rw, rb.root, rb.flipped,
-                   rb.cid, rb.tree_offset, n, nnz, rp.ctx_order, rb.inner);
-    }
-    // R8 classes over device-resident counts (impossible classes disabled)
-    c[k++].set(n >= 2, tree_commit_thread_kernel,
-               dim3(grid_occ(tree_commit_thread_kernel, n / 2 + 1, kBlock)),
-               dim3(kBlock), 0, rb.tree_list, rb.tree_offset, rb.members,
-               rb.flipped, khat, rb.ext, rb.inner, S, KS, rp.lam, rp.ctx_order,
-               rb.r, ctl);
-    c[k++].set(n > tc.thread, tree_commit_warp_kernel,
-               dim3(grid_rows(n / (tc.thread + 1) + 1)), dim3(kBlock), 0,
-               rb.tree_list, n, rb.tree_offset, rb.members, rb.flipped, khat,
-               rb.ext, rb.inner, S, KS, rp.lam, rp.ctx_order, rb.r, ctl);
-    c.resize(static_cast<std::size_t>(k));
+    std::size_t ends[3] = {};
+    refine_calls(indptr, indices, w, khat, S, KS, n, C, rp, rb, cub, cub_bytes,
+                 ctl, C_dev, c, ends, nnz, has_heavy);
     launch_chain(c, graph, s);
-    if (n > tc.warp) {  // trees larger than a warp can exist
-        int n_large = -1;
-        int n_giant = 0;
-        if (n > kGiantTreeSize) {
-            int counts[4] = {};
-            void* dst = pinned ? pinned : static_cast<void*>(counts);
-            cuda_check(
-                cudaMemcpyAsync(dst, ctl->tree_list_count, sizeof(counts),
-                                cudaMemcpyDeviceToHost, s),
-                "leiden: refine tree counts");
-            cuda_check(cudaStreamSynchronize(s), "leiden: refine tree sync");
-            if (pinned) std::memcpy(counts, pinned, sizeof(counts));
-            n_large = counts[kTreeLarge];
-            n_giant = counts[kTreeGiant];
-        }
-        const int seg_count =
-            n_large >= 0
-                ? n_large
-                : static_cast<int>(n / (static_cast<i64>(tc.warp) + 1));
-        if (seg_count > 0) {
-            const int* cnt = &ctl->tree_list_count[kTreeLarge];
-            auto begin = thrust::make_transform_iterator(
-                thrust::counting_iterator<int>(0),
-                LargeSegmentBegin{rb.large_list, cnt, rb.tree_offset});
-            auto end = thrust::make_transform_iterator(
-                thrust::counting_iterator<int>(0),
-                LargeSegmentEnd{rb.large_list, cnt, rb.tree_offset});
-            const int items = cub_items(n, "large-tree sort");
-            std::size_t need = 0;
-            cuda_check(cub::DeviceSegmentedSort::SortPairs(
-                           nullptr, need, rb.sort_keys_a, rb.sort_keys_b,
-                           rb.sort_vals_a, rb.sort_vals_b, items, seg_count,
-                           begin, end, s),
-                       "leiden: large-tree sort query");
-            refine_check_cub(need, cub_bytes, "the large-tree sort");
-            std::size_t tb = cub_bytes;
-            cuda_check(
-                cub::DeviceSegmentedSort::SortPairs(
-                    cub, tb, rb.sort_keys_a, rb.sort_keys_b, rb.sort_vals_a,
-                    rb.sort_vals_b, items, seg_count, begin, end, s),
-                "leiden: large-tree sort");
-            tree_commit_large_kernel<<<grid_for(seg_count, 1, kCommitBlock),
-                                       kCommitBlock, 0, s>>>(
-                rb.large_list, rb.tree_offset, rb.sort_vals_b, khat, rb.ext,
-                rb.inner, S, KS, rp.lam, rb.r, ctl);
-            CUDA_CHECK_LAST_ERROR(tree_commit_large_kernel);
-        }
-        if (n_giant > 0) {
-            // Gather (t, o, size) into rb.tree_count (free until R9).
-            giant_tree_meta_kernel<<<grid_items(n_giant), kBlock, 0, s>>>(
-                rb.large_list, n, n_giant, rb.tree_offset, rb.tree_count);
-            CUDA_CHECK_LAST_ERROR(giant_tree_meta_kernel);
-            std::vector<int> h_meta(static_cast<std::size_t>(n_giant) * 3);
-            cuda_check(cudaMemcpyAsync(h_meta.data(), rb.tree_count,
-                                       h_meta.size() * sizeof(int),
-                                       cudaMemcpyDeviceToHost, s),
-                       "leiden: giant tree meta");
-            cuda_check(cudaStreamSynchronize(s),
-                       "leiden: giant tree meta sync");
-            for (int g = 0; g < n_giant; ++g) {
-                const int t = h_meta[3 * g + 0];
-                const int o = h_meta[3 * g + 1];
-                const int size = h_meta[3 * g + 2];
-                std::size_t need = 0;
-                cuda_check(
-                    cub::DeviceRadixSort::SortPairs(
-                        nullptr, need, rb.sort_keys_a + o, rb.sort_keys_b + o,
-                        rb.sort_vals_a + o, rb.sort_vals_b + o, size, 0, 34, s),
-                    "leiden: giant-tree sort query");
-                refine_check_cub(need, cub_bytes, "the giant-tree sort");
-                std::size_t tb = cub_bytes;
-                cuda_check(
-                    cub::DeviceRadixSort::SortPairs(
-                        cub, tb, rb.sort_keys_a + o, rb.sort_keys_b + o,
-                        rb.sort_vals_a + o, rb.sort_vals_b + o, size, 0, 34, s),
-                    "leiden: giant-tree sort");
-                const unsigned gs = grid_items(size);
-                i64* k_buf = reinterpret_cast<i64*>(rb.sort_keys_a + o);
-                i64* d_buf = reinterpret_cast<i64*>(rb.sort_keys_b + o);
-                giant_tree_prep_kernel<<<gs, kBlock, 0, s>>>(
-                    t, o, size, rb.sort_vals_b, khat, rb.ext, rb.inner, k_buf,
-                    d_buf, ctl);
-                CUDA_CHECK_LAST_ERROR(giant_tree_prep_kernel);
-                tb = cub_bytes;
-                cuda_check(cub::DeviceScan::ExclusiveSum(cub, tb, k_buf, k_buf,
-                                                         size, s),
-                           "leiden: giant-tree kpre scan");
-                tb = cub_bytes;
-                cuda_check(cub::DeviceScan::ExclusiveSum(cub, tb, d_buf, d_buf,
-                                                         size, s),
-                           "leiden: giant-tree extpre scan");
-                giant_tree_find_fail_kernel<<<gs, kBlock, 0, s>>>(
-                    o, size, rb.sort_vals_b, k_buf, d_buf, khat, rb.inner, S,
-                    KS, rp.lam, ctl);
-                CUDA_CHECK_LAST_ERROR(giant_tree_find_fail_kernel);
-                giant_tree_scatter_kernel<<<gs, kBlock, 0, s>>>(
-                    o, rb.sort_vals_b, rb.r, ctl);
-                CUDA_CHECK_LAST_ERROR(giant_tree_scatter_kernel);
-            }
-        }
-    }
+    refine_large(n, khat, S, KS, rp, rb, cub, cub_bytes, ctl, s, pinned);
     // R9 (the host flags reuse tree_count)
-    std::vector<KernelCall> r9(5);
-    r9[0].set(true, host_flags_kernel, dim3(grid_items(n + 1)), dim3(kBlock), 0,
-              rb.r, n, rb.tree_count);
-    scan_calls(&r9[1], ScanArray<int, int>{rb.tree_count}, rb.cid, n + 1, cub,
-               cub_bytes);
-    r9[4].set(true, cmap_kernel, dim3(gi), dim3(kBlock), 0, rb.r, rb.cid, n,
-              cmap, ctl);
     if (tail) {
-        tail->insert(tail->end(), r9.begin(), r9.end());
+        refine_r9_calls(n, rb, cmap, cub, cub_bytes, ctl, *tail);
     } else {
+        std::vector<KernelCall> r9;
+        refine_r9_calls(n, rb, cmap, cub, cub_bytes, ctl, r9);
         launch_chain(r9, nullptr, s);
     }
 }

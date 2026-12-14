@@ -172,6 +172,22 @@ __device__ __forceinline__ void move_list_append(int* list, int* count, bool mv,
     if (pos >= 0) list[pos] = v;
 }
 
+__device__ __forceinline__ void move_list_append_packed(u64* packed, int* count,
+                                                        bool mv, int v,
+                                                        u32 res) {
+    const unsigned m = __ballot_sync(kFullMask, mv);
+    if (!m) return;
+    const int lane = threadIdx.x & (kWarp - 1);
+    const int leader = __ffs(m) - 1;
+    int base = 0;
+    if (lane == leader) base = atomicAdd(count, __popc(m));
+    base = __shfl_sync(kFullMask, base, leader);
+    if (mv)
+        packed[base + __popc(m & ((1u << lane) - 1u))] =
+            (static_cast<u64>(static_cast<u32>(v)) << 32) |
+            static_cast<u64>(res);
+}
+
 // M0: K[c] = sum of k_hat, csize[c] = |{v : P[v] == c}| for c < id_bound
 // (zeroed by the caller); resets the other csize and the deferred slots.
 template <bool kSmem>
@@ -314,6 +330,8 @@ struct MoveAct {
     int S = kNumSubrounds;
     int r = 0;
     int top = 0;  // TOP phase: every sweep all-active, no activation
+    i64 v0 = 0;   // owned row range [v0, v1); indptr is indexed by v - v0
+    i64 v1 = 0;
 
     __device__ __forceinline__ int sweep() const {
         return st->k;
@@ -363,9 +381,12 @@ __device__ __forceinline__ void move_activate_entry(
         } else if (su > t.r) {
             if (t.do_high(k) && move_activates(c, cv) &&
                 !((F.A[u >> 5] | global_load_relaxed(&F.Ap[u >> 5])) & bit) &&
-                !(atomicOr(&F.Ap[u >> 5], bit) & bit))
+                !(atomicOr(&F.Ap[u >> 5], bit) & bit) && u >= t.v0 &&
+                u < t.v1) {
+                const i64 lu = static_cast<i64>(u) - t.v0;
                 key = su * kNumClasses +
-                      degree_class(indptr[u + 1] - indptr[u], t.th);
+                      degree_class(indptr[lu + 1] - indptr[lu], t.th);
+            }
         } else if (t.do_low(k) && !(global_load_relaxed(&F.R[u >> 5]) & bit)) {
             const int old = atomicCAS(&t.slot[u], kDeferIdle, cv);
             if (old != kDeferIdle && old != cv && old != kDeferMulti)
@@ -414,9 +435,10 @@ __global__ void __launch_bounds__(kBlock)
                     act = act || sl == kDeferMulti || move_activates(P[v], sl);
                 }
             }
-            if (act) {
+            if (act && v >= t.v0 && v < t.v1) {
                 const int r = move_sub_round(ctx_move, static_cast<int>(v), S);
-                const int c = degree_class(indptr[v + 1] - indptr[v], th);
+                const i64 lv = v - t.v0;
+                const int c = degree_class(indptr[lv + 1] - indptr[lv], th);
                 key = r * kNumClasses + c;
             }
         }
@@ -437,7 +459,9 @@ struct MoveEvalBase {
     const int* csize;
     i64* dest;
     int* movers;
+    u64* packed_movers;
     i64 n;
+    i64 v0;
     double lam;
 };
 
@@ -550,8 +574,9 @@ __global__ void __launch_bounds__(kBlock, kMoveLightBlocksPerSm)
         Mult pm{0ull, 0};
         if (lane < vpw && base + lane < cnt) {
             pv = list[base + lane];
-            pb = a.indptr[pv];
-            pe = a.indptr[pv + 1];
+            const i64 lpv = static_cast<i64>(pv) - a.v0;
+            pb = a.indptr[lpv];
+            pe = a.indptr[lpv + 1];
             pd = a.P[pv];
             pk = a.khat[pv];
             pKd = a.Kc[pd];
@@ -595,11 +620,17 @@ __global__ void __launch_bounds__(kBlock, kMoveLightBlocksPerSm)
                 }
             }
         }
-        if (pv >= 0) {
-            a.dest[pv] = t.stamp_hi(k) | static_cast<u64>(res);
+        if (a.packed_movers) {
+            move_list_append_packed(a.packed_movers, t.mover_count(k),
+                                    pv >= 0 && res != static_cast<u32>(pd), pv,
+                                    res);
+        } else {
+            if (pv >= 0) {
+                a.dest[pv] = t.stamp_hi(k) | static_cast<u64>(res);
+            }
+            move_list_append(a.movers, t.mover_count(k),
+                             pv >= 0 && res != static_cast<u32>(pd), pv);
         }
-        move_list_append(a.movers, t.mover_count(k),
-                         pv >= 0 && res != static_cast<u32>(pd), pv);
     }
 }
 
@@ -633,8 +664,9 @@ __global__ void __launch_bounds__(kMoveMidBlock, 7)
         Mult pm{0ull, 0};
         if (lane < vpw && base + lane < cnt) {
             pv = list[base + lane];
-            pb = a.indptr[pv];
-            pe = a.indptr[pv + 1];
+            const i64 lpv = static_cast<i64>(pv) - a.v0;
+            pb = a.indptr[lpv];
+            pe = a.indptr[lpv + 1];
             pd = a.P[pv];
             pk = a.khat[pv];
             pKd = a.Kc[pd];
@@ -739,11 +771,17 @@ __global__ void __launch_bounds__(kMoveMidBlock, 7)
                 }
             }
         }
-        if (pv >= 0) {
-            a.dest[pv] = t.stamp_hi(k) | static_cast<u64>(res);
+        if (a.packed_movers) {
+            move_list_append_packed(a.packed_movers, t.mover_count(k),
+                                    pv >= 0 && res != static_cast<u32>(pd), pv,
+                                    res);
+        } else {
+            if (pv >= 0) {
+                a.dest[pv] = t.stamp_hi(k) | static_cast<u64>(res);
+            }
+            move_list_append(a.movers, t.mover_count(k),
+                             pv >= 0 && res != static_cast<u32>(pd), pv);
         }
-        move_list_append(a.movers, t.mover_count(k),
-                         pv >= 0 && res != static_cast<u32>(pd), pv);
     }
 }
 
@@ -807,7 +845,8 @@ __global__ void __launch_bounds__(kBlock, 3)
     __syncthreads();
     for (i64 i = blockIdx.x; i < cnt; i += gridDim.x) {
         const int v = list[i];
-        const i64 b = a.indptr[v], e = a.indptr[v + 1];
+        const i64 lv = static_cast<i64>(v) - a.v0;
+        const i64 b = a.indptr[lv], e = a.indptr[lv + 1];
         const int d = a.P[v];
         const i64 kv = a.khat[v];
         const Mult mu = make_mult(kv, a.lam);
@@ -851,7 +890,8 @@ __global__ void __launch_bounds__(kBlock, 3)
             const bool skip = s_ovf != 0;
             __syncthreads();  // every thread has read s_ovf
             if (skip) {
-                if (tid == 0) a.dest[v] = t.stamp_hi(k) | static_cast<u64>(d);
+                if (tid == 0 && !a.packed_movers)
+                    a.dest[v] = t.stamp_hi(k) | static_cast<u64>(d);
                 continue;
             }
         }
@@ -950,9 +990,16 @@ __global__ void __launch_bounds__(kBlock, 3)
         if (tid == 0) {
             const u32 res = move_decide_final(v, d, a.n, s_own, a.Kc[d], kv, mu,
                                               rg, rc, a.csize);
-            a.dest[v] = t.stamp_hi(k) | static_cast<u64>(res);
-            if (res != static_cast<u32>(d))
-                a.movers[atomicAdd(t.mover_count(k), 1)] = v;
+            if (a.packed_movers) {
+                if (res != static_cast<u32>(d))
+                    a.packed_movers[atomicAdd(t.mover_count(k), 1)] =
+                        (static_cast<u64>(static_cast<u32>(v)) << 32) |
+                        static_cast<u64>(res);
+            } else {
+                a.dest[v] = t.stamp_hi(k) | static_cast<u64>(res);
+                if (res != static_cast<u32>(d))
+                    a.movers[atomicAdd(t.mover_count(k), 1)] = v;
+            }
             s_res = res;
         }
         __syncthreads();
@@ -1069,7 +1116,8 @@ __global__ void __launch_bounds__(kBlock)
         MoveHubMeta m{};
         if (i < H) {
             const int v = list[i];
-            const i64 b = a.indptr[v], e = a.indptr[v + 1];
+            const i64 lv = static_cast<i64>(v) - a.v0;
+            const i64 b = a.indptr[lv], e = a.indptr[lv + 1];
             const i64 deg = e - b;
             nb = static_cast<int>(hub_buckets(deg, safe_cap));
             if (nb < 1) nb = 1;
@@ -1152,7 +1200,8 @@ __global__ void __launch_bounds__(kBlock)
         for (int k = tid; k < nb; k += kBlock) s_cnt[k] = 0;
         __syncthreads();
         const int v = m.v, d = m.d;
-        const i64 b = a.indptr[v], e = a.indptr[v + 1];
+        const i64 lv = static_cast<i64>(v) - a.v0;
+        const i64 b = a.indptr[lv], e = a.indptr[lv + 1];
         const i64 lo = b + static_cast<i64>(tc - m.chunk_off) * kHubChunk;
         const i64 hi = lo + kHubChunk < e ? lo + kHubChunk : e;
         i64 own = 0, oth = 0;
@@ -1225,7 +1274,8 @@ __global__ void __launch_bounds__(kBlock)
                     skip = 1;
                     meta[i].skip = 1;
                     meta[i].res = static_cast<u32>(m.d);
-                    a.dest[m.v] = t.stamp_hi(k) | static_cast<u64>(m.d);
+                    if (!a.packed_movers)
+                        a.dest[m.v] = t.stamp_hi(k) | static_cast<u64>(m.d);
                 }
             }
             s_skip = skip;
@@ -1274,7 +1324,8 @@ __global__ void __launch_bounds__(kBlock)
             continue;
         }
         const int v = m.v, nb = m.nb;
-        const i64 b = a.indptr[v], e = a.indptr[v + 1];
+        const i64 lv = static_cast<i64>(v) - a.v0;
+        const i64 b = a.indptr[lv], e = a.indptr[lv + 1];
         const i64 lo = b + static_cast<i64>(tc - m.chunk_off) * kHubChunk;
         const i64 hi = lo + kHubChunk < e ? lo + kHubChunk : e;
         int* cnt = hs.base + m.cnt_at;
@@ -1361,7 +1412,7 @@ __global__ void __launch_bounds__(kBlock, 3)
         const int* pos_c = hs.base + m.pos_c_at;
         const int* pos_off = hs.base + m.pos_w_at;
         const int v = m.v, d = m.d;
-        const i64 row_b = a.indptr[v];
+        const i64 row_b = a.indptr[static_cast<i64>(v) - a.v0];
         const u64 nb = static_cast<u64>(m.nb);
         const i64 kv = a.khat[v];
         const Mult mu = make_mult(kv, a.lam);
@@ -1509,9 +1560,16 @@ __global__ void __launch_bounds__(kBlock)
                 const u32 res = move_decide_final(
                     m.v, m.d, a.n, m.own, a.Kc[m.d], kv, mu, g, cc, a.csize);
                 meta[i].res = res;
-                a.dest[m.v] = t.stamp_hi(k) | static_cast<u64>(res);
-                if (res != static_cast<u32>(m.d))
-                    a.movers[atomicAdd(t.mover_count(k), 1)] = m.v;
+                if (a.packed_movers) {
+                    if (res != static_cast<u32>(m.d))
+                        a.packed_movers[atomicAdd(t.mover_count(k), 1)] =
+                            (static_cast<u64>(static_cast<u32>(m.v)) << 32) |
+                            static_cast<u64>(res);
+                } else {
+                    a.dest[m.v] = t.stamp_hi(k) | static_cast<u64>(res);
+                    if (res != static_cast<u32>(m.d))
+                        a.movers[atomicAdd(t.mover_count(k), 1)] = m.v;
+                }
             }
         }
         __syncthreads();
@@ -1542,7 +1600,8 @@ __global__ void __launch_bounds__(kBlock)
         }
         const int v = m.v;
         const int cv = static_cast<int>(m.res & kMoveIdMask);
-        const i64 b = a.indptr[v], e = a.indptr[v + 1];
+        const i64 lv = static_cast<i64>(v) - a.v0;
+        const i64 b = a.indptr[lv], e = a.indptr[lv + 1];
         const i64 lo = b + static_cast<i64>(tc - m.chunk_off) * kHubChunk;
         const i64 hi = lo + kHubChunk < e ? lo + kHubChunk : e;
         for (i64 j0 = lo + static_cast<i64>(wib) * kWarp; j0 < hi;
@@ -1585,6 +1644,55 @@ __global__ void __launch_bounds__(kBlock)
             v = movers[i];
             d = P[v];
             const u32 code = static_cast<u32>(dest[v]);
+            c = static_cast<int>(code & kMoveIdMask);
+            fresh = (code & kMoveFreshBit) != 0;
+            k = khat[v];
+        }
+        {
+            const unsigned m = __match_any_sync(kFullMask, d);
+            const i64 s = warp_group_sum(k, m);
+            if (d >= 0 && lane == __ffs(m) - 1) {
+                atomicAdd(reinterpret_cast<u64*>(&Kc[d]), static_cast<u64>(-s));
+                atomicSub(&csize[d], __popc(m));
+            }
+        }
+        {
+            const int ca = fresh ? -1 : c;
+            const unsigned m = __match_any_sync(kFullMask, ca);
+            const i64 s = warp_group_sum(k, m);
+            if (ca >= 0 && lane == __ffs(m) - 1) {
+                atomicAdd(reinterpret_cast<u64*>(&Kc[ca]), static_cast<u64>(s));
+                atomicAdd(&csize[ca], __popc(m));
+            }
+        }
+        if (fresh) {
+            Kc[c] = k;
+            csize[c] = 1;
+        }
+        if (v >= 0) P[v] = c;
+    }
+}
+
+// M3 (partitioned fused path): consumes packed (v << 32) | code directly,
+// eliminating part_pack_kernel, part_unpack_kernel, and random dest[] lookups.
+__global__ void __launch_bounds__(kBlock)
+    move_apply_packed_kernel(const i64* __restrict__ khat, int* __restrict__ P,
+                             i64* __restrict__ Kc, int* __restrict__ csize,
+                             const u64* __restrict__ packed, i64 cnt) {
+    const int lane = threadIdx.x & (kWarp - 1);
+    const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+    for (i64 base = static_cast<i64>(blockIdx.x) * blockDim.x +
+                    (threadIdx.x & ~(kWarp - 1));
+         base < cnt; base += stride) {
+        const i64 i = base + lane;
+        int v = -1, d = -1, c = -1;
+        bool fresh = false;
+        i64 k = 0;
+        if (i < cnt) {
+            const u64 x = packed[i];
+            v = static_cast<int>(x >> 32);
+            d = P[v];
+            const u32 code = static_cast<u32>(x);
             c = static_cast<int>(code & kMoveIdMask);
             fresh = (code & kMoveFreshBit) != 0;
             k = khat[v];
@@ -1717,6 +1825,8 @@ struct MoveRun {
 
 struct MoveLaunch {
     GraphChain* graph = nullptr;
+    bool has_hub = false;
+    MoveAct act{};
     std::vector<KernelCall> calls;  // the sweep's calls
     GraphDeps deps;                 // their graph dependencies
 };
@@ -1762,20 +1872,22 @@ inline void run_level_init(const int* P, const i64* khat, i64 n, i64 id_bound,
     CUDA_CHECK_LAST_ERROR(move_level_init_kernel);
 }
 
-inline MoveBuckets move_buckets(const MoveBufs& mb, Control* ctl, i64 n,
-                                const i64 (&class_count)[kNumClasses]) {
+inline MoveBuckets move_buckets(const MoveBufs& mb, Control* ctl, i64 n_local,
+                                const i64 (&class_count)[kNumClasses],
+                                int* lists_override = nullptr) {
     MoveBuckets B;
-    B.lists = mb.buckets;
+    B.lists = lists_override ? lists_override : mb.buckets;
     B.counts = mb.bucket_count;
     B.err = &ctl->move_err;
-    B.n = n;
+    B.n = n_local;
     i64 off = 0;
     for (int c = 0; c < kNumClasses; ++c) {
         B.off[c] = static_cast<int>(off);
         B.cap[c] = static_cast<int>(class_count[c]);
         off += class_count[c];
     }
-    if (off != n) throw std::invalid_argument("class counts must sum to n");
+    if (off != n_local)
+        throw std::invalid_argument("class counts must sum to n_local");
     return B;
 }
 
@@ -1913,13 +2025,20 @@ inline void move_launch_chunks(MoveRun& mr, MoveLaunch& ml, int first,
     }
 }
 
-// LOCAL_MOVE of a level (launch only), P ids in [0, id_bound) -> [0, 2n).
+// M0 + the sweep's kernel call table for LOCAL_MOVE; no sweeps launched yet.
+// `indptr` holds rows [v0, v1) with length n_local + 1 (n_local = v1 - v0);
+// `class_count` sums to n_local.
 template <WKind K>
-MoveRun run_local_move(const i64* indptr, const int* indices, EdgeW<K> w,
-                       const i64* khat, int* P, i64 n,
-                       const i64 (&class_count)[kNumClasses],
-                       const MoveParams& prm, const MoveBufs& mb, Control* ctl,
-                       MoveLaunch& ml, void* pinned, cudaStream_t s) {
+MoveRun prepare_local_move(const i64* indptr, const int* indices, EdgeW<K> w,
+                           const i64* khat, int* P, i64 n,
+                           const i64 (&class_count)[kNumClasses],
+                           const MoveParams& prm, const MoveBufs& mb,
+                           Control* ctl, MoveLaunch& ml, cudaStream_t s,
+                           i64 v0 = 0, i64 v1 = -1,
+                           int* buckets_override = nullptr,
+                           u64* packed_movers_override = nullptr) {
+    if (v1 < 0) v1 = n;
+    const i64 n_local = v1 - v0;
     const int S = prm.S;
     MoveRun mr;
     mr.S = S;
@@ -1932,24 +2051,28 @@ MoveRun run_local_move(const i64* indptr, const int* indices, EdgeW<K> w,
     const i64 id_bound = prm.id_bound < 0 ? n : prm.id_bound;
     if (id_bound < 1 || id_bound > n)
         throw std::invalid_argument("id_bound must be in [1, n]");
-    const MoveBuckets B = move_buckets(mb, ctl, n, class_count);
+    const MoveBuckets B =
+        move_buckets(mb, ctl, n_local, class_count, buckets_override);
     cuda_check(cudaMemsetAsync(&ctl->move_err, 0, sizeof(int), s),
                "leiden: clear move errors");
     run_level_init(P, khat, n, id_bound, mb, &ctl->move_err, s);  // M0
 
     const unsigned g_items = grid_items(n);
+    u64* packed_mv =
+        packed_movers_override ? packed_movers_override : mb.packed_send;
     MoveEval<EdgeW<K>> a{{indptr, indices, khat, P, mb.K, mb.csize, mb.dest,
-                          mb.movers, n, prm.lam},
+                          mb.movers, packed_mv, n, v0, prm.lam},
                          w};
-    // activity bitmaps in the rank buffer: R(s) = bm[s % 2], A(s) = R(s - 1)
+    // activity bitmaps: in mb.bitmaps when partitioned, else in mb.rank
     const i64 words = (n + 31) / 32;
+    u32* bm_base = mb.bitmaps ? mb.bitmaps : reinterpret_cast<u32*>(mb.rank);
     MoveState* st = reinterpret_cast<MoveState*>(mb.desc);
     MoveAct t;
     t.B = B;
     t.th = prm.th;
-    t.bm0 = reinterpret_cast<u32*>(mb.rank);
-    t.bm1 = reinterpret_cast<u32*>(mb.rank) + words;
-    t.ap = reinterpret_cast<u32*>(mb.rank) + 2 * words;
+    t.bm0 = bm_base;
+    t.bm1 = bm_base + words;
+    t.ap = bm_base + 2 * words;
     t.slot = mb.defer_slot;
     t.ctl = ctl;
     t.st = st;
@@ -1961,8 +2084,12 @@ MoveRun run_local_move(const i64* indptr, const int* indices, EdgeW<K> w,
     t.cap = prm.cap;
     t.S = S;
     t.top = prm.phase == kPhaseTop ? 1 : 0;
+    t.v0 = v0;
+    t.v1 = v1;
+    ml.act = t;
     const bool prune = move_prune(prm);
     const bool has_hub = class_count[kClassHub] > 0;
+    ml.has_hub = has_hub;
     const int per = move_sweep_per_round(has_hub);
     const int ncalls = move_sweep_calls(S, has_hub);
     MoveHubHdr* hub_hdr = reinterpret_cast<MoveHubHdr*>(mb.desc + 64);
@@ -1987,6 +2114,19 @@ MoveRun run_local_move(const i64* indptr, const int* indices, EdgeW<K> w,
         ml.deps = move_sweep_deps(S, has_hub);
     mr.state = st;
     mr.next = 0;
+    return mr;
+}
+
+// LOCAL_MOVE of a level (launch only), P ids in [0, id_bound) -> [0, 2n).
+template <WKind K>
+MoveRun run_local_move(const i64* indptr, const int* indices, EdgeW<K> w,
+                       const i64* khat, int* P, i64 n,
+                       const i64 (&class_count)[kNumClasses],
+                       const MoveParams& prm, const MoveBufs& mb, Control* ctl,
+                       MoveLaunch& ml, void* pinned, cudaStream_t s) {
+    MoveRun mr = prepare_local_move(indptr, indices, w, khat, P, n, class_count,
+                                    prm, mb, ctl, ml, s);
+    if (n == 0) return mr;
     const int first =
         std::max(1, std::min(prm.first_chunk, static_cast<int>(kSweepChunk)));
     move_launch_chunks(mr, ml, first, !prm.defer_rest, ctl, pinned, s);

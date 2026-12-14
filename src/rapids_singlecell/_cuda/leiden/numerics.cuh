@@ -486,6 +486,12 @@ __device__ __forceinline__ void global_store_relaxed(int* p, int v) {
                  : "memory");
 }
 
+__device__ __forceinline__ void global_store_relaxed_u8(unsigned char* p,
+                                                        unsigned char v) {
+    const unsigned val = v;
+    asm volatile("st.relaxed.gpu.global.b8 [%0], %1;" ::"l"(p), "r"(val));
+}
+
 // Shared-memory hash tables: int keys (-1 = free) probed linearly from
 // fmix32(key), int64 values, emptied by their reader after each row. Warp
 // table: one pre-aggregated sum per key and 32-entry chunk (plain adds).
@@ -645,5 +651,31 @@ inline unsigned grid_rows(i64 rows) {  // warp per row
 inline unsigned grid_items(i64 items) {
     return grid_for(items, kBlock);
 }
+
+inline void cpu_relax() {
+#if defined(__x86_64__) || defined(_M_X64)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#endif
+}
+
+struct RestoreDevice {
+    int previous = -1;
+    bool valid = false;
+    explicit RestoreDevice(bool strict = true) {
+        const cudaError_t err = cudaGetDevice(&previous);
+        if (err == cudaSuccess) {
+            valid = true;
+        } else if (strict) {
+            cuda_check(err, "leiden: cudaGetDevice");
+        } else {
+            cudaGetLastError();
+        }
+    }
+    ~RestoreDevice() {
+        if (valid) cudaSetDevice(previous);
+    }
+};
 
 }  // namespace leiden
