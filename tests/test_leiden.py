@@ -2198,6 +2198,32 @@ def test_initial_membership_monotonicity():
 
 
 @needs_native
+@pytest.mark.parametrize("n_iterations", [1, 2, -1])
+@pytest.mark.parametrize("n", [501, 65537], ids=["replicas", "single"])
+def test_implicit_singletons_monotonicity(n_iterations, n):
+    """Parallel moves into the hub must not lose against the implicit start."""
+    leaves = np.arange(1, 501)
+    star = sparse.csr_matrix((np.ones(leaves.size), (leaves, np.zeros_like(leaves))), shape=(n, n))
+    adj = (star + star.T).tocsr()
+    adata = AnnData(shape=(n, 0), obsp={"g": adj})
+    rsc.tl.leiden(adata, use="obsp.g", resolution=1.99, n_iterations=n_iterations, rng=0)
+    labels = adata.obs["leiden"].cat.codes.to_numpy()
+    q = _fp64_modularity(adj, labels, 1.99)
+    assert q >= _fp64_modularity(adj, np.arange(n), 1.99) - 1e-12
+    assert adata.uns["leiden"]["modularity"] == pytest.approx(q, abs=1e-12)
+
+
+@needs_native
+def test_zero_resolution_positive_bridge():
+    """A positive bridge joins the two halves even if both scores round to 1."""
+    adj = sparse.diags([1.0, 1e-18, 1.0], offsets=1, shape=(4, 4), format="csr")
+    adj = (adj + adj.T).tocsr()
+    part = native(adj, 0.0, initial_membership=[0, 0, 1, 1], n_iterations=-1)[0]
+    assert part.n_clusters == 1
+    assert part.modularity == 1.0
+
+
+@needs_native
 def test_initial_membership_with_restrict_to():
     """With restrict_to, initial_membership accepts either full n_obs or subset length."""
     adj = sparse.csr_matrix(
