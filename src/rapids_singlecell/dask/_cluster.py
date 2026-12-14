@@ -77,6 +77,8 @@ def start_cluster(
         Initial reservation as a fraction of GPU memory (e.g. `0.2`), bytes, or a string
         like `"20GB"`. A nonzero size selects RMM's pool allocator. The pool allocator
         defaults to `0.2` and the asynchronous allocator reserves nothing up front.
+        On GPUs that share system RAM, fractions for both pool sizes use the total
+        system memory available to Dask.
     max_pool_size
         Maximum pool size per worker, in the same units as `pool_size`. `"auto"` uses
         75% of GPU memory, or no limit with managed memory or when `pool_size` exceeds
@@ -103,7 +105,7 @@ def start_cluster(
         raise RuntimeError(msg)
     try:
         from dask_cuda import LocalCUDACluster
-        from dask_cuda.utils import parse_device_bytes
+        from dask_cuda.utils import has_device_memory_resource, parse_device_bytes
         from distributed import Client
     except ImportError as e:
         msg = "`rapids_singlecell.dask.start_cluster` needs `dask-cuda` (`pip install dask-cuda`)."
@@ -127,6 +129,18 @@ def start_cluster(
     _warn_if_busy(devices)
     device_indices = _selected_device_indices(devices, cluster_kwargs)
     managed = cluster_kwargs.get("rmm_managed_memory", False)
+    auto_max = max_pool_size == "auto"
+    if auto_max:
+        max_pool_size = None if managed else 0.75
+    default_pool = _POOL_SIZE
+    if not has_device_memory_resource():
+        # Dask-CUDA only accepts byte sizes when the GPU shares system RAM.
+        from distributed.system import MEMORY_LIMIT
+
+        default_pool = int(_POOL_SIZE * MEMORY_LIMIT)
+        pool_size = _shared_memory_bytes(pool_size, MEMORY_LIMIT)
+        if max_pool_size is not None:
+            max_pool_size = _shared_memory_bytes(max_pool_size, MEMORY_LIMIT)
     if (
         isinstance(pool_size, str)
         and parse_device_bytes(pool_size, device_index=device_indices[0] if device_indices else 0) is None
@@ -137,10 +151,7 @@ def start_cluster(
     if use_async and pool_size:
         msg = "An initial pool_size requires rmm_async=False."
         raise ValueError(msg)
-    initial_pool = None if use_async else pool_size or _POOL_SIZE
-    auto_max = max_pool_size == "auto"
-    if auto_max:
-        max_pool_size = None if managed else 0.75
+    initial_pool = None if use_async else pool_size or default_pool
     if initial_pool is not None and max_pool_size is not None:
         for device_index in device_indices:
             initial_bytes = parse_device_bytes(initial_pool, device_index=device_index)
@@ -197,6 +208,18 @@ def start_cluster(
             _restore_on_close(client, local_cluster, gpu_reads_config)
         cleanup.pop_all()  # the caller now owns the client and cluster
     return client
+
+
+def _shared_memory_bytes(size: float | str, total: int) -> float | str:
+    """Resolve fractions against system memory, preserving Dask-CUDA byte sizes."""
+    # Dask-CUDA treats 1 and "1" as bytes, but 1.0 and "1.0" as fractions.
+    if not isinstance(size, float) and size in (1, "1"):
+        return size
+    with suppress(TypeError, ValueError):
+        fraction = float(size)
+        if 0 < fraction <= 1:
+            return int(fraction * total)
+    return size
 
 
 def _restore_on_close(client: Client, cluster: Any, config_set: AbstractContextManager[object]) -> None:
