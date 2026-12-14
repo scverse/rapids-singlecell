@@ -5,6 +5,7 @@ import math
 import traceback
 import warnings
 from contextlib import contextmanager, nullcontext, suppress
+from functools import wraps
 from numbers import Integral, Real
 from pathlib import Path
 from threading import Lock
@@ -46,7 +47,7 @@ from ._clustering import (
 from ._utils import _use_graph
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from anndata import AnnData
 
@@ -409,21 +410,36 @@ def _validate_n_iterations(n_iterations: int, *, flavor: Literal["rsc", "cugraph
         warnings.warn(msg, UserWarning, skip_file_prefixes=_SKIP)
 
 
+def _as_finite_float(value: object) -> float | None:
+    if not isinstance(value, Real) or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
+    if out == 0.0 and value != 0:
+        raise ValueError("A nonzero resolution underflowed to zero in float64. Rescale the inputs.")
+    return out if math.isfinite(out) else None
+
+
 def _validate_resolutions(resolution: float | Sequence[float]) -> list[float]:
     resolutions = [resolution] if isinstance(resolution, Real) else list(resolution)
     if not resolutions:
         msg = "resolution must be a number or a non-empty sequence of numbers."
         raise ValueError(msg)
-    if not all(
-        isinstance(res, Real) and not isinstance(res, bool) and math.isfinite(res) and 0 <= res <= _MAX_RESOLUTION
-        for res in resolutions
-    ):
-        msg = f"resolution must be finite and in [0, 2**20], but {resolution!r} was passed."
-        raise ValueError(msg)
-    if len({f"{res}" for res in resolutions}) < len(resolutions):  # each writes the obs column f"{key}_{res}"
+    parsed: list[float] = []
+    for res in resolutions:
+        val = _as_finite_float(res)
+        if val is None or not (0 <= res <= _MAX_RESOLUTION):
+            msg = f"resolution must be finite and in [0, 2**20], but {resolution!r} was passed."
+            raise ValueError(msg)
+        # Keep 1 and 1.0 distinct in column names, but never store a
+        # non-serializable Real (e.g. Fraction) in AnnData.
+        parsed.append(int(res) if isinstance(res, Integral) else val)
+    if len({f"{res}" for res in parsed}) < len(parsed):
         msg = f"resolution must not repeat a value, but {resolution!r} was passed."
         raise ValueError(msg)
-    return resolutions
+    return parsed
 
 
 def _leiden_rsc(
@@ -449,20 +465,10 @@ def _leiden_rsc(
         raise NotImplementedError(msg)
     if n_iterations > _N_ITER_WARN:  # warned about in `leiden`
         n_iterations = -1
-    home = cp.cuda.Device().id
-    source = _input_device(adjacency)
     with _cuda_memory_errors():
-        with cp.cuda.Device(home if source is None else source):
-            csr = _as_csr(adjacency, use_weights=use_weights)
-        if source not in (None, home):
-            csr = X_to_GPU(csr, device=home)
-        n = csr.shape[0]
-        graph, info = None, {"nnz_counted": 0}
-        if csr.nnz:
-            host_input = _HOST_ZERO_COPY and source is None and _reads_host_memory(home)
-            graph, info, use_weights = _ingest(csr, use_weights=use_weights, host_input=host_input)
-        del csr
-        membership = _compact_initial_membership(initial_membership, n)
+        n, graph, info, use_weights, membership = _prepare_graph(
+            adjacency, use_weights=use_weights, initial_membership=initial_membership
+        )
     if info["nnz_counted"] == 0:
         return [
             SimpleNamespace(membership=np.arange(n, dtype=np.int32), modularity=0.0, n_clusters=n) for _ in resolutions
@@ -494,6 +500,42 @@ def _cuda_memory_errors():
 def _is_oom_error(exc: BaseException) -> bool:
     """True for memory allocation errors that may recover after cache eviction."""
     return isinstance(exc, MemoryError) or (isinstance(exc, cp.cuda.runtime.CUDARuntimeError) and exc.status == 2)
+
+
+def _retry_ingest_oom[**P, R](prepare: Callable[P, R]) -> Callable[P, R]:
+    """Retry preparation once if idle workspace was blocking graph allocations."""
+
+    @wraps(prepare)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return prepare(*args, **kwargs)
+        except (MemoryError, cp.cuda.runtime.CUDARuntimeError) as err:
+            if not _is_oom_error(err) or not _evict_device_caches(cp.cuda.Device().id):
+                raise
+            # Drop partially uploaded arrays before retrying outside the handler.
+            traceback.clear_frames(err.__traceback__)
+        return prepare(*args, **kwargs)
+
+    return wrapped
+
+
+@_retry_ingest_oom
+def _prepare_graph(adjacency, *, use_weights: bool, initial_membership):
+    """Prepare graph and membership before consuming any random seeds."""
+    home = cp.cuda.Device().id
+    source = _input_device(adjacency)
+    with cp.cuda.Device(home if source is None else source):
+        csr = _as_csr(adjacency, use_weights=use_weights)
+    if source not in (None, home):
+        csr = X_to_GPU(csr, device=home)
+    n = csr.shape[0]
+    graph, info = None, {"nnz_counted": 0}
+    if csr.nnz:
+        host_input = _HOST_ZERO_COPY and source is None and _reads_host_memory(home)
+        graph, info, use_weights = _ingest(csr, use_weights=use_weights, host_input=host_input)
+    del csr
+    membership = _compact_initial_membership(initial_membership, n)
+    return n, graph, info, use_weights, membership
 
 
 class _ArenaBlocks:
@@ -1097,6 +1139,16 @@ def _canonicalize(
     return SimpleNamespace(indptr=indptr, indices=indices, data=out_data, host=False), asymmetric_underflow
 
 
+# CuPy's float32 cast can flush subnormals to zero. A positive subnormal
+# represents its mantissa times 2**-149. Widen it without float32 arithmetic.
+_widen_weights = cp.ElementwiseKernel(
+    "uint32 bits",
+    "float64 weight",
+    "weight = bits < 0x00800000u ? (double)bits * 0x1p-149 : (double)__uint_as_float(bits);",
+    "leiden_widen_weights",
+)
+
+
 def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> SimpleNamespace:
     """A + A.T (two-operand sums: deterministic) on the device, or on the host for host input and graphs too large for cupyx."""
     host = graph.host or 2 * graph.nnz >= 2**31  # cupyx indexes up to 2 * nnz entries with int32
@@ -1109,7 +1161,7 @@ def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> SimpleName
         indices, indptr = (x.astype(cp.int32, copy=False) for x in (graph.indices, graph.indptr))
     if data.dtype == np.float32:
         if max_weight > np.finfo(np.float32).max / 2:
-            data = data.astype(np.float64)
+            data = data.astype(np.float64) if host else _widen_weights(data.view(cp.uint32))
     elif data.dtype == np.float64 and max_weight > np.finfo(np.float64).max / 2:
         # Halving keeps reciprocal sums finite and preserves modularity and
         # power-of-two fixed-point quantization (shifting s0 by +1).
