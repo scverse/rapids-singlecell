@@ -265,8 +265,13 @@ class LeidenDriver {
         : L_(L), dp_(dp), s_(s) {
     }
 
-    void set_level0(const QuantizeResult& q, i64 n, i64 nnz) {
+    void set_level0(const QuantizeResult& q, i64 n, i64 nnz, CpmWeights input) {
         q_ = q;
+        if (dp_.cpm) {
+            // Prefer the device copy if quantization already made one.
+            cpm_weights_ = input;
+            if (q.wf32) cpm_weights_.data = q.wf32;
+        }
         n_ = n;
         nnz_ = nnz;
         g0_ = LevelGraph{};
@@ -284,10 +289,18 @@ class LeidenDriver {
         g0_.heavy_rows = q.heavy_rows;
     }
 
-    // lam_hat = gamma / 2m_hat (modularity) or gamma * 2^s (CPM) and the seed.
     void set_resolution(double gamma, u32 seed) {
-        lam_ = dp_.cpm ? std::ldexp(gamma, q_.s)
-                       : gamma / static_cast<double>(q_.two_m_hat);
+        if (dp_.cpm) {
+            // Compare singleton pairs on the same integer grid as their
+            // edge weights. Flooring the penalty alone can turn a losing
+            // move into a gain. If the floor already agrees with the
+            // rounded weight, keep the fractional part for larger groups.
+            const double scaled = std::ldexp(gamma, q_.s);
+            lam_ =
+                scaled >= 1.0 ? std::max(scaled, std::round(scaled)) : scaled;
+        } else {
+            lam_ = gamma / static_cast<double>(q_.two_m_hat);
+        }
         gamma_ = gamma;
         seed_ = seed;
         s64_ = seed64(seed);
@@ -352,7 +365,7 @@ class LeidenDriver {
                 // Q_r of each replica with one copy's 2m_hat
                 run_quality(g0_.indptr, g0_.indices, g0_.runtime_w(), g0_.khat,
                             P0, n, R, Cu, two_m, gamma, L_.final_, L_.ctl, s_,
-                            g0_.nnz, g0_.heavy_rows > 0, dp_.cpm, q_.s);
+                            g0_.nnz, g0_.heavy_rows > 0, cpm_weights_);
                 const Control c = readback();
                 int best = 0;
                 for (int r = 1; r < R; ++r)
@@ -429,6 +442,7 @@ class LeidenDriver {
     DriverParams dp_;
     cudaStream_t s_;
     QuantizeResult q_;
+    CpmWeights cpm_weights_;
     LevelGraph g0_;
     i64 n_ = 0, nnz_ = 0;
     double lam_ = 0.0, gamma_ = 0.0;
@@ -552,7 +566,7 @@ class LeidenDriver {
     void launch_quality(const int* P, i64 C) {
         run_quality(g0_.indptr, g0_.indices, g0_.runtime_w(), g0_.khat, P, n_,
                     1, C, q_.two_m_hat, gamma_, L_.final_, L_.ctl, s_, g0_.nnz,
-                    g0_.heavy_rows > 0, dp_.cpm, q_.s);
+                    g0_.heavy_rows > 0, cpm_weights_);
     }
     Control quality(const int* P, i64 C) {
         launch_quality(P, C);
@@ -836,7 +850,9 @@ inline DriverResult run_leiden(const DriverInput& in, const DriverParams& dp,
                 run_quantize(in.indptr, in.indices, in.data, in.data_f32, in.n,
                              in.nnz, in.use_weights, gamma, in.info, L,
                              ClassThresholds{}, s, dp.cpm),
-                in.n, in.nnz);
+                in.n, in.nnz,
+                CpmWeights{in.data, in.data_f32, in.use_weights,
+                           in.info.n_counted == in.nnz});
             s_prev = sg;
         }
         drv.run_resolution(gamma, in.seeds[i], in.init, R, labels, r);

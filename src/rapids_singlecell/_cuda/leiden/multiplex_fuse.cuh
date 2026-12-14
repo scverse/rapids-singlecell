@@ -1321,12 +1321,38 @@ __global__ void mpx_layer_comm_terms_kernel(const u64* __restrict__ sorted_keys,
         }
         sum_out = warp_sum_rn(sum_out);
         if (k_in_raw != nullptr) sum_in = warp_sum_rn(sum_in);
-        if (lane == 0) {
+        if (lane == 0 && (sum_out > 0.0 || sum_in > 0.0)) {
             const double x = __ddiv_rn(sum_out, volume);
             const double y =
                 (k_in_raw != nullptr) ? __ddiv_rn(sum_in, volume) : x;
-            terms[c] = __dmul_rn(x, y);
+            // Key the reduction by minimum vertex, independent of community
+            // numbering. The sign bit marks active communities even when
+            // their penalty is zero (e.g. a directed source or sink).
+            const int first = static_cast<int>(sorted_keys[b] & 0xffffffffull);
+            terms[first] = -__dmul_rn(x, y);
         }
+    }
+}
+
+__global__ void __launch_bounds__(kTreeThreads)
+    mpx_layer_penalty_sum_kernel(const double* __restrict__ terms, i64 n,
+                                 double* __restrict__ out) {
+    __shared__ double smem[kTreeThreads];
+    double acc = 0.0;
+    int active = 0;
+    for (i64 i = threadIdx.x; i < n; i += kTreeThreads) {
+        const double term = terms[i];
+        if (signbit(term)) {
+            acc = __dadd_rn(acc, -term);
+            ++active;
+        }
+    }
+    const int occupied = __syncthreads_count(active > 0);
+    const int multiple = __syncthreads_or(active > 1);
+    const double sum = tree1024_finish(acc, smem);
+    if (threadIdx.x == 0) {
+        out[0] = sum;
+        out[1] = occupied == 1 && !multiple;
     }
 }
 
@@ -1374,7 +1400,18 @@ inline nb::dict run_multiplex_layer_stats(nb::handle indptr_obj,
                "k_out must be 1-D of length n");
     const int cur_dev = current_cuda_device();
     mpx_require_current_device(k_out, cur_dev, "k_out");
-    if (g.n > 0) check_ptr_alignment(k_out.data(), alignof(double), "k_out");
+    if (g.n > 0) {
+        check_ptr_alignment(k_out.data(), alignof(double), "k_out");
+        const auto dst = reinterpret_cast<std::uintptr_t>(k_out.data());
+        auto overlaps = [&](const any_ro_array& input) {
+            if (!input.size()) return false;
+            const auto src = reinterpret_cast<std::uintptr_t>(input.data());
+            return dst <= src ? src - dst < k_out.nbytes()
+                              : dst - src < input.nbytes();
+        };
+        nb_require(!overlaps(indptr) && !overlaps(indices) && !overlaps(data),
+                   "k_out must not overlap indptr, indices or data");
+    }
 
     const auto s = (cudaStream_t)stream;
     CupyStreamScope stream_scope(s);
@@ -2376,8 +2413,7 @@ inline double run_multiplex_layer_modularity(
     nb::object keys_b_o = empty(g.n, "uint64");
     nb::object cstart_o = empty(C, "int64");
     nb::object cend_o = empty(C, "int64");
-    nb::object terms_o = empty(C, "float64");
-    nb::object out_o = empty(2, "float64");
+    nb::object out_o = empty(3, "float64");
 
     auto row_l = nb::cast<nb::ndarray<double, nb::c_contig>>(row_l_o);
     auto heavy = nb::cast<nb::ndarray<int, nb::c_contig>>(heavy_o);
@@ -2386,7 +2422,6 @@ inline double run_multiplex_layer_modularity(
     auto kb = nb::cast<nb::ndarray<u64, nb::c_contig>>(keys_b_o);
     auto cstart = nb::cast<nb::ndarray<i64, nb::c_contig>>(cstart_o);
     auto cend = nb::cast<nb::ndarray<i64, nb::c_contig>>(cend_o);
-    auto terms = nb::cast<nb::ndarray<double, nb::c_contig>>(terms_o);
     auto out_buf = nb::cast<nb::ndarray<double, nb::c_contig>>(out_o);
 
     std::size_t tb = 0;
@@ -2401,7 +2436,7 @@ inline double run_multiplex_layer_modularity(
     nb::object cub_o = empty(std::max<std::size_t>(tb, 1), "uint8");
     auto cub_buf = nb::cast<nb::ndarray<std::uint8_t, nb::c_contig>>(cub_o);
 
-    double h_out[2] = {0.0, 0.0};
+    double h_out[3] = {};
     {
         nb::gil_scoped_release release;
         run_synced(s, [&] {
@@ -2449,22 +2484,27 @@ inline double run_multiplex_layer_modularity(
             mpx_find_comm_bounds_kernel<<<grid_items(g.n), kBlock, 0, s>>>(
                 dk.Current(), g.n, cstart.data(), cend.data());
             CUDA_CHECK_LAST_ERROR(mpx_find_comm_bounds_kernel);
+            // The edge sum is complete. Reuse its scratch for penalties.
+            cuda_check(cudaMemsetAsync(row_l.data(), 0, row_l.nbytes(), s),
+                       "multiplex_layer_modularity: clear penalties");
             mpx_layer_comm_terms_kernel<<<grid_rows(C), kBlock, 0, s>>>(
                 dk.Current(), cstart.data(), cend.data(), k_raw.data(),
-                k_in_ptr, C, volume, terms.data());
+                k_in_ptr, C, volume, row_l.data());
             CUDA_CHECK_LAST_ERROR(mpx_layer_comm_terms_kernel);
-            mpx_tree1024_sum_kernel<<<1, kTreeThreads, 0, s>>>(
-                terms.data(), C, out_buf.data() + 1);
-            CUDA_CHECK_LAST_ERROR(mpx_tree1024_sum_kernel);
+            mpx_layer_penalty_sum_kernel<<<1, kTreeThreads, 0, s>>>(
+                row_l.data(), g.n, out_buf.data() + 1);
+            CUDA_CHECK_LAST_ERROR(mpx_layer_penalty_sum_kernel);
 
-            cuda_check(
-                cudaMemcpyAsync(h_out, out_buf.data(), 2 * sizeof(double),
-                                cudaMemcpyDeviceToHost, s),
-                "multiplex_layer_modularity: read sums");
+            cuda_check(cudaMemcpyAsync(h_out, out_buf.data(), sizeof(h_out),
+                                       cudaMemcpyDeviceToHost, s),
+                       "multiplex_layer_modularity: read sums");
             cuda_check(cudaStreamSynchronize(s),
                        "multiplex_layer_modularity: final sync");
         });
     }
+    // If all strength is in one community, both normalized terms are
+    // exactly one. Do not amplify reduction roundoff by the layer weight.
+    if (h_out[2] != 0.0) return 1.0 - gamma;
     return (h_out[0] / volume) - gamma * h_out[1];
 }
 

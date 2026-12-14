@@ -1027,6 +1027,13 @@ __device__ __forceinline__ int mpx_comm_role(u64 round_ctx, int c) {
         fmix32(static_cast<u32>(c) ^ static_cast<u32>(round_ctx)) & 1u);
 }
 
+// Both edge weights and null penalties can involve a serial sum over
+// layers. Its roundoff bound grows with the number of terms (two per
+// directed layer). Keep the usual safety margin for short sums.
+__host__ __device__ __forceinline__ double mpx_gain_rtol(int L) {
+    return static_cast<double>(L > 64 ? L : 64) * DBL_EPSILON;
+}
+
 __device__ __forceinline__ bool mpx_gain_better(double d1, int c1, double d2,
                                                 int c2) {
     if (d1 != d2) return d1 > d2;
@@ -1398,7 +1405,7 @@ __device__ __forceinline__ bool mpx_batch_receiver_pass_scale(
                            directed);
     const double adj_d = __dsub_rn(gain, extra_pen);
     const double adj_mag = __dadd_rn(mag, extra_mag);
-    return adj_d > 64.0 * DBL_EPSILON * adj_mag;
+    return adj_d > mpx_gain_rtol(L) * adj_mag;
 }
 
 // Conservative exact-monotonic batch receiver check for non-winner donor v ->
@@ -1459,7 +1466,7 @@ __device__ __forceinline__ bool mpx_batch_move_pass_scales(
     }
     const double adj_d = __dsub_rn(prop_gain[v], extra_pen);
     const double adj_mag = __dadd_rn(prop_mag[v], extra_mag);
-    return adj_d > 64.0 * DBL_EPSILON * adj_mag;
+    return adj_d > mpx_gain_rtol(L) * adj_mag;
 }
 
 __device__ __forceinline__ bool mpx_batch_winner_half_ok(
@@ -1496,10 +1503,11 @@ __global__ void __launch_bounds__(kWarps* kWarp) mpx_move_decide_warp_kernel(
     const MpxKAcc* __restrict__ K, const double* __restrict__ K_f64,
     const int* __restrict__ K_top_v_p1, const double* __restrict__ K_top_val,
     const double* __restrict__ K_rest_f64, const int* __restrict__ csize, i64 n,
-    int L, const int* __restrict__ vlist, int n_list, int* __restrict__ prop,
-    double* __restrict__ prop_gain, double* __restrict__ prop_mag,
-    int* __restrict__ leaving_cnt, int* __restrict__ incoming_cnt,
-    int* __restrict__ touched, bool directed = false) {
+    int L, double gain_rtol, const int* __restrict__ vlist, int n_list,
+    int* __restrict__ prop, double* __restrict__ prop_gain,
+    double* __restrict__ prop_mag, int* __restrict__ leaving_cnt,
+    int* __restrict__ incoming_cnt, int* __restrict__ touched,
+    bool directed = false) {
     __shared__ int s_keys[kWarps][kSlots];
     __shared__ double s_vals[kWarps][kSlots];
     __shared__ double s_w[kWarps][kWarp];
@@ -1561,7 +1569,7 @@ __global__ void __launch_bounds__(kWarps* kWarp) mpx_move_decide_warp_kernel(
                     mpx_move_delta(vals[slot], e_s, v, s, t, cs, L, k_acc,
                                    k_norm, k_sub, K, K_f64, K_top_v_p1,
                                    K_top_val, K_rest_f64, alpha, mag, directed);
-                if (d > 64.0 * DBL_EPSILON * mag &&
+                if (d > gain_rtol * mag &&
                     (best_t < 0 || mpx_gain_better(d, t, best_d, best_t))) {
                     best_d = d;
                     best_mag = mag;
@@ -1589,8 +1597,7 @@ __global__ void __launch_bounds__(kWarps* kWarp) mpx_move_decide_warp_kernel(
                 const double d_emp = mpx_move_delta(
                     0.0, e_s, v, s, -1, cs, L, k_acc, k_norm, k_sub, K, K_f64,
                     K_top_v_p1, K_top_val, K_rest_f64, alpha, mag, directed);
-                if (d_emp > 64.0 * DBL_EPSILON * mag &&
-                    (best_t < 0 || d_emp > best_d)) {
+                if (d_emp > gain_rtol * mag && (best_t < 0 || d_emp > best_d)) {
                     int t_emp = -1;
                     if (csize[v] == 0)
                         t_emp = static_cast<int>(v);
@@ -1772,7 +1779,7 @@ __global__ void mpx_move_decide_hub_block_kernel(
             const double d = mpx_move_delta(
                 u_w[i], e_s, v, s, t, cs, L, k_acc, k_norm, k_sub, K, K_f64,
                 K_top_v_p1, K_top_val, K_rest_f64, alpha, mag, directed);
-            if (d > 64.0 * DBL_EPSILON * mag &&
+            if (d > mpx_gain_rtol(L) * mag &&
                 (best_t < 0 || mpx_gain_better(d, t, best_d, best_t))) {
                 best_d = d;
                 best_mag = mag;
@@ -1808,7 +1815,7 @@ __global__ void mpx_move_decide_hub_block_kernel(
                 const double d_emp = mpx_move_delta(
                     0.0, e_s, v, s, -1, cs, L, k_acc, k_norm, k_sub, K, K_f64,
                     K_top_v_p1, K_top_val, K_rest_f64, alpha, mag, directed);
-                if (d_emp > 64.0 * DBL_EPSILON * mag &&
+                if (d_emp > mpx_gain_rtol(L) * mag &&
                     (best_t < 0 || d_emp > best_d)) {
                     int t_emp = -1;
                     if (csize[v] == 0)
@@ -2670,8 +2677,9 @@ inline std::pair<i64, i64> mpx_local_move(
                     <<<grid_rows(n_norm), kBlock, 0, s>>>(
                         indptr, indices, data, k_acc, k_norm, k_sub, alpha, P,
                         K, K_f64, K_top_v_p1, K_top_val, K_rest_f64, csize, n,
-                        L, normal_list, n_norm, prop, prop_gain, prop_mag,
-                        leaving_cnt, incoming_cnt, touched, directed);
+                        L, mpx_gain_rtol(L), normal_list, n_norm, prop,
+                        prop_gain, prop_mag, leaving_cnt, incoming_cnt, touched,
+                        directed);
                 CUDA_CHECK_LAST_ERROR(mpx_move_decide_warp_kernel);
             }
             if (n_wide > 0) {
@@ -2681,8 +2689,8 @@ inline std::pair<i64, i64> mpx_local_move(
                        kMpxWideBlock, 0, s>>>(
                         indptr, indices, data, k_acc, k_norm, k_sub, alpha, P,
                         K, K_f64, K_top_v_p1, K_top_val, K_rest_f64, csize, n,
-                        L, wide_list, n_wide, prop, prop_gain, prop_mag,
-                        leaving_cnt, incoming_cnt, touched, directed);
+                        L, mpx_gain_rtol(L), wide_list, n_wide, prop, prop_gain,
+                        prop_mag, leaving_cnt, incoming_cnt, touched, directed);
                 CUDA_CHECK_LAST_ERROR(mpx_move_decide_warp_kernel);
             }
             if (n_hub > 0) {

@@ -317,7 +317,9 @@ __global__ void __launch_bounds__(kTreeThreads)
 __global__ void mpx_comm_pen_kernel(const MpxKAcc* __restrict__ K,
                                     const double* __restrict__ K_f64,
                                     const double* __restrict__ alpha, i64 C,
-                                    int L, double* __restrict__ pen_out,
+                                    int L, const u64* __restrict__ sorted,
+                                    const i64* __restrict__ cstart,
+                                    double* __restrict__ pen_out,
                                     bool directed = false) {
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 c = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; c < C;
@@ -347,7 +349,10 @@ __global__ void mpx_comm_pen_kernel(const MpxKAcc* __restrict__ K,
                 acc = __dadd_rn(acc, __dmul_rn(alpha[l], __dmul_rn(kl, kl)));
             }
         }
-        pen_out[c] = acc;
+        // A move in another layer can reorder size-ranked labels. Sum
+        // unchanged communities in the same order, keyed by first vertex.
+        const u32 first = static_cast<u32>(sorted[cstart[c]]);
+        pen_out[first] = acc;
     }
 }
 
@@ -359,8 +364,6 @@ inline double mpx_compute_quality(const i64* indptr, const int* indices,
                                   cudaStream_t s, bool directed = false) {
     if (n <= 0 || C <= 0) return 0.0;
     double* row_l = ws.f64_a.as<double>(static_cast<std::size_t>(n));
-    double* pen_c =
-        ws.f64_b.as<double>(static_cast<std::size_t>(std::max<i64>(C, 2)));
     double* out2 = ws.ext_v.as<double>(2);
     MpxKAcc* K = ws.K.as<MpxKAcc>(static_cast<std::size_t>(C) * L);
     double* K_f64 = has_subfloor
@@ -393,13 +396,19 @@ inline double mpx_compute_quality(const i64* indptr, const int* indices,
                    "mpx_compute_quality: zero E");
     }
 
-    mpx_compute_K_from_P(n, L, C, P, k_acc, K, nullptr, ws, s, nullptr, nullptr,
+    // Reuse the edge buffer once its reduction is queued on this stream.
+    cuda_check(cudaMemsetAsync(row_l, 0,
+                               static_cast<std::size_t>(n) * sizeof(double), s),
+               "mpx_compute_quality: clear penalties");
+    u64* sorted = nullptr;
+    i64* cstart = nullptr;
+    mpx_compute_K_from_P(n, L, C, P, k_acc, K, nullptr, ws, s, &sorted, &cstart,
                          nullptr, has_subfloor ? k_sub : nullptr, K_f64,
                          nullptr, false);
-    mpx_comm_pen_kernel<<<grid_items(C), kBlock, 0, s>>>(K, K_f64, alpha, C, L,
-                                                         pen_c, directed);
+    mpx_comm_pen_kernel<<<grid_items(C), kBlock, 0, s>>>(
+        K, K_f64, alpha, C, L, sorted, cstart, row_l, directed);
     CUDA_CHECK_LAST_ERROR(mpx_comm_pen_kernel);
-    mpx_tree1024_sum_kernel<<<1, kTreeThreads, 0, s>>>(pen_c, C, out2 + 1);
+    mpx_tree1024_sum_kernel<<<1, kTreeThreads, 0, s>>>(row_l, n, out2 + 1);
     CUDA_CHECK_LAST_ERROR(mpx_tree1024_sum_kernel);
 
     double h_out[2] = {0.0, 0.0};
@@ -1445,6 +1454,11 @@ inline nb::tuple run_multiplex_leiden(
     std::vector<i64> h_ip;
     std::vector<cudaStream_t> init_producer_streams;
     if (!init_labels.is_none()) {
+        // Allow strided int32 inputs, but never let a layout conversion
+        // narrow distinct labels to the same community.
+        nb::ndarray<const int32_t> raw_init;
+        nb_require(nb::try_cast(init_labels, raw_init, /*convert=*/false),
+                   "init_labels must have dtype int32");
         init_arr_owner.emplace(mpx_cast_ndarray_track_gpu_convert<
                                nb::ndarray<const int32_t, nb::c_contig>>(
             init_labels, cur_dev, init_producer_streams, "init_labels"));

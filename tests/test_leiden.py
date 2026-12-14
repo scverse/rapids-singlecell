@@ -5,6 +5,7 @@ import sys
 import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 from threading import Barrier, Event
 from types import SimpleNamespace
 
@@ -1907,6 +1908,16 @@ def test_duplicate_large_fp64_self_loops(device):
 
 
 @needs_native
+def test_gpu_widening_preserves_positive_edges():
+    """The large second weight requires double precision for A + A.T."""
+    data = np.array([1e-40, 3e38], dtype=np.float32)
+    a = sparse.csr_matrix((data, ([0, 2], [1, 3])), shape=(4, 4))
+    with pytest.warns(UserWarning, match="not symmetric"):
+        part = native(cpx_sparse.csr_matrix(a), 0.0)[0]
+    np.testing.assert_array_equal(part.membership, [0, 0, 1, 1])
+
+
+@needs_native
 @pytest.mark.parametrize("use_weights", [True, False])
 def test_gpu_fp32_subnormal_edges_preserved(use_weights):
     """Positive FP32 subnormal edges are not flushed to zero on GPU."""
@@ -2463,6 +2474,36 @@ def test_arena_blocks(monkeypatch, request):
 
 
 @needs_native
+@pytest.mark.parametrize("cached", [True, False])
+def test_ingest_oom_retries_only_after_eviction(monkeypatch, cached):
+    device = cp.cuda.Device().id
+    monkeypatch.setattr(_leiden, "_HOST_ZERO_COPY", False)
+    monkeypatch.setattr(_leiden, "_WORKSPACE_CACHE", {})
+    monkeypatch.setattr(_leiden, "_ARENA_CACHE", {})
+    if cached:
+        _leiden._WORKSPACE_CACHE[device] = cp.empty(32, dtype=cp.uint8)
+    upload = _leiden._to_device
+    attempts = []
+
+    def upload_with_oom(csr):
+        if not attempts:
+            partial = cp.empty(32, dtype=cp.uint8)
+            attempts.append(weakref.ref(partial))
+            raise cp.cuda.memory.OutOfMemoryError(1024, 0)
+        assert device not in _leiden._WORKSPACE_CACHE
+        assert attempts[0]() is None
+        return upload(csr)
+
+    monkeypatch.setattr(_leiden, "_to_device", upload_with_oom)
+    graph = _graph("rings")
+    if cached:
+        assert native(graph, 0.0)[0].n_clusters == 1
+    else:
+        with pytest.raises(MemoryError):
+            native(graph, 0.0)
+
+
+@needs_native
 @pytest.mark.parametrize("site", ["resize", "fresh"])
 def test_workspace_oom_evicts_idle_arena_and_retries(monkeypatch, site):
     """Workspace OOM drops idle arena blocks and retries once at both allocation sites."""
@@ -2870,6 +2911,94 @@ def test_leiden_cpm_star_preserves_singleton_quality(n_iterations):
 
 
 @needs_native
+@pytest.mark.parametrize("warm_start", [False, True])
+def test_leiden_cpm_near_threshold_uses_input_weights(warm_start):
+    # Rounding edge weights while flooring the penalty would make every
+    # pair appear profitable even though only the first pair improves CPM.
+    n = 2**16
+    gamma = 0.9
+    weights = np.full(n, gamma - 2**-34)
+    weights[:2] = gamma + 1e-6
+    ids = np.arange(n, dtype=np.int32)
+    graph = sparse.csr_matrix((weights, ids ^ 1, np.arange(n + 1)), shape=(n, n))
+    adata = AnnData(shape=(n, 0), obsp={"g": graph})
+    if warm_start:
+        ids[1] = ids[0]  # The first edge alone is profitable.
+    rsc.tl.leiden(
+        adata,
+        use="obsp.g",
+        resolution=gamma,
+        objective_function="cpm",
+        initial_membership=ids if warm_start else None,
+        rng=0,
+    )
+    labels = adata.obs["leiden"].cat.codes.to_numpy()
+    joined = labels[::2] == labels[1::2]
+    assert joined[0] and joined.sum() == 1
+    assert adata.uns["leiden"]["modularity"] == pytest.approx(weights[0] - gamma, abs=1e-15)
+
+
+@needs_native
+@pytest.mark.parametrize("use_weights", [True, False])
+def test_leiden_cpm_missing_pair_and_ignored_entries(use_weights):
+    # The path has two edges, one stored zero pair, and three self-loops.
+    data = np.array([4.0, 2.0, 0.0, 2.0, 4.0, 3.0, 0.0, 3.0, 4.0])
+    graph = sparse.csr_matrix((data, np.tile(np.arange(3), 3), np.arange(0, 10, 3)), shape=(3, 3))
+    adata = AnnData(shape=(3, 0), obsp={"g": graph})
+    rsc.tl.leiden(adata, use="obsp.g", resolution=0.25, objective_function="cpm", use_weights=use_weights, rng=0)
+    assert adata.obs["leiden"].nunique() == 1
+    assert adata.uns["leiden"]["modularity"] == (5.0 if use_weights else 2.0) - 0.25 * 3
+
+
+@needs_native
+@pytest.mark.parametrize("self_loops", [False, True])
+def test_leiden_cpm_zero_resolution_total_weight(self_loops):
+    # With no ignored entries, direct summation should agree with the
+    # upper-triangle path even when doubling an edge would overflow float32.
+    w = np.finfo(np.float32).max
+    graph = sparse.csr_matrix(([w, w, w / 2, w / 2], ([0, 1, 2, 3], [1, 0, 3, 2])), shape=(4, 4), dtype=np.float32)
+    if self_loops:
+        graph.setdiag(w)
+    for a in (graph, cpx_sparse.csr_matrix(graph)):
+        part = native(a, 0.0, objective_function="cpm")[0]
+        assert part.modularity == float(w) * 1.5
+        assert part.n_clusters == 2
+
+
+@needs_native
+@pytest.mark.parametrize("use_weights", [True, False])
+def test_leiden_cpm_tiled_hubs(use_weights):
+    # Two high-degree rows overlap a tile. The leaf edge also contributes
+    # to the ordinary row reduction. All vertices are in one community.
+    n = 5002
+    leaves = np.arange(2, n)
+    row = np.repeat([0, 1], leaves.size)
+    data = np.repeat([0.75, 1.5], leaves.size)
+    links = sparse.csr_matrix((data, (row, np.tile(leaves, 2))), shape=(n, n))
+    links += sparse.csr_matrix(([0.5], ([2], [3])), shape=(n, n))
+    graph = (links + links.T).tocsr()
+    gamma = 2.0**-16
+    observed = links.sum() if use_weights else links.nnz
+    expected = observed - gamma * (n * (n - 1) // 2)
+    for a in (graph, cpx_sparse.csr_matrix(graph)):
+        part = native(
+            a, gamma, initial_membership=np.zeros(n, dtype=np.int32), use_weights=use_weights, objective_function="cpm"
+        )[0]
+        assert part.n_clusters == 1
+        assert part.modularity == expected
+
+
+@needs_native
+def test_leiden_cpm_finite_quality_at_float64_limit():
+    # Rounding each edge up by one ulp would overflow the total.
+    limit = np.finfo(float).max
+    graph = sparse.csr_matrix((np.full(64, limit / 32), np.arange(64) ^ 1, np.arange(65)), shape=(64, 64))
+    adata = AnnData(shape=(64, 0), obsp={"g": graph})
+    rsc.tl.leiden(adata, use="obsp.g", resolution=0.0, objective_function="cpm", rng=0)
+    assert adata.uns["leiden"]["modularity"] == limit
+
+
+@needs_native
 def test_leiden_cpm_rejects_unrepresentable_quality():
     # Canonical, symmetric weights require no rescaling during input preparation.
     edge = sparse.csr_matrix([[0.0, 1e308], [1e308, 0.0]])
@@ -2992,3 +3121,25 @@ def test_leiden_cpm_unweighted_init_restrict_and_empty():
     rsc.tl.leiden(empty, flavor="rsc", use="obsp.connectivities", resolution=0.5, objective_function="cpm", rng=0)
     assert empty.obs["leiden"].nunique() == 5
     assert empty.uns["leiden"]["modularity"] == 0.0
+
+
+@needs_native
+@pytest.mark.parametrize("sweep", [True, False])
+def test_fraction_resolution_serializable(tmp_path, sweep):
+    graph = _graph("rings")
+    adata = AnnData(shape=(graph.shape[0], 0), obsp={"g": graph})
+    resolution = [Fraction(1, 3), Fraction(1, 2)] if sweep else Fraction(1, 2)
+    rsc.tl.leiden(adata, use="obsp.g", resolution=resolution)
+    expected = [1 / 3, 0.5] if sweep else 0.5
+    assert adata.uns["leiden"]["params"]["resolution"] == expected
+    assert list(adata.obs) == ([f"leiden_{1 / 3}", "leiden_0.5"] if sweep else ["leiden"])
+    adata.write_h5ad(tmp_path / "out.h5ad")
+
+
+def test_fraction_resolution_validation():
+    with pytest.raises(ValueError, match="finite"):
+        _leiden._validate_resolutions(2**20 + Fraction(1, 2**50))
+    with pytest.raises(ValueError, match="underflow"):
+        _leiden._validate_resolutions(Fraction(1, 10**330))
+    with pytest.raises(ValueError, match="repeat"):
+        _leiden._validate_resolutions([Fraction(1, 2), 0.5])

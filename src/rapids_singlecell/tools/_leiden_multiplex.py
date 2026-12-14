@@ -33,6 +33,7 @@ from ._leiden import (
     _memory_kind,
     _nonzero_mask,
     _reads_host_memory,
+    _retry_ingest_oom,
     _size_ordered_codes,
     _to_device,
 )
@@ -203,6 +204,7 @@ def _ingest_directed_csr(
     return graph, info, use_weights, scale_exp
 
 
+@_retry_ingest_oom
 def _ingest_layer(
     adjacency: Any,
     *,
