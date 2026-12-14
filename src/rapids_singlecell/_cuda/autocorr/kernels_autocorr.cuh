@@ -1,13 +1,14 @@
 #pragma once
 
 #include <cuda_runtime.h>
-#include <cfloat>
+#include <cub/block/block_reduce.cuh>
 
 // Permuting the rows of W permutes its spatial lag z and row sums r.
 // Moran uses sum_i x_i (z_pi(i) - z_i) with z = W (x - mean).
 // Geary uses the uncentered lag and also needs sum_i x_i^2 (r_pi(i) - r_i)
 // for nonuniform row sums.
 
+constexpr int AUTOCORR_BLOCK = 256;
 constexpr int AUTOCORR_ROUNDS = 6;
 constexpr int AUTOCORR_BATCH = 16;
 
@@ -172,11 +173,22 @@ __global__ void autocorr_normalize_kernel(const P* indptr, const T* weights,
     }
 }
 
+// Sum the translated expression in a fixed order for Moran permutations.
+// TwoSum carries the rounding error through both local and block reductions.
+struct AutocorrAdd {
+    __device__ double2 operator()(double2 a, double2 b) const {
+        const double sum = a.x + b.x;
+        const double v = sum - a.x;
+        const double error = (a.x - (sum - v)) + (b.x - v);
+        return make_double2(sum, (a.y + b.y) + error);
+    }
+};
+
 // Preserve structural zeros. Fully nonzero genes use the first value as
 // origin to retain small variations on large expression offsets.
 template <typename T>
-__global__ void autocorr_offsets_kernel(const T* x, int n, int n_genes,
-                                        T* out) {
+__global__ void autocorr_offsets_kernel(const T* x, int n, int n_genes, T* out,
+                                        double* center_sums) {
     const int g = blockIdx.x;
     T offset = x[g];
     for (long long start = 0; offset != 0 && start < n; start += blockDim.x) {
@@ -184,11 +196,28 @@ __global__ void autocorr_offsets_kernel(const T* x, int n, int n_genes,
         if (__syncthreads_or(i < n && x[i * n_genes + g] == 0)) offset = 0;
     }
     if (threadIdx.x == 0) out[g] = offset;
+    if (!center_sums) return;
+
+    using Reduce = cub::BlockReduce<double2, AUTOCORR_BLOCK>;
+    __shared__ Reduce::TempStorage temp;
+    double2 sum = {};
+    for (long long i = threadIdx.x; i < n; i += blockDim.x) {
+        const double v = (double)x[i * n_genes + g] - offset;
+        sum = AutocorrAdd{}(sum, make_double2(v, 0));
+    }
+    sum = Reduce(temp).Reduce(sum, AutocorrAdd{});
+    if (threadIdx.x == 0) {
+        // Renormalize the pair so its first component is the rounded sum.
+        sum = AutocorrAdd{}(make_double2(sum.x, 0), make_double2(sum.y, 0));
+        center_sums[g] = sum.x;
+        center_sums[n_genes + g] = sum.y;
+    }
 }
 
 // A warp spans 32 genes of one cell. Compute the observed numerator
 // directly from the edges. Only permutation tests need a stored spatial lag.
-template <typename T, typename P, bool GEARY, bool SAVE_LAG>
+template <typename T, typename P, bool GEARY, bool SAVE_LAG,
+          bool CENTER = false>
 __global__ void autocorr_observed_kernel(
     const P* __restrict__ indptr, const int* __restrict__ indices,
     const T* __restrict__ weights, const T* __restrict__ x,
@@ -201,25 +230,37 @@ __global__ void autocorr_observed_kernel(
     double s[4] = {};
     if (gene < n_genes) {
         const double offset = offsets[gene];
+        const double sum_x = CENTER ? stats[4 * n_genes + gene] : 0;
+        const double sum_err = CENTER ? stats[5 * n_genes + gene] : 0;
         for (long long i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; i < n;
              i += warps) {
             const double v = x[i * n_genes + gene] - offset;
             const auto score_neighbors = [&](double origin) {
-                double lag = 0;
+                double lag = 0, centered = 0;
                 for (P e = indptr[i]; e < indptr[i + 1]; ++e) {
                     const double other =
                         x[(long long)indices[e] * n_genes + gene] - origin;
                     const double w = weights[e];
                     if constexpr (SAVE_LAG || !GEARY) lag += w * other;
+                    if constexpr (CENTER) {
+                        // Compute n*x - sum(x) before dividing, retaining the
+                        // rounding errors of both the product and the sum.
+                        const double scaled = __dmul_rn(n, other);
+                        const double err = __fma_rn(n, other, -scaled);
+                        const double delta = (scaled - sum_x) + (err - sum_err);
+                        // Rounding before addition lets opposite terms cancel.
+                        centered += __dmul_rn(w, delta);
+                    }
                     if constexpr (GEARY)
                         s[3] += w * ((v - other) * (v - other));
                 }
+                if constexpr (SAVE_LAG)
+                    z[i * n_genes + gene] = CENTER ? centered / n : lag;
                 return lag;
             };
             // A zero origin skips an FP64 subtraction on every edge.
             const double lag =
                 offset == 0 ? score_neighbors(0.0) : score_neighbors(offset);
-            if constexpr (SAVE_LAG) z[i * n_genes + gene] = lag;
             s[0] += v;
             s[1] += v * v;
             if constexpr (!GEARY) {
@@ -237,30 +278,6 @@ __global__ void autocorr_observed_kernel(
     if (threadIdx.x < 4 * 32 && gene < n_genes)
         atomicAdd(&stats[(threadIdx.x / 32) * n_genes + gene],
                   block_sums[threadIdx.x]);
-}
-
-// Center once before shuffling. Reducing the lag and its mean correction
-// separately for each permutation can break exact ties through cancellation.
-__global__ void autocorr_center_lag_kernel(const double* row,
-                                           const double* stats, int n,
-                                           int n_genes, double* lag) {
-    const int gene = blockIdx.z * 32 + (threadIdx.x & 31);
-    if (gene >= n_genes) return;
-    const int warps = blockDim.x / 32;
-    const int stride = gridDim.x * warps;
-    const double mean = stats[gene] / n;
-    // Same launch as observed: thread-local sum, then block and global adds.
-    // RMS bounds mean absolute expression even for signed, zero-mean genes.
-    const int depth = (n - 1) / stride + 1 + warps + gridDim.x;
-    const double mean_error =
-        depth * DBL_EPSILON * sqrt(stats[n_genes + gene] / n);
-    for (long long i = blockIdx.x * warps + threadIdx.x / 32; i < n;
-         i += stride) {
-        const long long index = i * n_genes + gene;
-        const double centered = lag[index] - row[i] * mean;
-        lag[index] =
-            fabs(centered) <= fabs(row[i]) * mean_error ? 0.0 : centered;
-    }
 }
 
 // sum w, sum w^2 and sum_ij w_ij w_ji of a canonical CSR matrix (sorted,

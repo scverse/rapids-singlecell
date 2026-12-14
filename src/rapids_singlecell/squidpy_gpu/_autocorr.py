@@ -149,7 +149,9 @@ def _block_scores(expression, graph, row_weights, col_weights, keys, *, total, u
     stream = cp.cuda.get_current_stream().ptr
     # Keep the accumulated lag in float64 so rounding does not break permutation ties.
     lag = None if keys is None else cp.empty(expression.shape, dtype=cp.float64)
-    stats = cp.zeros((4, n_genes))
+    center_lag = lag is not None and not geary and not uniform
+    # Keep the compensated sums for centering separate from the observed statistics.
+    stats = cp.zeros((6 if center_lag else 4, n_genes))
     offsets = cp.empty(n_genes, dtype=expression.dtype)
     # Permute W(x - mean) directly for Moran. With equal row sums the
     # correction is constant and cancels in every lag difference.
@@ -162,10 +164,10 @@ def _block_scores(expression, graph, row_weights, col_weights, keys, *, total, u
         lag=lag,
         stats=stats,
         geary=geary,
-        center_lag=lag is not None and not geary and not uniform,
+        center_lag=center_lag,
         stream=stream,
     )
-    sum_x, sum_x2, weighted_x, numerator = stats
+    sum_x, sum_x2, weighted_x, numerator = stats[:4]
     mean = sum_x / n_cells
     sum_squared_deviations = sum_x2 - mean * sum_x
     if geary:

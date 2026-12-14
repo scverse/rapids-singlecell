@@ -8,8 +8,6 @@
 
 using namespace nb::literals;
 
-constexpr int AUTOCORR_BLOCK = 256;
-
 static unsigned int gene_warps(size_t n_genes) {
     nb_require(n_genes > 0 && n_genes <= 32ULL * max_grid_dim_z(),
                "gene block width exceeds CUDA launch limits");
@@ -152,7 +150,8 @@ void def_graph_ops(nb::module_& m) {
                     indices.size() == weights.size() &&
                     row.size() == (size_t)n && col.size() == (size_t)n &&
                     offsets.size() == (size_t)n_genes &&
-                    (!lag || lag->size() == x.size()) && stats.shape(0) == 4 &&
+                    (!lag || lag->size() == x.size()) &&
+                    stats.shape(0) == (size_t)(center_lag ? 6 : 4) &&
                     stats.shape(1) == (size_t)n_genes,
                 "observed: expression, graph and gene statistics must match");
             nb_require(!center_lag || (lag && !geary),
@@ -162,26 +161,22 @@ void def_graph_ops(nb::module_& m) {
                 strided_grid((long long)n * 32, AUTOCORR_BLOCK), 16LL * n_sm);
             autocorr_offsets_kernel<<<n_genes, AUTOCORR_BLOCK, 0,
                                       (cudaStream_t)stream>>>(
-                x.data(), n, n_genes, offsets.data());
+                x.data(), n, n_genes, offsets.data(),
+                center_lag ? stats.data() + 4 * n_genes : nullptr);
             CUDA_CHECK_LAST_ERROR(autocorr_offsets_kernel);
-            const auto kernel =
+            auto kernel =
                 geary ? (lag ? autocorr_observed_kernel<T, P, true, true>
                              : autocorr_observed_kernel<T, P, true, false>)
                       : (lag ? autocorr_observed_kernel<T, P, false, true>
                              : autocorr_observed_kernel<T, P, false, false>);
+            if (center_lag)
+                kernel = autocorr_observed_kernel<T, P, false, true, true>;
             kernel<<<dim3(grid, 1, warps), AUTOCORR_BLOCK, 0,
                      (cudaStream_t)stream>>>(
                 indptr.data(), indices.data(), weights.data(), x.data(),
                 row.data(), col.data(), offsets.data(), n, n_genes,
                 lag ? lag->data() : nullptr, stats.data());
             CUDA_CHECK_LAST_ERROR(autocorr_observed_kernel);
-            if (center_lag) {
-                autocorr_center_lag_kernel<<<dim3(grid, 1, warps),
-                                             AUTOCORR_BLOCK, 0,
-                                             (cudaStream_t)stream>>>(
-                    row.data(), stats.data(), n, n_genes, lag->data());
-                CUDA_CHECK_LAST_ERROR(autocorr_center_lag_kernel);
-            }
         },
         "indptr"_a.noconvert(), "indices"_a.noconvert(),
         "weights"_a.noconvert(), "x"_a.noconvert(), "row"_a.noconvert(),
