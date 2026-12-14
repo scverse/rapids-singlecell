@@ -1439,6 +1439,41 @@ def test_longdouble_weights_validated_before_narrowing():
 
 
 @needs_native
+@pytest.mark.parametrize("dtype", [np.int32, np.uint32, np.int64])
+@pytest.mark.parametrize("fmt", ["host_csr", "host_csc", "device_csr", "device_csc", "device_dense"])
+def test_wide_integer_weights_preserve_precision(dtype, fmt):
+    """32- and 64-bit integer weights widen to float64 so >24-bit values are exact."""
+    w = 2**24
+    rows = np.array([0, 1, 2, 3], dtype=np.int32)
+    cols = np.array([1, 0, 3, 2], dtype=np.int32)
+    vals = np.array([w + 1, w, w, w], dtype=dtype)
+    ref_csr = sparse.csr_matrix((vals.astype(np.float64), (rows, cols)), shape=(4, 4))
+    with pytest.warns(UserWarning, match="not symmetric"):
+        expected = native(ref_csr, 4.0, seed=0)
+
+    host_csr = sparse.csr_matrix((vals, (rows, cols)), shape=(4, 4))
+    if fmt == "host_csr":
+        mat = host_csr
+    elif fmt == "host_csc":
+        mat = host_csr.tocsc()
+    elif fmt == "device_csr":
+        mat = cpx_sparse.csr_matrix(ref_csr)
+        mat.data = cp.asarray(host_csr.data)
+    elif fmt == "device_csc":
+        host_csc = host_csr.tocsc()
+        mat = cpx_sparse.csc_matrix(ref_csr.tocsc())
+        mat.data = cp.asarray(host_csc.data)
+    else:
+        mat = cp.asarray(host_csr.toarray())
+
+    assert _leiden._as_csr(mat, use_weights=True).dtype == np.float64
+    assert _leiden._as_csr(mat, use_weights=False).dtype == np.float32
+    with pytest.warns(UserWarning, match="not symmetric"):
+        got = native(mat, 4.0, seed=0)
+    assert_same(got, expected)
+
+
+@needs_native
 @pytest.mark.parametrize("device", [False, True])
 def test_non_canonical_input(device):
     """Unsorted rows and duplicate entries (as stored) give the result of the
@@ -2124,6 +2159,68 @@ def test_initial_membership(adata_neighbors):
     assert warm(codes)[0].modularity >= start.modularity
     assert_same(warm(codes), warm(start.membership))
     assert_same(warm(codes), warm(cp.asarray(start.membership)))
+
+
+@needs_native
+def test_initial_membership_monotonicity():
+    """Warm start and multi-iteration runs never regress below the connected baseline Q."""
+    adj = sparse.csr_matrix(
+        ([2.0, 2.0, 3.0, 3.0, 2.0, 2.0], ([0, 2, 1, 2, 2, 3], [2, 0, 2, 1, 3, 2])),
+        shape=(4, 4),
+        dtype=np.float64,
+    )
+    init = np.array([0, 1, 1, 2], dtype=np.int32)
+    q_init = _fp64_modularity(adj, init, 1.3)
+    prev_q = q_init
+    for n_iterations in (1, 2, -1):
+        part = native(adj, 1.3, seed=336826, n_iterations=n_iterations, initial_membership=init)[0]
+        assert _disconnected(adj, part.membership) == 0
+        assert part.modularity == pytest.approx(_fp64_modularity(adj, part.membership, 1.3), rel=0, abs=1e-12)
+        assert part.modularity >= q_init - 1e-12
+        if n_iterations in (1, 2):
+            assert part.modularity >= prev_q - 1e-12
+            prev_q = part.modularity
+
+    # Disconnected initial_membership splits into connected components as baseline.
+    two_edges = sparse.csr_matrix(
+        ([1.0, 1.0, 1.0, 1.0], ([0, 1, 2, 3], [1, 0, 3, 2])),
+        shape=(4, 4),
+        dtype=np.float64,
+    )
+    disconn_init = np.array([0, 0, 0, 0], dtype=np.int32)
+    cc_baseline = np.array([0, 0, 1, 1], dtype=np.int32)
+    q_cc = _fp64_modularity(two_edges, cc_baseline, 1.5)
+    for n_iterations in (1, 2, -1):
+        part = native(two_edges, 1.5, seed=0, n_iterations=n_iterations, initial_membership=disconn_init)[0]
+        assert _disconnected(two_edges, part.membership) == 0
+        assert part.modularity == pytest.approx(_fp64_modularity(two_edges, part.membership, 1.5), rel=0, abs=1e-12)
+        assert part.modularity >= q_cc - 1e-12
+
+
+@needs_native
+@pytest.mark.parametrize("n_iterations", [1, 2, -1])
+@pytest.mark.parametrize("n", [501, 65537], ids=["replicas", "single"])
+def test_implicit_singletons_monotonicity(n_iterations, n):
+    """Parallel moves into the hub must not lose against the implicit start."""
+    leaves = np.arange(1, 501)
+    star = sparse.csr_matrix((np.ones(leaves.size), (leaves, np.zeros_like(leaves))), shape=(n, n))
+    adj = (star + star.T).tocsr()
+    adata = AnnData(shape=(n, 0), obsp={"g": adj})
+    rsc.tl.leiden(adata, use="obsp.g", resolution=1.99, n_iterations=n_iterations, rng=0)
+    labels = adata.obs["leiden"].cat.codes.to_numpy()
+    q = _fp64_modularity(adj, labels, 1.99)
+    assert q >= _fp64_modularity(adj, np.arange(n), 1.99) - 1e-12
+    assert adata.uns["leiden"]["modularity"] == pytest.approx(q, abs=1e-12)
+
+
+@needs_native
+def test_zero_resolution_positive_bridge():
+    """A positive bridge joins the two halves even if both scores round to 1."""
+    adj = sparse.diags([1.0, 1e-18, 1.0], offsets=1, shape=(4, 4), format="csr")
+    adj = (adj + adj.T).tocsr()
+    part = native(adj, 0.0, initial_membership=[0, 0, 1, 1], n_iterations=-1)[0]
+    assert part.n_clusters == 1
+    assert part.modularity == 1.0
 
 
 @needs_native

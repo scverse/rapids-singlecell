@@ -80,7 +80,7 @@ def _ingest_layer(
     source = _input_device(adjacency)
     device_ctx: Any = cp.cuda.Device(device if source is None else source)
     with device_ctx:
-        csr = _as_csr(adjacency, use_weights=use_weights, wide_int=True)
+        csr = _as_csr(adjacency, use_weights=use_weights)
     if not csr.nnz:
         return None, use_weights, 0, 0
     if source not in (None, device):
@@ -173,8 +173,11 @@ def _compute_active_scales(
             raise ValueError(underflow_msg)
         alpha = factor * gamma
         if gamma > 0.0 and min_ks[i] > 0.0:
-            log_min_k_norm = math.log(min_ks[i]) - log_vol
-            if not math.isfinite(alpha) or (log_factor + math.log(gamma) + 2.0 * log_min_k_norm) < log_tiny:
+            # The kernel squares normalized strengths before applying alpha.
+            # A large resolution can hide a subnormal intermediate product.
+            log_product = 2.0 * (math.log(min_ks[i]) - log_vol)
+            log_null = log_factor + math.log(gamma) + log_product
+            if not math.isfinite(alpha) or log_product < log_tiny or log_null < log_tiny:
                 raise ValueError(underflow_msg)
         scales.append(scale)
         alphas.append(alpha)
