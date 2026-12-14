@@ -121,26 +121,12 @@ def co_occurrence(
     return None
 
 
-def _pointer_memory_type(array: cp.ndarray) -> int:
-    return cp.cuda.runtime.pointerGetAttributes(array.data.ptr).type
-
-
-def _match_allocator(array: cp.ndarray, *, dtype=None, order: str = "K") -> cp.ndarray:
-    if array.data.ptr != 0:
-        probe = cp.empty(1, dtype=cp.uint8)
-        if _pointer_memory_type(array) != _pointer_memory_type(probe):
-            return cp.array(array, dtype=dtype, order=order, copy=True)
-    return cp.asarray(array, dtype=dtype, order=order)
-
-
 def _to_device_array(array, device: int, *, dtype, order: str = "K") -> cp.ndarray:
     if isinstance(array, cp.ndarray) and array.device.id != device:
         with cp.cuda.Device(array.device.id):
             array = cp.asarray(array, dtype=dtype, order=order)
         return _copy_to_device(array, device)
     with cp.cuda.Device(device):
-        if isinstance(array, cp.ndarray):
-            return _match_allocator(array, dtype=dtype, order=order)
         return cp.asarray(array, dtype=dtype, order=order)
 
 
