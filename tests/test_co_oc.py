@@ -594,29 +594,23 @@ def test_co_occurrence_auto_interval_precision():
         np.testing.assert_array_equal(occ_pair[0, 0], np.array([0.0, 1.0], dtype=np.float32))
 
 
-def test_co_occurrence_managed_memory_allocator():
-    prev_alloc = cp.cuda.get_allocator()
-    cp.cuda.set_allocator(cp.cuda.memory.malloc_managed)
-    try:
-        managed_pts = cp.zeros((3, 2), dtype=cp.float32)
-        managed_labs = cp.zeros(3, dtype=cp.int32)
-        managed_thresh = cp.array([1.0], dtype=cp.float32)
-        same_managed = _co_oc._to_device_array(managed_pts, managed_pts.device.id, dtype=cp.float32, order="C")
-        assert same_managed.data.ptr == managed_pts.data.ptr
-    finally:
-        cp.cuda.set_allocator(prev_alloc)
+@pytest.mark.parametrize("managed", [False, True])
+def test_co_occurrence_reuses_device_inputs(managed):
+    allocator = cp.cuda.memory.malloc_managed if managed else cp.cuda.get_allocator()
+    with cp.cuda.using_allocator(allocator):
+        pts = cp.zeros((3, 2), dtype=cp.float32)
+        labs = cp.zeros(3, dtype=cp.int32)
+        thresholds = cp.array([1.0], dtype=cp.float32)
+        same = _co_oc._to_device_array(pts, pts.device.id, dtype=cp.float32, order="C")
+        assert same.data.ptr == pts.data.ptr
 
-    ordinary_pts = cp.zeros((3, 2), dtype=cp.float32)
-    same_ordinary = _co_oc._to_device_array(ordinary_pts, ordinary_pts.device.id, dtype=cp.float32, order="C")
-    assert same_ordinary.data.ptr == ordinary_pts.data.ptr
+        adata = AnnData(shape=(3, 0))
+        adata.obsm["spatial"] = pts
+        adata.obs["cluster"] = pd.Categorical([0, 0, 0])
+        occ, _ = co_occurrence(adata, "cluster", interval=[0, 1], multi_gpu=False, copy=True)
+        counts = _count_spatial_tiles(pts, labs, thresholds, 1, [pts.device.id]).get()
 
-    adata = AnnData(shape=(3, 0))
-    adata.obsm["spatial"] = managed_pts
-    adata.obs["cluster"] = pd.Categorical([0, 0, 0])
-    occ, _ = co_occurrence(adata, "cluster", interval=[0, 1], multi_gpu=False, copy=True)
     np.testing.assert_array_equal(occ, np.ones((1, 1, 1), dtype=np.float32))
-
-    counts = _count_spatial_tiles(managed_pts, managed_labs, managed_thresh, 1, [managed_pts.device.id]).get()
     np.testing.assert_array_equal(counts, np.array([[[3]]], dtype=np.uint64))
 
 
