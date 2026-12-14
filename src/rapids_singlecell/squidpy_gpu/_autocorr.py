@@ -149,12 +149,25 @@ def _block_scores(expression, graph, row_weights, col_weights, keys, *, total, u
     stream = cp.cuda.get_current_stream().ptr
     # Keep the accumulated lag in float64 so rounding does not break permutation ties.
     lag = None if keys is None else cp.empty(expression.shape, dtype=cp.float64)
-    stats = cp.zeros((4, n_genes))
+    center_lag = lag is not None and not geary and not uniform
+    # Keep the compensated sums for centering separate from the observed statistics.
+    stats = cp.zeros((6 if center_lag else 4, n_genes))
     offsets = cp.empty(n_genes, dtype=expression.dtype)
+    # Permute W(x - mean) directly for Moran. With equal row sums the
+    # correction is constant and cancels in every lag difference.
     _ac.observed(
-        *graph, expression, row_weights, col_weights, offsets=offsets, lag=lag, stats=stats, geary=geary, stream=stream
+        *graph,
+        expression,
+        row_weights,
+        col_weights,
+        offsets=offsets,
+        lag=lag,
+        stats=stats,
+        geary=geary,
+        center_lag=center_lag,
+        stream=stream,
     )
-    sum_x, sum_x2, weighted_x, numerator = stats
+    sum_x, sum_x2, weighted_x, numerator = stats[:4]
     mean = sum_x / n_cells
     sum_squared_deviations = sum_x2 - mean * sum_x
     if geary:
@@ -165,7 +178,9 @@ def _block_scores(expression, graph, row_weights, col_weights, keys, *, total, u
         observed = (numerator + mean * (mean * total - weighted_x)) * scale
     if keys is None:
         return observed, None
-    out = cp.zeros((len(keys), 1 if uniform else 2, n_genes))
+    # Centered Moran lags reuse the single-term kernel for uniform row sums.
+    needs_weights = geary and not uniform
+    out = cp.zeros((len(keys), 2 if needs_weights else 1, n_genes))
     _ac.sums(
         expression,
         lag,
@@ -174,13 +189,13 @@ def _block_scores(expression, graph, row_weights, col_weights, keys, *, total, u
         offsets=offsets,
         out=out,
         geary=geary,
-        uniform=uniform,
+        uniform=not needs_weights,
         stream=stream,
         permutation=permutation,
     )
     lag_change = out[:, 0]
-    weight_change = 0 if uniform else out[:, 1]
-    change = (weight_change - 2 * lag_change if geary else lag_change - mean * weight_change) * scale
+    weight_change = out[:, 1] if needs_weights else 0
+    change = (weight_change - 2 * lag_change if geary else lag_change) * scale
     return observed, change
 
 
@@ -388,9 +403,11 @@ def spatial_autocorr(
             If True, row-normalize the connectivity matrix, by default True.
             Moran's I includes the factor `n_obs / sum(weights)` after this optional normalization.
         n_perms
-            Number of permutations for calculating p-values, by default None.
+            Number of permutations of the connectivity graph rows for calculating p-values.
+            If None or 0, only analytical p-values are calculated.
         two_tailed
-            If True, calculate two-tailed p-values, by default False.
+            If True, calculate two-tailed analytical p-values, by default False.
+            Does not affect permutation-based p-values.
         corr_method
             Multiple testing correction method, by default "fdr_bh". Each p-value column
             is corrected over the genes with a finite p-value in that column.
@@ -419,7 +436,18 @@ def spatial_autocorr(
     Returns
     -------
             DataFrame containing the autocorrelation scores, p-values, and corrected p-values for each gene. \
-            If `copy` is False, the results are stored in `adata.uns` and None is returned.
+            If `copy` is False, the results are stored in `adata.uns['moranI']` or `adata.uns['gearyC']`
+            and None is returned. With permutations, `pval_sim` is the empirical p-value, `var_sim` is the
+            variance of the permuted scores, and `pval_z_sim` uses a normal approximation to those scores.
+
+    Notes
+    -----
+    For `n_perms` permutations, let `b` count permuted scores greater than or equal to the observed score.
+    The empirical p-value is ``(min(b, n_perms - b) + 1) / (n_perms + 1)``, following Squidpy's convention.
+    Ties are included in `b`. If every permutation ties with the observed score, `pval_sim` is
+    ``1 / (n_perms + 1)``, `var_sim` is zero, and `pval_z_sim` is undefined (NaN).
+    Moran permutations center the spatial lag before shuffling on graphs with unequal row sums to
+    preserve ties that could otherwise be broken by floating-point cancellation.
     """
     adata = _extract_adata(adata, table_key=table_key)
     if adata.isbacked:

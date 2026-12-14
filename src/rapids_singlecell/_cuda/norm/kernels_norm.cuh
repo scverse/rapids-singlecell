@@ -268,6 +268,35 @@ __global__ void masked_sum_major_kernel(const IdxT* __restrict__ indptr,
     if (threadIdx.x == 0) sums[major_idx] = val;
 }
 
+// ---------- sum_minor ----------
+// Grid-strided minor-axis sum into float64 accumulator (e.g. CSC row sums).
+template <typename T, typename IdxT>
+__global__ void sum_minor_kernel(const IdxT* __restrict__ indices,
+                                 const T* __restrict__ data,
+                                 double* __restrict__ sums, long long nnz) {
+    const long long stride = static_cast<long long>(blockDim.x) * gridDim.x;
+    for (long long idx =
+             static_cast<long long>(blockDim.x) * blockIdx.x + threadIdx.x;
+         idx < nnz; idx += stride) {
+        atomicAdd(&sums[indices[idx]], static_cast<double>(data[idx]));
+    }
+}
+
+// ---------- prescaled_mul_csc ----------
+// Grid-strided in-place row scaling of CSC nonzeros by per-row scales.
+template <typename T, typename IdxT>
+__global__ void prescaled_mul_csc_kernel(const IdxT* __restrict__ indices,
+                                         T* __restrict__ data,
+                                         const T* __restrict__ scales,
+                                         long long nnz) {
+    const long long stride = static_cast<long long>(blockDim.x) * gridDim.x;
+    for (long long idx =
+             static_cast<long long>(blockDim.x) * blockIdx.x + threadIdx.x;
+         idx < nnz; idx += stride) {
+        data[idx] *= scales[indices[idx]];
+    }
+}
+
 // ---------- prescaled_mul_csr ----------
 // One block per row. Multiplies each element by a pre-computed per-row scale.
 template <typename T, typename IdxT>

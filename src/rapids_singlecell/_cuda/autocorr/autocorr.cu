@@ -8,8 +8,6 @@
 
 using namespace nb::literals;
 
-constexpr int AUTOCORR_BLOCK = 256;
-
 static unsigned int gene_warps(size_t n_genes) {
     nb_require(n_genes > 0 && n_genes <= 32ULL * max_grid_dim_z(),
                "gene block width exceeds CUDA launch limits");
@@ -143,7 +141,7 @@ void def_graph_ops(nb::module_& m) {
            gpu_array_c<const double, Device> col,
            gpu_array_c<T, Device> offsets,
            std::optional<gpu_array_c<double, Device>> lag,
-           gpu_array_c<double, Device> stats, bool geary,
+           gpu_array_c<double, Device> stats, bool geary, bool center_lag,
            std::uintptr_t stream) {
             const int n = x.shape(0), n_genes = x.shape(1);
             const auto warps = gene_warps(x.shape(1));
@@ -152,21 +150,27 @@ void def_graph_ops(nb::module_& m) {
                     indices.size() == weights.size() &&
                     row.size() == (size_t)n && col.size() == (size_t)n &&
                     offsets.size() == (size_t)n_genes &&
-                    (!lag || lag->size() == x.size()) && stats.shape(0) == 4 &&
+                    (!lag || lag->size() == x.size()) &&
+                    stats.shape(0) == (size_t)(center_lag ? 6 : 4) &&
                     stats.shape(1) == (size_t)n_genes,
                 "observed: expression, graph and gene statistics must match");
+            nb_require(!center_lag || (lag && !geary),
+                       "observed: only Moran permutations use a centered lag");
             const int n_sm = device_attribute(cudaDevAttrMultiProcessorCount);
             const int grid = std::min<long long>(
                 strided_grid((long long)n * 32, AUTOCORR_BLOCK), 16LL * n_sm);
             autocorr_offsets_kernel<<<n_genes, AUTOCORR_BLOCK, 0,
                                       (cudaStream_t)stream>>>(
-                x.data(), n, n_genes, offsets.data());
+                x.data(), n, n_genes, offsets.data(),
+                center_lag ? stats.data() + 4 * n_genes : nullptr);
             CUDA_CHECK_LAST_ERROR(autocorr_offsets_kernel);
-            const auto kernel =
+            auto kernel =
                 geary ? (lag ? autocorr_observed_kernel<T, P, true, true>
                              : autocorr_observed_kernel<T, P, true, false>)
                       : (lag ? autocorr_observed_kernel<T, P, false, true>
                              : autocorr_observed_kernel<T, P, false, false>);
+            if (center_lag)
+                kernel = autocorr_observed_kernel<T, P, false, true, true>;
             kernel<<<dim3(grid, 1, warps), AUTOCORR_BLOCK, 0,
                      (cudaStream_t)stream>>>(
                 indptr.data(), indices.data(), weights.data(), x.data(),
@@ -178,7 +182,7 @@ void def_graph_ops(nb::module_& m) {
         "weights"_a.noconvert(), "x"_a.noconvert(), "row"_a.noconvert(),
         "col"_a.noconvert(), nb::kw_only(), "offsets"_a.noconvert(),
         "lag"_a.noconvert().none(), "stats"_a.noconvert(), "geary"_a,
-        "stream"_a = 0);
+        "center_lag"_a = false, "stream"_a = 0);
 }
 
 template <typename T, typename P, typename Device>
