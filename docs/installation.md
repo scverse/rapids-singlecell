@@ -218,84 +218,63 @@ See the {ref}`agent skill guide <agent-skill>` for installation, kernel checks, 
 (container-deprecation)=
 ## Docker
 
+NVIDIA publishes [rapids-singlecell Lite on NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/teams/clara/containers/rapids-singlecell)
+with rapids-singlecell, GPU dependencies and JupyterLab.
+
 ```{note}
-The project-provided CUDA 12 and CUDA 13 Docker images and their dependency images
-will be deprecated in a future release. Container builds and publication continue
-for now; no deprecation date has been set.
-
-Please plan to migrate to the {ref}`Conda environments <conda-installation>`
-or the {ref}`prebuilt wheels with CUDA-X Data Science dependencies <prebuilt-wheels-with-rapids-dependencies>`.
-The `rapids-singlecell-cu12` and `rapids-singlecell-cu13` Python packages remain supported;
-the planned deprecation only applies to the project-provided container images.
+We no longer publish the CUDA 12 and 13 images or their dependency images on GitHub Container Registry (GHCR).
+If you use `ghcr.io/scverse/rapids-singlecell-cu12:latest` or `ghcr.io/scverse/rapids-singlecell-cu13:latest`,
+replace the full image reference with a versioned NGC image below.
+The `rapids-singlecell-cu12` and `rapids-singlecell-cu13` Python packages remain supported.
 ```
 
-### Docker and Apptainer usage
-
-Ensure that Docker supports the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/index.html).
-Then, pull the Docker image matching your CUDA version:
+Choose a tag from NGC that matches your host CPU and NVIDIA driver.
+The examples use x86-64. For Arm hosts such as NVIDIA Grace, replace `x86_64` with `aarch64`.
+Blackwell GPUs require the CUDA 13 image.
 
 `````{tab-set}
 ````{tab-item} CUDA 13
 ```bash
-docker pull ghcr.io/scverse/rapids-singlecell-cu13:latest
+image=nvcr.io/nvidia/clara/rapids-singlecell:0.18.1-1-x86_64-cu13
 ```
 ````
 ````{tab-item} CUDA 12
 ```bash
-docker pull ghcr.io/scverse/rapids-singlecell-cu12:latest
+image=nvcr.io/nvidia/clara/rapids-singlecell:0.18.1-1-x86_64-cu12
 ```
 ````
 `````
 
-To open an interactive shell in the Docker container, use the following command:
+### Run with Docker
 
-`````{tab-set}
-````{tab-item} CUDA 13
-```bash
-docker run --rm -it --gpus all ghcr.io/scverse/rapids-singlecell-cu13:latest bash
-```
-````
-````{tab-item} CUDA 12
-```bash
-docker run --rm -it --gpus all ghcr.io/scverse/rapids-singlecell-cu12:latest bash
-```
-````
-`````
-
-The Docker containers can also be used with Apptainer (or Singularity) on an HPC system.
-
-First pull the container and wrap it in a `.sif` file:
-`````{tab-set}
-````{tab-item} CUDA 13
-```bash
-apptainer pull rsc.sif docker://ghcr.io/scverse/rapids-singlecell-cu13:latest
-```
-````
-````{tab-item} CUDA 12
-```bash
-apptainer pull rsc.sif docker://ghcr.io/scverse/rapids-singlecell-cu12:latest
-```
-````
-`````
-
-Then run the following command to execute the container:
+Configure Docker with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/index.html).
+After setting `image` above, pull the image and start JupyterLab with the current directory mounted at `/workspace`:
 
 ```bash
-apptainer run --nv rsc.sif
+docker pull "$image"
+docker run --rm --gpus all -p 127.0.0.1:8888:8888 -v "$PWD:/workspace" "$image"
 ```
 
-### Running on HPC systems with SLURM
-
-When running on HPC systems via SLURM, conda must be explicitly activated before running Python scripts. Use `apptainer exec` instead of `apptainer run`:
+Open the URL printed in the container log. To start an interactive shell instead, run:
 
 ```bash
-apptainer exec --nv \
-    --bind /path/to/your/data:/path/to/your/data \
-    rsc.sif \
-    bash -c "source /opt/conda/etc/profile.d/conda.sh && conda activate base && python"
+docker run --rm -it --gpus all -v "$PWD:/workspace" "$image" bash
 ```
 
-Without sourcing conda first, `CONDA_PREFIX` will be unset and CuPy will fail to locate the CUDA libraries inside the container, resulting in a `TypeError: expected str, bytes or os.PathLike object, not NoneType` error.
+### Run with Apptainer on HPC systems
+
+Set `image` above and convert the NGC image to a local SIF file:
+
+```bash
+apptainer pull rsc.sif "docker://$image"
+```
+
+On a GPU node or in a Slurm GPU job, run a script from the current directory.
+The NGC image includes Python in `/opt/venv`, so remove any commands that activate the old Conda environment.
+
+```bash
+apptainer exec --nv --bind "$PWD:/workspace" rsc.sif /opt/venv/bin/python /workspace/my_analysis.py
+```
 
 # System requirements
 
