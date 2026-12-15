@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import cupy as cp
 import scipy.sparse as cpu_sparse
 from cupyx.scipy.sparse import issparse, isspmatrix_csc, isspmatrix_csr
@@ -7,7 +9,10 @@ from cupyx.scipy.sparse import issparse, isspmatrix_csc, isspmatrix_csr
 from rapids_singlecell._compat import DaskArray
 from rapids_singlecell._keys import _embedding_keys, _existing_preset_keys
 from rapids_singlecell._settings import settings
-from rapids_singlecell._utils._sparse_rows import _minor_reduce
+from rapids_singlecell._utils._sparse_rows import _known_unsorted
+from rapids_singlecell.get._out import _resolve_obs
+from rapids_singlecell.get._utils import GraphAcc, LayerAcc, _get_arr
+from rapids_singlecell.preprocessing._utils import _sum_dask_partials
 
 from . import pca
 
@@ -26,7 +31,17 @@ def _validate_init_pos(init_coords):
     return arr
 
 
-def _choose_representation(adata, use_rep=None, n_pcs=None):
+def _choose_representation(adata, use_rep=None, n_pcs=None, *, use=None):
+    """Get the representation `use` (an accessor) or the deprecated `use_rep` (`'X'` or an `.obsm` key) points to."""
+    if use is not None:
+        if use_rep is not None:
+            raise TypeError("Pass either `use` or `use_rep`, not both.")
+        use = _resolve_obs(use)
+        if isinstance(use, LayerAcc):
+            return _get_arr(adata, use)
+        use_rep = use.k
+        if use_rep not in adata.obsm:  # unlike `use_rep='X'`, `A.obsm['X']` never means `.X`
+            raise KeyError(use_rep)
     if use_rep is None and n_pcs == 0:  # backwards compat for specifying `.X`
         use_rep = "X"
     if use_rep is None:
@@ -36,8 +51,7 @@ def _choose_representation(adata, use_rep=None, n_pcs=None):
                 pca_key = pca_keys.obsm
                 if n_pcs is not None and n_pcs > adata.obsm[pca_key].shape[1]:
                     raise ValueError(
-                        f"`{pca_key}` does not have enough PCs. Rerun `rsc.pp.pca` "
-                        "with adjusted `n_comps`."
+                        f"`{pca_key}` does not have enough PCs. Rerun `rsc.pp.pca` with adjusted `n_comps`."
                     )
                 X = adata.obsm[pca_key][:, :n_pcs]
             else:
@@ -61,225 +75,124 @@ def _choose_representation(adata, use_rep=None, n_pcs=None):
         elif use_rep == "X":
             X = adata.X
         else:
-            raise ValueError(
-                f"Did not find {use_rep} in `.obsm.keys()`. "
-                "You need to compute it first."
-            )
+            raise ValueError(f"Did not find {use_rep} in `.obsm.keys()`. You need to compute it first.")
     return X
 
 
-def _nan_mean_minor_sums(X, mean, nans, mask):
+def _neighbors(adata, use=None, neighbors_key=None) -> dict:
+    """The `.uns` entry of the neighbors around the graph `use` (or of the deprecated `neighbors_key`).
+
+    Adds the matrices as `connectivities` and `distances` (`None` if missing).
+    For `use=A.obsp[g]`, the entry is the one whose `connectivities_key` is `g`, else the distances
+    are where `pp.neighbors(out=A.obsp[g])` puts them.
     """
-    Accumulate the minor-axis NaN-aware sums and NaN counts of a compressed matrix.
-
-    Parameters
-    ----------
-    X
-        CSR or CSC matrix
-    mean
-        Zero-initialised float64 output for the sums
-    nans
-        Zero-initialised int32 output for the NaN counts
-    mask
-        Boolean mask over the minor axis
-    """
-    from rapids_singlecell._cuda import _nanmean_cuda as _nm
-
-    _minor_reduce(
-        X,
-        _nm.nan_mean_minor_tiled,
-        X.indptr,
-        X.indices,
-        X.data,
-        means=mean,
-        nans=nans,
-        mask=mask,
-        major=X.indptr.size - 1,
-        minor=mean.size,
-        nnz=X.nnz,
-        stream=cp.cuda.get_current_stream().ptr,
-    )
-
-
-def _nan_mean_minor_dask_sparse(X, major, minor, *, mask=None, n_features=None):
-    def __nan_mean_minor(X_part):
-        mean = cp.zeros(minor, dtype=cp.float64)
-        nans = cp.zeros(minor, dtype=cp.int32)
-        _nan_mean_minor_sums(X_part, mean, nans, mask)
-        return cp.vstack([mean, nans.astype(cp.float64)])[None, ...]
-
-    n_blocks = X.blocks.size
-    mean, nans = X.map_blocks(
-        __nan_mean_minor,
-        new_axis=(1,),
-        chunks=((1,) * n_blocks, (2,), (minor,)),
-        dtype=cp.float64,
-        meta=cp.array([]),
-    ).sum(axis=0)
-    mean /= n_features - nans
-    return mean
-
-
-def _nan_mean_major_dask_sparse(X, major, minor, *, mask=None, n_features=None):
-    from rapids_singlecell._cuda import _nanmean_cuda as _nm
-
-    def __nan_mean_major(X_part):
-        major_part = X_part.shape[0]
-        mean = cp.zeros(major_part, dtype=cp.float64)
-        nans = cp.zeros(major_part, dtype=cp.int32)
-        _nm.nan_mean_major(
-            X_part.indptr,
-            X_part.indices,
-            X_part.data,
-            means=mean,
-            nans=nans,
-            mask=mask,
-            major=major_part,
-            minor=minor,
-            stream=cp.cuda.get_current_stream().ptr,
-        )
-        return cp.stack([mean, nans.astype(cp.float64)], axis=1)
-
-    output = X.map_blocks(
-        __nan_mean_major,
-        chunks=(X.chunks[0], (2,)),
-        dtype=cp.float64,
-        meta=cp.array([]),
-    )
-    mean = output[:, 0]
-    nans = output[:, 1]
-    mean /= n_features - nans
-    return mean
-
-
-def _nan_mean_dense_dask(X, axis, *, mask, n_features):
-    def __nan_mean_dense(X_part):
-        X_to_use = X_part[:, mask].astype(cp.float64)
-        sum = cp.nansum(X_to_use, axis=axis).ravel()
-        nans = cp.sum(cp.isnan(X_to_use), axis=axis).ravel()
-        if axis == 1:
-            return cp.stack([sum, nans.astype(cp.float64)], axis=1)
+    if use is not None:
+        if neighbors_key is not None:
+            raise TypeError("Pass either `use` or `neighbors_key`, not both.")
+        graph = _resolve_obs(use, kinds=(GraphAcc,)).k
+        for key in dict.fromkeys([graph, "neighbors", *adata.uns]):
+            entry = adata.uns.get(key)
+            if (
+                isinstance(entry, Mapping)
+                and entry.get("connectivities_key", key == "neighbors" and "connectivities") == graph
+            ):
+                break
         else:
-            return cp.vstack([sum, nans.astype(cp.float64)])[None, ...]
-
-    n_blocks = X.blocks.size
-    output = X.map_blocks(
-        __nan_mean_dense,
-        new_axis=(1,) if axis - 1 else None,
-        chunks=(X.chunks[0], (2,)) if axis else ((1,) * n_blocks, (2,), (X.shape[1],)),
-        dtype=cp.float64,
-        meta=cp.array([]),
-    )
-    if axis == 0:
-        mean, nans = output.sum(axis=0)
+            entry = {"distances_key": "distances" if graph == "connectivities" else f"{graph}_distances"}
+        entry = {**entry, "connectivities_key": graph}
     else:
-        mean = output[:, 0]
-        nans = output[:, 1]
-    mean /= n_features - nans
-    return mean
+        key = neighbors_key or "neighbors"
+        if key not in adata.uns:
+            raise ValueError(f"Did not find .uns[{key!r}]. Run `pp.neighbors` first.")
+        entry = {"connectivities_key": "connectivities", "distances_key": "distances", **adata.uns[key]}
+    if (conns_key := entry["connectivities_key"]) not in adata.obsp:
+        raise ValueError(f"Did not find .obsp[{conns_key!r}]. Run `pp.neighbors` first.")
+    dists_key = entry.get("distances_key")
+    return entry | {
+        "connectivities": adata.obsp[conns_key],
+        "distances": adata.obsp[dists_key] if dists_key in adata.obsp else None,
+    }
 
 
-def _nan_mean_minor(X, major, minor, *, mask=None, n_features=None):
-    mean = cp.zeros(minor, dtype=cp.float64)
-    nans = cp.zeros(minor, dtype=cp.int32)
-    _nan_mean_minor_sums(X, mean, nans, mask)
-    mean /= n_features - nans
-    return mean
+def _use_graph(adata, use=None, *, adjacency=None, obsp=None, neighbors_key=None):
+    """Choose the connectivities from `use`, or the deprecated `adjacency`/`obsp`/`neighbors_key`."""
+    if (adjacency is not None) + (obsp is not None) + (use is not None) > 1:
+        raise TypeError("Pass only one of `use`, `obsp`, or `adjacency`.")
+    if adjacency is not None:
+        return adjacency
+    if obsp is not None:
+        if neighbors_key is not None:
+            raise TypeError("Pass either `obsp` or `neighbors_key`, not both.")
+        return adata.obsp[obsp]
+    return _neighbors(adata, use, neighbors_key)["connectivities"]
 
 
-def _nan_mean_major(X, major, minor, *, mask=None, n_features=None):
+def _sparse_nan_sums(X, axis, mask):
     from rapids_singlecell._cuda import _nanmean_cuda as _nm
 
-    mean = cp.zeros(major, dtype=cp.float64)
-    nans = cp.zeros(major, dtype=cp.int32)
-    _nm.nan_mean_major(
-        X.indptr,
-        X.indices,
-        X.data,
-        means=mean,
-        nans=nans,
-        mask=mask,
-        major=major,
-        minor=minor,
-        stream=cp.cuda.get_current_stream().ptr,
-    )
-    mean /= n_features - nans
-
-    return mean
-
-
-def _nan_mean(X, axis=0, *, mask=None, n_features=None):
-    if issparse(X):
-        if axis == 0:
-            if isspmatrix_csr(X):
-                major = X.shape[0]
-                minor = X.shape[1]
-                n_features = major
-                if mask is None:
-                    mask = cp.ones(X.shape[1], dtype=cp.bool_)
-                mean = _nan_mean_minor(
-                    X, major, minor, mask=mask, n_features=n_features
-                )[mask]
-            elif isspmatrix_csc(X):
-                if mask is not None:
-                    X = X[:, mask]
-                major = X.shape[1]
-                minor = X.shape[0]
-                mask = cp.ones(X.shape[0], dtype=cp.bool_)
-                n_features = minor
-                mean = _nan_mean_major(
-                    X, major, minor, mask=mask, n_features=n_features
-                )
-        elif axis == 1:
-            if isspmatrix_csr(X):
-                major = X.shape[0]
-                minor = X.shape[1]
-                if mask is None:
-                    mask = cp.ones(X.shape[1], dtype=cp.bool_)
-                n_features = minor if n_features is None else n_features
-                mean = _nan_mean_major(
-                    X, major, minor, mask=mask, n_features=n_features
-                )
-            elif isspmatrix_csc(X):
-                if mask is not None:
-                    X = X[:, mask]
-                major = X.shape[1]
-                minor = X.shape[0]
-                mask = cp.ones(X.shape[0], dtype=cp.bool_)
-                n_features = major
-                mean = _nan_mean_minor(
-                    X, major, minor, mask=mask, n_features=n_features
-                )
-    elif isinstance(X, DaskArray):
-        if isspmatrix_csr(X._meta):
-            major, minor = X.shape
-            if mask is None:
-                mask = cp.ones(X.shape[1], dtype=cp.bool_)
-            if axis == 0:
-                n_features = major
-                mean = _nan_mean_minor_dask_sparse(
-                    X, major, minor, mask=mask, n_features=n_features
-                )[mask]
-            elif axis == 1:
-                n_features = minor if n_features is None else n_features
-                mean = _nan_mean_major_dask_sparse(
-                    X, major, minor, mask=mask, n_features=n_features
-                )
-            else:
-                raise ValueError("axis must be either 0 or 1")
-        elif isinstance(X._meta, cp.ndarray):
-            if mask is None:
-                mask = cp.ones(X.shape[1], dtype=cp.bool_)
-            if axis == 0 or n_features is None:
-                n_features = X.shape[axis]
-            mean = _nan_mean_dense_dask(X, axis, mask=mask, n_features=n_features)
-            # raise NotImplementedError("Dask dense arrays are not supported yet")
-        else:
-            raise ValueError(
-                "Type not supported. Please provide a CuPy ndarray or a CuPy sparse matrix. Or a Dask array with a CuPy ndarray or a CuPy sparse matrix as meta."
-            )
-    else:
+    length = X.shape[1 - axis]
+    sums = cp.zeros(length, dtype=cp.float64)
+    nans = cp.zeros(length, dtype=cp.int32)
+    if X.nnz:
+        compressed_axis = 0 if isspmatrix_csr(X) else 1
+        minor = X.shape[1 - compressed_axis]
         if mask is None:
-            mask = cp.ones(X.shape[1], dtype=cp.bool_)
-        mean = cp.nanmean(X[:, mask], axis=axis, dtype=cp.float64)
+            mask = cp.ones(minor, dtype=cp.bool_)
+        stream = cp.cuda.get_current_stream().ptr
+        if axis != compressed_axis:
+            _nm.nan_mean_major(
+                X.indptr, X.indices, X.data, means=sums, nans=nans, mask=mask, major=length, minor=minor, stream=stream
+            )
+        else:
+            _nm.nan_mean_minor_tiled(
+                X.indptr,
+                X.indices,
+                X.data,
+                means=sums,
+                nans=nans,
+                mask=mask,
+                major=X.shape[axis],
+                minor=length,
+                nnz=X.nnz,
+                assume_unsorted=_known_unsorted(X),
+                stream=stream,
+            )
+    return cp.stack((sums, nans))
+
+
+def _dense_nan_sums(X, axis):
+    return cp.stack((cp.nansum(X, axis=axis, dtype=cp.float64), cp.isnan(X).sum(axis=axis)))
+
+
+def _nan_mean(X, axis=0, *, mask=None):
+    if axis not in (0, 1):
+        raise ValueError("axis must be either 0 or 1")
+    is_dask = isinstance(X, DaskArray)
+    meta = X._meta if is_dask else X
+    if not (isinstance(meta, cp.ndarray) or isspmatrix_csc(meta) or isspmatrix_csr(meta)):
+        raise ValueError("Expected a CuPy dense, CSR or CSC matrix, or a Dask array of such chunks.")
+
+    # CSC and dense blocks can select genes directly. CSR kernels mask the stored column indices.
+    if mask is not None and not isspmatrix_csr(meta):
+        X = X[:, cp.asnumpy(mask) if is_dask else mask]
+        mask = None
+    n_features = X.shape[axis] if axis == 0 or mask is None else int(mask.sum())
+
+    if isinstance(meta, cp.ndarray):
+        if not is_dask:
+            return cp.nanmean(X, axis=axis, dtype=cp.float64)
+        sums, nans = _sum_dask_partials(X, axis, _dense_nan_sums, axis)
+    else:
+        if mask is not None:
+            mask = cp.asarray(mask)
+        if is_dask:
+            import dask.array as da
+
+            block_mask = None if mask is None else da.from_array(mask, chunks=X.chunks[1])
+            sums, nans = _sum_dask_partials(X, axis, _sparse_nan_sums, axis, block_mask)
+        else:
+            sums, nans = _sparse_nan_sums(X, axis, mask)
+    mean = sums / (n_features - nans)
+    if axis == 0 and mask is not None:
+        mean = mean[cp.asnumpy(mask) if is_dask else mask]
     return mean

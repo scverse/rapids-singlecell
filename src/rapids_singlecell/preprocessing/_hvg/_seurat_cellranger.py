@@ -6,11 +6,11 @@ from typing import TYPE_CHECKING, Literal
 import cupy as cp
 import numpy as np
 import pandas as pd
-from cupyx.scipy.sparse import csr_matrix, issparse
+from cupyx.scipy.sparse import issparse
 
-from rapids_singlecell._compat import DaskArray, _meta_dense, _meta_sparse
+from rapids_singlecell._compat import DaskArray
 from rapids_singlecell.get import _get_obs_rep
-from rapids_singlecell.preprocessing._qc import _basic_qc
+from rapids_singlecell.preprocessing._qc import _filter_counts
 from rapids_singlecell.preprocessing._utils import (
     _check_gpu_X,
     _get_mean_var,
@@ -26,14 +26,11 @@ if TYPE_CHECKING:
 
 def _hvg_expm1(X):
     if isinstance(X, DaskArray):
-        meta = _meta_sparse if isinstance(X._meta, csr_matrix) else _meta_dense
-        X = X.map_blocks(_hvg_expm1, meta=meta(X.dtype))
+        X = X.map_blocks(_hvg_expm1, meta=X._meta)
+    elif issparse(X):
+        X = X.expm1()
     else:
-        X = X.copy()
-        if issparse(X):
-            X = X.expm1()
-        else:
-            X = cp.expm1(X)
+        X = cp.expm1(X)
     return X
 
 
@@ -45,8 +42,7 @@ def _highly_variable_genes_single_batch(
     n_bins: int = 20,
     flavor: Literal["seurat", "cell_ranger"] = "seurat",
 ) -> pd.DataFrame:
-    """\
-    See `highly_variable_genes`.
+    """See `highly_variable_genes`.
 
     Returns
     -------
@@ -93,9 +89,7 @@ def _highly_variable_genes_single_batch(
     return df
 
 
-def _get_mean_bins(
-    means: pd.Series, flavor: Literal["seurat", "cell_ranger"], n_bins: int
-) -> pd.Series:
+def _get_mean_bins(means: pd.Series, flavor: Literal["seurat", "cell_ranger"], n_bins: int) -> pd.Series:
     if flavor == "seurat":
         bins = n_bins
     elif flavor == "cell_ranger":
@@ -106,9 +100,7 @@ def _get_mean_bins(
     return pd.cut(means, bins=bins)
 
 
-def _get_disp_stats(
-    df: pd.DataFrame, flavor: Literal["seurat", "cell_ranger"]
-) -> pd.DataFrame:
+def _get_disp_stats(df: pd.DataFrame, flavor: Literal["seurat", "cell_ranger"]) -> pd.DataFrame:
     disp_grouped = df.groupby("mean_bin", observed=True)["dispersions"]
     if flavor == "seurat":
         disp_bin_stats = disp_grouped.agg(avg="mean", dev="std")
@@ -120,9 +112,7 @@ def _get_disp_stats(
     return disp_bin_stats.loc[df["mean_bin"]].set_index(df.index)
 
 
-def _postprocess_dispersions_seurat(
-    disp_bin_stats: pd.DataFrame, mean_bin: pd.Series
-) -> None:
+def _postprocess_dispersions_seurat(disp_bin_stats: pd.DataFrame, mean_bin: pd.Series) -> None:
     # retrieve those genes that have nan std, these are the ones where
     # only a single gene fell in the bin and implicitly set them to have
     # a normalized disperion of 1
@@ -130,9 +120,7 @@ def _postprocess_dispersions_seurat(
     gen_indices = np.flatnonzero(one_gene_per_bin.loc[mean_bin])
     if len(gen_indices) == 0:
         return
-    disp_bin_stats.loc[one_gene_per_bin, "dev"] = disp_bin_stats.loc[
-        one_gene_per_bin, "avg"
-    ]
+    disp_bin_stats.loc[one_gene_per_bin, "dev"] = disp_bin_stats.loc[one_gene_per_bin, "avg"]
     disp_bin_stats.loc[one_gene_per_bin, "avg"] = 0
 
 
@@ -171,7 +159,7 @@ def _nth_highest(x: NDArray[np.float64], n: int) -> float:
     x = x[~np.isnan(x)]
     if n > x.size:
         msg = "`n_top_genes` > number of normalized dispersions, returning all genes with normalized dispersions."
-        warnings.warn(msg, UserWarning)
+        warnings.warn(msg, UserWarning, stacklevel=2)
         n = x.size
     # interestingly, np.argpartition is slightly slower
     x[::-1].sort()
@@ -196,7 +184,7 @@ def _highly_variable_genes_batched(
 
         X = _get_obs_rep(adata_subset, layer=layer)
         _check_gpu_X(X, allow_dask=True)
-        _, _, _, n_cells_per_gene = _basic_qc(X=X)
+        n_cells_per_gene = _filter_counts(X, 0, detected=True)
         filt = (n_cells_per_gene > 0).get()
         adata_subset = adata_subset[:, filt]
 

@@ -28,17 +28,26 @@ void def_nan_mean_minor(nb::module_& m) {
            gpu_array_c<const T, Device> data, gpu_array_c<double, Device> means,
            gpu_array_c<int, Device> nans, gpu_array_c<const bool, Device> mask,
            long long nnz, std::uintptr_t stream) {
+            nb_require(
+                means.ndim() == 1 && nans.ndim() == 1 &&
+                    means.size() == nans.size() && mask.ndim() == 1 &&
+                    mask.size() == means.size(),
+                "nanmean: expected equal-length output and mask vectors");
+            nb_require(index.ndim() == 1 && data.ndim() == 1 && nnz >= 0 &&
+                           (size_t)nnz <= index.size() &&
+                           (size_t)nnz <= data.size() &&
+                           means.size() <= INT_MAX,
+                       "nanmean: inconsistent input lengths");
             NanMeanOp<T> op{data.data(), means.data(), nans.data(), mask.data(),
                             0};
-            minor_reduce_flat<IdxT>(index.data(), op, nnz,
-                                    (cudaStream_t)stream);
+            minor_reduce_flat<IdxT>(index.data(), op, nnz, (cudaStream_t)stream,
+                                    (int)means.size());
         },
-        "index"_a, "data"_a, nb::kw_only(), "means"_a, "nans"_a, "mask"_a,
-        "nnz"_a, "stream"_a = 0);
+        "index"_a, "data"_a, nb::kw_only(), "means"_a.noconvert(),
+        "nans"_a.noconvert(), "mask"_a, "nnz"_a, "stream"_a = 0);
 }
 
-// Shared-memory tile sweep with atomic fallback. Returns whether unsorted rows
-// were detected, so the caller can skip the attempt next time.
+// Shared-memory tile sweep with atomic fallback.
 template <typename T, typename IdxT, typename Device>
 void def_nan_mean_minor_tiled(nb::module_& m) {
     m.def(
@@ -49,15 +58,25 @@ void def_nan_mean_minor_tiled(nb::module_& m) {
            gpu_array_c<int, Device> nans, gpu_array_c<const bool, Device> mask,
            int major, int minor, long long nnz, bool assume_unsorted,
            std::uintptr_t stream) {
+            require_csr_arrays("nanmean", indptr, index, data);
+            nb_require(
+                means.ndim() == 1 && nans.ndim() == 1 &&
+                    means.size() == nans.size() && mask.ndim() == 1 &&
+                    mask.size() == means.size(),
+                "nanmean: expected equal-length output and mask vectors");
+            nb_require(major >= 0 && minor >= 0 &&
+                           indptr.size() == (size_t)major + 1 &&
+                           means.size() == (size_t)minor && nnz >= 0 &&
+                           (size_t)nnz == data.size(),
+                       "nanmean: inconsistent major, minor or nnz");
             NanMeanOp<T> op{data.data(), means.data(), nans.data(), mask.data(),
                             0};
-            return minor_reduce<IdxT>(indptr.data(), index.data(), op, major,
-                                      minor, nnz, assume_unsorted,
-                                      (cudaStream_t)stream);
+            minor_reduce<IdxT>(indptr.data(), index.data(), op, major, minor,
+                               nnz, assume_unsorted, (cudaStream_t)stream);
         },
-        "indptr"_a, "index"_a, "data"_a, nb::kw_only(), "means"_a, "nans"_a,
-        "mask"_a, "major"_a, "minor"_a, "nnz"_a, "assume_unsorted"_a = false,
-        "stream"_a = 0);
+        "indptr"_a, "index"_a, "data"_a, nb::kw_only(), "means"_a.noconvert(),
+        "nans"_a.noconvert(), "mask"_a, "major"_a, "minor"_a, "nnz"_a,
+        "assume_unsorted"_a = false, "stream"_a = 0);
 }
 
 template <typename T, typename IdxT, typename Device>
@@ -97,5 +116,4 @@ void register_bindings(nb::module_& m) {
 
 NB_MODULE(_nanmean_cuda, m) {
     REGISTER_GPU_BINDINGS(register_bindings, m);
-    register_scratch_allocator(m);
 }

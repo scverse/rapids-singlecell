@@ -188,14 +188,4 @@ struct LigrecOp {
             if constexpr (WITH_COUNT) atomicAdd(&count[idx], 1);
         }
     }
-    void zero_outputs(int minor, int n_groups, cudaStream_t stream) const {
-        cuda_check(cudaMemsetAsync(sum, 0, (size_t)minor * n_groups * sizeof(T),
-                                   stream),
-                   "cudaMemsetAsync(LigrecOp outputs)");
-        if constexpr (WITH_COUNT)
-            cuda_check(
-                cudaMemsetAsync(count, 0,
-                                (size_t)minor * n_groups * sizeof(int), stream),
-                "cudaMemsetAsync(LigrecOp outputs)");
-    }
 };

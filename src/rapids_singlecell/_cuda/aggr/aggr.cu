@@ -4,6 +4,7 @@
 #include <optional>
 
 #include "../nb_types.h"
+#include "../grouped_minor.cuh"
 
 #include "kernels_aggr.cuh"
 
@@ -46,28 +47,27 @@ constexpr int BLOCK_SIZE_DENSE = 256;
     }
 
 // CSC keeps the per-gene block kernel (genes are the compressed axis). CSR
-// runs the grouped tile sweep and returns whether unsorted rows were detected.
+// uses the grouped minor-axis reduction.
 template <typename T, typename IdxT, int MASK>
-static inline bool launch_sparse_aggr(
+static inline void launch_sparse_aggr(
     bool is_csc, const IdxT* indptr, const IdxT* index, const T* data,
     double* out_sum, double* out_count, double* out_sqsum, const int* cats,
     const bool* mask, size_t n_cells, size_t n_genes, int n_groups,
     long long nnz, bool assume_unsorted, cudaStream_t stream) {
+    if (!n_cells || !n_genes || !nnz || !n_groups) return;
     if (is_csc) {
         dim3 block(BLOCK_SIZE_SPARSE);
         dim3 grid((unsigned)n_genes);
         csc_aggr_kernel<T, IdxT, MASK><<<grid, block, 0, stream>>>(
             indptr, index, data, out_sum, out_count, out_sqsum, cats, mask,
-            n_cells, n_genes);
+            n_cells, n_genes, n_groups, nnz);
         CUDA_CHECK_LAST_ERROR(csc_aggr_kernel);
-        return false;
+        return;
     }
-    RmmScratchPool pool;
-    const GroupedRows groups =
-        build_grouped_rows(pool, cats, mask, (int)n_cells, n_groups, stream);
     AggrOp<T, MASK> op{data, out_sum, out_count, out_sqsum, n_genes, 0};
-    return minor_reduce<IdxT>(indptr, index, op, (int)n_cells, (int)n_genes,
-                              nnz, assume_unsorted, stream, &groups);
+    grouped_minor_reduce<IdxT>(indptr, index, op, (int)n_cells, (int)n_genes,
+                               nnz, assume_unsorted, stream, cats, mask,
+                               n_groups);
 }
 
 template <typename T, int MASK>
@@ -132,36 +132,39 @@ void def_sparse_aggr(nb::module_& m) {
             double* pq = out_sqsum ? out_sqsum->data() : nullptr;
             int active = (ps ? AGGR_SUM : 0) | (pc ? AGGR_COUNT : 0) |
                          (pq ? AGGR_SQSUM : 0);
-            // Every provided plane must be (n_groups, n_genes); n_groups is
-            // read off shape(0), so a flattened plane would over-size the
-            // memsets and the grouping.
-            int n_groups = 0;
+            nb_require(n_cells <= INT_MAX && n_genes <= INT_MAX,
+                       "sparse_aggr: dimensions exceed INT_MAX");
+            int n_groups = -1;
             for (const auto* plane : {&out_sum, &out_count, &out_sqsum}) {
                 if (!*plane) continue;
-                require_arg(
-                    (*plane)->ndim() == 2 && (*plane)->shape(1) == n_genes,
-                    "sparse_aggr: outputs must be (n_groups, n_genes)");
+                nb_require((*plane)->ndim() == 2 &&
+                               (*plane)->shape(0) <= INT_MAX &&
+                               (*plane)->shape(1) == n_genes,
+                           "sparse_aggr: outputs must be (n_groups, n_genes)");
                 const int g = (int)(*plane)->shape(0);
-                require_arg(n_groups == 0 || g == n_groups,
-                            "sparse_aggr: outputs must have the same shape");
+                nb_require(n_groups < 0 || g == n_groups,
+                           "sparse_aggr: outputs must have the same shape");
                 n_groups = g;
             }
             require_csr_arrays("sparse_aggr", indptr, index, data);
-            require_arg(cats.shape(0) == n_cells && mask.shape(0) == n_cells,
-                        "sparse_aggr: cats and mask must have n_cells entries");
-            bool unsorted = false;
+            nb_require(indptr.size() == (is_csc ? n_genes : n_cells) + 1,
+                       "sparse_aggr: inconsistent indptr length");
+            nb_require(cats.ndim() == 1 && mask.ndim() == 1 &&
+                           cats.size() == n_cells && mask.size() == n_cells,
+                       "sparse_aggr: cats and mask must have n_cells entries");
+            if (n_groups == 0 || !n_genes) return;
 #define LAUNCH(M)                                                     \
-    unsorted = launch_sparse_aggr<T, IdxT, M>(                        \
+    launch_sparse_aggr<T, IdxT, M>(                                   \
         is_csc, indptr.data(), index.data(), data.data(), ps, pc, pq, \
         cats.data(), mask.data(), n_cells, n_genes, n_groups,         \
         (long long)data.shape(0), assume_unsorted, (cudaStream_t)stream)
             AGGR_DISPATCH_MASK(active, LAUNCH);
 #undef LAUNCH
-            return unsorted;
         },
         "indptr"_a, "index"_a, "data"_a, nb::kw_only(),
-        "out_sum"_a = nb::none(), "out_count"_a = nb::none(),
-        "out_sqsum"_a = nb::none(), "cats"_a, "mask"_a, "n_cells"_a,
+        "out_sum"_a.noconvert() = nb::none(),
+        "out_count"_a.noconvert() = nb::none(),
+        "out_sqsum"_a.noconvert() = nb::none(), "cats"_a, "mask"_a, "n_cells"_a,
         "n_genes"_a, "is_csc"_a, "assume_unsorted"_a = false, "stream"_a = 0);
 }
 

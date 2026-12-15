@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <climits>
 #include "../minor_tiles.cuh"
 
 template <typename T>
@@ -15,7 +16,7 @@ __global__ void qc_dense_kernel(const T* __restrict__ data,
     if (cell >= n_cells || gene >= n_genes) return;
     long long idx = (long long)cell * n_genes + gene;
     T v = data[idx];
-    if (v > T(0)) {
+    if (v != T(0)) {
         atomicAdd(&sums_genes[gene], v);
         atomicAdd(&sums_cells[cell], v);
         atomicAdd(&gene_ex[gene], 1);
@@ -36,50 +37,55 @@ __global__ void qc_dense_sub_kernel(const T* __restrict__ data,
     atomicAdd(&sums_cells[cell], data[idx]);
 }
 
-/// Minor-axis sum (as T) and stored-entry count per column (see
-/// minor_tiles.cuh). Layout: double sums, int counts.
+// A compressed matrix and its transpose use the same pair of output buffers
+// per axis. The minor dimension is inferred from the length of these buffers.
+template <typename Sums, typename Counts>
+inline int qc_length(const Sums& sums, const Counts& counts) {
+    nb_require(sums.ndim() == 1 && counts.ndim() == 1 &&
+                   sums.shape(0) == counts.shape(0) && sums.shape(0) <= INT_MAX,
+               "sparse_qc: sums and counts must be equal-length vectors");
+    return static_cast<int>(sums.shape(0));
+}
+
+/// Minor-axis totals and detection counts. Filters count positive values,
+/// while QC metrics count all nonzero values, including negative values.
 template <typename T>
 struct QcOp {
     const T* data;
     T* sums;
     int* counts;
+    bool positive_only;
     int tile_size;
     static constexpr size_t bytes_per_col = sizeof(double) + sizeof(int);
     static constexpr bool needs_rows = false;
-    __device__ double* s_sum(char* acc) const {
-        return reinterpret_cast<double*>(acc);
-    }
-    __device__ int* s_cnt(char* acc) const {
-        return reinterpret_cast<int*>(acc + (size_t)tile_size * sizeof(double));
+
+    __device__ bool detected(T v) const {
+        return positive_only ? v > T(0) : v != T(0);
     }
     __device__ bool row_active(int) const {
         return true;
     }
-    __device__ void zero_col(char* acc, int g, int) const {
-        s_sum(acc)[g] = 0.0;
-        s_cnt(acc)[g] = 0;
+    __device__ void zero_col(char* pad, int g, int) const {
+        auto* s = reinterpret_cast<double*>(pad);
+        s[g] = 0.0;
+        reinterpret_cast<int*>(s + tile_size)[g] = 0;
     }
-    __device__ void add(char* acc, long long q, int g) const {
-        atomicAdd(&s_sum(acc)[g], static_cast<double>(data[q]));
-        atomicAdd(&s_cnt(acc)[g], 1);
+    __device__ void add(char* pad, long long q, int g) const {
+        auto* s = reinterpret_cast<double*>(pad);
+        const T v = data[q];
+        atomicAdd(&s[g], static_cast<double>(v));
+        if (detected(v))
+            atomicAdd(&reinterpret_cast<int*>(s + tile_size)[g], 1);
     }
-    __device__ void flush_col(const char* acc, int, int col, int g) const {
-        char* a = const_cast<char*>(acc);
-        const int c = s_cnt(a)[g];
-        if (c != 0) {
-            atomicAdd(&sums[col], static_cast<T>(s_sum(a)[g]));
-            atomicAdd(&counts[col], c);
-        }
+    __device__ void flush_col(const char* pad, int, int col, int g) const {
+        const auto* s = reinterpret_cast<const double*>(pad);
+        const int c = reinterpret_cast<const int*>(s + tile_size)[g];
+        if (s[g] != 0.0) atomicAdd(&sums[col], static_cast<T>(s[g]));
+        if (c != 0) atomicAdd(&counts[col], c);
     }
     __device__ void add_global(long long q, int col, int) const {
-        atomicAdd(&sums[col], data[q]);
-        atomicAdd(&counts[col], 1);
-    }
-    void zero_outputs(int minor, int, cudaStream_t stream) const {
-        cuda_check(cudaMemsetAsync(sums, 0, (size_t)minor * sizeof(T), stream),
-                   "cudaMemsetAsync(QcOp outputs)");
-        cuda_check(
-            cudaMemsetAsync(counts, 0, (size_t)minor * sizeof(int), stream),
-            "cudaMemsetAsync(QcOp outputs)");
+        const T v = data[q];
+        atomicAdd(&sums[col], v);
+        if (detected(v)) atomicAdd(&counts[col], 1);
     }
 };

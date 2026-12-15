@@ -53,19 +53,18 @@ static inline void launch_dense_norm_res(const T* X, T* residuals,
 }
 
 // Gene sums along the compressed axis plus cell sums along the minor axis.
-// Returns whether unsorted rows were detected.
 template <typename T, typename IdxT>
-static inline bool launch_sparse_sum_csc(const IdxT* indptr, const IdxT* index,
+static inline void launch_sparse_sum_csc(const IdxT* indptr, const IdxT* index,
                                          const T* data, T* sums_genes,
                                          T* sums_cells, int n_genes,
                                          int n_cells, long long nnz,
                                          bool assume_unsorted,
                                          cudaStream_t stream) {
     row_reduce<T, IdxT>(indptr, index, data, nullptr, sums_genes, nullptr,
-                        n_genes, stream);
+                        n_genes, nnz, stream);
     MinorSumOp<T> op{data, sums_cells, nullptr, 0};
-    return minor_reduce<IdxT>(indptr, index, op, n_genes, n_cells, nnz,
-                              assume_unsorted, stream);
+    minor_reduce<IdxT>(indptr, index, op, n_genes, n_cells, nnz,
+                       assume_unsorted, stream);
 }
 
 template <typename T, typename IdxT>
@@ -170,15 +169,22 @@ void def_sparse_sum_csc(nb::module_& m) {
            gpu_array_c<const T, Device> data, gpu_array_c<T, Device> sums_genes,
            gpu_array_c<T, Device> sums_cells, int n_genes, bool assume_unsorted,
            std::uintptr_t stream) {
-            return launch_sparse_sum_csc<T, IdxT>(
+            require_csr_arrays("sparse_sum_csc", indptr, index, data);
+            nb_require(n_genes >= 0 && indptr.size() == (size_t)n_genes + 1 &&
+                           sums_genes.ndim() == 1 &&
+                           sums_genes.size() == (size_t)n_genes &&
+                           sums_cells.ndim() == 1 &&
+                           sums_cells.size() <= INT_MAX,
+                       "sparse_sum_csc: inconsistent dimensions");
+            launch_sparse_sum_csc<T, IdxT>(
                 indptr.data(), index.data(), data.data(), sums_genes.data(),
                 sums_cells.data(), n_genes, (int)sums_cells.shape(0),
                 (long long)data.shape(0), assume_unsorted,
                 (cudaStream_t)stream);
         },
-        "indptr"_a, "index"_a, "data"_a, nb::kw_only(), "sums_genes"_a,
-        "sums_cells"_a, "n_genes"_a, "assume_unsorted"_a = false,
-        "stream"_a = 0);
+        "indptr"_a, "index"_a, "data"_a, nb::kw_only(),
+        "sums_genes"_a.noconvert(), "sums_cells"_a.noconvert(), "n_genes"_a,
+        "assume_unsorted"_a = false, "stream"_a = 0);
 }
 
 // Helper to define csc_hvg_res for a given dtype and index type
@@ -260,5 +266,4 @@ void register_bindings(nb::module_& m) {
 
 NB_MODULE(_pr_cuda, m) {
     REGISTER_GPU_BINDINGS(register_bindings, m);
-    register_scratch_allocator(m);
 }

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from itertools import product
+from types import MappingProxyType
 from typing import (
+    TYPE_CHECKING,
+    Any,
     Literal,
 )
 
@@ -14,23 +17,27 @@ from cupyx.scipy import sparse
 from cupyx.scipy.sparse import issparse as cpissparse
 from scipy.sparse import csc_matrix, issparse
 
-from rapids_singlecell._utils._sparse_rows import _minor_reduce
+from rapids_singlecell._utils._sparse_rows import _known_unsorted
 
+from ._spatial_data import _extract_adata
 from ._utils import _assert_categorical_obs, _create_sparse_df
+
+if TYPE_CHECKING:
+    from spatialdata import SpatialData
 
 SOURCE = "source"
 TARGET = "target"
 
 
 def _get_interactions(
-    interactions_params={},
-    transmitter_params={"categories": "ligand"},
-    receiver_params={"categories": "receptor"},
+    interactions_params: Mapping[str, Any] = MappingProxyType({}),
+    transmitter_params: Mapping[str, Any] = MappingProxyType({"categories": "ligand"}),
+    receiver_params: Mapping[str, Any] = MappingProxyType({"categories": "receptor"}),
 ):
     try:
         from omnipath.interactions import import_intercell_network
-    except ImportError:
-        raise ImportError("Please install omnipath package via `pip install omnipath")
+    except ImportError as e:
+        raise ImportError("Please install omnipath package via `pip install omnipath") from e
 
     interactions = import_intercell_network(
         interactions_params=interactions_params,
@@ -84,9 +91,7 @@ def _fdr_correct(
     elif corr_axis == "interactions":
         pvals = pvals.T.apply(fdr).T
     else:
-        raise NotImplementedError(
-            f"FDR correction for `{corr_axis}` is not implemented."
-        )
+        raise NotImplementedError(f"FDR correction for `{corr_axis}` is not implemented.")
 
     return pvals
 
@@ -98,9 +103,7 @@ def _check_tuple_needles(needles, haystack, *, msg: str, reraise: bool = True):
         if not isinstance(needle, Sequence):
             raise TypeError(f"Expected a `Sequence`, found `{type(needle).__name__}`.")
         if len(needle) != 2:
-            raise ValueError(
-                f"Expected a `tuple` of length `2`, found `{len(needle)}`."
-            )
+            raise ValueError(f"Expected a `tuple` of length `2`, found `{len(needle)}`.")
         a, b = needle
 
         if a not in haystack:
@@ -120,9 +123,10 @@ def _check_tuple_needles(needles, haystack, *, msg: str, reraise: bool = True):
 
 
 def ligrec(
-    adata: AnnData,
+    adata: AnnData | SpatialData,
     cluster_key: str,
     *,
+    table_key: str | None = None,
     clusters: list | None = None,
     interactions: pd.DataFrame | Mapping | Sequence | None = None,
     complex_policy: Literal["min", "all"] = "min",
@@ -135,17 +139,19 @@ def ligrec(
     key_added: str | None = None,
     gene_symbols: str | None = None,
     n_perms: int = 1000,
-    interactions_params: dict = {},
-    transmitter_params: dict = {"categories": "ligand"},
-    receiver_params: dict = {"categories": "receptor"},
+    interactions_params: Mapping[str, Any] = MappingProxyType({}),
+    transmitter_params: Mapping[str, Any] = MappingProxyType({"categories": "ligand"}),
+    receiver_params: Mapping[str, Any] = MappingProxyType({"categories": "receptor"}),
 ) -> pd.DataFrame | None:
-    """\
-    Perform the permutation test as described in [Efremova et al., 2020].
+    """Perform the permutation test as described in [Efremova et al., 2020].
 
     Parameters
     ----------
         adata
-            Annotated data object.
+            Annotated data matrix or a SpatialData object containing the selected table.
+        table_key
+            Key in ``SpatialData.tables``; required for SpatialData input.
+            All reads and writes use this table; ignored for AnnData input.
 
         cluster_key
             Key in :attr:`~anndata.AnnData.obs` where clustering is stored.
@@ -235,11 +241,10 @@ def ligrec(
     interacting components was 0 or it didn't pass the threshold percentage of \
     cells being expressed within a given cluster.
     """
+    adata = _extract_adata(adata, table_key=table_key)
     # Get and Check interactions
     if interactions is None:
-        interactions = _get_interactions(
-            interactions_params, transmitter_params, receiver_params
-        )
+        interactions = _get_interactions(interactions_params, transmitter_params, receiver_params)
 
     if isinstance(interactions, Mapping):
         interactions = pd.DataFrame(interactions)
@@ -257,7 +262,7 @@ def ligrec(
         if isinstance(interactions[0], str):
             interactions = list(product(interactions, repeat=2))
         elif len(interactions) == 2:
-            interactions = tuple(zip(*interactions))
+            interactions = tuple(zip(*interactions, strict=False))
 
         if not all(len(i) == 2 for i in interactions):
             raise ValueError("Not all interactions are of length `2`.")
@@ -281,9 +286,7 @@ def ligrec(
         raise ValueError("The interactions are empty")
     # Prepare adata
     if not isinstance(adata, AnnData):
-        raise TypeError(
-            f"Expected `adata` to be of type `anndata.AnnData`, found `{type(adata).__name__}`."
-        )
+        raise TypeError(f"Expected `adata` to be of type `anndata.AnnData`, found `{type(adata).__name__}`.")
     if not adata.n_obs:
         raise ValueError("No cells are in `adata.obs_names`.")
     if not adata.n_vars:
@@ -291,18 +294,14 @@ def ligrec(
 
     if use_raw:
         if adata.raw is None:
-            raise AttributeError(
-                "No `.raw` attribute found. Try specifying `use_raw=False`."
-            )
+            raise AttributeError("No `.raw` attribute found. Try specifying `use_raw=False`.")
         var_names = adata.raw.var_names
         X = adata.raw.X
     else:
         var_names = adata.var_names
         X = adata.X
 
-    data = pd.DataFrame.sparse.from_spmatrix(
-        csc_matrix(X), index=adata.obs_names, columns=var_names
-    )
+    data = pd.DataFrame.sparse.from_spmatrix(csc_matrix(X), index=adata.obs_names, columns=var_names)
 
     if gene_symbols:
         if use_raw:
@@ -339,7 +338,7 @@ def ligrec(
             if "attempt to get argmin of an empty sequence" in str(e):
                 return str(df.index[0])
             else:
-                raise ValueError(e)
+                raise ValueError(e) from e
 
     if complex_policy == "min":
         interactions[SOURCE] = interactions[SOURCE].apply(find_min_gene_in_complex)
@@ -350,33 +349,20 @@ def ligrec(
         tgt = interactions.pop(TARGET).apply(lambda s: str(s).split("_")).explode()
         tgt.name = TARGET
 
-        interactions = pd.merge(
-            interactions, src, how="left", left_index=True, right_index=True
-        )
-        interactions = pd.merge(
-            interactions, tgt, how="left", left_index=True, right_index=True
-        )
+        interactions = pd.merge(interactions, src, how="left", left_index=True, right_index=True)
+        interactions = pd.merge(interactions, tgt, how="left", left_index=True, right_index=True)
     else:
         raise ValueError(f"Invalid option `{complex_policy!r}` for `ComplexPolicy`.")
 
-    interactions = interactions[
-        interactions[SOURCE].isin(data.columns)
-        & interactions[TARGET].isin(data.columns)
-    ]
+    interactions = interactions[interactions[SOURCE].isin(data.columns) & interactions[TARGET].isin(data.columns)]
 
     _assert_categorical_obs(adata, key=cluster_key)
     if interactions.empty:
         raise ValueError("After filtering by genes, no interactions remain.")
-    filtered_data = data.loc[
-        :, list(set(interactions[SOURCE]) | set(interactions[TARGET]))
-    ]
+    filtered_data = data.loc[:, list(set(interactions[SOURCE]) | set(interactions[TARGET]))]
     if len(adata.obs[cluster_key].cat.categories) <= 1:
-        raise ValueError(
-            f"Expected at least `2` clusters, found `{len(adata.obs[cluster_key].cat.categories)}`."
-        )
-    filtered_data["clusters"] = (
-        adata.obs.copy()[cluster_key].astype("string").astype("category").values
-    )
+        raise ValueError(f"Expected at least `2` clusters, found `{len(adata.obs[cluster_key].cat.categories)}`.")
+    filtered_data["clusters"] = adata.obs.copy()[cluster_key].astype("string").astype("category").values
     interactions.drop_duplicates(subset=(SOURCE, TARGET), inplace=True, keep="first")
     if clusters is None:
         clusters = list(map(str, adata.obs[cluster_key].cat.categories))
@@ -397,14 +383,10 @@ def ligrec(
 
     if gene_symbols:
         if use_raw:
-            filter_var = np.isin(
-                adata.raw.var[gene_symbols].str.upper(), filtered_data.columns
-            )
+            filter_var = np.isin(adata.raw.var[gene_symbols].str.upper(), filtered_data.columns)
             genes = adata.raw.var[gene_symbols][filter_var].str.upper()
         else:
-            filter_var = np.isin(
-                adata.var[gene_symbols].str.upper(), filtered_data.columns
-            )
+            filter_var = np.isin(adata.var[gene_symbols].str.upper(), filtered_data.columns)
             genes = adata.var[gene_symbols][filter_var].str.upper()
     else:
         if use_raw:
@@ -426,8 +408,8 @@ def ligrec(
     interactions_all = interactions.copy()
     interactions = pd.DataFrame(interactions, columns=[SOURCE, TARGET])
 
-    cluster_mapper = dict(zip(cat.categories, range(len(cat.categories))))
-    gene_mapper = dict(zip(genes, range(len(genes))))  # -1 for 'clusters'
+    cluster_mapper = dict(zip(cat.categories, range(len(cat.categories)), strict=False))
+    gene_mapper = dict(zip(genes, range(len(genes)), strict=False))  # -1 for 'clusters'
 
     genes = [gene_mapper[c] if c != "clusters" else c for c in genes]
     clusters_ = np.array(
@@ -476,9 +458,7 @@ def ligrec(
     else:
         sum_gt0 = cp.zeros((data_cp.shape[1], n_clusters), dtype=cp.float32, order="C")
         count_gt0 = cp.zeros((data_cp.shape[1], n_clusters), dtype=cp.int32, order="C")
-        _minor_reduce(
-            data_cp,
-            _lc.sum_count_sparse,
+        _lc.sum_count_sparse(
             data_cp.indptr,
             data_cp.indices,
             data_cp.data,
@@ -487,6 +467,7 @@ def ligrec(
             count=count_gt0,
             rows=data_cp.shape[0],
             ncls=n_clusters,
+            assume_unsorted=_known_unsorted(data_cp),
             stream=cp.cuda.get_current_stream().ptr,
         )
         mean_cp = sum_gt0 / total_counts
@@ -502,16 +483,12 @@ def ligrec(
     mean_cp = mean_cp.astype(cp.float32, order="C")
     mask_cp = mask_cp.astype(cp.bool_, order="C")
     total_counts = total_counts.astype(cp.float32)
-    res = cp.zeros(
-        (len(interactions_), len(interaction_clusters)), dtype=np.float32, order="C"
-    )
+    res = cp.zeros((len(interactions_), len(interaction_clusters)), dtype=np.float32, order="C")
     if cpissparse(data_cp):
         for _i in range(n_perms):
             cp.random.shuffle(clustering_use)
             g = cp.zeros((data_cp.shape[1], n_cls), dtype=cp.float32, order="C")
-            _minor_reduce(
-                data_cp,
-                _lc.mean_sparse,
+            _lc.mean_sparse(
                 data_cp.indptr,
                 data_cp.indices,
                 data_cp.data,
@@ -519,6 +496,7 @@ def ligrec(
                 g=g,
                 rows=data_cp.shape[0],
                 ncls=n_clusters,
+                assume_unsorted=_known_unsorted(data_cp),
                 stream=cp.cuda.get_current_stream().ptr,
             )
 
@@ -574,9 +552,7 @@ def ligrec(
                 stream=cp.cuda.get_current_stream().ptr,
             )
 
-    res_mean = cp.zeros(
-        (len(interactions_), len(interaction_clusters)), dtype=np.float32, order="C"
-    )
+    res_mean = cp.zeros((len(interactions_), len(interaction_clusters)), dtype=np.float32, order="C")
 
     _lc.res_mean(
         interactions_,
@@ -596,29 +572,21 @@ def ligrec(
         "means": _create_sparse_df(
             res_mean,
             index=pd.MultiIndex.from_frame(interactions, names=[SOURCE, TARGET]),
-            columns=pd.MultiIndex.from_tuples(
-                clusters_named, names=["cluster_1", "cluster_2"]
-            ),
+            columns=pd.MultiIndex.from_tuples(clusters_named, names=["cluster_1", "cluster_2"]),
             fill_value=0,
         ),
         "pvalues": _create_sparse_df(
             pvalues,
             index=pd.MultiIndex.from_frame(interactions, names=[SOURCE, TARGET]),
-            columns=pd.MultiIndex.from_tuples(
-                clusters_named, names=["cluster_1", "cluster_2"]
-            ),
+            columns=pd.MultiIndex.from_tuples(clusters_named, names=["cluster_1", "cluster_2"]),
             fill_value=np.nan,
         ),
-        "metadata": interactions_all[
-            interactions_all.columns.difference([SOURCE, TARGET])
-        ],
+        "metadata": interactions_all[interactions_all.columns.difference([SOURCE, TARGET])],
     }
     res["metadata"].index = res["means"].index.copy()
 
     if corr_method is not None:
-        res["pvalues"] = _fdr_correct(
-            res["pvalues"], corr_method, corr_axis, alpha=alpha
-        )
+        res["pvalues"] = _fdr_correct(res["pvalues"], corr_method, corr_axis, alpha=alpha)
 
     if copy:
         return res
@@ -626,3 +594,4 @@ def ligrec(
     if key_added is None:
         key_added = f"{cluster_key}_ligrec"
     adata.uns[key_added] = res
+    return None

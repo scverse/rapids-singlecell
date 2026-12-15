@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include "../nb_types.h"
+#include "../grouped_minor.cuh"
 
 #include "kernels_ligrec.cuh"
 
@@ -20,19 +21,16 @@ static inline void launch_sum_count_dense(const T* data, const int* clusters,
     CUDA_CHECK_LAST_ERROR(sum_and_count_dense_kernel);
 }
 
-// Grouped tile sweep over cells sorted by cluster. Returns whether unsorted
-// rows were detected.
+// Grouped tile sweep over cells sorted by cluster.
 template <typename T, typename IdxT>
-static inline bool launch_sum_count_sparse(
+static inline void launch_sum_count_sparse(
     const IdxT* indptr, const IdxT* index, const T* data, const int* clusters,
     T* sum, int* count, int rows, int ncls, int n_genes, long long nnz,
     bool assume_unsorted, cudaStream_t stream) {
-    RmmScratchPool pool;
-    const GroupedRows groups =
-        build_grouped_rows(pool, clusters, nullptr, rows, ncls, stream);
     LigrecOp<T, true> op{data, sum, count, ncls, 0};
-    return minor_reduce<IdxT>(indptr, index, op, rows, n_genes, nnz,
-                              assume_unsorted, stream, &groups);
+    grouped_minor_reduce<IdxT>(indptr, index, op, rows, n_genes, nnz,
+                               assume_unsorted, stream, clusters, nullptr,
+                               ncls);
 }
 
 template <typename T>
@@ -48,17 +46,15 @@ static inline void launch_mean_dense(const T* data, const int* clusters, T* g,
 }
 
 template <typename T, typename IdxT>
-static inline bool launch_mean_sparse(const IdxT* indptr, const IdxT* index,
+static inline void launch_mean_sparse(const IdxT* indptr, const IdxT* index,
                                       const T* data, const int* clusters, T* g,
                                       int rows, int ncls, int n_genes,
                                       long long nnz, bool assume_unsorted,
                                       cudaStream_t stream) {
-    RmmScratchPool pool;
-    const GroupedRows groups =
-        build_grouped_rows(pool, clusters, nullptr, rows, ncls, stream);
     LigrecOp<T, false> op{data, g, nullptr, ncls, 0};
-    return minor_reduce<IdxT>(indptr, index, op, rows, n_genes, nnz,
-                              assume_unsorted, stream, &groups);
+    grouped_minor_reduce<IdxT>(indptr, index, op, rows, n_genes, nnz,
+                               assume_unsorted, stream, clusters, nullptr,
+                               ncls);
 }
 
 template <typename T>
@@ -133,18 +129,22 @@ void def_sum_count_sparse(nb::module_& m) {
            gpu_array_c<const int, Device> clusters, gpu_array_c<T, Device> sum,
            gpu_array_c<int, Device> count, int rows, int ncls,
            bool assume_unsorted, std::uintptr_t stream) {
-            if (ncls <= 0 || rows <= 0) return false;  // nothing to reduce
-            // sum is (n_genes, ncls); derive n_genes from the element count so
-            // any 2-D shape with the same size works.
-            return launch_sum_count_sparse<T, IdxT>(
+            require_csr_arrays("sum_count_sparse", indptr, index, data);
+            nb_require(
+                rows >= 0 && ncls > 0 && indptr.size() == (size_t)rows + 1 &&
+                    clusters.ndim() == 1 && clusters.size() == (size_t)rows &&
+                    sum.size() == count.size() && sum.size() % ncls == 0 &&
+                    sum.size() / ncls <= INT_MAX,
+                "sum_count_sparse: inconsistent dimensions");
+            launch_sum_count_sparse<T, IdxT>(
                 indptr.data(), index.data(), data.data(), clusters.data(),
                 sum.data(), count.data(), rows, ncls, (int)(sum.size() / ncls),
                 (long long)data.shape(0), assume_unsorted,
                 (cudaStream_t)stream);
         },
-        "indptr"_a, "index"_a, "data"_a, nb::kw_only(), "clusters"_a, "sum"_a,
-        "count"_a, "rows"_a, "ncls"_a, "assume_unsorted"_a = false,
-        "stream"_a = 0);
+        "indptr"_a, "index"_a, "data"_a, nb::kw_only(), "clusters"_a,
+        "sum"_a.noconvert(), "count"_a.noconvert(), "rows"_a, "ncls"_a,
+        "assume_unsorted"_a = false, "stream"_a = 0);
 }
 
 template <typename T, typename Device>
@@ -170,15 +170,21 @@ void def_mean_sparse(nb::module_& m) {
            gpu_array_c<const T, Device> data,
            gpu_array_c<const int, Device> clusters, gpu_array_c<T, Device> g,
            int rows, int ncls, bool assume_unsorted, std::uintptr_t stream) {
-            if (ncls <= 0 || rows <= 0) return false;  // nothing to reduce
-            return launch_mean_sparse<T, IdxT>(
-                indptr.data(), index.data(), data.data(), clusters.data(),
-                g.data(), rows, ncls, (int)(g.size() / ncls),
-                (long long)data.shape(0), assume_unsorted,
-                (cudaStream_t)stream);
+            require_csr_arrays("mean_sparse", indptr, index, data);
+            nb_require(
+                rows >= 0 && ncls > 0 && indptr.size() == (size_t)rows + 1 &&
+                    clusters.ndim() == 1 && clusters.size() == (size_t)rows &&
+                    g.size() % ncls == 0 && g.size() / ncls <= INT_MAX,
+                "mean_sparse: inconsistent dimensions");
+            launch_mean_sparse<T, IdxT>(indptr.data(), index.data(),
+                                        data.data(), clusters.data(), g.data(),
+                                        rows, ncls, (int)(g.size() / ncls),
+                                        (long long)data.shape(0),
+                                        assume_unsorted, (cudaStream_t)stream);
         },
-        "indptr"_a, "index"_a, "data"_a, nb::kw_only(), "clusters"_a, "g"_a,
-        "rows"_a, "ncls"_a, "assume_unsorted"_a = false, "stream"_a = 0);
+        "indptr"_a, "index"_a, "data"_a, nb::kw_only(), "clusters"_a,
+        "g"_a.noconvert(), "rows"_a, "ncls"_a, "assume_unsorted"_a = false,
+        "stream"_a = 0);
 }
 
 template <typename T, typename Device>

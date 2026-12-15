@@ -13,10 +13,13 @@ import scipy.sparse as sp
 from rapids_singlecell._compat import DaskArray
 from rapids_singlecell.get import X_to_GPU
 from rapids_singlecell.get._aggregated import Aggregate
+from rapids_singlecell.preprocessing._utils import _check_gpu_X
 
 from ._utils import (
     EPS,
     _canonicalize_sparse,
+    _data_device,
+    _on_data_device,
     _select_groups,
     _sparse_has_negative,
 )
@@ -28,8 +31,9 @@ _RANK_SORT_MAX_WORKERS = 64
 def _apply_expm1_preserving_sparsity(X, scale: float):
     """Apply the inverse log1p transform without densifying sparse arrays."""
     if isinstance(X, DaskArray):
-        dtype = np.result_type(X.dtype, np.float32)
-        return X.map_blocks(_apply_expm1_preserving_sparsity, scale, dtype=dtype)
+        return X.map_blocks(
+            _apply_expm1_preserving_sparsity, scale, meta=_apply_expm1_preserving_sparsity(X._meta, scale)
+        )
     if sp.issparse(X) or cpsp.issparse(X):
         result = X.copy()
         xp = np if sp.issparse(result) else cp
@@ -79,9 +83,7 @@ class _RankGenes:
         self.labels = pd.Series(adata.obs[groupby]).reset_index(drop=True)
         all_categories = self.labels.cat.categories
 
-        if reference != "rest" and str(reference) not in {
-            str(c) for c in all_categories
-        }:
+        if reference != "rest" and str(reference) not in {str(c) for c in all_categories}:
             cats = all_categories.tolist()
             msg = f"reference = {reference} needs to be one of groupby = {cats}."
             raise ValueError(msg)
@@ -93,9 +95,7 @@ class _RankGenes:
             skip_empty_groups=skip_empty_groups,
         )
         # Scanpy groups omitted categories and missing labels into one remainder.
-        self._aggregation_groupby = pd.Categorical(
-            self.group_codes, categories=range(len(self.groups_order) + 1)
-        )
+        self._aggregation_groupby = pd.Categorical(self.group_codes, categories=range(len(self.groups_order) + 1))
 
         if layer is not None:
             if use_raw is True:
@@ -149,7 +149,7 @@ class _RankGenes:
 
     def _accumulate_planes(
         self,
-    ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray | None]:
+    ) -> tuple[cp.ndarray | NDArray, cp.ndarray | NDArray, cp.ndarray | NDArray | None]:
         """Sum / sq_sum / (count_nonzero) over groups plus the remainder.
 
         Host input (numpy / scipy) streams blocks to the GPU (no full copy);
@@ -163,7 +163,11 @@ class _RankGenes:
         funcs = {"sum", "sq_sum"}
         if self.comp_pts:
             funcs.add("count_nonzero")
-        result = agg.count_mean_var(funcs, dof=1)
+        if isinstance(X, DaskArray) and X.numblocks[1] > 1:
+            # Ranking and p-value correction use host arrays across all genes.
+            result = agg.count_mean_var_dask(funcs, to_host=True)
+        else:
+            result = agg.count_mean_var(funcs, dof=1)
         return (
             result["sum"],
             result["sq_sum"],
@@ -172,11 +176,9 @@ class _RankGenes:
 
     def _stream_planes(self) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray | None]:
         """Host-streaming accumulation of sum / sq_sum / (count_nonzero)."""
-        from ._stream_multi_gpu import (
-            aggr_host_planes,
-            resolve_stream_devices,
-            stream_planes_multi,
-        )
+        from rapids_singlecell._utils._multi_gpu import resolve_stream_devices
+
+        from ._stream_multi_gpu import aggr_host_planes, stream_planes_multi
 
         codes = self.group_codes
         device_ids = resolve_stream_devices(multi_gpu=self._multi_gpu)
@@ -186,6 +188,7 @@ class _RankGenes:
         cats = cp.asarray(codes, dtype=cp.int32)
         return aggr_host_planes(self.X, cats, n_cats, comp_pts=self.comp_pts)
 
+    @_on_data_device
     def _basic_stats(self) -> None:
         """Compute means, vars, and pts (host input streams, device uses Aggregate)."""
         original_X = self.X
@@ -197,14 +200,15 @@ class _RankGenes:
         finally:
             self.X = original_X
 
+        xp = cp.get_array_module(sums_all)
         n_groups = len(self.groups_order)
-        n = cp.asarray(self.group_sizes, dtype=cp.float64)[:, None]
+        n = xp.asarray(self.group_sizes, dtype=cp.float64)[:, None]
         sums = sums_all[:n_groups]
         sq_sums = sq_sums_all[:n_groups]
 
         means = sums / n
         group_ss = sq_sums - n * means**2
-        vars_ = cp.maximum(group_ss / cp.maximum(n - 1, 1), 0)
+        vars_ = xp.maximum(group_ss / xp.maximum(n - 1, 1), 0)
 
         if self.comp_pts:
             pts = nnz_all[:n_groups].astype(cp.float64) / n
@@ -218,16 +222,14 @@ class _RankGenes:
             n_rest = n_total - n
             means_rest = (sums_all.sum(axis=0) - sums) / n_rest
             rest_ss = (sq_sums_all.sum(axis=0) - sq_sums) - n_rest * means_rest**2
-            vars_rest = cp.maximum(rest_ss / cp.maximum(n_rest - 1, 1), 0)
+            vars_rest = xp.maximum(rest_ss / xp.maximum(n_rest - 1, 1), 0)
 
             self.means_rest = cp.asnumpy(means_rest)
             self.vars_rest = cp.asnumpy(vars_rest)
 
             if self.comp_pts:
                 nnz_total = nnz_all.sum(axis=0)
-                self.pts_rest = cp.asnumpy(
-                    (nnz_total - nnz_all[:n_groups]).astype(cp.float64) / n_rest
-                )
+                self.pts_rest = cp.asnumpy((nnz_total - nnz_all[:n_groups]).astype(cp.float64) / n_rest)
             else:
                 self.pts_rest = None
         else:
@@ -239,21 +241,19 @@ class _RankGenes:
         self.vars = cp.asnumpy(vars_)
         self.pts = cp.asnumpy(pts) if pts is not None else None
 
-    def t_test(
-        self, method: Literal["t-test", "t-test_overestim_var"]
-    ) -> list[tuple[int, NDArray, NDArray]]:
+    def t_test(self, method: Literal["t-test", "t-test_overestim_var"]) -> list[tuple[int, NDArray, NDArray]]:
         """Compute t-test statistics using Welch's t-test."""
         from ._ttest import t_test
 
         return t_test(self, method)
 
+    @_on_data_device
     def wilcoxon_binned(
         self,
         *,
         tie_correct: bool = False,
         use_continuity: bool = False,
         n_bins: int | None = None,
-        chunk_size: int | None = None,
         bin_range: Literal["log1p", "auto"] | None = None,
     ) -> list[tuple[int, NDArray, NDArray]]:
         """Histogram-based approximate Wilcoxon rank-sum test."""
@@ -264,7 +264,6 @@ class _RankGenes:
             tie_correct=tie_correct,
             use_continuity=use_continuity,
             n_bins=n_bins,
-            chunk_size=chunk_size,
             bin_range=bin_range,
         )
 
@@ -284,7 +283,6 @@ class _RankGenes:
         mean_in_log_space: bool = True,
         tie_correct: bool = False,
         use_continuity: bool = False,
-        chunk_size: int | None = None,
         multi_gpu: bool | list[int] | str | None = None,
         n_bins: int | None = None,
         bin_range: Literal["log1p", "auto"] | None = None,
@@ -295,23 +293,22 @@ class _RankGenes:
         self.mean_in_log_space = mean_in_log_space
         # Devices for the host-streaming t-test / binned shards.
         self._multi_gpu = multi_gpu
-        # Exact OVR inserts implicit zeros between negative and positive stored
-        # values analytically. Binned and host OVO sparse paths still need the
-        # sign check; device OVO does not use its result.
+        # Exact Wilcoxon ranks zeros as one tie block between negative and
+        # positive values, so only the binned histograms need the sign check.
         self._sparse_negative_fallback = False
         if method in {"wilcoxon", "wilcoxon_binned"}:
             # Fast paths rank each stored coordinate once, so they must see
             # scanpy's summed duplicate view even when no sign scan is needed.
-            self.X = _canonicalize_sparse(self.X)
-            needs_signed_fallback = method == "wilcoxon_binned" or (
-                self.ireference is not None and sp.issparse(self.X)
-            )
-            if needs_signed_fallback:
-                self._sparse_negative_fallback = _sparse_has_negative(self.X)
+            with _data_device(self.X):
+                self.X = _canonicalize_sparse(self.X)
+                if method == "wilcoxon_binned":
+                    self._sparse_negative_fallback = _sparse_has_negative(self.X)
         if method in {"t-test", "t-test_overestim_var", "wilcoxon_binned"}:
             # Host input streams (no full copy); device / Dask move to the GPU.
             if not (isinstance(self.X, np.ndarray) or sp.issparse(self.X)):
                 self.X = X_to_GPU(self.X)
+            if isinstance(self.X, DaskArray):
+                _check_gpu_X(self.X, allow_dask=True)
 
         n_genes = self.X.shape[1]
         if n_genes_user is None:
@@ -331,24 +328,17 @@ class _RankGenes:
                 self,
                 tie_correct=tie_correct,
                 use_continuity=use_continuity,
-                chunk_size=chunk_size,
                 multi_gpu=multi_gpu,
                 return_u_values=return_u_values,
             )
-            if wilcoxon_result is not None and not mean_in_log_space:
-                self._basic_stats()
-                wilcoxon_result = (*wilcoxon_result[:3], None)
             test_results = []
         elif method == "wilcoxon_binned":
             test_results = self.wilcoxon_binned(
                 tie_correct=tie_correct,
                 use_continuity=use_continuity,
                 n_bins=n_bins,
-                chunk_size=chunk_size,
                 bin_range=bin_range,
             )
-            if not mean_in_log_space:
-                self._basic_stats()
         elif method == "logreg":
             test_results = self.logreg(**kwds)
         else:
@@ -425,9 +415,7 @@ class _RankGenes:
         n_tests = sorted_p.shape[1]
         scale = n_tests / np.arange(1, n_tests + 1, dtype=np.float64)
         corrected_sorted = sorted_p * scale
-        corrected_sorted = np.minimum.accumulate(corrected_sorted[:, ::-1], axis=1)[
-            :, ::-1
-        ]
+        corrected_sorted = np.minimum.accumulate(corrected_sorted[:, ::-1], axis=1)[:, ::-1]
         corrected_sorted[corrected_sorted > 1.0] = 1.0
         corrected = np.empty_like(corrected_sorted)
         np.put_along_axis(corrected, order, corrected_sorted, axis=1)
@@ -438,21 +426,15 @@ class _RankGenes:
         pvals_clean = cp.nan_to_num(pvals, nan=1.0)
         order = cp.argsort(pvals_clean, axis=1)
         corrected_sorted = cp.take_along_axis(pvals_clean, order, axis=1)
-        corrected_sorted *= corrected_sorted.shape[1] / cp.arange(
-            1, corrected_sorted.shape[1] + 1, dtype=cp.float64
-        )
+        corrected_sorted *= corrected_sorted.shape[1] / cp.arange(1, corrected_sorted.shape[1] + 1, dtype=cp.float64)
         from rapids_singlecell._cuda import _rank_stats_cuda as _rs
 
-        _rs.fdr_bh_reverse_cummin(
-            corrected_sorted, stream=cp.cuda.get_current_stream().ptr
-        )
+        _rs.fdr_bh_reverse_cummin(corrected_sorted, stream=cp.cuda.get_current_stream().ptr)
         corrected = cp.empty_like(corrected_sorted)
         cp.put_along_axis(corrected, order, corrected_sorted, axis=1)
         return corrected
 
-    def _logfoldchanges_into(
-        self, arrays: dict, group_indices: np.ndarray, top_idx: np.ndarray
-    ) -> None:
+    def _logfoldchanges_into(self, arrays: dict, group_indices: np.ndarray, top_idx: np.ndarray) -> None:
         mean_group = self.means[group_indices]
         if self.ireference is None:
             mean_rest = self.means_rest[group_indices]
@@ -464,9 +446,7 @@ class _RankGenes:
             else (mean_group + EPS) / (mean_rest + EPS)
         )
         logfoldchanges = np.log2(foldchanges)
-        arrays["logfoldchanges"] = np.take_along_axis(
-            logfoldchanges, top_idx, axis=1
-        ).astype(np.float32, copy=False)
+        arrays["logfoldchanges"] = np.take_along_axis(logfoldchanges, top_idx, axis=1).astype(np.float32, copy=False)
 
     def _compute_statistics_arrays(
         self,
@@ -484,14 +464,10 @@ class _RankGenes:
 
         arrays: dict[str, object] = {
             "group_indices": group_indices,
-            "group_names": np.asarray(
-                [str(self.groups_order[i]) for i in group_indices], dtype=object
-            ),
+            "group_names": np.asarray([str(self.groups_order[i]) for i in group_indices], dtype=object),
             "var_names": np.asarray(self.var_names),
             "gene_indices": top_idx.astype(np.intp, copy=False),
-            "scores": np.take_along_axis(scores, top_idx, axis=1).astype(
-                self._score_dtype, copy=False
-            ),
+            "scores": np.take_along_axis(scores, top_idx, axis=1).astype(self._score_dtype, copy=False),
         }
 
         if test_results[0][2] is not None:
@@ -531,20 +507,14 @@ class _RankGenes:
 
         arrays: dict[str, object] = {
             "group_indices": group_indices,
-            "group_names": np.asarray(
-                [str(self.groups_order[i]) for i in group_indices], dtype=object
-            ),
+            "group_names": np.asarray([str(self.groups_order[i]) for i in group_indices], dtype=object),
             "var_names": np.asarray(self.var_names),
             "gene_indices": top_idx.astype(np.intp, copy=False),
             "scores": cp.asnumpy(
-                cp.take_along_axis(scores_gpu, top_idx_gpu, axis=1).astype(
-                    self._score_dtype, copy=False
-                ),
+                cp.take_along_axis(scores_gpu, top_idx_gpu, axis=1).astype(self._score_dtype, copy=False),
                 order="F",
             ),
-            "pvals": cp.asnumpy(
-                cp.take_along_axis(pvals_gpu, top_idx_gpu, axis=1), order="F"
-            ),
+            "pvals": cp.asnumpy(cp.take_along_axis(pvals_gpu, top_idx_gpu, axis=1), order="F"),
         }
 
         if corr_method == "benjamini-hochberg":
@@ -554,15 +524,11 @@ class _RankGenes:
         else:
             msg = f"Unsupported correction method: {corr_method!r}."
             raise ValueError(msg)
-        arrays["pvals_adj"] = cp.asnumpy(
-            cp.take_along_axis(pvals_adj_gpu, top_idx_gpu, axis=1), order="F"
-        )
+        arrays["pvals_adj"] = cp.asnumpy(cp.take_along_axis(pvals_adj_gpu, top_idx_gpu, axis=1), order="F")
 
         if logfoldchanges_gpu is not None:
             arrays["logfoldchanges"] = cp.asnumpy(
-                cp.take_along_axis(logfoldchanges_gpu, top_idx_gpu, axis=1).astype(
-                    cp.float32, copy=False
-                ),
+                cp.take_along_axis(logfoldchanges_gpu, top_idx_gpu, axis=1).astype(cp.float32, copy=False),
                 order="F",
             )
         elif self.means is not None:

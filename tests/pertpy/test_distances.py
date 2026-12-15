@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from anndata import AnnData
+from scipy.sparse import csr_matrix
 from scipy.spatial.distance import cdist
 
 from rapids_singlecell.pertpy_gpu import Distance, MeanVar
@@ -20,9 +21,7 @@ def small_adata() -> AnnData:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding, obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -49,13 +48,9 @@ def test_unused_categories_dropped() -> None:
     group (shared subsetting on BaseMetric handles this for all metrics)."""
     rng = np.random.default_rng(0)
     cpg, nf = 15, 5
-    X = np.vstack(
-        [(rng.normal(size=(cpg, nf)) + i).astype(np.float32) for i in range(3)]
-    )
+    X = np.vstack([(rng.normal(size=(cpg, nf)) + i).astype(np.float32) for i in range(3)])
     labels = [c for c in ["g0", "g1", "g2"] for _ in range(cpg)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(labels, categories=["g0", "g1", "g2", "gZ"])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(labels, categories=["g0", "g1", "g2", "gZ"])}).rename(str)
     adata = AnnData(X.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(X, dtype=cp.float32)
     df = Distance(metric="edistance").pairwise(adata, groupby="group")
@@ -89,9 +84,7 @@ def test_distance_class_pairwise_with_bootstrap(small_adata: AnnData) -> None:
 def test_distance_class_onesided_distances(small_adata: AnnData) -> None:
     """Test Distance.onesided_distances() method."""
     distance = Distance(metric="edistance")
-    result = distance.onesided_distances(
-        small_adata, groupby="group", selected_group="g0"
-    )
+    result = distance.onesided_distances(small_adata, groupby="group", selected_group="g0")
 
     assert isinstance(result, pd.Series)
     assert len(result) == 3  # 3 groups total
@@ -109,13 +102,9 @@ def test_distance_class_onesided_matches_pairwise(small_adata: AnnData) -> None:
 
     # Get onesided distances for each group and verify it matches pairwise row
     for group in ["g0", "g1", "g2"]:
-        onesided = distance.onesided_distances(
-            small_adata, groupby="group", selected_group=group
-        )
+        onesided = distance.onesided_distances(small_adata, groupby="group", selected_group=group)
         # Should match the row from pairwise matrix
-        np.testing.assert_allclose(
-            onesided.values, pairwise_df.loc[group].values, atol=1e-6
-        )
+        np.testing.assert_allclose(onesided.values, pairwise_df.loc[group].values, atol=1e-6)
         # Self-distance should be 0
         assert onesided.loc[group] == pytest.approx(0.0, abs=1e-6)
 
@@ -125,9 +114,7 @@ def test_distance_class_onesided_multiple_controls(small_adata: AnnData) -> None
     distance = Distance(metric="edistance")
 
     # Multiple controls in a single call
-    result = distance.onesided_distances(
-        small_adata, groupby="group", selected_group=["g0", "g1"]
-    )
+    result = distance.onesided_distances(small_adata, groupby="group", selected_group=["g0", "g1"])
 
     assert isinstance(result, pd.DataFrame)
     assert list(result.columns) == ["g0", "g1"]
@@ -136,18 +123,14 @@ def test_distance_class_onesided_multiple_controls(small_adata: AnnData) -> None
     # Each column should match the corresponding row from pairwise
     pairwise_df = distance.pairwise(small_adata, groupby="group")
     for group in ["g0", "g1"]:
-        np.testing.assert_allclose(
-            result[group].values, pairwise_df.loc[group].values, atol=1e-7
-        )
+        np.testing.assert_allclose(result[group].values, pairwise_df.loc[group].values, atol=1e-7)
 
 
 def test_distance_class_onesided_invalid_group(small_adata: AnnData) -> None:
     """Test Distance.onesided_distances() raises error for invalid group."""
     distance = Distance(metric="edistance")
     with pytest.raises(ValueError, match="not found"):
-        distance.onesided_distances(
-            small_adata, groupby="group", selected_group="invalid"
-        )
+        distance.onesided_distances(small_adata, groupby="group", selected_group="invalid")
 
 
 def test_distance_class_onesided_bootstrap(small_adata: AnnData) -> None:
@@ -208,9 +191,7 @@ def test_distance_class_onesided_bootstrap_matches_pairwise(
 
     # Should match the corresponding row from pairwise
     np.testing.assert_allclose(onesided.values, pairwise_df.loc["g0"].values, atol=1e-7)
-    np.testing.assert_allclose(
-        onesided_var.values, pairwise_var_df.loc["g0"].values, atol=1e-7
-    )
+    np.testing.assert_allclose(onesided_var.values, pairwise_var_df.loc["g0"].values, atol=1e-7)
 
 
 def test_distance_class_repr() -> None:
@@ -251,6 +232,80 @@ def _compute_energy_distance_cpu(X: np.ndarray, Y: np.ndarray) -> float:
     d_xx = _compute_mean_euclidean_distance_cpu(X, X)
     d_yy = _compute_mean_euclidean_distance_cpu(Y, Y)
     return 2 * d_xy - d_xx - d_yy
+
+
+@pytest.mark.parametrize("xp", [np, cp], ids=["numpy", "cupy"])
+def test_edistance_fortran_matches_contiguous(small_adata: AnnData, xp) -> None:
+    distance = Distance(metric="edistance")
+    values = small_adata.obsm["X_pca"].get()
+    contrasts = distance.create_contrasts(small_adata, groupby="group", selected_group="g0")
+
+    def compute(order):
+        small_adata.obsm["X_pca"] = xp.asarray(values, order=order)
+        return (
+            distance.pairwise(small_adata, groupby="group").to_numpy(),
+            distance.contrast_distances(small_adata, contrasts)["edistance"].to_numpy(),
+        )
+
+    for actual, expected in zip(compute("F"), compute("C"), strict=False):
+        np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_edistance_dense_integer_input(small_adata: AnnData, monkeypatch) -> None:
+    """Dense integer and float16 input agrees with the corresponding floating-point reference."""
+    distance = Distance(metric="edistance")
+    X = cp.rint(small_adata.obsm["X_pca"] * 4) * 14  # int8 values whose sums of squares do not fit float16
+    small_adata.obsm["X_pca"] = X.astype(cp.float32)
+    expected = distance.pairwise(small_adata, groupby="group")
+    small_adata.obsm["X_pca"] = X.astype(cp.int32)
+    pd.testing.assert_frame_equal(distance.pairwise(small_adata, groupby="group"), expected)
+    rng = cp.random.default_rng(0)  # float16 values whose row norms are not exact in float32
+    x, y = ((rng.standard_normal((n, 50)) + loc).astype(cp.float16) for n, loc in ((200, 20), (300, 20.5)))
+    assert distance(x, y) == pytest.approx(distance(x.astype(cp.float64), y.astype(cp.float64)), rel=2e-5)
+    one = (x.reshape(1, -1)[:, :128] * 1000).astype(cp.int32)  # one cell whose norm is not exact in float32
+    assert distance(one, one) == 0
+    a, b = X[:4].astype(cp.float32), X[4:].astype(cp.float32)
+    a64, b8 = a.astype(cp.float64) / 3, b.astype(cp.int8)  # next to a float64 array the cast is to float64
+    for values in (1 << 24, 1):  # of cast two-array input at a time: all columns in one block, then one column each
+        monkeypatch.setattr("rapids_singlecell.pertpy_gpu._metrics._edistance._CAST_VALUES", values)
+        assert distance(a64, b8) == pytest.approx(distance(a64, b8.astype(cp.float64)), rel=1e-10)
+        for dtype in (cp.int8, cp.float16):
+            assert distance(a.astype(dtype), b.get().astype(dtype)) == pytest.approx(distance(a, b), rel=1e-5)
+            got, want = distance.bootstrap(a.astype(dtype), b.astype(dtype)), distance.bootstrap(a, b)
+            np.testing.assert_allclose(got, want, rtol=1e-4)
+    big = cp.array([[3 << 62], [11 << 60]], dtype=cp.uint64)  # two norms that pass float32's maximum together
+    assert distance(big, cp.zeros((1, 1), dtype=cp.uint64)) == 22 * 2.0**60  # no distance does
+    assert distance(pd.DataFrame(a.get()), pd.DataFrame(b.get())) == distance(a, b)  # anything cp.asarray takes
+    with pytest.raises(ValueError, match="Unsupported dtype"):
+        distance(a.astype(cp.complex64), b)
+    with pytest.raises(ValueError, match="same number of features"):
+        distance(a.astype(cp.int8), b[:, :3])
+
+
+@pytest.mark.parametrize(
+    ("x", "y"),
+    [
+        (np.int32(10_000), np.int32(10_001)),
+        (np.int64(2**63 - 1), np.uint64(2**63)),
+        (np.uint64(2**63 + 1), np.float64(2**63)),
+    ],
+)
+def test_integer_one_count_distance(x, y) -> None:
+    distance = Distance()
+    a, b = np.array([[x]]), np.array([[y]])
+    assert distance(a, b) == 2
+    assert distance(a.repeat(2, axis=0), b) == 2
+    assert distance.bootstrap(a, b, n_bootstrap=2) == (2, 0)
+
+
+def test_edistance_dense_big_endian_input(small_adata: AnnData) -> None:
+    """Host dense input in another byte order gives the result of its native dtype."""
+    distance = Distance(metric="edistance")
+    X = small_adata.obsm["X_pca"].get().astype(np.float64)
+    small_adata.obsm["X_pca"] = X
+    expected = distance.pairwise(small_adata, groupby="group")
+    small_adata.obsm["X_pca"] = X.astype(">f8")
+    pd.testing.assert_frame_equal(distance.pairwise(small_adata, groupby="group"), expected)
 
 
 def test_edistance_correctness_vs_cpu(small_adata: AnnData) -> None:
@@ -295,9 +350,7 @@ def test_edistance_correctness_larger_dataset() -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -311,9 +364,7 @@ def test_edistance_correctness_larger_dataset() -> None:
         Y = cpu_embedding[np.array(groups) == g2]
         expected = _compute_energy_distance_cpu(X, Y)
         actual = result_df.loc[g1, g2]
-        np.testing.assert_allclose(
-            actual, expected, rtol=1e-6, atol=1e-6, err_msg=f"Mismatch for ({g1}, {g2})"
-        )
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6, err_msg=f"Mismatch for ({g1}, {g2})")
 
 
 # ============================================================================
@@ -331,9 +382,7 @@ def test_onesided_distances_correctness_vs_cpu(small_adata: AnnData) -> None:
 
     # Test onesided from each group
     for selected_group in ["g0", "g1", "g2"]:
-        onesided = distance.onesided_distances(
-            small_adata, groupby="group", selected_group=selected_group
-        )
+        onesided = distance.onesided_distances(small_adata, groupby="group", selected_group=selected_group)
 
         # Verify against CPU reference for each target group
         X = cpu_embedding[groups == selected_group]
@@ -355,6 +404,110 @@ def test_onesided_distances_correctness_vs_cpu(small_adata: AnnData) -> None:
             )
 
 
+@pytest.fixture(scope="module")
+def large_group_data() -> tuple[np.ndarray, np.ndarray, pd.Series]:
+    """A 17,000-cell control (many blocks per pair), a 700-cell and a 2-cell group, and a float64 CPU reference."""
+    rng = np.random.default_rng(0)
+    sizes = {"ctrl": 17_000, "a": 700, "b": 2}
+    labels = np.repeat(list(sizes), list(sizes.values()))
+    X = rng.normal(size=(len(labels), 4)) + 0.3 * (labels == "a")[:, None] + (labels == "b")[:, None]
+    X[rng.random(X.shape) > 0.6] = 0.0  # zeros for the CSR path
+    X = X.astype(np.float32).astype(np.float64)  # exact in float32 too
+
+    def mean_dist(A: np.ndarray, B: np.ndarray) -> float:  # within a group (A is B) over i != j
+        total = sum(cdist(A[s : s + 1024], B).sum() for s in range(0, len(A), 1024))
+        return total / (len(A) * (len(A) - 1) if A is B else len(A) * len(B))
+
+    g = {k: X[labels == k] for k in sizes}
+    ctrl_mean = mean_dist(g["ctrl"], g["ctrl"])
+    expected = pd.Series({k: 2 * mean_dist(g["ctrl"], v) - ctrl_mean - mean_dist(v, v) for k, v in g.items()})
+    return X, labels, expected
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64", "float16"])
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_onesided_large_group_vs_cpu(large_group_data, dtype, sparse: bool, precision: str) -> None:
+    """Every precision matches a float64 CPU reference, dense and CSR, in the input's dtype."""
+    X, labels, expected = large_group_data
+    obs = pd.DataFrame({"group": pd.Categorical(labels, categories=list(expected.index))}).rename(str)
+    kwargs = {"metric": "edistance", "precision": precision}
+    if sparse:
+        adata, distance = AnnData(csr_matrix(X.astype(dtype)), obs=obs), Distance(layer_key="X", **kwargs)
+    else:
+        adata, distance = AnnData(obs=obs, obsm={"X_pca": cp.asarray(X, dtype=dtype)}), Distance(**kwargs)
+    result = distance.onesided_distances(adata, groupby="group", selected_group="ctrl")
+    assert result.dtype == dtype
+    if precision == "float16":  # values rounded to float16 (5e-4 relative), averaging out least over the 2-cell group
+        atol = 1e-3
+    else:  # float64 arithmetic on float64 data, else float32 arithmetic or a float32 result
+        atol = 1e-12 if dtype == np.float64 and precision != "float32" else 1e-5
+    np.testing.assert_allclose(result.loc[expected.index].to_numpy(), expected.to_numpy(), rtol=0, atol=atol)
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64", "float16"])
+def test_edistance_launcher_jobs_and_chunks(small_adata: AnnData, precision: str, monkeypatch) -> None:
+    """Two jobs on one device, each in several launches, give the sums of one launch bit for bit."""
+    from rapids_singlecell.pertpy_gpu._metrics import _edistance
+
+    small_adata.obsm["X_pca"][:4] = small_adata.obsm["X_pca"][0]  # g0: identical cells
+    metric = Distance(metric="edistance", precision=precision)._metric_impl
+    source, offsets, cells, groups = metric._load_source(small_adata, "group", None)
+    left, right = (a.astype(cp.int32) for a in cp.triu_indices(len(groups)))
+    one = metric._launch_distance_kernel(source, offsets, cells, pair_left=left, pair_right=right, device_ids=[0])
+    monkeypatch.setattr(_edistance, "_PAIR_CHUNK", 2)
+    allocator = cp.cuda.MemoryPool().malloc
+    pair_sums = source.pair_sums
+
+    def check_allocator(*args):
+        assert cp.cuda.get_allocator() is allocator
+        return pair_sums(*args)
+
+    monkeypatch.setattr(source, "pair_sums", check_allocator)
+    with cp.cuda.using_allocator(allocator):
+        two = metric._launch_distance_kernel(
+            source, offsets, cells, pair_left=left, pair_right=right, device_ids=[0, 0]
+        )
+    assert one.dtype == cp.float32
+    cp.testing.assert_array_equal(one, two)
+    assert float(one[0]) == 0.0  # the distances within g0
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_edistance_precision_errors(small_adata: AnnData) -> None:
+    """An unknown precision raises, and so does float16 on a cell beyond its range, only in calls that use the cell."""
+    for bad in ("float8", np.dtype("float32")):
+        with pytest.raises(ValueError, match="precision must be"):
+            Distance(metric="edistance", precision=bad)
+    # "auto" is "float32" on float32 input
+    auto, f32 = (Distance(precision=p).pairwise(small_adata, groupby="group") for p in ("auto", "float32"))
+    pd.testing.assert_frame_equal(auto, f32, check_exact=True)
+    small_adata.obsm["X_pca"][0, 0] = 1e9  # a g0 cell
+    small_adata.obsm["X_pca"][1, 0] = np.nan  # a NaN cell of g0 does not hide it
+    distance = Distance(metric="edistance", precision="float16")
+    with pytest.raises(ValueError, match="precision='float32'"):
+        distance.pairwise(small_adata, groupby="group")
+    assert np.isfinite(distance.pairwise(small_adata, groupby="group", groups=["g1", "g2"]).values).all()
+    small_adata.obsm["X_pca"][4:] = np.nan  # g1 and g2: NaN cells pass the range check without a warning
+    distance.pairwise(small_adata, groupby="group", groups=["g1", "g2"])  # alone: g0 is not loaded
+    distance.contrast_distances(small_adata, pd.DataFrame({"group": ["g1"], "reference": "g2"}))  # next to g0
+
+
+def test_float16_range_check_cells() -> None:
+    """The float16 range check reads every cell a call uses, also behind the first 2**16, and no other loaded cell."""
+    n = 2**16 + 4
+    X = np.random.default_rng(0).normal(size=(n, 2)).astype(np.float32)
+    X[n // 4 - 1] = 1e9  # the last "a" cell
+    adata = AnnData(X, obs=pd.DataFrame({"group": pd.Categorical(np.repeat(list("abcd"), n // 4))}).rename(str))
+    adata.obsm["X_pca"] = cp.asarray(X)
+    distance = Distance(metric="edistance", precision="float16")
+    contrasts = pd.DataFrame({"group": list("cda"), "reference": "b"})  # used in the order c, b, d, a
+    with pytest.raises(ValueError, match="precision='float32'"):
+        distance.contrast_distances(adata, contrasts)
+    # Three of four groups: all cells are loaded
+    assert np.isfinite(distance.contrast_distances(adata, contrasts[:2])["edistance"]).all()
+
+
 # ============================================================================
 # Contrast distance tests
 # ============================================================================
@@ -368,12 +521,10 @@ def contrast_adata() -> AnnData:
     cpu_emb = rng.normal(size=(n * 4, 5)).astype(np.float32)
     obs = pd.DataFrame(
         {
-            "treatment": pd.Categorical(
-                ["ctrl"] * n + ["drugA"] * n + ["ctrl"] * n + ["drugA"] * n
-            ),
+            "treatment": pd.Categorical(["ctrl"] * n + ["drugA"] * n + ["ctrl"] * n + ["drugA"] * n),
             "celltype": pd.Categorical(["T"] * n * 2 + ["B"] * n * 2),
         }
-    )
+    ).rename(str)
     adata = AnnData(cpu_emb.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_emb, dtype=cp.float32)
     return adata
@@ -397,7 +548,7 @@ def test_contrast_distances_matches_compute_distance(
     result = d.contrast_distances(contrast_adata, contrasts=contrasts)
 
     assert isinstance(result, pd.DataFrame)
-    assert "edistance" in result.columns
+    assert result["edistance"].dtype == contrast_adata.obsm["X_pca"].dtype == np.float32
     assert len(result) == len(contrasts)
 
     # Verify each contrast against compute_distance
@@ -417,8 +568,7 @@ def test_contrast_distances_matches_compute_distance(
             row["edistance"],
             expected,
             atol=1e-6,
-            err_msg=f"Contrast {row['treatment']} vs {row['reference']} "
-            f"in {row['celltype']} mismatch",
+            err_msg=f"Contrast {row['treatment']} vs {row['reference']} in {row['celltype']} mismatch",
         )
 
 
@@ -484,16 +634,11 @@ def test_contrast_distances_multiple_references() -> None:
     obs = pd.DataFrame(
         {
             "treatment": pd.Categorical(
-                ["ref1"] * n
-                + ["ref2"] * n
-                + ["drugA"] * n
-                + ["drugB"] * n
-                + ["ref1"] * n
-                + ["drugA"] * n
+                ["ref1"] * n + ["ref2"] * n + ["drugA"] * n + ["drugB"] * n + ["ref1"] * n + ["drugA"] * n
             ),
             "celltype": pd.Categorical(["T"] * n * 4 + ["B"] * n * 2),
         }
-    )
+    ).rename(str)
     adata = AnnData(cpu_emb.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_emb, dtype=cp.float32)
 
@@ -545,11 +690,9 @@ def test_contrast_distances_multiple_references_no_split() -> None:
     cpu_emb = rng.normal(size=(n * 4, 5)).astype(np.float32)
     obs = pd.DataFrame(
         {
-            "treatment": pd.Categorical(
-                ["ref1"] * n + ["ref2"] * n + ["drugA"] * n + ["drugB"] * n
-            ),
+            "treatment": pd.Categorical(["ref1"] * n + ["ref2"] * n + ["drugA"] * n + ["drugB"] * n),
         }
-    )
+    ).rename(str)
     adata = AnnData(cpu_emb.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_emb, dtype=cp.float32)
 
@@ -598,25 +741,20 @@ def test_contrast_distances_filtered(contrast_adata: AnnData) -> None:
     assert result["celltype"].iloc[0] == "T"
 
     # Verify the distance matches compute_distance
-    mask_target = (contrast_adata.obs["treatment"].values == "drugA") & (
-        contrast_adata.obs["celltype"].values == "T"
-    )
-    mask_ref = (contrast_adata.obs["treatment"].values == "ctrl") & (
-        contrast_adata.obs["celltype"].values == "T"
-    )
+    mask_target = (contrast_adata.obs["treatment"].values == "drugA") & (contrast_adata.obs["celltype"].values == "T")
+    mask_ref = (contrast_adata.obs["treatment"].values == "ctrl") & (contrast_adata.obs["celltype"].values == "T")
     expected = d.compute_distance(
         contrast_adata.obsm["X_pca"][mask_target],
         contrast_adata.obsm["X_pca"][mask_ref],
     )
     np.testing.assert_allclose(result["edistance"].iloc[0], expected, atol=1e-6)
 
-    # Also verify it differs from the full (unfiltered) result
     full_result = distance.contrast_distances(contrast_adata, contrasts=contrasts)
     assert len(full_result) == 2
 
-    # The T-cell row should match between filtered and full
+    # Filtering out the B-cell split leaves the T cells and their center unchanged.
     full_t = full_result[full_result["celltype"] == "T"]["edistance"].iloc[0]
-    np.testing.assert_allclose(result["edistance"].iloc[0], full_t, atol=1e-10)
+    assert result["edistance"].iloc[0] == full_t
 
 
 def test_contrast_distances_two_split_by() -> None:
@@ -627,17 +765,12 @@ def test_contrast_distances_two_split_by() -> None:
     obs = pd.DataFrame(
         {
             "treatment": pd.Categorical(
-                ["ctrl"] * n
-                + ["drugA"] * n
-                + ["ctrl"] * n
-                + ["drugA"] * n
-                + ["ctrl"] * n
-                + ["drugA"] * n
+                ["ctrl"] * n + ["drugA"] * n + ["ctrl"] * n + ["drugA"] * n + ["ctrl"] * n + ["drugA"] * n
             ),
             "celltype": pd.Categorical(["T"] * n * 2 + ["B"] * n * 2 + ["T"] * n * 2),
             "batch": pd.Categorical(["b1"] * n * 4 + ["b2"] * n * 2),
         }
-    )
+    ).rename(str)
     adata = AnnData(cpu_emb.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_emb, dtype=cp.float32)
 
@@ -686,6 +819,92 @@ def test_contrast_distances_two_split_by() -> None:
         )
 
 
+@pytest.mark.parametrize(("precision", "atol"), [("auto", 2e-5), ("float16", 5e-3)])
+def test_contrast_distances_centers_each_split(precision: str, atol: float, monkeypatch) -> None:
+    """Splits far apart: each is centered on its own cells and gives the bits of a call on it alone."""
+    import cupyx.scipy.sparse as cpsp
+
+    from rapids_singlecell.pertpy_gpu._metrics import _edistance
+
+    rng = np.random.default_rng(0)
+    n = 30
+    obs = pd.DataFrame(
+        {
+            "treatment": pd.Categorical(np.tile(np.repeat(["ctrl", "drug"], n), 3)),
+            "celltype": pd.Categorical(np.repeat(list("xyz"), 2 * n)),
+        }
+    ).rename(str)
+    X = rng.normal(size=(6 * n, 12)).astype(np.float32)
+    X[(obs["treatment"] == "drug").to_numpy()] += 0.1  # a small effect
+    X += np.repeat(np.float32([0, 1e3, -3e3]), 2 * n)[:, None]  # of cell types thousands of spreads apart
+    contrasts = Distance.create_contrasts(
+        AnnData(X, obs=obs), groupby="treatment", selected_group="ctrl", split_by="celltype"
+    )
+
+    def cpu(celltype: str) -> float:
+        a, b = (
+            X[(obs["celltype"] == celltype).to_numpy() & (obs["treatment"] == t).to_numpy()] for t in ("drug", "ctrl")
+        )
+        within = lambda x: cdist(x, x).sum() / (len(x) * (len(x) - 1))
+        return 2 * cdist(a, b).mean() - within(a) - within(b)
+
+    expected = [cpu(celltype) for celltype in contrasts["celltype"]]
+    distance = Distance(metric="edistance", layer_key="X", precision=precision)
+    to_device = lambda sparse: lambda x: sparse(csr_matrix(x))  # CSR, and CSC that is converted once
+    for container in (np.asarray, csr_matrix, cp.asarray, to_device(cpsp.csr_matrix), to_device(cpsp.csc_matrix)):
+        adata = AnnData(container(X), obs=obs)
+        got = distance.contrast_distances(adata, contrasts)
+        alone = pd.concat([distance.contrast_distances(adata, contrasts[contrasts["celltype"] == c]) for c in "xyz"])
+        pd.testing.assert_frame_equal(got, alone.loc[got.index], check_exact=True)
+        np.testing.assert_allclose(got["edistance"], expected, atol=atol)
+        # Several sources: x and y then z of an array read whole, x then y of gathered rows
+        for per_source, part in ((2, contrasts), (1, contrasts[contrasts["celltype"] != "z"])):
+            with monkeypatch.context() as patch:
+                patch.setattr(_edistance, "_CENTER_VALUES", per_source * X.shape[1])
+                again = distance.contrast_distances(adata, part)
+            pd.testing.assert_frame_equal(again, got.loc[part.index], check_exact=True)
+    empty = distance.contrast_distances(adata, contrasts.iloc[:0])
+    assert len(empty) == 0 and empty["edistance"].dtype == np.float32
+    if precision == "float16":  # a cell beyond the float16 range of its combination: the error names the combination
+        X[-1] += 1e5
+        X[-1, 1] = np.nan  # its NaN norm must still report overflow in the same row
+        for values in (_edistance._CENTER_VALUES, 2 * X.shape[1]):  # z in the only source, and in the second one
+            monkeypatch.setattr(_edistance, "_CENTER_VALUES", values)
+            for container in (np.asarray, csr_matrix):
+                with pytest.raises(ValueError, match="float16 range") as error:
+                    distance.contrast_distances(AnnData(container(X), obs=obs), contrasts)
+                assert "'celltype': 'z'" in error.value.__notes__[0]
+
+
+def test_contrast_distances_sparse_takes_fewer_sources(monkeypatch) -> None:
+    """A matrix gets room for the centers of more splits per source than dense rows, with the same results."""
+    from rapids_singlecell.pertpy_gpu._metrics import _edistance
+
+    rng = np.random.default_rng(0)
+    n, splits = 6, 8
+    obs = pd.DataFrame(
+        {
+            "treatment": pd.Categorical(np.tile(np.repeat(["ctrl", "drug"], n), splits)),
+            "celltype": pd.Categorical(np.repeat([f"c{i}" for i in range(splits)], 2 * n)),
+        }
+    ).rename(str)
+    X = rng.normal(size=(2 * n * splits, 10)).astype(np.float32)
+    X += np.repeat(100 * np.arange(splits, dtype=np.float32), 2 * n)[:, None]
+    contrasts = Distance.create_contrasts(
+        AnnData(X, obs=obs), groupby="treatment", selected_group="ctrl", split_by="celltype"
+    )
+    distance = Distance(metric="edistance", layer_key="X")
+    expected = distance.contrast_distances(AnnData(X, obs=obs), contrasts)  # one source
+    sources, load = [], _edistance._materialize_source
+    monkeypatch.setattr(_edistance, "_materialize_source", lambda *args: sources.append(args) or load(*args))
+    monkeypatch.setattr(_edistance, "_CENTER_VALUES", X.shape[1])  # the centers of one split per source
+    for container, count in ((np.asarray, splits), (csr_matrix, splits // 2)):  # a quarter of the 8 x 10 centers
+        del sources[:]
+        got = distance.contrast_distances(AnnData(container(X), obs=obs), contrasts)
+        pd.testing.assert_frame_equal(got, expected, check_exact=True)
+        assert len(sources) == count
+
+
 # ============================================================================
 # Bootstrap correctness tests
 # ============================================================================
@@ -703,17 +922,13 @@ def test_bootstrap_variance_is_positive(small_adata: AnnData) -> None:
     )
 
     # All variances should be >= 0
-    assert np.all(distances_var_df.values >= 0), (
-        "Bootstrap variance should be non-negative"
-    )
+    assert np.all(distances_var_df.values >= 0), "Bootstrap variance should be non-negative"
 
     # Off-diagonal variances should be > 0 (with bootstrap resampling)
     for i, g1 in enumerate(["g0", "g1", "g2"]):
         for j, g2 in enumerate(["g0", "g1", "g2"]):
             if i != j:
-                assert distances_var_df.loc[g1, g2] > 0, (
-                    f"Off-diagonal variance should be positive for ({g1}, {g2})"
-                )
+                assert distances_var_df.loc[g1, g2] > 0, f"Off-diagonal variance should be positive for ({g1}, {g2})"
 
 
 def test_bootstrap_mean_close_to_point_estimate() -> None:
@@ -727,9 +942,7 @@ def test_bootstrap_mean_close_to_point_estimate() -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -970,9 +1183,7 @@ def test_distance_layer_key_basic() -> None:
     # Create expression data with proper shape for both X and layer
     cpu_data = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     # Create AnnData with n_features as n_vars (required for layer to match)
     adata = AnnData(np.zeros((total_cells, n_features), dtype=np.float32), obs=obs)
@@ -1037,9 +1248,7 @@ def test_float64_matches_float32_results() -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata_f32 = AnnData(cpu_embedding, obs=obs)
     adata_f32.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -1071,17 +1280,13 @@ def test_bootstrap_different_feature_counts(n_features: int) -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
 
     distance = Distance(metric="edistance")
-    distances, variances = distance.pairwise(
-        adata, groupby="group", bootstrap=True, n_bootstrap=10, random_state=42
-    )
+    distances, variances = distance.pairwise(adata, groupby="group", bootstrap=True, n_bootstrap=10, random_state=42)
 
     assert isinstance(distances, pd.DataFrame)
     assert isinstance(variances, pd.DataFrame)
@@ -1111,9 +1316,7 @@ def test_pairwise_correctness_parametrized(dtype) -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(dtype)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy().astype(np.float32), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=dtype)
@@ -1149,9 +1352,7 @@ def test_correctness_float32_features(n_features) -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=np.float32)
@@ -1183,9 +1384,7 @@ def test_correctness_float64_small() -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float64)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy().astype(np.float32), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=np.float64)
@@ -1204,73 +1403,6 @@ def test_correctness_float64_small() -> None:
         rtol=1e-10,
         atol=1e-12,
         err_msg="float64 mismatch",
-    )
-
-
-# ============================================================================
-# Block size consistency test
-# ============================================================================
-
-
-def test_block_size_consistency() -> None:
-    """Test that both block sizes (1024 and 256) produce identical results.
-
-    This test runs on GPUs that support both block sizes (Ampere+, CC >= 8.0)
-    and verifies both code paths produce the same results.
-    """
-    from rapids_singlecell._utils import _multi_gpu
-
-    # Check if GPU supports both block sizes (Ampere+)
-    device_attrs = _multi_gpu._get_device_attrs()
-    if device_attrs["cc_major"] < 8:
-        pytest.skip("GPU does not support both block sizes (requires CC >= 8.0)")
-
-    rng = np.random.default_rng(42)
-    n_groups = 3
-    cells_per_group = 10
-    n_features = 20
-    total_cells = n_groups * cells_per_group
-
-    # Use float64 since block size difference only matters for float64 on pre-Ampere
-    cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float64)
-    groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
-
-    adata = AnnData(cpu_embedding.copy().astype(np.float32), obs=obs)
-    adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float64)
-
-    # Get result with default block size (1024 for Ampere+)
-    distance = Distance(metric="edistance")
-    result = distance.pairwise(adata, groupby="group")
-
-    # Temporarily override cc_major to force 256 block size
-    device_id = cp.cuda.Device().id
-    original_cc = device_attrs["cc_major"]
-    try:
-        _multi_gpu._DEVICE_ATTRS_CACHE[device_id]["cc_major"] = (
-            7  # Force pre-Ampere path
-        )
-        distance_256 = Distance(metric="edistance")
-        result_256 = distance_256.pairwise(adata, groupby="group")
-    finally:
-        _multi_gpu._DEVICE_ATTRS_CACHE[device_id]["cc_major"] = original_cc  # Restore
-
-    # Results should be identical between 256 and 1024 block paths
-    np.testing.assert_allclose(
-        result.values,
-        result_256.values,
-        rtol=1e-7,
-        atol=1e-7,
-        err_msg="256-block and 1024-block paths should produce identical results",
-    )
-    # Diagonal should be zero (self-distance)
-    np.testing.assert_allclose(
-        np.diag(result.values),
-        0,
-        atol=1e-7,
-        err_msg="Diagonal (self-distance) should be zero",
     )
 
 
@@ -1311,9 +1443,7 @@ def test_distance_axioms(
         cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
 
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -1323,9 +1453,7 @@ def test_distance_axioms(
 
     # Definiteness: d(x, x) = 0
     for group in result_df.index:
-        assert result_df.loc[group, group] == pytest.approx(0.0, abs=1e-10), (
-            f"Self-distance for {group} should be 0"
-        )
+        assert result_df.loc[group, group] == pytest.approx(0.0, abs=1e-10), f"Self-distance for {group} should be 0"
 
     # Symmetry: d(x, y) = d(y, x)
     np.testing.assert_allclose(
@@ -1340,9 +1468,7 @@ def test_distance_axioms(
         for g1 in result_df.index:
             for g2 in result_df.columns:
                 if g1 != g2:
-                    assert result_df.loc[g1, g2] >= 0, (
-                        f"Distance ({g1}, {g2}) should be non-negative"
-                    )
+                    assert result_df.loc[g1, g2] >= 0, f"Distance ({g1}, {g2}) should be non-negative"
 
 
 # ============================================================================
@@ -1405,13 +1531,10 @@ def test_triangle_inequality_pertpy_data(pertpy_adata: AnnData) -> None:
 
         # Triangle inequality: d(a,c) <= d(a,b) + d(b,c)
         if d_ac > d_ab + d_bc + 1e-6:
-            violations.append(
-                f"d({a},{c})={d_ac:.2f} > d({a},{b})={d_ab:.2f} + d({b},{c})={d_bc:.2f}"
-            )
+            violations.append(f"d({a},{c})={d_ac:.2f} > d({a},{b})={d_ab:.2f} + d({b},{c})={d_bc:.2f}")
 
     assert len(violations) <= max_violations, (
-        f"Too many triangle inequality violations ({len(violations)}/{n_tests}): "
-        f"{violations[:3]}..."  # Show first 3
+        f"Too many triangle inequality violations ({len(violations)}/{n_tests}): {violations[:3]}..."  # Show first 3
     )
 
 
@@ -1432,9 +1555,7 @@ def test_pairwise_output_format(small_adata: AnnData) -> None:
     assert list(result.index) == list(result.columns), "Index and columns should match"
 
     # Symmetric
-    np.testing.assert_allclose(
-        result.values, result.values.T, atol=1e-10, err_msg="Matrix should be symmetric"
-    )
+    np.testing.assert_allclose(result.values, result.values.T, atol=1e-10, err_msg="Matrix should be symmetric")
 
     # Proper names
     assert result.index.name == "group", "Index name should match groupby key"
@@ -1449,13 +1570,9 @@ def test_pairwise_output_format(small_adata: AnnData) -> None:
 def test_onesided_output_format(small_adata: AnnData) -> None:
     """Test onesided_distances output format: DataFrame with proper structure."""
     distance = Distance(metric="edistance")
-    result = distance.onesided_distances(
-        small_adata, groupby="group", selected_group="g0"
-    )
+    result = distance.onesided_distances(small_adata, groupby="group", selected_group="g0")
 
-    assert isinstance(result, pd.Series), (
-        "onesided_distances with single control should return Series"
-    )
+    assert isinstance(result, pd.Series), "onesided_distances with single control should return Series"
     assert result.index.name == "group"
 
 
@@ -1485,26 +1602,18 @@ def test_pairwise_groups_parameter_values_correct(small_adata: AnnData) -> None:
     full_result = distance.pairwise(small_adata, groupby="group")
 
     # Filtered pairwise
-    filtered_result = distance.pairwise(
-        small_adata, groupby="group", groups=["g0", "g2"]
-    )
+    filtered_result = distance.pairwise(small_adata, groupby="group", groups=["g0", "g2"])
 
-    # Values should match
-    np.testing.assert_allclose(
-        filtered_result.loc["g0", "g2"], full_result.loc["g0", "g2"], atol=1e-10
-    )
-    np.testing.assert_allclose(
-        filtered_result.loc["g0", "g0"], full_result.loc["g0", "g0"], atol=1e-10
-    )
+    # Removing g1 shifts the center and changes this float32 distance by up to 4.77e-7.
+    np.testing.assert_allclose(filtered_result.loc["g0", "g2"], full_result.loc["g0", "g2"], rtol=0, atol=5e-7)
+    np.testing.assert_allclose(filtered_result.loc["g0", "g0"], full_result.loc["g0", "g0"], atol=1e-10)
 
 
 def test_onesided_groups_parameter_filters_output(small_adata: AnnData) -> None:
     """Test that groups parameter filters onesided_distances output."""
     distance = Distance(metric="edistance")
 
-    result = distance.onesided_distances(
-        small_adata, groupby="group", selected_group="g0", groups=["g0", "g1"]
-    )
+    result = distance.onesided_distances(small_adata, groupby="group", selected_group="g0", groups=["g0", "g1"])
 
     assert len(result) == 2
     assert "g0" in result.index
@@ -1544,9 +1653,7 @@ def test_two_groups_only() -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -1570,9 +1677,7 @@ def test_many_groups() -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -1600,9 +1705,7 @@ def test_unequal_group_sizes() -> None:
     for i, size in enumerate(group_sizes):
         groups.extend([f"g{i}"] * size)
 
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(3)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(3)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -1698,9 +1801,7 @@ def test_single_cell_per_group() -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -1736,9 +1837,7 @@ def test_single_cell_mixed_groups() -> None:
     for i, size in enumerate(group_sizes):
         group_labels.extend([f"g{i}"] * size)
 
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(group_labels, categories=["g0", "g1", "g2"])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(group_labels, categories=["g0", "g1", "g2"])}).rename(str)
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
 
@@ -1772,9 +1871,7 @@ def test_high_dimensional_features() -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -1788,9 +1885,7 @@ def test_high_dimensional_features() -> None:
     expected = _compute_energy_distance_cpu(X, Y)
     actual = result_df.loc["g0", "g1"]
 
-    np.testing.assert_allclose(
-        actual, expected, rtol=1e-4, atol=1e-5, err_msg="High-dimensional mismatch"
-    )
+    np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5, err_msg="High-dimensional mismatch")
 
 
 def test_similar_distributions_small_distance() -> None:
@@ -1814,7 +1909,7 @@ def test_similar_distributions_small_distance() -> None:
     cpu_embedding = np.vstack([g0_data, g1_data])
 
     groups = ["g0"] * cells_per_group + ["g1"] * cells_per_group
-    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=["g0", "g1"])})
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=["g0", "g1"])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -1825,8 +1920,7 @@ def test_similar_distributions_small_distance() -> None:
     # Distance between samples from same distribution should be small
     # (close to 0, but not exactly due to sampling)
     assert abs(result_df.loc["g0", "g1"]) < 0.5, (
-        f"Distance between similar distributions should be small, "
-        f"got {result_df.loc['g0', 'g1']}"
+        f"Distance between similar distributions should be small, got {result_df.loc['g0', 'g1']}"
     )
 
 
@@ -1843,10 +1937,8 @@ def test_different_distributions_larger_distance() -> None:
     g2_data = rng.normal(loc=5, size=(cells_per_group, n_features))
     cpu_embedding = np.vstack([g0_data, g1_data, g2_data]).astype(np.float32)
 
-    groups = (
-        ["g0"] * cells_per_group + ["g1"] * cells_per_group + ["g2"] * cells_per_group
-    )
-    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=["g0", "g1", "g2"])})
+    groups = ["g0"] * cells_per_group + ["g1"] * cells_per_group + ["g2"] * cells_per_group
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=["g0", "g1", "g2"])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -1885,9 +1977,7 @@ def test_multi_gpu_pairwise_matches_single_gpu() -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -1920,9 +2010,7 @@ def test_multi_gpu_onesided_matches_single_gpu() -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -1930,14 +2018,10 @@ def test_multi_gpu_onesided_matches_single_gpu() -> None:
     distance = Distance(metric="edistance")
 
     # Compute with forced single GPU
-    single_result = distance.onesided_distances(
-        adata, groupby="group", selected_group="g0", multi_gpu=False
-    )
+    single_result = distance.onesided_distances(adata, groupby="group", selected_group="g0", multi_gpu=False)
 
     # Compute with multi GPU
-    multi_result = distance.onesided_distances(
-        adata, groupby="group", selected_group="g0", multi_gpu=True
-    )
+    multi_result = distance.onesided_distances(adata, groupby="group", selected_group="g0", multi_gpu=True)
 
     np.testing.assert_allclose(
         single_result.values,
@@ -1963,9 +2047,7 @@ def test_multi_gpu_bootstrap_matches_single_gpu() -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -2020,9 +2102,7 @@ def test_multi_gpu_onesided_bootstrap_matches_single_gpu() -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -2103,9 +2183,7 @@ def test_small_group_count_works() -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -2139,9 +2217,7 @@ def test_multi_gpu_with_more_gpus_than_pairs() -> None:
 
     cpu_embedding = rng.normal(size=(total_cells, n_features)).astype(np.float32)
     groups = [f"g{idx}" for idx in range(n_groups) for _ in range(cells_per_group)]
-    obs = pd.DataFrame(
-        {"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}
-    )
+    obs = pd.DataFrame({"group": pd.Categorical(groups, categories=[f"g{i}" for i in range(n_groups)])}).rename(str)
 
     adata = AnnData(cpu_embedding.copy(), obs=obs)
     adata.obsm["X_pca"] = cp.asarray(cpu_embedding, dtype=cp.float32)
@@ -2183,6 +2259,45 @@ def test_multi_gpu_device_attrs_cache_per_device() -> None:
     # Getting attrs again should return cached values
     attrs_0_again = _multi_gpu._get_device_attrs(device_id=0)
     assert attrs_0_again is attrs_0  # Same object (cached)
+
+
+@pytest.mark.skipif(not _has_multiple_gpus(), reason="Requires 2+ GPUs")
+@pytest.mark.filterwarnings("error::cupy._util.PerformanceWarning")  # no peer access
+def test_edistance_sparse_input_on_another_gpu(monkeypatch) -> None:
+    """A sparse device matrix on another GPU is loaded and centered there and gives the result of one on this GPU."""
+    import cupyx.scipy.sparse as cpsp
+
+    from rapids_singlecell.pertpy_gpu._metrics import _edistance
+
+    def where_the_matrix_lives(function):
+        def checked(X, *args):
+            assert X.data.device == cp.cuda.Device()
+            return function(X, *args)
+
+        return checked
+
+    for name in ("_build_csr_source", "_center"):  # loaded and centered
+        monkeypatch.setattr(_edistance, name, where_the_matrix_lives(getattr(_edistance, name)))
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(60, 7)).astype(np.float32)
+    X[rng.random(X.shape) > 0.5] = 0
+    obs = pd.DataFrame({"group": pd.Categorical(np.repeat(list("abc"), 20))}).rename(str)
+    contrasts = pd.DataFrame({"group": ["b", "c"], "reference": "a"})
+    distance = Distance(metric="edistance", layer_key="X")
+
+    def results(device: int, multi_gpu: bool):
+        with cp.cuda.Device(device):
+            adata = AnnData(cpsp.csr_matrix(csr_matrix(X)), obs=obs)
+            csc = AnnData(cpsp.csc_matrix(csr_matrix(X)), obs=obs)
+        yield distance.pairwise(adata, groupby="group", multi_gpu=multi_gpu)  # the whole matrix
+        yield distance.pairwise(adata, groupby="group", groups=["a", "c"], multi_gpu=multi_gpu)  # some of its rows
+        yield distance.contrast_distances(adata, contrasts, multi_gpu=multi_gpu)
+        yield distance.pairwise(csc, groupby="group", multi_gpu=multi_gpu)  # converted by cuSPARSE
+
+    for multi_gpu in (False, True):
+        for got, expected in zip(results(1, multi_gpu), results(0, multi_gpu), strict=True):
+            pd.testing.assert_frame_equal(got, expected, check_exact=True)
+    assert cp.cuda.Device().id == 0
 
 
 def test_multi_gpu_invalid_device_id_list(small_adata: AnnData) -> None:

@@ -43,16 +43,23 @@ void def_mean_var_minor(nb::module_& m) {
            gpu_array_c<const T, Device> data, gpu_array_c<double, Device> means,
            gpu_array_c<double, Device> vars, long long nnz,
            std::uintptr_t stream) {
+            nb_require(means.ndim() == 1 && vars.ndim() == 1 &&
+                           means.size() == vars.size(),
+                       "mean_var: expected equal-length output vectors");
+            nb_require(indices.ndim() == 1 && data.ndim() == 1 && nnz >= 0 &&
+                           (size_t)nnz <= indices.size() &&
+                           (size_t)nnz <= data.size() &&
+                           means.size() <= INT_MAX,
+                       "mean_var: inconsistent input lengths");
             MeanVarOp<T> op{data.data(), means.data(), vars.data(), 0};
             minor_reduce_flat<IdxT>(indices.data(), op, nnz,
-                                    (cudaStream_t)stream);
+                                    (cudaStream_t)stream, (int)means.size());
         },
-        "indices"_a, "data"_a, "means"_a, "vars"_a, nb::kw_only(), "nnz"_a,
-        "stream"_a = 0);
+        "indices"_a, "data"_a, "means"_a.noconvert(), "vars"_a.noconvert(),
+        nb::kw_only(), "nnz"_a, "stream"_a = 0);
 }
 
-// Shared-memory tile sweep with atomic fallback. Returns whether unsorted rows
-// were detected, so the caller can skip the attempt next time.
+// Shared-memory tile sweep with atomic fallback.
 template <typename T, typename IdxT, typename Device>
 void def_mean_var_minor_tiled(nb::module_& m) {
     m.def(
@@ -62,14 +69,22 @@ void def_mean_var_minor_tiled(nb::module_& m) {
            gpu_array_c<const T, Device> data, gpu_array_c<double, Device> means,
            gpu_array_c<double, Device> vars, int major, int minor,
            long long nnz, bool assume_unsorted, std::uintptr_t stream) {
+            require_csr_arrays("mean_var", indptr, indices, data);
+            nb_require(means.ndim() == 1 && vars.ndim() == 1 &&
+                           means.size() == vars.size(),
+                       "mean_var: expected equal-length output vectors");
+            nb_require(major >= 0 && minor >= 0 &&
+                           indptr.size() == (size_t)major + 1 &&
+                           means.size() == (size_t)minor && nnz >= 0 &&
+                           (size_t)nnz == data.size(),
+                       "mean_var: inconsistent major, minor or nnz");
             MeanVarOp<T> op{data.data(), means.data(), vars.data(), 0};
-            return minor_reduce<IdxT>(indptr.data(), indices.data(), op, major,
-                                      minor, nnz, assume_unsorted,
-                                      (cudaStream_t)stream);
+            minor_reduce<IdxT>(indptr.data(), indices.data(), op, major, minor,
+                               nnz, assume_unsorted, (cudaStream_t)stream);
         },
-        "indptr"_a, "indices"_a, "data"_a, "means"_a, "vars"_a, nb::kw_only(),
-        "major"_a, "minor"_a, "nnz"_a, "assume_unsorted"_a = false,
-        "stream"_a = 0);
+        "indptr"_a, "indices"_a, "data"_a, "means"_a.noconvert(),
+        "vars"_a.noconvert(), nb::kw_only(), "major"_a, "minor"_a, "nnz"_a,
+        "assume_unsorted"_a = false, "stream"_a = 0);
 }
 
 // Expose the planner so callers can ask which path a matrix would take:
@@ -78,10 +93,10 @@ void def_tile_plan(nb::module_& m) {
     m.def(
         "tile_plan",
         [](long long nnz, int n_rows, int n_cols, size_t bytes_per_col) {
-            require_arg(nnz >= 0 && n_rows > 0 && n_cols > 0 &&
-                            bytes_per_col > 0 && bytes_per_col <= 4096,
-                        "tile_plan: nnz must be >= 0, n_rows and n_cols "
-                        "positive, and bytes_per_col in [1, 4096]");
+            nb_require(nnz >= 0 && n_rows > 0 && n_cols > 0 &&
+                           bytes_per_col > 0 && bytes_per_col <= 4096,
+                       "tile_plan: nnz must be >= 0, n_rows and n_cols "
+                       "positive, and bytes_per_col in [1, 4096]");
             const TilePlan p = plan_tiles(nnz, n_rows, n_cols, bytes_per_col);
             nb::dict d;
             d["use_tiled"] = p.use_tiled;
@@ -118,5 +133,4 @@ void register_bindings(nb::module_& m) {
 NB_MODULE(_mean_var_cuda, m) {
     REGISTER_GPU_BINDINGS(register_bindings, m);
     def_tile_plan(m);
-    register_scratch_allocator(m);
 }

@@ -131,6 +131,34 @@ def _build_sparse_distances(
     return distances.get()
 
 
+def _large_coo_to_host_csr(coo: cp_sparse.coo_matrix) -> sc_sparse.csr_matrix:
+    """Host CSR of a GPU COO matrix.
+
+    The graphs cuML builds are sorted by row and column, so only the row pointers
+    have to be computed (on the GPU), instead of converting billions of entries on the host.
+    """
+    row, col = coo.row, coo.col
+    canonical = (row[1:] > row[:-1]) | ((row[1:] == row[:-1]) & (col[1:] > col[:-1]))
+    if not bool(cp.all(canonical)):
+        return coo.get().tocsr()
+    del canonical
+    indptr = cp.zeros(coo.shape[0] + 1, dtype=cp.int64)
+    cp.cumsum(cp.bincount(row, minlength=coo.shape[0]), out=indptr[1:])
+    csr = sc_sparse.csr_matrix((coo.data.get(), col.get(), indptr.get()), shape=coo.shape)
+    csr.has_canonical_format = True
+    return csr
+
+
+def _connectivities_to_host_csr(connectivities) -> sc_sparse.csr_matrix:
+    """Host CSR of the connectivities, never running CuPy's ``tocsr`` on the GPU.
+
+    It sorts every entry and its temporaries run out of memory well below 2**31 entries.
+    """
+    if connectivities.format == "coo":  # gauss and jaccard return CSR
+        return _large_coo_to_host_csr(connectivities)
+    return connectivities.get().tocsr()
+
+
 def _get_connectivities_umap(
     knn_indices: cp.ndarray,
     knn_dist: cp.ndarray,
@@ -189,7 +217,8 @@ def _get_connectivities_gauss(
 
     # Per-cell bandwidth from median of squared distances (exclude self at col 0)
     d_sq = knn_dist**2
-    sigmas_sq = cp.median(d_sq[:, 1:], axis=1)
+    # floor a zero bandwidth (duplicated cells) to keep the limits of 0/0: weight 1 at distance 0, else 0
+    sigmas_sq = cp.maximum(cp.median(d_sq[:, 1:], axis=1), cp.finfo(d_sq.dtype).tiny)
     sigmas = cp.sqrt(sigmas_sq)
 
     # Build sparse CSR from KNN edges (exclude self)
@@ -264,6 +293,36 @@ def _get_connectivities_jaccard(
     return W
 
 
+def _inner_product_distances(
+    knn_indices: cp.ndarray,
+    similarities: cp.ndarray,
+    *,
+    batch_codes: cp.ndarray | None = None,
+) -> tuple[cp.ndarray, cp.ndarray]:
+    """Prepare row-local score gaps with one self-neighbor for graph weighting."""
+    n_obs, k = knn_indices.shape
+    self_indices = cp.arange(n_obs, dtype=knn_indices.dtype)[:, None]
+    scores = cp.where(knn_indices == self_indices, -cp.inf, similarities)
+    if batch_codes is not None:
+        # Replace self within its own batch, preserving BBKNN's batch balance.
+        same_batch = batch_codes[knn_indices] == batch_codes[:, None]
+        replace = cp.argmin(cp.where(same_batch, scores, cp.inf), axis=1)
+        scores[cp.arange(n_obs), replace] = -cp.inf
+    order = cp.argsort(-scores, axis=1)[:, : k - 1]
+    indices = cp.take_along_axis(knn_indices, order, axis=1)
+    scores = cp.take_along_axis(scores, order, axis=1)
+    gaps = scores[:, :1] - scores
+    if k > 1:
+        # A positive offset keeps UMAP's rho on the best nonself neighbor;
+        # using the local span preserves score differences without a global shift.
+        span = gaps[:, -1:]
+        gaps += cp.where(span > 0, span, 1)
+    return (
+        cp.concatenate((self_indices, indices), axis=1),
+        cp.concatenate((cp.zeros((n_obs, 1), dtype=similarities.dtype), gaps), axis=1),
+    )
+
+
 def _calc_connectivities(
     knn_indices: cp.ndarray,
     knn_dist: cp.ndarray,
@@ -272,6 +331,8 @@ def _calc_connectivities(
     n_neighbors: int,
     rng: np.random.Generator,
     method: Literal["umap", "gauss", "jaccard"] = "umap",
+    metric: _Metrics = "euclidean",
+    batch_codes: cp.ndarray | None = None,
 ) -> cp_sparse.spmatrix:
     """Compute connectivities from KNN arrays.
 
@@ -289,11 +350,17 @@ def _calc_connectivities(
         Random generator (a seed is drawn for the UMAP fuzzy simplicial set).
     method
         Method for computing connectivities.
+    metric
+        Search metric; inner-product similarities are converted for weighting.
+    batch_codes
+        Per-cell batch codes for preserving BBKNN's self-neighbor allocation.
 
     Returns
     -------
     CuPy sparse matrix on GPU.
     """
+    if metric == "inner_product" and method != "jaccard":
+        knn_indices, knn_dist = _inner_product_distances(knn_indices, knn_dist, batch_codes=batch_codes)
     if method == "gauss":
         return _get_connectivities_gauss(
             knn_indices,

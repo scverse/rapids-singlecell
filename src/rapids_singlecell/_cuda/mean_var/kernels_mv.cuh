@@ -86,12 +86,4 @@ struct MeanVarOp {
         atomicAdd(&means[col], v);
         atomicAdd(&vars[col], v * v);
     }
-    void zero_outputs(int minor, int, cudaStream_t stream) const {
-        cuda_check(
-            cudaMemsetAsync(means, 0, (size_t)minor * sizeof(double), stream),
-            "cudaMemsetAsync(MeanVarOp outputs)");
-        cuda_check(
-            cudaMemsetAsync(vars, 0, (size_t)minor * sizeof(double), stream),
-            "cudaMemsetAsync(MeanVarOp outputs)");
-    }
 };

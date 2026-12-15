@@ -11,10 +11,14 @@ on:
   release:
     types: [published]
 
+permissions: {}
+
 jobs:
   build_wheels:
     name: Build wheels for ${{ matrix.os }}-cu${{ matrix.cuda_major }}
     runs-on: ${{ matrix.runs-on }}
+    permissions:
+      contents: read
     strategy:
       matrix:
         include:
@@ -46,22 +50,27 @@ jobs:
             cuda_archs: "75-real;80-real;86-real;89-real;90-real;100-real;120"
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Get version from hatch-vcs
         id: version
         run: |
           pip install hatchling hatch-vcs
           VERSION=$(python -m hatchling version)
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Detected version: $VERSION"
 
       - name: Set package name, extras, and CUDA archs for CUDA ${{ matrix.cuda_major }}
+        env:
+          CUDA_ARCHS: ${{ matrix.cuda_archs }}
+          CUDA_MAJOR: ${{ matrix.cuda_major }}
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          python3 - ${{ matrix.cuda_major }} "${{ matrix.cuda_archs }}" "${{ steps.version.outputs.version }}" <<'SCRIPT'
-          import re, sys, pathlib
+          python3 - "$CUDA_MAJOR" "$CUDA_ARCHS" "$PACKAGE_VERSION" <<'SCRIPT'
+          import sys, pathlib
 
           cuda = sys.argv[1]
           cuda_archs = sys.argv[2]
@@ -75,7 +84,7 @@ jobs:
               out = []
               i = 0
               while i < len(lines):
-                  if lines[i].startswith(f"{key} = ["):
+                  if lines[i].startswith((f"{key} = [", f"optional-dependencies.{key} = [")):
                       depth = lines[i].count("[") - lines[i].count("]")
                       i += 1
                       while i < len(lines) and depth > 0:
@@ -95,22 +104,12 @@ jobs:
               'dynamic = [ "version" ]',
               f'version = "{version}"',
           )
-          # Rewrite self-referential extras (e.g. "rapids_singlecell[test-minimal]")
-          # to the renamed distribution, so `pip install rapids-singlecell-cuXX[test]`
-          # composes extras within this wheel instead of pulling the plain
-          # rapids-singlecell package from PyPI alongside it.
-          text, n_self = re.subn(
-              r'"rapids[-_]singlecell\[',
-              f'"rapids-singlecell-cu{cuda}[',
-              text,
-          )
-          print(f"rewrote {n_self} self-referential extra(s)")
-          if n_self == 0:
-              raise SystemExit("expected at least one self-referential extra to rewrite")
 
-          # Rename matching extra to "rapids", remove the other
-          text = text.replace(f'rapids-cu{cuda} = [', 'rapids = [')
-          text = remove_toml_array(text, f"rapids-cu{other}")
+          # Expose only the extras for this wheel's CUDA version.
+          for extra in ("rapids", "cugraph", "io"):
+              key = f"optional-dependencies.{extra}"
+              text = text.replace(f"{key}-cu{cuda} = [", f"{key} = [")
+              text = remove_toml_array(text, f"{key}-cu{other}")
 
           # Set CUDA architectures (replace "native" with CI target archs)
           text = text.replace(
@@ -132,10 +131,10 @@ jobs:
           grep -E "name|rapids|CUDA_ARCH" pyproject.toml
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v3.4.1
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         env:
-          CIBW_BUILD: 'cp312-*'
-          CIBW_SKIP: '*-musllinux*'
+          CIBW_BUILD: "cp313-*"
+          CIBW_SKIP: "*-musllinux*"
           CIBW_MANYLINUX_X86_64_IMAGE: ${{ matrix.os == 'linux-intel' && matrix.cibw_image || '' }}
           CIBW_MANYLINUX_AARCH64_IMAGE: ${{ matrix.os == 'linux-arm' && matrix.cibw_image || '' }}
           CIBW_ENVIRONMENT: >
@@ -203,7 +202,7 @@ jobs:
               raise SystemExit(1)
           SCRIPT
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cibw-wheels-${{ matrix.os }}-cu${{ matrix.cuda_major }}-${{ strategy.job-index }}
           path: ./wheelhouse/*.whl
@@ -211,15 +210,18 @@ jobs:
   build_sdist:
     name: Build source distribution
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Full history + tags so hatch-vcs resolves the real version.
           # Without this, non-tag runs produce a bogus 0.1.dev1 sdist.
           fetch-depth: 0
+          persist-credentials: false
       - name: Build sdist
         run: pipx run build --sdist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cibw-sdist
           path: dist/*.tar.gz
@@ -235,13 +237,13 @@ jobs:
       matrix:
         cuda_major: ["12", "13"]
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: cibw-wheels-*-cu${{ matrix.cuda_major }}-*
           path: dist
           merge-multiple: true
 
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   upload_sdist:
     needs: [build_sdist]
@@ -251,9 +253,9 @@ jobs:
       id-token: write
     if: github.event_name == 'release' && github.event.action == 'published'
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cibw-sdist
           path: dist
 
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

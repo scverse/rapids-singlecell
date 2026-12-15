@@ -50,13 +50,13 @@ template <typename T>
 __global__ void cov_from_gram_kernel(T* cov_values, const T* gram_matrix,
                                      const T* mean_x, const T* mean_y,
                                      size_t ncols) {
-    const size_t row_stride = static_cast<size_t>(blockDim.x) * gridDim.x;
-    const size_t col_stride = static_cast<size_t>(blockDim.y) * gridDim.y;
+    const size_t row_stride = static_cast<size_t>(blockDim.y) * gridDim.y;
+    const size_t col_stride = static_cast<size_t>(blockDim.x) * gridDim.x;
     for (size_t rid =
-             static_cast<size_t>(blockDim.x) * blockIdx.x + threadIdx.x;
+             static_cast<size_t>(blockDim.y) * blockIdx.y + threadIdx.y;
          rid < ncols; rid += row_stride) {
         for (size_t cid =
-                 static_cast<size_t>(blockDim.y) * blockIdx.y + threadIdx.y;
+                 static_cast<size_t>(blockDim.x) * blockIdx.x + threadIdx.x;
              cid < ncols; cid += col_stride) {
             const size_t idx = rid * ncols + cid;
             cov_values[idx] = gram_matrix[idx] - mean_x[rid] * mean_y[cid];

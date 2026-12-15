@@ -7,7 +7,7 @@ import cupy as cp
 import numpy as np
 import pandas as pd
 import pytest
-from anndata import read_h5ad
+from anndata import AnnData, read_h5ad
 from cupyx.scipy import sparse as sparse_gpu
 from scipy import sparse
 
@@ -25,6 +25,8 @@ from rapids_singlecell.squidpy_gpu._niche import (
 DATA = Path(__file__).parent / "_data" / "dummy.h5ad"
 SPATIAL_CONNECTIVITIES_KEY = "spatial_connectivities"
 GROUPS = "cluster"
+
+pytestmark = pytest.mark.filterwarnings("ignore:The function calculate_niche is deprecated:FutureWarning")
 
 
 @pytest.fixture
@@ -180,6 +182,51 @@ def test_n_hop_neighbors(adata):
     assert "nhood_niche_res=0.5" in adata.obs.columns
 
 
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("on_gpu", [False, True])
+@pytest.mark.parametrize("abs_nhood", [False, True])
+def test_neighborhood_profile_counts_unique_neighbors(weighted, on_gpu, abs_nhood):
+    # Cell 3 is reachable from cell 0 by two paths, cell 4 by one.
+    # Cell 5 has no label and an explicitly stored zero self-edge.
+    edge_weights = [2, 5, 7, 3, 1, 4] if weighted else [1] * 6
+    graph = sparse.csr_matrix(
+        (edge_weights + [0], ([0, 0, 0, 1, 1, 2, 5], [1, 2, 5, 3, 4, 3, 5])),
+        shape=(6, 6),
+        dtype=np.float32,
+    )
+    a = AnnData(
+        obs=pd.DataFrame(
+            {GROUPS: pd.Categorical(["A", "A", "B", "A", "B", None])},
+            index=[str(i) for i in range(6)],
+        ),
+        obsp={SPATIAL_CONNECTIVITIES_KEY: sparse_gpu.csr_matrix(graph) if on_gpu else graph},
+    )
+    before = graph.copy()
+
+    profile = cp.asnumpy(
+        _neighborhood_profile(
+            a,
+            groups=GROUPS,
+            distance=2,
+            weights=[1.0, 0.5],
+            abs_nhood=abs_nhood,
+            key=SPATIAL_CONNECTIVITIES_KEY,
+        )
+    )
+
+    expected = (
+        [[1.5, 1.5], [1, 1], [1, 0], [0, 0], [0, 0], [0, 0]]
+        if abs_nhood
+        else [[0.5, 0.5], [1 / 3, 1 / 3], [2 / 3, 0], [0, 0], [0, 0], [0, 0]]
+    )
+    np.testing.assert_allclose(profile, expected)
+    after = a.obsp[SPATIAL_CONNECTIVITIES_KEY]
+    if on_gpu:
+        after = after.get()
+    for attr in ("data", "indices", "indptr"):
+        np.testing.assert_array_equal(getattr(after, attr), getattr(before, attr))
+
+
 def test_min_niche_size_relabels_all(adata):
     """min_niche_size > n_obs should send every cell to 'not_a_niche'."""
     calculate_niche(
@@ -220,8 +267,24 @@ def test_determinism_same_seed(adata):
 
 def test_determinism_utag_same_seed(adata):
     a1, a2 = adata.copy(), adata.copy()
-    calculate_niche(a1, flavor="utag", n_neighbors=10, resolutions=0.5, random_state=7)
-    calculate_niche(a2, flavor="utag", n_neighbors=10, resolutions=0.5, random_state=7)
+    calculate_niche(a1, flavor="utag", n_neighbors=10, resolutions=0.5)
+    calculate_niche(a2, flavor="utag", n_neighbors=10, resolutions=0.5)
+    np.testing.assert_array_equal(
+        a1.obs["utag_niche_res=0.5"].astype(str).values,
+        a2.obs["utag_niche_res=0.5"].astype(str).values,
+    )
+
+
+@pytest.mark.parametrize("to_sparse", [False, True])
+def test_utag_unexpressed_gene(adata, to_sparse):
+    """An all-zero gene (common in large panels) carries no variance and must not break PCA."""
+    a1, a2 = adata[:, 1:].copy(), adata.copy()
+    X = np.asarray(a2.X.todense() if sparse.issparse(a2.X) else a2.X, dtype=np.float32)
+    X[:, 0] = 0
+    a1.X = X[:, 1:]
+    a2.X = sparse.csr_matrix(X) if to_sparse else X
+    for a in (a1, a2):
+        calculate_niche(a, flavor="utag", n_neighbors=10, resolutions=0.5)
     np.testing.assert_array_equal(
         a1.obs["utag_niche_res=0.5"].astype(str).values,
         a2.obs["utag_niche_res=0.5"].astype(str).values,
@@ -252,9 +315,7 @@ def test_groups_not_in_obs_raises(adata):
 def test_missing_connectivities_raises(adata):
     del adata.obsp["spatial_connectivities"]
     with pytest.raises(KeyError, match="spatial_connectivities"):
-        calculate_niche(
-            adata, flavor="neighborhood", groups=GROUPS, n_neighbors=10, resolutions=0.5
-        )
+        calculate_niche(adata, flavor="neighborhood", groups=GROUPS, n_neighbors=10, resolutions=0.5)
 
 
 def test_invalid_distance_raises(adata):
@@ -343,9 +404,7 @@ def test_cellcharter_variance(adata):
 
 def test_cellcharter_invalid_aggregation(adata):
     with pytest.raises(ValueError, match="aggregation"):
-        calculate_niche(
-            adata, flavor="cellcharter", n_components=4, aggregation="bogus"
-        )
+        calculate_niche(adata, flavor="cellcharter", n_components=4, aggregation="bogus")
 
 
 def test_cellcharter_bad_n_components(adata):
@@ -355,9 +414,7 @@ def test_cellcharter_bad_n_components(adata):
 
 def test_cellcharter_missing_use_rep(adata):
     with pytest.raises(KeyError):
-        calculate_niche(
-            adata, flavor="cellcharter", n_components=4, use_rep="not_there"
-        )
+        calculate_niche(adata, flavor="cellcharter", n_components=4, use_rep="not_there")
 
 
 def test_cellcharter_use_rep_too_few_dims(adata):
@@ -420,9 +477,7 @@ def test_flavor_function_matches_dispatcher(adata, flavor, func, kwargs, cols):
     func(a1, **kwargs)
     calculate_niche(a2, flavor=flavor, **kwargs)
     for col in cols:
-        np.testing.assert_array_equal(
-            a1.obs[col].astype(str).values, a2.obs[col].astype(str).values
-        )
+        np.testing.assert_array_equal(a1.obs[col].astype(str).values, a2.obs[col].astype(str).values)
 
 
 def test_calculate_niche_is_deprecated(adata):
@@ -432,9 +487,7 @@ def test_calculate_niche_is_deprecated(adata):
 
 def test_mask_excludes_cells(adata):
     mask = pd.Series(np.arange(adata.n_obs) % 3 != 0, index=adata.obs_names)
-    calculate_niche_neighborhood(
-        adata, groups=GROUPS, n_neighbors=10, resolutions=0.5, mask=mask
-    )
+    calculate_niche_neighborhood(adata, groups=GROUPS, n_neighbors=10, resolutions=0.5, mask=mask)
     labels = adata.obs["nhood_niche_res=0.5"].astype(str)
     assert (labels[~mask.values] == "not_a_niche").all()
     assert (labels[mask.values] != "not_a_niche").any()
@@ -464,23 +517,15 @@ def test_min_niche_size_applies_to_all_flavors(adata, func, kwargs, col):
 
 
 def test_library_key_stratifies(adata):
-    adata.obs["sample"] = pd.Categorical(
-        np.where(np.arange(adata.n_obs) < adata.n_obs // 2, "s1", "s2")
-    )
-    calculate_niche_neighborhood(
-        adata, groups=GROUPS, n_neighbors=10, resolutions=0.5, library_key="sample"
-    )
+    adata.obs["sample"] = pd.Categorical(np.where(np.arange(adata.n_obs) < adata.n_obs // 2, "s1", "s2"))
+    calculate_niche_neighborhood(adata, groups=GROUPS, n_neighbors=10, resolutions=0.5, library_key="sample")
     labels = adata.obs["nhood_niche_res=0.5"].astype(str)
     assert isinstance(adata.obs["nhood_niche_res=0.5"].dtype, pd.CategoricalDtype)
     assert labels.str.startswith(("lib=s1_", "lib=s2_")).all()
     # each library gets its own label space
-    assert not set(labels[adata.obs["sample"] == "s1"]) & set(
-        labels[adata.obs["sample"] == "s2"]
-    )
+    assert not set(labels[adata.obs["sample"] == "s1"]) & set(labels[adata.obs["sample"] == "s2"])
 
 
 def test_library_key_not_in_obs_raises(adata):
     with pytest.raises(KeyError, match="missing_lib"):
-        calculate_niche_utag(
-            adata, n_neighbors=10, resolutions=0.5, library_key="missing_lib"
-        )
+        calculate_niche_utag(adata, n_neighbors=10, resolutions=0.5, library_key="missing_lib")

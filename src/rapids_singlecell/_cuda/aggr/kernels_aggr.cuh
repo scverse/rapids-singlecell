@@ -11,8 +11,6 @@ constexpr int AGGR_SUM = 1;    // sum of values
 constexpr int AGGR_COUNT = 2;  // count of nonzero entries
 constexpr int AGGR_SQSUM = 4;  // sum of squared values
 
-// sparse -> dense aggregate (CSR by cells), mask per cell, cats per cell
-
 // Grouped CSR aggregate: per (group, gene) sum / count / sum of squares via the
 // tile sweep (see minor_tiles.cuh); rows are pre-sorted by group so a block
 // accumulates for one group. Layout: one double plane per requested MASK bit.
@@ -44,8 +42,9 @@ struct AggrOp {
     __device__ void add(char* acc, long long q, int g) const {
         const double v = static_cast<double>(data[q]);
         if constexpr (MASK & AGGR_SUM) atomicAdd(&plane(acc, i_sum)[g], v);
-        if constexpr (MASK & AGGR_COUNT)
-            atomicAdd(&plane(acc, i_count)[g], 1.0);
+        if constexpr (MASK & AGGR_COUNT) {
+            if (v != 0.0) atomicAdd(&plane(acc, i_count)[g], 1.0);
+        }
         if constexpr (MASK & AGGR_SQSUM)
             atomicAdd(&plane(acc, i_sqsum)[g], v * v);
     }
@@ -67,20 +66,10 @@ struct AggrOp {
         const size_t idx = (size_t)group * n_genes + (size_t)col;
         const double v = static_cast<double>(data[q]);
         if constexpr (MASK & AGGR_SUM) atomicAdd(&out_sum[idx], v);
-        if constexpr (MASK & AGGR_COUNT) atomicAdd(&out_count[idx], 1.0);
+        if constexpr (MASK & AGGR_COUNT) {
+            if (v != 0.0) atomicAdd(&out_count[idx], 1.0);
+        }
         if constexpr (MASK & AGGR_SQSUM) atomicAdd(&out_sqsum[idx], v * v);
-    }
-    void zero_outputs(int minor, int n_groups, cudaStream_t stream) const {
-        const size_t bytes = (size_t)minor * n_groups * sizeof(double);
-        if constexpr (MASK & AGGR_SUM)
-            cuda_check(cudaMemsetAsync(out_sum, 0, bytes, stream),
-                       "cudaMemsetAsync(AggrOp outputs)");
-        if constexpr (MASK & AGGR_COUNT)
-            cuda_check(cudaMemsetAsync(out_count, 0, bytes, stream),
-                       "cudaMemsetAsync(AggrOp outputs)");
-        if constexpr (MASK & AGGR_SQSUM)
-            cuda_check(cudaMemsetAsync(out_sqsum, 0, bytes, stream),
-                       "cudaMemsetAsync(AggrOp outputs)");
     }
 };
 
@@ -104,7 +93,9 @@ __global__ void csr_aggr_kernel(
         size_t idx = group * n_genes + static_cast<size_t>(index[p]);
         double v = static_cast<double>(data[p]);
         if constexpr (MASK & AGGR_SUM) atomicAdd(&out_sum[idx], v);
-        if constexpr (MASK & AGGR_COUNT) atomicAdd(&out_count[idx], 1.0);
+        if constexpr (MASK & AGGR_COUNT) {
+            if (v != 0.0) atomicAdd(&out_count[idx], 1.0);
+        }
         if constexpr (MASK & AGGR_SQSUM) atomicAdd(&out_sqsum[idx], v * v);
     }
 }
@@ -116,19 +107,24 @@ __global__ void csc_aggr_kernel(
     const T* __restrict__ data, double* __restrict__ out_sum,
     double* __restrict__ out_count, double* __restrict__ out_sqsum,
     const int* __restrict__ cats, const bool* __restrict__ mask, size_t n_cells,
-    size_t n_genes) {
+    size_t n_genes, size_t n_groups = SIZE_MAX, long long nnz = LLONG_MAX) {
     size_t gene = blockIdx.x;
     if (gene >= n_genes) return;
-    IdxT gene_start = indptr[gene];
-    IdxT gene_end = indptr[gene + 1];
-    for (IdxT p = gene_start + threadIdx.x; p < gene_end; p += blockDim.x) {
+    const long long gene_start = indptr[gene];
+    const long long gene_end = indptr[gene + 1];
+    if (gene_start < 0 || gene_end > nnz) return;
+    for (long long p = gene_start + threadIdx.x; p < gene_end;
+         p += blockDim.x) {
         size_t cell = static_cast<size_t>(index[p]);
-        if (!mask[cell]) continue;
+        if (cell >= n_cells || !mask[cell]) continue;
         size_t group = static_cast<size_t>(cats[cell]);
+        if (group >= n_groups) continue;
         size_t idx = group * n_genes + gene;
         double v = static_cast<double>(data[p]);
         if constexpr (MASK & AGGR_SUM) atomicAdd(&out_sum[idx], v);
-        if constexpr (MASK & AGGR_COUNT) atomicAdd(&out_count[idx], 1.0);
+        if constexpr (MASK & AGGR_COUNT) {
+            if (v != 0.0) atomicAdd(&out_count[idx], 1.0);
+        }
         if constexpr (MASK & AGGR_SQSUM) atomicAdd(&out_sqsum[idx], v * v);
     }
 }

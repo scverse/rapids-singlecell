@@ -24,17 +24,29 @@ inline void cuda_check_last_error(const char* kernel_name) {
 /// Failed calls surface with a clear label instead of corrupted output later.
 inline void cuda_check(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {
+        cudaGetLastError();  // clear it, so later launch checks do not see it
         throw std::runtime_error(std::string(what) +
                                  " failed: " + cudaGetErrorString(err));
     }
+}
+
+/// An attribute of the current device: the error code, or checked.
+inline cudaError_t device_attribute(cudaDeviceAttr attribute, int& value) {
+    int device;
+    if (cudaError_t err = cudaGetDevice(&device)) return err;
+    return cudaDeviceGetAttribute(&value, attribute, device);
+}
+inline int device_attribute(cudaDeviceAttr attribute) {
+    int value;
+    cuda_check(device_attribute(attribute, value), "cudaDeviceGetAttribute");
+    return value;
 }
 
 /// Validate a binding-argument precondition (array dims vs. scalar shapes).
 /// Mismatches become clean Python errors, not out-of-bounds launches.
 inline void nb_require(bool cond, const char* what) {
     if (!cond) {
-        throw std::invalid_argument(
-            std::string("rank_genes_groups CUDA binding: ") + what);
+        throw std::invalid_argument(std::string("CUDA binding: ") + what);
     }
 }
 
@@ -93,28 +105,17 @@ struct DeviceSmemLimits {
 };
 
 inline const DeviceSmemLimits& device_smem_limits() {
-    // Safe fallback: the universal 48 KB default and one block's reservation.
-    constexpr DeviceSmemLimits kFallback{48 * 1024, 48 * 1024, 1024, 1};
     static thread_local int cached_dev = -1;
-    static thread_local DeviceSmemLimits cached = kFallback;
-    int device = 0;
-    cudaGetDevice(&device);
+    static thread_local DeviceSmemLimits cached;
+    int device;
+    cuda_check(cudaGetDevice(&device), "cudaGetDevice");
     if (device != cached_dev) {
-        cached = kFallback;
-        int v = 0;
-        if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                                   device) == cudaSuccess)
-            cached.per_block_optin = (size_t)v;
-        if (cudaDeviceGetAttribute(&v,
-                                   cudaDevAttrMaxSharedMemoryPerMultiprocessor,
-                                   device) == cudaSuccess)
-            cached.per_sm = (size_t)v;
-        if (cudaDeviceGetAttribute(&v, cudaDevAttrReservedSharedMemoryPerBlock,
-                                   device) == cudaSuccess)
-            cached.reserved_per_block = (size_t)v;
-        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount,
-                                   device) == cudaSuccess)
-            cached.n_sms = v;
+        cached = {
+            (size_t)device_attribute(cudaDevAttrMaxSharedMemoryPerBlockOptin),
+            (size_t)device_attribute(
+                cudaDevAttrMaxSharedMemoryPerMultiprocessor),
+            (size_t)device_attribute(cudaDevAttrReservedSharedMemoryPerBlock),
+            device_attribute(cudaDevAttrMultiProcessorCount)};
         cached_dev = device;
     }
     return cached;

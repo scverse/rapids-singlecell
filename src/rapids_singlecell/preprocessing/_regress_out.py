@@ -1,50 +1,79 @@
 from __future__ import annotations
 
 import math
-from typing import Literal, Union
+from collections.abc import Collection
+from typing import TYPE_CHECKING, Literal, Union
 
 import cupy as cp
 import dask.array as da
 import numpy as np
-from anndata import AnnData
+import pandas as pd
 from cuml.linear_model import LinearRegression
 from cupyx.scipy import sparse
 from pandas.api.types import CategoricalDtype
 from scanpy._utils import view_to_actual
+from scverse_misc import Deprecation, deprecated_arg
 
 from rapids_singlecell._compat import DaskArray, _meta_dense
-from rapids_singlecell.get import _get_obs_rep, _set_obs_rep
+from rapids_singlecell.get import _get_arr, _get_vec
+from rapids_singlecell.get._out import (
+    DEPR_INPLACE,
+    DEPR_USE,
+    _legacy_out,
+    _use_args,
+    _write_out,
+    deprecated_copy,
+)
+from rapids_singlecell.get._utils import AdRef, _to_numpy_1d
 
-from ._utils import _check_gpu_X, _sparse_to_dense
+from ._utils import _check_gpu_X, _sparse_to_dense, _sum_dask_partials
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from anndata import AnnData
+
+    from rapids_singlecell.get._utils import LayerAcc, MultiAcc
 
 
+@deprecated_arg("layer", DEPR_USE)
+@deprecated_arg("keys", Deprecation("0.19.0", "Use `covariates` instead."))
+@deprecated_arg("inplace", DEPR_INPLACE)
+@deprecated_copy
 def regress_out(
     adata: AnnData,
-    keys: str | list,
+    covariates: AdRef | str | Sequence[AdRef | str] | None = None,
     *,
-    layer: str | None = None,
-    inplace: bool = True,
+    use: LayerAcc | MultiAcc | str | None = None,
+    out: LayerAcc | MultiAcc | str | bool = False,
     batchsize: int | Literal["all"] | None = None,
     verbose: bool = False,
-) -> Union[cp.ndarray, None]:  # noqa: UP007
-    """
-    Use linear regression to adjust for the effects of unwanted noise
-    and variation.
+    # deprecated
+    layer: str | None = None,
+    inplace: bool = True,
+    copy: bool = False,
+    keys: str | Sequence[str] | None = None,
+) -> Union[AnnData, cp.ndarray, None]:  # noqa: UP007
+    """Use linear regression to adjust for the effects of unwanted noise and variation.
 
     Parameters
     ----------
         adata
             AnnData object
 
-        keys
-            Keys for observation annotation on which to regress on.
-            Supports both numerical and single categorical covariates.
+        covariates
+            Observation annotation(s) to regress on, e.g. `A.obs['n_counts']`.
+            Strings name `.obs` columns (resolved by :meth:`anndata.acc.AdAcc.resolve` with the
+            `scanpy-v2-preview` preset). Supports both numerical and single categorical covariates.
 
-        layer
-            Layer to regress instead of `X`. If `None`, `X` is regressed.
+        use
+            Which matrix to regress, e.g. `A.X` or `A.layers['counts']`.
+            Strings are resolved by :meth:`anndata.acc.AdAcc.resolve`, e.g. `'layers.counts'`.
 
-        inplace
-            Whether to update `adata` or return the corrected matrix of `adata.X` and `adata.layers`.
+        out
+            Where to write the result, e.g. `A.layers['k']` (or `'layers.k'`).
+            If `True`, the result is returned instead of written.
+            If `False`, it is written to the place `use` reads from.
 
         batchsize
             Number of genes that should be processed together. \
@@ -54,53 +83,59 @@ def regress_out(
 
         verbose
             Print debugging information
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
+        inplace
+            If `False`, return the corrected matrix.
+        copy
+            If `True`, return a modified copy of the input :class:`~anndata.AnnData`.
+        keys
+            Names of the `.obs` columns to regress out, e.g. `keys=['n_counts']` selects
+            `covariates=[A.obs['n_counts']]`.
 
     Returns
     -------
-    Returns a corrected copy or  updates `adata` with a corrected version of the \
-    original `adata.X` and `adata.layers['layer']`, depending on `inplace`.
+    The corrected matrix for `out=True` or `inplace=False`, a modified copy for `copy=True`,
+    or `None` when writing in place.
     """
     if batchsize != "all" and type(batchsize) not in [int, type(None)]:
         raise ValueError("batchsize must be `int`, `None` or `'all'`")
 
-    if isinstance(adata, AnnData):
-        view_to_actual(adata)
+    if keys is not None:
+        if covariates is not None:
+            raise TypeError("Pass either `covariates` or `keys`, not both.")
+        covariates = keys
+    if covariates is None:
+        raise TypeError("regress_out() missing required argument: 'covariates'")
+    out = _legacy_out(out, "inplace", None if inplace else True)
+    src = _use_args(use, layer=layer)
+    view_to_actual(adata)
 
-    X = _get_obs_rep(adata, layer=layer)
+    X = _get_arr(adata, dim="obs", **src)
 
-    _check_gpu_X(X, allow_dask=True)
+    _check_gpu_X(X, allow_dask=True, allow_dense_gene_chunks=True)
 
-    if not sparse.issparse(X) and not isinstance(X, DaskArray) and inplace is False:
+    if not sparse.issparse(X) and not isinstance(X, DaskArray) and out is not False:
         X = cp.array(X)
 
-    # Normalize keys to list
-    if isinstance(keys, str):
-        keys = [keys]
+    if isinstance(covariates, AdRef | str) or not isinstance(covariates, Collection):
+        covariates = [covariates]
+    cov = pd.DataFrame({str(c): _to_numpy_1d(_get_vec(adata, c, dim="obs")) for c in covariates}, index=adata.obs_names)
 
-    # Check for categorical covariates
-    categorical = any(
-        isinstance(adata.obs[key].dtype, CategoricalDtype) for key in keys
-    )
-
-    if categorical:
-        if len(keys) > 1:
-            raise ValueError(
-                "Only a single categorical variable is supported for regress_out."
-            )
+    if any(isinstance(dtype, CategoricalDtype) for dtype in cov.dtypes):
+        if cov.shape[1] > 1:
+            raise ValueError("Only a single categorical variable is supported for regress_out.")
         if isinstance(X, DaskArray):
-            X = _regress_out_categorical_dask(X, adata.obs[keys[0]])
+            X = _regress_out_categorical_dask(X, cov.iloc[:, 0])
         else:
-            X = _regress_out_categorical(X, adata.obs[keys[0]])
+            X = _regress_out_categorical(X, cov.iloc[:, 0])
     else:
         if isinstance(X, DaskArray):
-            X = _regress_out_continuous_dask(X, adata, keys)
+            X = _regress_out_continuous_dask(X, cov)
         else:
-            X = _regress_out_continuous(X, adata, keys, batchsize)
+            X = _regress_out_continuous(X, cov, batchsize)
 
-    if inplace:
-        _set_obs_rep(adata, X, layer=layer)
-    else:
-        return X
+    return _write_out(adata, X, out=out, dest=src)
 
 
 def _regress_out_categorical(X, categorical_series):
@@ -124,7 +159,7 @@ def _regress_out_categorical(X, categorical_series):
     return X
 
 
-def _prepare_regressors(adata, keys, *, n_obs, dtype, order):
+def _prepare_regressors(cov, *, n_obs, dtype, order):
     """Build the design matrix ``[1, *keys]`` and its Gram matrix.
 
     Centring the columns and scaling them to unit length leaves the column
@@ -132,10 +167,10 @@ def _prepare_regressors(adata, keys, *, n_obs, dtype, order):
     O(1) rather than the ~1e11 that covariates on very different scales give,
     which float32 cannot carry. The Gram matrix is accumulated in float64 too.
     """
-    dim_regressor = len(keys) + 1
+    dim_regressor = cov.shape[1] + 1
     regressors = cp.ones((n_obs, dim_regressor), dtype=cp.float64, order=order)
-    for i, key in enumerate(keys):
-        regressors[:, i + 1] = cp.array(adata.obs[key]).ravel()
+    for i, (_, col) in enumerate(cov.items()):
+        regressors[:, i + 1] = cp.array(col).ravel()
     regressors[:, 1:] -= regressors[:, 1:].mean(axis=0)
     norms = cp.linalg.norm(regressors, axis=0)
     regressors /= cp.where(norms > 0, norms, 1.0)  # a constant covariate stays 0
@@ -146,11 +181,9 @@ def _prepare_regressors(adata, keys, *, n_obs, dtype, order):
     return regressors.astype(dtype, order=order, copy=False), gram
 
 
-def _regress_out_continuous(X, adata, keys, batchsize):
+def _regress_out_continuous(X, cov, batchsize):
     """Regress out continuous variables using linear regression."""
-    regressors, gram = _prepare_regressors(
-        adata, keys, n_obs=X.shape[0], dtype=X.dtype, order="F"
-    )
+    regressors, gram = _prepare_regressors(cov, n_obs=X.shape[0], dtype=X.dtype, order="F")
 
     # Set default batch size based on the number of samples in X
     DEFAULT_GENE_BATCH = 100
@@ -185,10 +218,8 @@ def _regress_out_continuous(X, adata, keys, batchsize):
             stop_idx = min(batch * batchsize + batchsize, X.shape[1])
 
             arr_batch = X[:, start_idx:stop_idx].copy()
-            lr = LinearRegression(
-                fit_intercept=False, output_type="cupy", algorithm="svd"
-            )
-            lr.fit(regressors, arr_batch, convert_dtype=True)
+            lr = LinearRegression(fit_intercept=False, output_type="cupy", algorithm="svd")
+            lr.fit(regressors, arr_batch)
             X[:, start_idx:stop_idx] = arr_batch - lr.predict(regressors)
 
     return X
@@ -197,9 +228,7 @@ def _regress_out_continuous(X, adata, keys, batchsize):
 def _maybe_densify(X):
     """Phase 0: If X is a sparse dask array, densify all chunks upfront."""
     if sparse.issparse(X._meta):
-        X = X.map_blocks(
-            _sparse_to_dense, order="C", dtype=X.dtype, meta=_meta_dense(X.dtype)
-        )
+        X = X.map_blocks(_sparse_to_dense, order="C", dtype=X.dtype, meta=_meta_dense(X.dtype))
     return X
 
 
@@ -209,7 +238,6 @@ def _regress_out_categorical_dask(X, categorical_series):
 
     codes_cp = cp.asarray(categorical_series.cat.codes.to_numpy(), dtype=cp.int32)
     n_cats = len(categorical_series.cat.categories)
-    n_genes = X.shape[1]
 
     # Build a dask array of codes aligned with X's row chunks
     codes_dask = da.from_array(codes_cp, chunks=(X.chunks[0],))
@@ -217,57 +245,47 @@ def _regress_out_categorical_dask(X, categorical_series):
     # Phase 1: Compute partial group sums per chunk (float64 matches non-dask path)
     def _partial_sums(X_part, codes_part):
         codes_part = codes_part.ravel()
-        partial = cp.zeros((n_cats, n_genes), dtype=cp.float64)
+        partial = cp.zeros((n_cats, X_part.shape[1]), dtype=cp.float64)
         cp.add.at(partial, codes_part, X_part)
-        return partial[None, ...]  # (1, n_cats, n_genes)
+        return partial
 
-    n_blocks = len(X.chunks[0])
-    partial_sums = da.map_blocks(
-        _partial_sums,
-        X,
-        codes_dask[..., None],
-        new_axis=(1,),
-        chunks=((1,) * n_blocks, (n_cats,), (n_genes,)),
-        dtype=cp.float64,
-        meta=cp.array([]),
-    )
-    global_sums = partial_sums.sum(axis=0).compute()
-
+    sums = _sum_dask_partials(X, 0, _partial_sums, codes_dask[..., None], n_sums=n_cats)
     counts = cp.bincount(codes_cp, minlength=n_cats).reshape(-1, 1)
-    means = (global_sums / counts).astype(X.dtype)
+    if X.numblocks[0] == 1:
+        means = (sums / counts).astype(X.dtype)
+    else:
+        # Finish the row reduction before revisiting its input chunks.
+        means = da.from_array((sums.compute() / counts).astype(X.dtype), chunks=(-1, X.chunks[1]))
 
     # Phase 2: Subtract group means per chunk
-    def _subtract_means(X_part, codes_part):
+    def _subtract_means(X_part, codes_part, means_part):
         codes_part = codes_part.ravel()
-        return X_part - means[codes_part]
+        fitted = means_part[codes_part]
+        return cp.subtract(X_part, fitted, out=fitted)
 
     return da.map_blocks(
         _subtract_means,
         X,
         codes_dask[..., None],
+        means,
+        chunks=X.chunks,
         dtype=X.dtype,
         meta=_meta_dense(X.dtype),
     )
 
 
-def _regress_out_continuous_dask(X, adata, keys):
+def _regress_out_continuous_dask(X, cov):
     """Regress out continuous variables from a dask array using linear regression."""
     X = _maybe_densify(X)
 
-    dim_regressor = len(keys) + 1
-    n_genes = X.shape[1]
+    dim_regressor = cov.shape[1] + 1
 
     # Build full regressors array on GPU (matching the non-dask path)
-    regressors, gram = _prepare_regressors(
-        adata, keys, n_obs=X.shape[0], dtype=X.dtype, order="C"
-    )
+    regressors, gram = _prepare_regressors(cov, n_obs=X.shape[0], dtype=X.dtype, order="C")
 
     # Check Gram matrix is invertible
     if np.linalg.det(cp.asnumpy(gram)) == 0:
-        raise ValueError(
-            "The Gram matrix (R^T R) is singular. "
-            "The regressor variables are linearly dependent."
-        )
+        raise ValueError("The Gram matrix (R^T R) is singular. The regressor variables are linearly dependent.")
 
     # Build a dask array of regressors aligned with X's row chunks
     regressors_dask = da.from_array(regressors, chunks=(X.chunks[0], (dim_regressor,)))
@@ -275,31 +293,29 @@ def _regress_out_continuous_dask(X, adata, keys):
     # Phase 1: Compute partial R^T @ X per chunk, widened so that summing the
     # blocks does not make the result depend on how X is chunked
     def _partial_rtx(X_part, R_part):
-        return (R_part.T @ X_part).astype(cp.float64)[None, ...]
+        return (R_part.T @ X_part).astype(cp.float64)
 
-    n_blocks = len(X.chunks[0])
-    partial_rtx = da.map_blocks(
-        _partial_rtx,
-        X,
-        regressors_dask,
-        new_axis=(1,),
-        chunks=((1,) * n_blocks, (dim_regressor,), (n_genes,)),
-        dtype=cp.float64,
-        meta=cp.array([]),
-    )
-    global_rtx = partial_rtx.sum(axis=0).compute()
+    rtx = _sum_dask_partials(X, 0, _partial_rtx, regressors_dask, n_sums=dim_regressor)
 
-    # Solve the normal equations for the coefficients
-    coeff = cp.linalg.solve(gram, global_rtx).astype(X.dtype, copy=False)
+    def solve(part):
+        return cp.linalg.solve(gram, part).astype(X.dtype, copy=False)
+
+    if X.numblocks[0] == 1:
+        coeff = rtx.map_blocks(solve, meta=_meta_dense(X.dtype))
+    else:
+        coeff = da.from_array(solve(rtx.compute()), chunks=(-1, X.chunks[1]))
 
     # Phase 2: Subtract R @ coeff per chunk
-    def _subtract_fit(X_part, R_part):
-        return X_part - R_part @ coeff
+    def _subtract_fit(X_part, R_part, coeff_part):
+        fitted = R_part @ coeff_part
+        return cp.subtract(X_part, fitted, out=fitted)
 
     return da.map_blocks(
         _subtract_fit,
         X,
         regressors_dask,
+        coeff,
+        chunks=X.chunks,
         dtype=X.dtype,
         meta=_meta_dense(X.dtype),
     )
