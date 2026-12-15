@@ -182,6 +182,20 @@ inline int scale_for_gamma(int s0, double gamma) {
     return s0 - scale_headroom(gamma);
 }
 
+// CPM quantization scale: keeps both 2m_hat <= 2^58 (scale_s0) and the maximum
+// pairwise penalty gamma * 2^s * (n^2 / 4) < 2^60 so every int64 score and
+// shift fits with headroom.
+inline int scale_for_cpm(i64 nnz_c, double wmax, i64 n, double gamma) {
+    const int s0 = scale_s0(nnz_c, wmax);
+    if (!(gamma > 0.0) || n <= 1) return s0;
+    int e_g = 0, e_n = 0, e_p = 0;
+    const double f_g = std::frexp(gamma, &e_g);
+    const double f_n = std::frexp(static_cast<double>(n), &e_n);
+    std::frexp(f_g * f_n * f_n, &e_p);
+    const int s_pen = 62 - (e_g + 2 * e_n + e_p);
+    return std::min(s0, s_pen);
+}
+
 // max(1, rint(2^s)); s <= 58 for unit weights.
 inline i64 unit_weight(int s) {
     return s >= 0 ? (1ll << (s < 62 ? s : 62)) : 1;
@@ -308,6 +322,10 @@ __device__ __forceinline__ double tree1024_finish(double acc, double* smem) {
 __device__ __forceinline__ double volume_term(i64 k, i64 two_m) {
     const double x = __ddiv_rn(__ll2double_rn(k), __ll2double_rn(two_m));
     return __dmul_rn(x, x);
+}
+
+__device__ __forceinline__ double cpm_pair_term(i64 k) {
+    return k > 1 ? __ll2double_rn((k * (k - 1)) >> 1) : 0.0;
 }
 
 // Degree classes select the kernel mapping only, never a result.

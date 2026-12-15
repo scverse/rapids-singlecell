@@ -745,7 +745,7 @@ struct QSrcUnit {
 template <typename Src>
 __global__ void quantize_degrees_kernel(IdxPtr indptr, IdxPtr indices, Src src,
                                         i64 n, ClassThresholds th,
-                                        bool split_heavy,
+                                        bool split_heavy, bool cpm,
                                         i64* __restrict__ indptr64,
                                         int* __restrict__ idx32,
                                         i64* __restrict__ khat, Control* ctl) {
@@ -767,7 +767,7 @@ __global__ void quantize_degrees_kernel(IdxPtr indptr, IdxPtr indices, Src src,
                 const int c = degree_class(deg, th);
                 indptr64[v] = b;
                 if (v == n - 1) indptr64[n] = e;
-                khat[v] = 0;
+                khat[v] = cpm ? 1 : 0;
                 hub += hub_ints(deg);
                 ++heavy;
                 ++cls[c];
@@ -785,7 +785,7 @@ __global__ void quantize_degrees_kernel(IdxPtr indptr, IdxPtr indices, Src src,
             const int c = degree_class(deg, th);
             indptr64[v] = b;
             if (v == n - 1) indptr64[n] = e;
-            khat[v] = k;
+            khat[v] = cpm ? 1 : k;
             two_m += k;
             hub += hub_ints(deg);
             if (deg > kHeavyRowDeg) ++heavy;
@@ -825,7 +825,7 @@ __global__ void quantize_degrees_kernel(IdxPtr indptr, IdxPtr indices, Src src,
 
 template <typename Src>
 __global__ void quantize_degrees_heavy_kernel(IdxPtr indptr, IdxPtr indices,
-                                              Src src, i64 n, i64 nnz,
+                                              Src src, i64 n, i64 nnz, bool cpm,
                                               int* __restrict__ idx32,
                                               i64* __restrict__ khat,
                                               Control* ctl) {
@@ -853,8 +853,9 @@ __global__ void quantize_degrees_heavy_kernel(IdxPtr indptr, IdxPtr indices,
                     i64 sum = 0;
                     for (int q = 0; q < kWarpsPerBlock; ++q) sum += s_w[q];
                     if (sum) {
-                        atomicAdd(reinterpret_cast<u64*>(&khat[v]),
-                                  static_cast<u64>(sum));
+                        if (!cpm)
+                            atomicAdd(reinterpret_cast<u64*>(&khat[v]),
+                                      static_cast<u64>(sum));
                         block_two_m += sum;
                     }
                 }
@@ -930,7 +931,7 @@ inline QuantizeResult run_quantize(IdxPtr indptr, IdxPtr indices,
                                    i64 nnz, bool use_weights, double gamma,
                                    const IngestInfo& info, Layout& L,
                                    const ClassThresholds& th,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, bool cpm = false) {
     check_gamma(gamma);
     if (info.flags & (kFlagNonCanonical | kFlagAsymmetric))
         throw std::invalid_argument(
@@ -947,7 +948,8 @@ inline QuantizeResult run_quantize(IdxPtr indptr, IdxPtr indices,
     const bool idx_is_32 = !indices.is64;
     const bool host = L.p.host_input;
     const bool weighted = use_weights;
-    res.s = scale_for_gamma(scale_s0(info.n_counted, info.wmax), gamma);
+    res.s = cpm ? scale_for_cpm(info.n_counted, info.wmax, n, gamma)
+                : scale_for_gamma(scale_s0(info.n_counted, info.wmax), gamma);
     res.unit_q = weighted ? 0 : unit_weight(res.s);
     res.wkind = level0_kind(info.flags, weighted, data_f32, res.s);
     // fp32 host input with resolutions of both kinds has an I64 layout without
@@ -977,15 +979,15 @@ inline QuantizeResult run_quantize(IdxPtr indptr, IdxPtr indices,
             const unsigned g =
                 grid_occ(quantize_degrees_kernel<Src>, n, kWarpsPerBlock);
             quantize_degrees_kernel<Src><<<g, kBlock, 0, stream>>>(
-                indptr, indices, src, n, th, split_heavy, L.l0.indptr, idx32,
-                L.l0.khat, ctl);
+                indptr, indices, src, n, th, split_heavy, cpm, L.l0.indptr,
+                idx32, L.l0.khat, ctl);
             CUDA_CHECK_LAST_ERROR(quantize_degrees_kernel);
             if (split_heavy) {
                 const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
                 quantize_degrees_heavy_kernel<Src>
                     <<<grid_occ(quantize_degrees_heavy_kernel<Src>, ntiles, 1),
-                       kBlock, 0, stream>>>(indptr, indices, src, n, nnz, idx32,
-                                            L.l0.khat, ctl);
+                       kBlock, 0, stream>>>(indptr, indices, src, n, nnz, cpm,
+                                            idx32, L.l0.khat, ctl);
                 CUDA_CHECK_LAST_ERROR(quantize_degrees_heavy_kernel);
             }
         };

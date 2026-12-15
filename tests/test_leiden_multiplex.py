@@ -3666,3 +3666,211 @@ def test_multiplex_directed_zero_penalty_still_active():
         rng=np.random.default_rng(0),
     )
     assert result.modularity == pytest.approx([1 / 3, 1 / 3])
+
+
+def _cpm_layer_quality(mat, labels: np.ndarray, gamma: float, *, directed: bool) -> float:
+    dense = mat.toarray().astype(np.float64) if sparse.issparse(mat) else np.asarray(mat, dtype=np.float64)
+    np.fill_diagonal(dense, 0.0)
+    labels = np.asarray(labels, dtype=np.int64)
+    same = labels[:, None] == labels[None, :]
+    observed = float(dense[same].sum())
+    counts = np.bincount(labels).astype(np.float64)
+    possible = float(np.sum(counts * (counts - 1.0)))
+    return (observed - gamma * possible) * (1.0 if directed else 0.5)
+
+
+def test_multiplex_cpm_large_undirected_edge():
+    # Twice the edge weight exceeds float64, while the undirected score fits.
+    edge = sparse.csr_matrix([[0.0, 1e308], [1e308, 0.0]])
+    adata = AnnData(shape=(2, 0), obsp={"g": edge, "empty": sparse.csr_matrix((2, 2))})
+    rsc.tl.leiden(adata, use=["obsp.g", "obsp.empty"], resolution=0.0, objective_function="cpm", rng=0)
+    assert adata.uns["leiden"]["modularity"] == [1e308, 0.0]
+    assert adata.uns["leiden"]["quality"] == 1e308
+
+
+def test_multiplex_cpm_readonly_csr():
+    edge = sparse.csr_matrix([[0.0, 1.0], [1.0, 0.0]])
+    for array in (edge.indptr, edge.indices, edge.data):
+        array.flags.writeable = False
+    adata = AnnData(shape=(2, 0), obsp={"a": edge, "b": edge})
+    rsc.tl.leiden(adata, use=["obsp.a", "obsp.b"], resolution=0.25, objective_function="cpm", rng=0)
+    assert adata.uns["leiden"]["modularity"] == [0.75, 0.75]
+    assert adata.uns["leiden"]["quality"] == 1.5
+
+
+def test_multiplex_cpm_undirected_exact_quality_and_scaling():
+    n = 12
+    g1 = np.zeros((n, n), dtype=np.float64)
+    g2 = np.zeros((n, n), dtype=np.float64)
+    for b in (range(0, 6), range(6, 12)):
+        for i in b:
+            for j in b:
+                if i != j:
+                    g1[i, j] = 0.8
+                    g2[i, j] = 0.4
+    g1[0, 6] = g1[6, 0] = 0.05
+    g2[1, 7] = g2[7, 1] = 0.05
+    csr1, csr2 = sparse.csr_matrix(g1), sparse.csr_matrix(g2)
+
+    adata = AnnData(shape=(n, 0), obsp={"l1": csr1, "l2": csr2})
+    rsc.tl.leiden(
+        adata,
+        use=["obsp.l1", "obsp.l2"],
+        resolution=[0.4, 0.2],
+        layer_weights=[1.0, 2.0],
+        objective_function="cpm",
+        rng=0,
+    )
+    assert adata.uns["leiden"]["params"]["objective_function"] == "cpm"
+    labels = adata.obs["leiden"].cat.codes.to_numpy()
+    assert len(np.unique(labels)) == 2
+    assert len(np.unique(labels[:6])) == 1
+    assert len(np.unique(labels[6:])) == 1
+
+    q1 = _cpm_layer_quality(csr1, labels, 0.4, directed=False)
+    q2 = _cpm_layer_quality(csr2, labels, 0.2, directed=False)
+    assert adata.uns["leiden"]["modularity"] == pytest.approx([q1, q2], rel=1e-12, abs=1e-12)
+    assert adata.uns["leiden"]["quality"] == pytest.approx(q1 + 2.0 * q2, rel=1e-12, abs=1e-12)
+
+    # Scaling all layer weights by 10 preserves partition and scales quality by 10.
+    adata_scaled = AnnData(shape=(n, 0), obsp={"l1": csr1, "l2": csr2})
+    rsc.tl.leiden(
+        adata_scaled,
+        use=["obsp.l1", "obsp.l2"],
+        resolution=[0.4, 0.2],
+        layer_weights=[10.0, 20.0],
+        objective_function="CPM",
+        rng=0,
+    )
+    pd.testing.assert_series_equal(adata.obs["leiden"], adata_scaled.obs["leiden"])
+    assert adata_scaled.uns["leiden"]["quality"] == pytest.approx(10.0 * adata.uns["leiden"]["quality"], rel=1e-12)
+
+
+def test_multiplex_cpm_directed_and_mixed_host_gpu_determinism():
+    n = 16
+    rng = np.random.default_rng(23)
+    undir = np.zeros((n, n), dtype=np.float64)
+    direc = np.zeros((n, n), dtype=np.float64)
+    for b in (range(0, 8), range(8, 16)):
+        for i in b:
+            for j in b:
+                if i < j:
+                    w = float(rng.uniform(0.5, 1.0))
+                    undir[i, j] = undir[j, i] = w
+                    # One-way directed arcs inside each block
+                    direc[i, j] = float(rng.uniform(0.4, 0.9))
+    undir[0, 8] = undir[8, 0] = 0.05
+    direc[1, 9] = 0.05
+    csr_u = sparse.csr_matrix(undir)
+    csr_d = sparse.csr_matrix(direc)
+
+    a_cpu = AnnData(shape=(n, 0), obsp={"u": csr_u, "d": csr_d})
+    a_gpu = AnnData(
+        shape=(n, 0),
+        obsp={"u": gpu_sparse.csr_matrix(csr_u), "d": gpu_sparse.csr_matrix(csr_d)},
+    )
+    for adata in (a_cpu, a_gpu):
+        rsc.tl.leiden(
+            adata,
+            use=["obsp.u", "obsp.d"],
+            directed=[False, True],
+            resolution=[0.3, 0.25],
+            layer_weights=[1.0, 1.5],
+            objective_function="cpm",
+            n_iterations=-1,
+            rng=5,
+        )
+    pd.testing.assert_series_equal(a_cpu.obs["leiden"], a_gpu.obs["leiden"])
+    assert float.hex(a_cpu.uns["leiden"]["quality"]) == float.hex(a_gpu.uns["leiden"]["quality"])
+    labels = a_cpu.obs["leiden"].cat.codes.to_numpy()
+    qu = _cpm_layer_quality(csr_u, labels, 0.3, directed=False)
+    qd = _cpm_layer_quality(csr_d, labels, 0.25, directed=True)
+    assert a_cpu.uns["leiden"]["modularity"] == pytest.approx([qu, qd], rel=1e-12, abs=1e-12)
+    assert a_cpu.uns["leiden"]["quality"] == pytest.approx(qu + 1.5 * qd, rel=1e-12, abs=1e-12)
+    assert a_cpu.uns["leiden"]["params"]["directed"] == [False, True]
+    assert a_cpu.uns["leiden"]["params"]["objective_function"] == "cpm"
+
+
+def test_multiplex_cpm_empty_layer_contributes_null_penalty():
+    # Layer 0 has a 4-clique of weight 1.0 with gamma=0.0;
+    # Layer 1 is empty (no edges) with gamma=2.0 (exceeds layer 0 edge weight).
+    # In CPM, layer 1's null-model penalty must split the clique into singletons.
+    n = 4
+    mat = np.ones((n, n), dtype=np.float64) - np.eye(n, dtype=np.float64)
+    g0 = sparse.csr_matrix(mat)
+    g1 = sparse.csr_matrix((n, n), dtype=np.float64)
+    res_split = leiden_multiplex(
+        [g0, g1],
+        [0.0, 2.0],
+        [1.0, 1.0],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+        objective_function="cpm",
+    )
+    assert res_split.n_clusters == n
+    assert res_split.modularity == [0.0, 0.0]
+    assert res_split.quality == 0.0
+
+    # With gamma=0.25 on empty layer 1, the clique stays merged and layer 1
+    # reports its negative CPM penalty -0.5 * 0.25 * 4 * 3 = -1.5.
+    res_merged = leiden_multiplex(
+        [g0, g1],
+        [0.0, 0.25],
+        [1.0, 1.0],
+        use_weights=True,
+        n_iterations=2,
+        rng=np.random.default_rng(0),
+        objective_function="cpm",
+    )
+    assert res_merged.n_clusters == 1
+    assert res_merged.modularity == pytest.approx([6.0, -1.5], rel=1e-12, abs=1e-12)
+    assert res_merged.quality == pytest.approx(4.5, rel=1e-12, abs=1e-12)
+
+
+def test_multiplex_cpm_validation_and_mudata():
+    g1 = sparse.csr_matrix(([2.0, 2.0, 2.0, 2.0], ([0, 1, 2, 3], [1, 0, 3, 2])), shape=(4, 4), dtype=np.float64)
+    g2 = sparse.csr_matrix(([1.0, 1.0], ([0, 2], [1, 3])), shape=(4, 4), dtype=np.float64)
+    with pytest.raises(ValueError, match="objective_function"):
+        leiden_multiplex(
+            [g1, g2],
+            [0.5, 0.5],
+            [1.0, 1.0],
+            use_weights=True,
+            n_iterations=2,
+            rng=np.random.default_rng(0),
+            objective_function="rb",
+        )
+
+    # Low-level multiplex_layer_cpm rejects negative gamma and invalid labels
+    ld = _leiden._ld
+    ip = cp.array([0, 1, 2], dtype=cp.int64)
+    ix = cp.array([1, 0], dtype=cp.int32)
+    da = cp.array([1.0, 1.0], dtype=cp.float64)
+    with pytest.raises(ValueError, match="gamma"):
+        ld.multiplex_layer_cpm(ip, ix, da, True, cp.array([0, 0], dtype=cp.int32), 1, -0.5, False, 0)
+    with pytest.raises(ValueError):
+        ld.multiplex_layer_cpm(ip, ix, da, True, cp.array([0, 2], dtype=cp.int32), 1, 0.5, False, 0)
+
+    mudata = pytest.importorskip("mudata")
+    mdata = mudata.MuData(
+        {
+            "rna": AnnData(shape=(4, 0), obsp={"connectivities": g1}),
+            "velo": AnnData(shape=(4, 0), obsp={"connectivities": g2}),
+        }
+    )
+    rsc.tl.leiden(
+        mdata,
+        use={"rna": None, "velo": None},
+        directed={"rna": False, "velo": True},
+        resolution={"rna": 0.5, "velo": 0.25},
+        layer_weights={"rna": 1.0, "velo": 2.0},
+        objective_function="cpm",
+        rng=0,
+    )
+    labels = mdata.obs["leiden"].cat.codes.to_numpy()
+    q_rna = _cpm_layer_quality(g1, labels, 0.5, directed=False)
+    q_velo = _cpm_layer_quality(g2, labels, 0.25, directed=True)
+    assert mdata.uns["leiden"]["modularity"] == pytest.approx([q_rna, q_velo], rel=1e-12, abs=1e-12)
+    assert mdata.uns["leiden"]["quality"] == pytest.approx(q_rna + 2.0 * q_velo, rel=1e-12, abs=1e-12)
+    assert mdata.uns["leiden"]["params"]["objective_function"] == "cpm"
