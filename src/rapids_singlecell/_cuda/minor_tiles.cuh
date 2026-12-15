@@ -227,16 +227,20 @@ __global__ void __launch_bounds__(Threads, 1024 / Threads)
                     bookmarks[i] = -1;
                 continue;
             }
-            if (rescan || op.tile_size == n_cols) {
+            // The final tile has no successor. Consume the entire suffix,
+            // even if an out-of-range index precedes valid entries.
+            if (rescan || hi == n_cols) {
                 for (long long q = start + lane; q < end; q += WARP) {
                     const IdxT col = indices[q];
                     if (col >= lo && col < hi)
                         op.add(pad, q, static_cast<int>(col) - lo);
+                    else if (!rescan && col >= 0 && col < lo)
+                        op.add_global(q, static_cast<int>(col), rows.group);
                 }
             } else {
                 const long long next = sweep_slice(indices, start, end, lo, hi,
                                                    rows.group, op, pad);
-                if (lane == 0 && hi < n_cols) bookmarks[i] = next;
+                if (lane == 0) bookmarks[i] = next;
             }
         }
         __syncthreads();

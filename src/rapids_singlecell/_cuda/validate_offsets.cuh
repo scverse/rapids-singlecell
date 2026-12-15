@@ -3,6 +3,7 @@
 #include <climits>
 
 #include "nb_types.h"
+#include "ordered_minor.cuh"
 #include "rmm_scratch.h"
 
 // Check the compressed offsets, including when there are no entries. Monotone
@@ -30,6 +31,7 @@ inline int validate_offsets(const Array& indptr, long long nnz,
     RmmScratchPool pool;
     int* invalid = pool.alloc<int>(1);
     nb::gil_scoped_release release;
+    MinorSync guard{stream};
     cuda_check(cudaMemsetAsync(invalid, 0, sizeof(int), stream),
                "clear indptr validation flag");
     constexpr int threads = 256;
@@ -40,7 +42,7 @@ inline int validate_offsets(const Array& indptr, long long nnz,
     cuda_check(cudaMemcpyAsync(&status, invalid, sizeof(int),
                                cudaMemcpyDeviceToHost, stream),
                "copy indptr validation flag");
-    cuda_check(cudaStreamSynchronize(stream), "wait for indptr validation");
+    guard.finish();
     nb_require(!status,
                "indptr must start at zero, be nondecreasing and end at nnz");
     return major;

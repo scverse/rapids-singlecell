@@ -54,6 +54,23 @@ def test_mean_var_minor(index_dtype, unsorted, assume_unsorted):
     np.testing.assert_array_equal(squares.get(), np.bincount(idx, data**2, minlength=N_COLS))
 
 
+def test_packed_tiled_mean_var_skips_only_invalid_column():
+    ptr, idx, data = _csr(np.int64)
+    # Keep the packed path active. An invalid column must not hide valid
+    # entries from earlier or later tiles in the remainder of this row.
+    data = np.abs(data)
+    idx[2] = np.iinfo(np.int64).max
+    plan = _mean_var_cuda.tile_plan(data.size, N_ROWS, N_COLS)
+    assert plan["use_tiled"] and plan["n_tiles"] > 1
+    sums, squares = cp.zeros(N_COLS), cp.zeros(N_COLS)
+    _mean_var_cuda.mean_var_minor_tiled(
+        cp.asarray(ptr), cp.asarray(idx), cp.asarray(data), sums, squares, major=N_ROWS, minor=N_COLS, nnz=data.size
+    )
+    valid = idx < N_COLS
+    for out, weights in ((sums, data), (squares, data**2)):
+        np.testing.assert_array_equal(out.get(), np.bincount(idx[valid], weights[valid], minlength=N_COLS))
+
+
 def test_nanmean_minor_mask():
     ptr, idx, data = _csr(np.int64)
     data[::11] = np.nan
@@ -415,3 +432,38 @@ def test_ordered_reduction_chunk_tail():
     total, squared = _repeat(run)
     np.testing.assert_array_equal(total, 1 - counts / 2)
     np.testing.assert_array_equal(squared, 1 + counts / 4)
+
+
+def test_ordered_grouped_masked_chunk_tail():
+    chunk, width = 2**22, 1024
+    # Each full row fills all columns once. The last continues into the
+    # next chunk, followed by a gap of empty rows, a masked row and an active row.
+    full_rows, empty_rows = chunk // width, 65
+    ptr = np.arange(full_rows + empty_rows + 3, dtype=np.int32) * width
+    ptr[full_rows:-2] = chunk + 3
+    ptr[-2:] = [chunk + 5, chunk + 7]
+    rows = np.arange(ptr.size - 1, dtype=np.int32)
+    cats, mask = rows % 2, rows % 4 != 1
+    idx = cp.arange(chunk + 7, dtype=cp.int32) % width
+    data = cp.full(idx.size, -0.5, cp.float32)
+    sums, counts, squares = (cp.zeros((2, width)) for _ in range(3))
+    _aggr_cuda.sparse_aggr(
+        cp.asarray(ptr),
+        idx,
+        data,
+        out_sum=sums,
+        out_count=counts,
+        out_sqsum=squares,
+        cats=cp.asarray(cats),
+        mask=cp.asarray(mask),
+        n_cells=rows.size,
+        n_genes=width,
+        is_csc=False,
+    )
+    expected = np.zeros((2, width))
+    expected[:] = np.bincount(cats[:full_rows][mask[:full_rows]])[:, None]
+    expected[1, :3] += 1
+    expected[0, 5:7] += 1
+    np.testing.assert_array_equal(counts.get(), expected)
+    np.testing.assert_array_equal(sums.get(), -expected / 2)
+    np.testing.assert_array_equal(squares.get(), expected / 4)

@@ -24,21 +24,25 @@ else()
   message(STATUS "RSC_BUILD_EXTENSIONS=OFF -> skipping compiled extensions for docs")
 endif()
 
+# Compress every CUDA translation unit in distribution wheels, including the
+# static sort library. Keep CUDA 12 wheels readable by pre-12.4 drivers.
+function(compress_cuda_images target)
+  if (CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "native")
+    if (CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13)
+      target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--compress-mode=size>)
+    else()
+      target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xfatbin=-compress-all>)
+    endif()
+  endif()
+endfunction()
+
 # Helper to declare a nanobind CUDA module uniformly
 function(add_nb_cuda_module target src)
   if (RSC_BUILD_EXTENSIONS)
     nanobind_add_module(${target} STABLE_ABI LTO
         ${src}
     )
-    # Compress the GPU images in distribution wheels. Keep CUDA 12 wheels
-    # readable by drivers that predate the CUDA 12.4 compression format.
-    if (CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "native")
-      if (CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13)
-        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--compress-mode=size>)
-      else()
-        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xfatbin=-compress-all>)
-      endif()
-    endif()
+    compress_cuda_images(${target})
     target_link_libraries(${target} PRIVATE CUDA::cudart)
     install(TARGETS ${target} LIBRARY DESTINATION rapids_singlecell/_cuda)
     # Generate type stubs at install time (for wheel installs)
@@ -129,6 +133,7 @@ if (RSC_BUILD_EXTENSIONS)
   add_rmm_cuda_module(_rank_stream_cuda src/rapids_singlecell/_cuda/rank_genes/rank_stream.cu)
   # One instantiation of the stable radix sort for all sparse reductions.
   add_library(minor_sort STATIC src/rapids_singlecell/_cuda/minor_sort.cu)
+  compress_cuda_images(minor_sort)
   foreach(mod _mean_var_cuda _qc_cuda _qc_dask_cuda _nanmean_cuda _pr_cuda _aggr_cuda _ligrec_cuda _hvg_cuda)
     target_link_libraries(${mod} PRIVATE minor_sort)
   endforeach()

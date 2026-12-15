@@ -18,6 +18,22 @@ struct MinorRows {
     int count = 1;
 };
 
+// Divide long rows among warps without changing any input positions.
+constexpr int KEYS_PER_WARP = 256;
+
+template <typename IdxT>
+__device__ int minor_row_at(const IdxT* indptr, int first, int last,
+                            long long pos) {
+    while (first < last) {
+        const int mid = first + (last - first) / 2;
+        if (indptr[mid + 1] <= pos)
+            first = mid + 1;
+        else
+            last = mid;
+    }
+    return first;
+}
+
 template <typename Key, typename IdxT, bool Rows>
 __global__ void minor_keys_kernel(const IdxT* indptr, const IdxT* indices,
                                   int rows, int cols, long long nnz,
@@ -31,23 +47,34 @@ __global__ void minor_keys_kernel(const IdxT* indptr, const IdxT* indices,
         keys[tid] = col >= 0 && col < cols ? Key(col) : invalid;
         order[tid] = tid;
     } else {
-        const int row = tid / 32;
-        if (row >= rows) return;
-        const long long begin = indptr[row], end = indptr[row + 1];
-        if (begin < 0 || begin >= end || end > nnz || begin >= offset + n ||
-            end <= offset)
-            return;
-        const int group = labels.groups ? labels.groups[row] : 0;
-        if (group < 0 || group >= labels.count ||
-            (labels.mask && !labels.mask[row]))
-            return;
-        const Key base = Key(group) * cols;
-        for (long long p = max(begin, offset) + tid % 32;
-             p < min(end, offset + n); p += 32) {
-            auto col = indices[p];
-            if (col >= 0 && col < cols) {
-                keys[p - offset] = base + Key(col);
-                order[p - offset] = int(p - offset);
+        // Each warp owns consecutive positions in the chunk. A binary
+        // search finds its first row even if it starts inside a long row.
+        const long long start = offset + (tid / 32) * KEYS_PER_WARP;
+        const long long stop = min(start + KEYS_PER_WARP, offset + n);
+        if (start >= stop) return;
+        const int first = minor_row_at(indptr, 0, rows, start);
+        for (int row = first; row < rows; ++row) {
+            const long long begin = indptr[row], end = indptr[row + 1];
+            if (begin >= stop) break;
+            // Do not strand one warp scanning a long gap of empty rows.
+            if (begin == end && rows - row >= 32 && indptr[row + 32] == end) {
+                row = minor_row_at(indptr, row + 32, rows, end) - 1;
+                continue;
+            }
+            if (begin < 0 || begin >= end || end > nnz || end <= start)
+                continue;
+            const int group = labels.groups ? labels.groups[row] : 0;
+            if (group < 0 || group >= labels.count ||
+                (labels.mask && !labels.mask[row]))
+                continue;
+            const Key base = Key(group) * cols;
+            for (long long p = max(begin, start) + tid % 32; p < min(end, stop);
+                 p += 32) {
+                auto col = indices[p];
+                if (col >= 0 && col < cols) {
+                    keys[p - offset] = base + Key(col);
+                    order[p - offset] = int(p - offset);
+                }
             }
         }
     }
@@ -155,9 +182,11 @@ void ordered_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
                        "clear masked sparse keys");
             cuda_check(cudaMemsetAsync(pos, 0, n * sizeof(int), stream),
                        "clear masked sparse positions");
-            minor_keys_kernel<Key, IdxT, true>
-                <<<strided_grid((long long)rows * 32, 256), 256, 0, stream>>>(
-                    ptr, idx, rows, cols, nnz, labels, base, n, keys, pos);
+            constexpr int threads = 256;
+            const unsigned blocks =
+                strided_grid(n, threads / 32 * KEYS_PER_WARP);
+            minor_keys_kernel<Key, IdxT, true><<<blocks, threads, 0, stream>>>(
+                ptr, idx, rows, cols, nnz, labels, base, n, keys, pos);
         } else {
             minor_keys_kernel<Key, IdxT, false><<<grid, 256, 0, stream>>>(
                 ptr, idx, rows, cols, nnz, labels, base, n, keys, pos);
