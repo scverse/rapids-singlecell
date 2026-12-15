@@ -60,6 +60,7 @@ if TYPE_CHECKING:
 # copied to the device in chunks through pinned buffers.
 _HOST_ZERO_COPY = True
 _H2D_CHUNK_BYTES = 1 << 23
+_DIRECTED_PACK_THRESHOLD = 2**31  # above this: fall back to complex-packed symmetrization
 _WORKSPACE_CACHE_BYTES = 1 << 31  # see `_WORKSPACE_CACHE`; 0 disables it
 _N_ITER_WARN = 20  # above this: warn and run the -1 rule
 _MAX_RESOLUTION = 2.0**20  # bound of the integer no-overflow proof
@@ -141,9 +142,8 @@ def leiden(
     use
         Neighborhood graph to cluster, e.g. ``A.obsp['k']`` or ``'obsp.k'``.
         Defaults to the connectivities written by :func:`~rapids_singlecell.pp.neighbors`.
-        ``flavor='rsc'`` sums duplicate entries, clusters
-        an asymmetric matrix as A + A.T (with a warning) and ignores the
-        diagonal (self-loops; stored diagonal weights are still validated when
+        ``flavor='rsc'`` sums duplicate entries and ignores the diagonal
+        (self-loops; stored diagonal weights are still validated when
         ``use_weights=True``). For multiplex Leiden, pass a sequence of at
         least two graph accessors or paths, e.g. ``["obsp.expression", "obsp.spatial"]``.
         With MuData, a mapping selects each modality's graph by accessor or
@@ -159,12 +159,13 @@ def leiden(
         zero-weight layers are excluded from the union graph (their modularities
         are still reported).
     directed
-        On a single graph, must not be ``True``: the graph is treated as
-        undirected. In multiplex mode, ``True``, a sequence of booleans, or a
-        modality mapping enables directed modularity (using each layer's
-        outgoing and incoming strengths and weakly connected union communities)
-        for the selected layers; ``False`` or ``None`` (default) treats every
-        layer as undirected.
+        With ``True``, native Leiden uses incoming and outgoing strengths for
+        directed modularity and counts ordered vertex pairs for CPM. Communities
+        are weakly connected. With ``False`` or ``None`` (default), it clusters
+        an asymmetric matrix as A + A.T and issues a warning. In multiplex mode
+        you can also pass a sequence of booleans or a mapping by modality to
+        choose the directionality of each layer.
+        ``flavor='cugraph'`` supports only undirected graphs.
     use_weights
         If ``True``, use the graph's edge weights. Native Leiden requires every
         stored weight to be finite and non-negative in this mode. If ``False``,
@@ -184,12 +185,15 @@ def leiden(
         implementation of rapids-singlecell, bitwise reproducible for a given
         seed; ``'cugraph'`` (deprecated) uses :func:`cugraph.leiden` and,
         if it runs out of memory on one GPU, reruns in CUDA managed memory
-        (slower, with a warning). On a single graph, ``'rsc'`` needs about 140 bytes of
-        device memory per cell plus what its coarser levels hold, allocated
-        as they need it: on k-NN graphs 14-18 bytes per stored entry at the
-        peak (about 22 at 100M cells), in all 2.5-3.5x the float32 CSR.
-        GPUs that cannot read host memory directly also need a device copy
-        of host input. If that does not fit,
+        (slower, with a warning). On symmetric k-NN graphs, ``'rsc'`` needs
+        about 140 bytes of device memory per cell plus space for coarser
+        levels as they are built. Peak usage is about 2.5-3.5 times the size
+        of the float32 CSR, including 14-18 bytes of workspace per stored
+        entry (about 22 at 100M cells). GPUs that cannot read host memory
+        directly also need a device copy of host input.
+        With ``directed=True``, asymmetric input can expand to two traversal
+        entries per arc and requires additional storage for incoming and
+        outgoing weights and strengths. If the graph and workspace do not fit,
         it raises :class:`MemoryError` (RMM managed memory can exceed the
         GPU). Under an allocator that does not pool (the default of
         rapids-singlecell), it keeps the per-cell workspace for the next call
@@ -208,7 +212,7 @@ def leiden(
         Weight dtype of the cuGraph graph (``'float32'`` or ``'float64'``).
         Only used by the deprecated ``flavor='cugraph'``; the native
         implementation reads float32 or float64 weights. On a single graph,
-        it rounds them to one 64-bit fixed-point grid.
+        it rounds them to one 64-bit fixed-point grid except for directed CPM.
     use_dask
         Deprecated. If ``True``, run cuGraph's Dask implementation on all GPUs
         (this implies ``flavor='cugraph'``).
@@ -250,7 +254,8 @@ def leiden(
         ``restrict_to`` and the default key, the key is ``'leiden_R'``.
     ``adata.uns['leiden' | key_added]['params']`` : :class:`dict`
         A dict with the values for the parameters ``resolution``,
-        ``n_iterations``, and ``random_state`` (if applicable).
+        ``n_iterations``, and ``random_state`` (if applicable). Directed runs
+        also record ``directed=True``.
     ``adata.uns['leiden' | key_added]['modularity']`` : :class:`float`
         The modularity of the returned clustering with the resolution as
         gamma (a list for several resolutions). On one graph it is computed
@@ -259,9 +264,11 @@ def leiden(
         spanning many orders of magnitude or a resolution near ``2**20``
         (``flavor='cugraph'``: cuGraph's value). Use
         :func:`scanpy.metrics.modularity` for the score with gamma = 1 (it
-        counts self-loops). For single-graph CPM, this field holds the CPM
-        quality computed from the input weights in float64. The fixed-point
-        grid is used for move decisions.
+        counts self-loops). For a directed graph, pass the adjacency matrix,
+        labels, and ``is_directed=True``.
+        For single-graph CPM, this field holds the CPM quality computed
+        from the input weights in float64. Undirected CPM uses the fixed-point
+        grid for move decisions. Directed CPM uses the float64 layer solver.
         For multiplex Leiden this is a list of per-layer
         modularities in input order. The unnormalized weighted sum optimized by
         the algorithm is recorded in ``adata.uns[key_added]['quality']``.
@@ -382,6 +389,7 @@ def leiden(
                 rng=rng,
                 n_iterations=n_iterations,
                 use_weights=use_weights,
+                directed=bool(directed),
                 **clustering_args,
             )
         else:
@@ -405,6 +413,8 @@ def leiden(
         # Column names preserve the spelling of a resolution (e.g. 1 and 1.0).
         labels[res if out is True else f"{res}"] = cat
     params = {"n_iterations": n_iterations, **meta_random_state}
+    if directed:
+        params["directed"] = True
     if flavor == "rsc" and str(clustering_args.get("objective_function", "modularity")).lower() == "cpm":
         params["objective_function"] = "cpm"
     if flavor == "cugraph":
@@ -662,7 +672,7 @@ def _leiden_layers(
 def _validate_flavor(
     flavor: str,
     *,
-    directed: bool | None,
+    directed: object,
     use_dask: bool,
     theta: float | None,
     clustering_args: dict,
@@ -685,7 +695,9 @@ def _validate_flavor(
         case _:
             msg = f"flavor must be either 'rsc' or 'cugraph', but {flavor!r} was passed."
             raise ValueError(msg)
-    if directed:
+    if directed is not None and not isinstance(directed, bool | np.bool_):
+        raise ValueError("`directed` must be a boolean or None.")
+    if directed and flavor == "cugraph":
         msg = f"Cannot use flavor={flavor!r} with a directed graph."
         raise ValueError(msg)
     if clustering_args.pop("partition_type", None) is not None:
@@ -759,18 +771,40 @@ def _leiden_rsc(
     rng: np.random.Generator,
     n_iterations: int,
     use_weights: bool,
+    directed: bool = False,
     beta: float = 0.0,
     initial_membership=None,
     objective_function: str = "modularity",
 ) -> list[SimpleNamespace]:
-    """Run every resolution in one native call (`_leiden_cuda.leiden`)."""
+    """Run single-graph Leiden, using the directed layer solver for directed CPM."""
     objective = _validate_rsc_options(beta, objective_function)
     is_cpm = objective == "cpm"
     if n_iterations > _N_ITER_WARN:  # warned about in `leiden`
         n_iterations = -1
     with _cuda_memory_errors():
+        if directed and is_cpm:
+            # Directed CPM counts ordered pairs even when the input is symmetric.
+            # The single-graph driver only supports unordered pairs for CPM.
+            from ._leiden_multiplex import leiden_multiplex
+
+            parts = []
+            for res in resolutions:
+                part = leiden_multiplex(
+                    [adjacency],
+                    [res],
+                    [1.0],
+                    directed=True,
+                    use_weights=use_weights,
+                    n_iterations=n_iterations,
+                    rng=rng,
+                    initial_membership=initial_membership,
+                    objective_function=objective,
+                )
+                part.modularity = part.modularity[0]
+                parts.append(part)
+            return parts
         n, graph, info, use_weights, membership, scale_exp = _prepare_graph(
-            adjacency, use_weights=use_weights, initial_membership=initial_membership
+            adjacency, use_weights=use_weights, initial_membership=initial_membership, directed=directed
         )
     if info["nnz_counted"] == 0:
         return [
@@ -791,6 +825,8 @@ def _leiden_rsc(
         "stream": cp.cuda.get_current_stream().ptr,
         "cpm": is_cpm,
     }
+    if hasattr(graph, "incoming"):
+        args["incoming"] = graph.incoming
     parts = _leiden_single(graph, args, n)
     if is_cpm:
         for part in parts:
@@ -839,7 +875,7 @@ def _retry_ingest_oom[**P, R](prepare: Callable[P, R]) -> Callable[P, R]:
 
 
 @_retry_ingest_oom
-def _prepare_graph(adjacency, *, use_weights: bool, initial_membership):
+def _prepare_graph(adjacency, *, use_weights: bool, initial_membership, directed: bool):
     """Prepare graph and membership before consuming any random seeds."""
     home = cp.cuda.Device().id
     source = _input_device(adjacency)
@@ -851,7 +887,9 @@ def _prepare_graph(adjacency, *, use_weights: bool, initial_membership):
     graph, info, scale_exp = None, {"nnz_counted": 0}, 0
     if csr.nnz:
         host_input = _HOST_ZERO_COPY and source is None and _reads_host_memory(home)
-        graph, info, use_weights, scale_exp = _ingest(csr, use_weights=use_weights, host_input=host_input)
+        graph, info, use_weights, scale_exp = _ingest(
+            csr, use_weights=use_weights, host_input=host_input, directed=directed
+        )
     del csr
     membership = _compact_initial_membership(initial_membership, n)
     return n, graph, info, use_weights, membership, scale_exp
@@ -1216,10 +1254,10 @@ def _as_csr(adjacency, *, use_weights: bool = True):
     return csr
 
 
-def _ingest(csr, *, use_weights: bool, host_input: bool):
+def _ingest(csr, *, use_weights: bool, host_input: bool, directed: bool = False):
     """Check the input natively and fix it up (before sizing the workspace).
 
-    Returns the arrays the driver reads, their ingest check and the weight mode.
+    Returns the arrays the driver reads, their ingest check, the weight mode and the scale exponent.
     """
     n = csr.shape[0]
     if cpx_sparse.issparse(csr):
@@ -1278,6 +1316,10 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                 msg = f"The adjacency is still not {problem} after fixing it."
                 raise RuntimeError(msg)
             fixed.add(problem)
+            if problem == "symmetric" and directed and 2 * graph.nnz < _DIRECTED_PACK_THRESHOLD:
+                # Each arc contributes twice to the traversal volume (outgoing and incoming).
+                info["nnz_counted"] *= 2
+                return _symmetrize_directed(graph, info, use_weights=use_weights), info, True, scale_exp
             if not use_weights:
                 # Duplicates and A + A.T must add up unit weights (multiplicities),
                 # so the fix-ups and the driver read the unit values as weights.
@@ -1294,6 +1336,17 @@ def _ingest(csr, *, use_weights: bool, host_input: bool):
                         graph, info["wmax"], pinned_ptr=pinned.ptr
                     )
                     scale_exp += can_scale_exp
+            elif directed:
+                if info["nnz_counted"] < graph.nnz:
+                    graph = _drop_ignored_entries(graph, info["nnz_counted"])
+                    graph.nnz = int(graph.indices.shape[0])
+                # Each arc contributes twice to the traversal volume (outgoing and incoming).
+                info["nnz_counted"] *= 2
+                sym, sym_scale_exp = _symmetrize(graph, n, info["wmax"], directed=True)
+                if n > 0:
+                    xp = np if sym.host else cp
+                    info["has_heavy"] = bool(int(xp.diff(sym.indptr).max()) > _ld.HEAVY_ROW_DEG)
+                return sym, info, True, scale_exp + sym_scale_exp
             else:
                 asymmetric_underflow = False
                 msg = "adjacency is not symmetric; clustering A + A.T instead."
@@ -1464,6 +1517,28 @@ def _canonicalize(
     return SimpleNamespace(indptr=indptr, indices=indices, data=out_data, host=False), asymmetric_underflow, scale_exp
 
 
+def _symmetrize_directed(graph: SimpleNamespace, info: dict, *, use_weights: bool) -> SimpleNamespace:
+    """Build a symmetric traversal CSR on the device with unique columns per row, keeping out and in weights separate.
+
+    Diagonal and non-positive entries are dropped. Surviving outgoing entries stay in sorted order,
+    followed by an appended incoming-only tail carrying ``data = 0`` that may be unsorted, so overall
+    row order is unspecified.
+    """
+    indptr, indices, data, incoming, sym_wmax, exact_f32, has_heavy = _ld.symmetrize_directed(
+        graph.indptr,
+        indices=graph.indices,
+        data=graph.data,
+        use_weights=use_weights,
+        stream=cp.cuda.get_current_stream().ptr,
+        validated=True,
+    )
+    info["sym_wmax"] = float(sym_wmax)
+    info["has_heavy"] = bool(has_heavy)
+    if exact_f32:
+        info["flags"] |= _ld.FLAG_DIRECTED_EXACT_F32
+    return SimpleNamespace(indptr=indptr, indices=indices, data=data, incoming=incoming, host=False)
+
+
 # CuPy's float32 cast can flush subnormals to zero. A positive subnormal
 # represents its mantissa times 2**-149. Widen it without float32 arithmetic.
 _widen_weights = cp.ElementwiseKernel(
@@ -1474,9 +1549,12 @@ _widen_weights = cp.ElementwiseKernel(
 )
 
 
-def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> tuple[SimpleNamespace, int]:
-    """A + A.T (two-operand sums: deterministic) on the device, or on the host for host input and graphs too large for cupyx."""
-    host = graph.host or 2 * graph.nnz >= 2**31  # cupyx indexes up to 2 * nnz entries with int32
+def _symmetrize(
+    graph: SimpleNamespace, n: int, max_weight: float, *, directed: bool = False
+) -> tuple[SimpleNamespace, int]:
+    """Build a symmetric CSR for traversal, retaining both arc weights for directed modularity."""
+    # cupyx indexes up to 2 * nnz entries with int32; directed fallback also runs on the host past its threshold.
+    host = graph.host or 2 * graph.nnz >= (_DIRECTED_PACK_THRESHOLD if directed else 2**31)
     if host:
         xp, sp = np, sparse
         data, indices, indptr = (cp.asnumpy(a) for a in (graph.data, graph.indices, graph.indptr))
@@ -1485,28 +1563,47 @@ def _symmetrize(graph: SimpleNamespace, n: int, max_weight: float) -> tuple[Simp
         data = graph.data
         indices, indptr = (x.astype(cp.int32, copy=False) for x in (graph.indices, graph.indptr))
     scale_exp = 0
-    if data.dtype == np.float32:
-        if max_weight > np.finfo(np.float32).max / 2:
+    if not directed:
+        if data.dtype == np.float32 and max_weight > np.finfo(np.float32).max / 2:
             data = data.astype(np.float64) if host else _widen_weights(data.view(cp.uint32))
-    elif data.dtype == np.float64 and max_weight > np.finfo(np.float64).max / 2:
-        # Halving keeps reciprocal sums finite and preserves modularity and
-        # power-of-two fixed-point quantization (shifting s0 by +1).
-        min_pos = float(np.nextafter(0.0, 1.0))
-        data = xp.maximum(data * 0.5, min_pos)
-        scale_exp = 1
-    a = sp.csr_matrix((data, indices, indptr), shape=(n, n))
-    a = (a + a.T).tocsr()
+        elif data.dtype == np.float64 and max_weight > np.finfo(np.float64).max / 2:
+            # Halving keeps reciprocal sums finite and preserves modularity and
+            # power-of-two fixed-point quantization (shifting s0 by +1).
+            min_pos = float(np.nextafter(0.0, 1.0))
+            data = xp.maximum(data * 0.5, min_pos)
+            scale_exp = 1
+    # Packing A and A.T into separate components gives both directions the
+    # same CSR offsets. Even reciprocal float64 maxima stay representable.
+    if directed:
+        complex_dtype = xp.result_type(data.dtype, np.complex64)
+        forward = xp.zeros(data.shape, dtype=complex_dtype)
+        forward.real = data
+        reverse = xp.zeros(data.shape, dtype=complex_dtype)
+        reverse.imag = data  # a copy preserves fp32 subnormals, unlike multiplication by 1j
+        a = (
+            sp.csr_matrix((forward, indices, indptr), shape=(n, n))
+            + sp.csr_matrix((reverse, indices, indptr), shape=(n, n)).T
+        ).tocsr()
+        a.sort_indices()
+        incoming = xp.ascontiguousarray(a.data.imag)
+        a.data = xp.ascontiguousarray(a.data.real)
+    else:
+        a = sp.csr_matrix((data, indices, indptr), shape=(n, n))
+        a = (a + a.T).tocsr()
     if host and not graph.host:
-        return _to_device(a), scale_exp
-    return (
-        SimpleNamespace(
+        result = _to_device(a)
+        if directed:
+            incoming = cp.asarray(incoming)
+    else:
+        result = SimpleNamespace(
             indptr=xp.ascontiguousarray(a.indptr),
             indices=xp.ascontiguousarray(a.indices),
             data=xp.ascontiguousarray(a.data),
             host=graph.host,
-        ),
-        scale_exp,
-    )
+        )
+    if directed:
+        result.incoming = incoming
+    return result, scale_exp
 
 
 # One workspace buffer per device, kept between calls. Under an allocator that

@@ -172,12 +172,14 @@ __global__ void agg_scatter_kernel(const int* __restrict__ cmap, i64 n,
 template <WKind K, int kSlots, int kWarps>
 __global__ void __launch_bounds__(kWarps* kWarp) agg_gather_warp_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices, EdgeW<K> w,
-    const i64* __restrict__ khat, const int* __restrict__ cmap,
-    const int* __restrict__ mstart, const int* __restrict__ members,
-    const i64* __restrict__ woff, const int* __restrict__ list, int list_class,
+    const i64* __restrict__ khat, const Strength* __restrict__ kstr,
+    const int* __restrict__ cmap, const int* __restrict__ mstart,
+    const int* __restrict__ members, const i64* __restrict__ woff,
+    const int* __restrict__ list, int list_class,
     const i64* __restrict__ out_off, int* __restrict__ out_idx,
     float* __restrict__ out_w, i64* __restrict__ cdeg,
-    i64* __restrict__ khat_next, Control* ctl) {
+    i64* __restrict__ khat_next, Strength* __restrict__ kstr_next,
+    Control* ctl) {
     // int keys (-1 = free, restored by the output scan): 12 B per slot
     __shared__ int tkey[kWarps][kSlots];
     __shared__ i64 tval[kWarps][kSlots];
@@ -188,6 +190,7 @@ __global__ void __launch_bounds__(kWarps* kWarp) agg_gather_warp_kernel(
     const i64 warp0 = static_cast<i64>(blockIdx.x) * kWarps + wib;
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarps;
     const i64 count = ctl->gather_list_count[list_class];
+    const bool directed = kstr != nullptr;
     for (i64 i = warp0; i < count; i += nwarps) {
         const int c = list[i];
         const i64 win = woff[c + 1] - woff[c];
@@ -196,7 +199,7 @@ __global__ void __launch_bounds__(kWarps* kWarp) agg_gather_warp_kernel(
         const unsigned tmask = static_cast<unsigned>(tsize - 1);
         const i64 m0 = mstart[c], m1 = mstart[c + 1];
         const i64 ob = out_off[c];
-        i64 ks = 0;
+        i64 ks = 0, ko = 0;
         for (i64 mb = m0; mb < m1; mb += kWarp) {
             const int nm = static_cast<int>(m1 - mb < kWarp ? m1 - mb : kWarp);
             int v = -1;
@@ -205,7 +208,13 @@ __global__ void __launch_bounds__(kWarps* kWarp) agg_gather_warp_kernel(
                 v = members[mb + lane];
                 eb = indptr[v];
                 dg = indptr[v + 1] - eb;
-                ks += khat[v];
+                if (directed) {
+                    const Strength kv = kstr[v];
+                    ks += kv.total;
+                    ko += kv.out;
+                } else {
+                    ks += khat[v];
+                }
             }
             i64 incl = dg;
 #pragma unroll
@@ -255,6 +264,7 @@ __global__ void __launch_bounds__(kWarps* kWarp) agg_gather_warp_kernel(
             }
         }
         ks = warp_sum(ks);
+        if (directed) ko = warp_sum(ko);
         int out = 0;
         for (int s0 = 0; s0 < tsize; s0 += kWarp) {
             const int s = s0 + lane;
@@ -271,7 +281,10 @@ __global__ void __launch_bounds__(kWarps* kWarp) agg_gather_warp_kernel(
         }
         if (lane == 0) {
             cdeg[c] = out;
-            khat_next[c] = ks;
+            if (directed)
+                kstr_next[c] = {ks, ko};
+            else
+                khat_next[c] = ks;
         }
         __syncwarp();
     }
@@ -421,13 +434,14 @@ __device__ const i64* agg_hub_buckets(
 template <WKind K>
 __global__ void __launch_bounds__(kBlock, 4) agg_gather_block_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices, EdgeW<K> w,
-    const i64* __restrict__ khat, const int* __restrict__ cmap,
-    const int* __restrict__ mstart, const int* __restrict__ members,
-    const i64* __restrict__ woff, const int* __restrict__ clist, i64 n_list,
-    int* __restrict__ giant_list, GatherClasses gc,
-    const i64* __restrict__ out_off, int* __restrict__ out_idx,
-    float* __restrict__ out_w, i64* __restrict__ cdeg,
-    i64* __restrict__ khat_next, Control* ctl, int slots, i64 win_lo,
+    const i64* __restrict__ khat, const Strength* __restrict__ kstr,
+    const int* __restrict__ cmap, const int* __restrict__ mstart,
+    const int* __restrict__ members, const i64* __restrict__ woff,
+    const int* __restrict__ clist, i64 n_list, int* __restrict__ giant_list,
+    GatherClasses gc, const i64* __restrict__ out_off,
+    int* __restrict__ out_idx, float* __restrict__ out_w,
+    i64* __restrict__ cdeg, i64* __restrict__ khat_next,
+    Strength* __restrict__ kstr_next, Control* ctl, int slots, i64 win_lo,
     i64 win_hi, HubScratch hs) {
     // `slots` entries; this launch takes the windows in [win_lo, win_hi]
     extern __shared__ __align__(16) unsigned char agg_smem[];
@@ -446,15 +460,29 @@ __global__ void __launch_bounds__(kBlock, 4) agg_gather_block_kernel(
     __shared__ int s_cnt, s_ovf, s_out;
     const int tid = threadIdx.x, wib = tid / kWarp, lane = tid & (kWarp - 1);
     const i64 count = ctl->gather_list_count[kGatherBlock];
+    const bool directed = kstr != nullptr;
     for (i64 i = blockIdx.x; i < count; i += gridDim.x) {
         const int c = clist[n_list - 1 - i];
         const i64 win = woff[c + 1] - woff[c];
         if (win < win_lo || win > win_hi) continue;  // block-uniform
         const i64 m0 = mstart[c], m1 = mstart[c + 1];
-        i64 ks = 0;
-        for (i64 m = m0 + tid; m < m1; m += kBlock) ks += khat[members[m]];
+        i64 ks = 0, ko = 0;
+        for (i64 m = m0 + tid; m < m1; m += kBlock) {
+            const int v = members[m];
+            if (directed) {
+                const Strength kv = kstr[v];
+                ks += kv.total;
+                ko += kv.out;
+            } else {
+                ks += khat[v];
+            }
+        }
         ks = Reduce(tmp.reduce).Sum(ks);
         __syncthreads();
+        if (directed) {
+            ko = Reduce(tmp.reduce).Sum(ko);
+            __syncthreads();
+        }
         const bool single = win <= gc.block;
         const int tsize = single ? agg_pow2(win + 1) : slots;
         const unsigned tmask = static_cast<unsigned>(tsize - 1);
@@ -591,7 +619,10 @@ __global__ void __launch_bounds__(kBlock, 4) agg_gather_block_kernel(
         }
         if (tid == 0) {
             cdeg[c] = s_out;
-            khat_next[c] = ks;
+            if (directed)
+                kstr_next[c] = {ks, ko};
+            else
+                khat_next[c] = ks;
         }
         __syncthreads();
     }
@@ -698,18 +729,22 @@ __global__ void agg_compact_heavy_kernel(
 }
 
 // A6: P_{l+1}[c] = P_l[rep(c)] (one writer per coarse vertex c); indptr_{l+1}
-// and k_hat_{l+1} into exact-size arena slots.
+// and k_hat/Strength_{l+1} into exact-size arena slots.
 __global__ void agg_finish_kernel(
     i64 nn, const int* __restrict__ mstart, const int* __restrict__ members,
     const int* __restrict__ P, int* __restrict__ P_next,
     const i64* __restrict__ indptr_scr, const i64* __restrict__ khat_scr,
-    i64* __restrict__ indptr_dst, i64* __restrict__ khat_dst) {
+    const Strength* __restrict__ kstr_scr, i64* __restrict__ indptr_dst,
+    i64* __restrict__ khat_dst, Strength* __restrict__ kstr_dst) {
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 c = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
          c <= nn; c += stride) {
         indptr_dst[c] = indptr_scr[c];
         if (c < nn) {
-            khat_dst[c] = khat_scr[c];
+            if (kstr_dst)
+                kstr_dst[c] = kstr_scr[c];
+            else
+                khat_dst[c] = khat_scr[c];
             if (P && mstart[c] < mstart[c + 1])
                 P_next[c] = P[members[mstart[c]]];
         }
@@ -733,9 +768,10 @@ struct AggregatePlan {
 };
 
 struct CoarseLevel {
-    i64* indptr = nullptr;   // [n + 1]
-    i64* khat = nullptr;     // [n]
-    int* indices = nullptr;  // [nnz]
+    i64* indptr = nullptr;     // [n + 1]
+    i64* khat = nullptr;       // [n] (undirected)
+    Strength* kstr = nullptr;  // [n] (directed)
+    int* indices = nullptr;    // [nnz]
     float* weights = nullptr;
     HubScratch hub;  // of its hub rows (numerics.cuh)
     i64 n = 0;
@@ -763,27 +799,27 @@ constexpr i64 kAggSmallWindow = kAggSmallSlots - 1;  // nextpow2(win + 1) fits
 
 template <WKind K>
 void gather_calls(KernelCall* c, bool on, const i64* indptr, const int* indices,
-                  EdgeW<K> w, const i64* khat, i64 n, i64 nnz, const int* cmap,
-                  const AggregateBufs& ab, const GatherClasses& gc,
-                  const i64* out_off, int* out_idx, float* out_w, Control* ctl,
-                  const HubScratch& hs) {
+                  EdgeW<K> w, const i64* khat, const Strength* kstr, i64 n,
+                  i64 nnz, const int* cmap, const AggregateBufs& ab,
+                  const GatherClasses& gc, const i64* out_off, int* out_idx,
+                  float* out_w, Control* ctl, const HubScratch& hs) {
     c[0].set(
         on, agg_gather_warp_kernel<K, kAggWarpSlots, kWarpsPerBlock>,
         dim3(grid_occ(agg_gather_warp_kernel<K, kAggWarpSlots, kWarpsPerBlock>,
                       n, kWarpsPerBlock)),
-        dim3(kBlock), 0, indptr, indices, w, khat, cmap, ab.member_start,
+        dim3(kBlock), 0, indptr, indices, w, khat, kstr, cmap, ab.member_start,
         ab.members, ab.window_offset, ab.clist, static_cast<int>(kGatherWarp),
-        out_off, out_idx, out_w, ab.cdeg, ab.khat_next, ctl);
+        out_off, out_idx, out_w, ab.cdeg, ab.khat_next, ab.kstr_next, ctl);
     // windows > gc.warp are known on the device only; gate on nnz upper bound
     c[1].set(
         on && gc.wide > gc.warp && nnz > gc.warp,
         agg_gather_warp_kernel<K, kAggWideSlots, kAggWideWarps>,
         dim3(grid_occ(agg_gather_warp_kernel<K, kAggWideSlots, kAggWideWarps>,
                       n, kAggWideWarps, kAggWideWarps * kWarp)),
-        dim3(kAggWideWarps * kWarp), 0, indptr, indices, w, khat, cmap,
+        dim3(kAggWideWarps * kWarp), 0, indptr, indices, w, khat, kstr, cmap,
         ab.member_start, ab.members, ab.window_offset, ab.clist_wide,
         static_cast<int>(kGatherWide), out_off, out_idx, out_w, ab.cdeg,
-        ab.khat_next, ctl);
+        ab.khat_next, ab.kstr_next, ctl);
     const i64 small_hi =
         std::min<i64>(kAggSmallWindow, static_cast<i64>(gc.block));
     const bool need_small = on && nnz > gc.wide;
@@ -798,16 +834,18 @@ void gather_calls(KernelCall* c, bool on, const i64* indptr, const int* indices,
                             : 1;
     c[2].set(need_small, agg_gather_block_kernel<K>,
              dim3(static_cast<unsigned>(gs)), dim3(kBlock),
-             static_cast<unsigned>(small_smem), indptr, indices, w, khat, cmap,
-             ab.member_start, ab.members, ab.window_offset, ab.clist, n,
+             static_cast<unsigned>(small_smem), indptr, indices, w, khat, kstr,
+             cmap, ab.member_start, ab.members, ab.window_offset, ab.clist, n,
              static_cast<int*>(nullptr), gc, out_off, out_idx, out_w, ab.cdeg,
-             ab.khat_next, ctl, kAggSmallSlots, i64{0}, small_hi, HubScratch{});
+             ab.khat_next, ab.kstr_next, ctl, kAggSmallSlots, i64{0}, small_hi,
+             HubScratch{});
     c[3].set(need_big, agg_gather_block_kernel<K>,
              dim3(static_cast<unsigned>(gb)), dim3(kBlock),
              static_cast<unsigned>(kAggBlockSmem), indptr, indices, w, khat,
-             cmap, ab.member_start, ab.members, ab.window_offset, ab.clist, n,
-             ab.clist_wide, gc, out_off, out_idx, out_w, ab.cdeg, ab.khat_next,
-             ctl, kAggBlockSlots, small_hi + 1, i64{LLONG_MAX}, hs);
+             kstr, cmap, ab.member_start, ab.members, ab.window_offset,
+             ab.clist, n, ab.clist_wide, gc, out_off, out_idx, out_w, ab.cdeg,
+             ab.khat_next, ab.kstr_next, ctl, kAggBlockSlots, small_hi + 1,
+             i64{LLONG_MAX}, hs);
 }
 
 // Multi-CTA radix-sort + reduce-by-key fallback for giant coarse windows
@@ -1330,7 +1368,8 @@ inline void aggregate_finish_giants(const i64* indptr, const int* indices,
 // after `pre` (R9); the caller reads n_next, nnz_next and the classes at SL2.
 template <WKind K>
 AggregatePlan aggregate_begin(const i64* indptr, const int* indices, EdgeW<K> w,
-                              const i64* khat, i64 n, i64 nnz, const int* cmap,
+                              const i64* khat, const Strength* kstr, i64 n,
+                              i64 nnz, const int* cmap,
                               const AggregateOptions& opt,
                               const AggregateBufs& ab, LevelArena& arena,
                               void* cub, std::size_t cub_bytes, Control* ctl,
@@ -1361,7 +1400,7 @@ AggregatePlan aggregate_begin(const i64* indptr, const int* indices, EdgeW<K> w,
                cmap, n, ab.member_start, ab.member_count, ab.members,
                ab.window_offset, opt.gather, ab.clist, ab.clist_wide, ctl);
     const HubScratch hs{hub.base, hub.cap, &ctl->hub_next};
-    gather_calls<K>(&c[k], on, indptr, indices, w, khat, n, nnz, cmap, ab,
+    gather_calls<K>(&c[k], on, indptr, indices, w, khat, kstr, n, nnz, cmap, ab,
                     opt.gather, ab.window_offset, plan.h_idx, plan.h_w, ctl,
                     hs);
     k += 4;
@@ -1382,19 +1421,24 @@ inline CoarseLevel aggregate_finish(const AggregatePlan& plan, i64 n_next,
                                     i64 nnz_next, i64 hub_ints,
                                     const AggregateBufs& ab, LevelArena& arena,
                                     const int* P, int* P_next, cudaStream_t s,
-                                    bool has_heavy = false) {
+                                    bool directed, bool has_heavy = false) {
     CoarseLevel lv;
     lv.n = n_next;
     lv.nnz = nnz_next;
     const std::size_t nn = static_cast<std::size_t>(n_next);
     const std::size_t ne = static_cast<std::size_t>(nnz_next);
     const std::size_t nh = static_cast<std::size_t>(hub_ints);
+    const std::size_t kbytes =
+        directed ? sizeof(Strength) * nn : sizeof(i64) * nn;
     const std::size_t end = agg_bottom_end(
-        arena.bottom, {8 * (nn + 1), 8 * nn, 4 * ne, 4 * ne, 4 * nh});
+        arena.bottom, {8 * (nn + 1), kbytes, 4 * ne, 4 * ne, 4 * nh});
     arena.reserve_bottom(end - align_up(arena.bottom) + align_up(4 * nn) +
                          kAlign);
     lv.indptr = arena.push_bottom<i64>(nn + 1);
-    lv.khat = arena.push_bottom<i64>(nn);
+    if (directed)
+        lv.kstr = arena.push_bottom<Strength>(nn);
+    else
+        lv.khat = arena.push_bottom<i64>(nn);
     lv.indices = arena.push_bottom<int>(ne);
     lv.weights = arena.push_bottom<float>(ne);
     if (nh) lv.hub = HubScratch{arena.push_bottom<int>(nh), hub_ints};
@@ -1417,7 +1461,7 @@ inline CoarseLevel aggregate_finish(const AggregatePlan& plan, i64 n_next,
     arena.release_top();
     agg_finish_kernel<<<grid_items(n_next + 1), kBlock, 0, s>>>(
         n_next, ab.member_start, ab.members, P, P_next, ab.indptr_next,
-        ab.khat_next, lv.indptr, lv.khat);
+        ab.khat_next, ab.kstr_next, lv.indptr, lv.khat, lv.kstr);
     CUDA_CHECK_LAST_ERROR(agg_finish_kernel);
     return lv;
 }
