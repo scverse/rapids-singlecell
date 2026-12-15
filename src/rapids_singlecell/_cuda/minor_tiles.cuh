@@ -224,7 +224,8 @@ __global__ void __launch_bounds__(Threads, 1024 / Threads)
             const long long end = indptr[row + 1];
             const long long start =
                 (rescan || lo == 0) ? indptr[row] : bookmarks[i];
-            if (end > nnz || start < 0) {
+            // Check the full interval before adding a lane to a 64-bit offset.
+            if (start < 0 || start >= end || end > nnz) {
                 if (lane == 0 && !rescan && lo == 0 && hi < n_cols)
                     bookmarks[i] = -1;
                 continue;
@@ -236,7 +237,6 @@ __global__ void __launch_bounds__(Threads, 1024 / Threads)
                         op.add(pad, q, static_cast<int>(col) - lo);
                 }
             } else {
-                if (start == end && lo > 0) continue;
                 const long long next = sweep_slice(indices, start, end, lo, hi,
                                                    rows.group, op, pad);
                 if (lane == 0 && hi < n_cols) bookmarks[i] = next;
@@ -323,7 +323,7 @@ __global__ void atomic_per_row_kernel(const IdxT* __restrict__ indptr,
     if (group < 0 || group >= n_groups) return;
     const long long start = indptr[row];
     const long long end = indptr[row + 1];
-    if (start < 0 || end > nnz) return;
+    if (start < 0 || start > end || end > nnz) return;
     for (long long q = start + threadIdx.x % WARP; q < end; q += WARP) {
         const IdxT col = indices[q];
         if (col >= 0 && col < n_cols)
@@ -392,7 +392,7 @@ __global__ void row_reduce_kernel(
     if (row >= n_rows) return;
     const long long start = indptr[row];
     const long long end = indptr[row + 1];
-    if (start < 0 || end > nnz) return;
+    if (start < 0 || start > end || end > nnz) return;
     double acc = 0.0;
     int cnt = 0;
     for (long long q = start + lane; q < end; q += WARP) {

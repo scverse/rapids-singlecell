@@ -112,7 +112,7 @@ __global__ void csc_aggr_kernel(
     if (gene >= n_genes) return;
     const long long gene_start = indptr[gene];
     const long long gene_end = indptr[gene + 1];
-    if (gene_start < 0 || gene_end > nnz) return;
+    if (gene_start < 0 || gene_start >= gene_end || gene_end > nnz) return;
     for (long long p = gene_start + threadIdx.x; p < gene_end;
          p += blockDim.x) {
         size_t cell = static_cast<size_t>(index[p]);

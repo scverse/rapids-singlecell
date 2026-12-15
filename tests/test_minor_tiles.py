@@ -190,3 +190,25 @@ def test_minor_vectors_must_match():
         )
     with pytest.raises(TypeError):
         _mean_var_cuda.mean_var_minor_tiled(ptr, idx, data, cp.zeros(4)[::2], cp.zeros(2), **dims)
+
+
+@pytest.mark.parametrize("is_csc", [False, True])
+def test_skip_overflowing_segment_before_lane_offset(is_csc):
+    # The second segment starts at INT64_MAX. Adding a thread offset to
+    # that value before validating the bounds would wrap to a negative index.
+    ptr = cp.array([0, np.iinfo(np.int64).max, 0, 1], cp.int64)
+    idx = cp.array([2], cp.int64)
+    data = cp.array([7.0])
+    sums = cp.zeros((1, 3))
+    _aggr_cuda.sparse_aggr(
+        ptr,
+        idx,
+        data,
+        out_sum=sums,
+        cats=cp.zeros(3, cp.int32),
+        mask=cp.ones(3, cp.bool_),
+        n_cells=3,
+        n_genes=3,
+        is_csc=is_csc,
+    )
+    np.testing.assert_array_equal(sums.get(), [[0.0, 0.0, 7.0]])
