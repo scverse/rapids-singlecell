@@ -106,6 +106,8 @@ with zarr_kvikio.dask.enable(client):
 
 ## Tuning cluster resources and multi-GPU
 
+On GPUs that share system RAM, such as the NVIDIA GB10, `start_cluster` converts fractions for `pool_size` and `max_pool_size` to bytes using the total system memory available to Dask. Explicit byte sizes still work as usual.
+
 `````{tab-set}
 ````{tab-item} Speed (default)
 Best when working sets fit across GPU VRAM.
@@ -166,7 +168,7 @@ The functions below support Dask-backed `AnnData` objects with GPU array chunks:
 
 - {func}`~rapids_singlecell.tl.score_genes`
 - {func}`~rapids_singlecell.tl.score_genes_cell_cycle`
-- {func}`~rapids_singlecell.tl.leiden` (set `use_dask=True` to distribute graph clustering)
+- {func}`~rapids_singlecell.tl.leiden` (`use_dask=True` is deprecated; graphs larger than one GPU's memory can run in RMM managed memory)
 - `tl.louvain` (deprecated; set `use_dask=True` to distribute graph clustering)
 - {func}`~rapids_singlecell.tl.rank_genes_groups` (all methods, including exact `wilcoxon`)
 
