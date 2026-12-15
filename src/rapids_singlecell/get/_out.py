@@ -263,6 +263,10 @@ def _use_to_uns(use: ArrAcc | str | None, *, rep: bool) -> dict[str, Any]:
     raise AssertionError
 
 
+def _is_mudata(data: object) -> bool:
+    return isinstance(getattr(data, "mod", None), Mapping) and callable(getattr(data, "copy", None))
+
+
 def deprecated_copy[**P, R](func: Callable[P, R]) -> Callable[P, R | AnnData]:
     """Deprecate `copy`, running `func` on a copy of its first argument and returning that."""
     sig = signature(func)
@@ -271,7 +275,8 @@ def deprecated_copy[**P, R](func: Callable[P, R]) -> Callable[P, R | AnnData]:
     @wraps(func)
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> R | AnnData:
         bound = sig.bind(*args, **kwargs)
-        if not bound.arguments.get("copy") or not isinstance(data := bound.arguments[first], AnnData):
+        data = bound.arguments[first]
+        if not bound.arguments.get("copy") or not (isinstance(data, AnnData) or _is_mudata(data)):
             return func(*args, **kwargs)
         if bound.arguments.get("out") is True or bound.arguments.get("inplace") is False:
             raise ValueError("`copy=True` cannot be used with `out=True`.")

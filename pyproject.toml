@@ -43,6 +43,8 @@ dependencies = [
   # `rapids_singlecell.io` reads and writes zarr v3 (sharded arrays, codec pipelines)
   "zarr>=3.3",
 ]
+optional-dependencies.cugraph-cu12 = [ "cugraph-cu12>=26.6" ]
+optional-dependencies.cugraph-cu13 = [ "cugraph-cu13>=26.6" ]
 # reading zarr straight into GPU memory (`rapids_singlecell.io`)
 optional-dependencies.io-cu12 = [
   "anndata>=0.13",
@@ -57,8 +59,7 @@ optional-dependencies.io-cu13 = [
 optional-dependencies.rapids-cu12 = [
   "anndata>=0.13",
   "cudf-cu12>=26.6",
-  "cugraph-cu12>=26.6",
-  "cuml-cu12>=26.6",
+  "cuml-cu12[dask]>=26.6",
   "cupy-cuda12x[ctk]>=14.1.1",
   "cuvs-cu12>=26.6",
   "zarr-kvikio[cuda12]>=0.1.1",
@@ -66,8 +67,7 @@ optional-dependencies.rapids-cu12 = [
 optional-dependencies.rapids-cu13 = [
   "anndata>=0.13",
   "cudf-cu13>=26.6",
-  "cugraph-cu13>=26.6",
-  "cuml-cu13>=26.6",
+  "cuml-cu13[dask]>=26.6",
   "cupy-cuda13x[ctk]>=14.1.1",
   "cuvs-cu13>=26.6",
   "zarr-kvikio[cuda13]>=0.1.1",
@@ -355,6 +355,7 @@ module = [
   "rapids_singlecell.tools._draw_graph",
   "rapids_singlecell.tools._embedding_density",
   "rapids_singlecell.tools._ingest",
+  "rapids_singlecell.tools._leiden",
   "rapids_singlecell.tools._rank_genes_groups",
   "rapids_singlecell.tools._rank_genes_groups._core",
   "rapids_singlecell.tools._rank_genes_groups._logreg",
