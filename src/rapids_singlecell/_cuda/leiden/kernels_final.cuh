@@ -200,16 +200,36 @@ inline void run_cc_split(const i64* indptr, const int* indices, RuntimeEdgeW w,
     CUDA_CHECK_LAST_ERROR(cc_relabel_kernel);
 }
 
+// Score CPM on the input weights. The move grid also has to fit a penalty
+// proportional to n^2 and can round two weights on opposite sides of gamma
+// to the same value.
+struct CpmWeights {
+    const void* data = nullptr;
+    bool f32 = false;
+    bool weighted = false;
+    bool all_counted = false;
+
+    __device__ double operator()(i64 j) const {
+        const double w = f32 ? static_cast<const float*>(data)[j]
+                             : static_cast<const double*>(data)[j];
+        return weighted ? w : static_cast<double>(w != 0.0);
+    }
+};
+
 // Warp per union row x = r n + v of the single-copy graph: L_hat[r] +=
 // intra-community counted weight, K[P[x]] += k_hat_v (or Kstr += kstr_v),
 // repmask[P[x]] |= 1 << r. Community volumes are warp-aggregated into global
-// memory (integer sums are exact and order-free).
+// memory (integer sums are exact and order-free). For CPM, L_hat counts
+// internal undirected edges and each row stores the gain over gamma
+// for its upper-triangular edges.
+template <bool CPM>
 __global__ void quality_rows_kernel(
     const i64* __restrict__ indptr, const int* __restrict__ indices,
     RuntimeEdgeW w, const i64* __restrict__ khat,
     const Strength* __restrict__ kstr, const int* __restrict__ P, i64 n, int R,
     i64 C, bool split_heavy, i64* __restrict__ Kc, Strength* __restrict__ Kstr,
-    int* __restrict__ repmask, Control* ctl) {
+    int* __restrict__ repmask, Control* ctl, CpmWeights input, double gamma,
+    double* __restrict__ gains) {
     __shared__ i64 s_l[kWarpsPerBlock][kMaxReplicas];
     __shared__ i64 s_k[kWarpsPerBlock][kWarp];
     __shared__ i64 s_ko[kWarpsPerBlock][kWarp];
@@ -218,7 +238,7 @@ __global__ void quality_rows_kernel(
     const i64 warp0 = static_cast<i64>(blockIdx.x) * kWarpsPerBlock + wib;
     const i64 nwarps = static_cast<i64>(gridDim.x) * kWarpsPerBlock;
     const i64 rows = static_cast<i64>(R) * n;
-    const bool directed = kstr != nullptr;
+    const bool directed = !CPM && kstr != nullptr;
     i64 lacc[kMaxReplicas] = {0, 0, 0, 0};
     u32 bad = 0;
     for (i64 base = warp0; base < rows; base += kWarp * nwarps) {
@@ -234,7 +254,23 @@ __global__ void quality_rows_kernel(
             const bool valid = pv >= 0 && pv < C;
             const i64 b = indptr[v], e = indptr[v + 1];
             i64 l = 0;
-            if (!split_heavy || e - b <= kHeavyRowDeg) {
+            if constexpr (CPM) {
+                // Count each pair once, avoiding an overflow from doubling
+                // the observed mass. Subtract gamma before summing near ties.
+                double gain = 0.0;
+                const i64 stop = split_heavy && e - b > kHeavyRowDeg ? b : e;
+                for (i64 j = b + lane; j < stop; j += kWarp) {
+                    const int u = __ldcs(&indices[j]);
+                    if (u <= v || P[off + u] != pv) continue;
+                    const double weight = input(j);
+                    if (weight == 0.0) continue;
+                    gain += weight - gamma;
+                    ++l;
+                }
+                l = warp_sum(l);
+                gain = warp_sum(gain);
+                if (lane == 0) gains[x] = gain;
+            } else if (!split_heavy || e - b <= kHeavyRowDeg) {
                 for (i64 j = b + lane; j < e; j += kWarp) {
                     const int u = __ldcs(&indices[j]);
                     if (u == v || P[off + u] != pv) continue;
@@ -300,17 +336,19 @@ __global__ void quality_rows_kernel(
     }
 }
 
-__global__ void quality_rows_heavy_kernel(const i64* __restrict__ indptr,
-                                          const int* __restrict__ indices,
-                                          RuntimeEdgeW w,
-                                          const int* __restrict__ P, i64 n,
-                                          i64 nnz, int R, i64 C, Control* ctl) {
+template <bool CPM>
+__global__ void quality_rows_heavy_kernel(
+    const i64* __restrict__ indptr, const int* __restrict__ indices,
+    RuntimeEdgeW w, const int* __restrict__ P, i64 n, i64 nnz, int R, i64 C,
+    Control* ctl, CpmWeights input, double gamma, double* gains) {
     __shared__ i64 s_rows[3];
+    __shared__ double s_gain[kWarpsPerBlock][kMaxReplicas];
     __shared__ i64 s_l[kWarpsPerBlock][kMaxReplicas];
     const int tid = threadIdx.x;
     const int lane = tid & (kWarp - 1), wib = tid / kWarp;
     const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
     i64 lacc[kMaxReplicas] = {0, 0, 0, 0};
+    double gain[kMaxReplicas] = {};
     for (i64 t = blockIdx.x; t < ntiles; t += gridDim.x) {
         const i64 e0 = t * kHeavyTile;
         const i64 e1 = e0 + kHeavyTile < nnz ? e0 + kHeavyTile : nnz;
@@ -323,8 +361,16 @@ __global__ void quality_rows_heavy_kernel(const i64* __restrict__ indptr,
                     i64 l = 0;
                     for (i64 j = sb + tid; j < se; j += blockDim.x) {
                         const int u = __ldcs(&indices[j]);
-                        if (u == v || P[off + u] != pv) continue;
-                        l += w.cs(j);
+                        if ((CPM ? u <= v : u == v) || P[off + u] != pv)
+                            continue;
+                        if constexpr (CPM) {
+                            const double weight = input(j);
+                            if (weight == 0.0) continue;
+                            gain[r] += weight - gamma;
+                            ++l;
+                        } else {
+                            l += w.cs(j);
+                        }
                     }
                     lacc[r] += l;
                 }
@@ -333,11 +379,23 @@ __global__ void quality_rows_heavy_kernel(const i64* __restrict__ indptr,
     for (int r = 0; r < R; ++r) {
         const i64 ws = warp_sum(lacc[r]);
         if (lane == 0) s_l[wib][r] = ws;
+        if constexpr (CPM) {
+            const double sum = warp_sum(gain[r]);
+            if (lane == 0) s_gain[wib][r] = sum;
+        }
     }
     __syncthreads();
     if (tid < R) {
         i64 tot = 0;
         for (int q = 0; q < kWarpsPerBlock; ++q) tot += s_l[q][tid];
+        if constexpr (CPM) {
+            // Fixed tile order, one slot per block in the row gain buffer.
+            // No floating-point atomics or additional allocation.
+            double block_gain = 0.0;
+            for (int q = 0; q < kWarpsPerBlock; ++q)
+                block_gain += s_gain[q][tid];
+            gains[tid * n + blockIdx.x] += block_gain;
+        }
         if (tot)
             atomicAdd(reinterpret_cast<u64*>(&ctl->l_hat[tid]),
                       static_cast<u64>(tot));
@@ -365,11 +423,29 @@ __global__ void volume_terms_kernel(const i64* __restrict__ Kc,
     }
 }
 
+// A single final block per replica is sufficient for community counts,
+// but summing every row gain in that block serializes large CPM graphs.
+// Reduce fixed-size chunks in parallel, in a device-independent order.
+template <typename T>
+__global__ void __launch_bounds__(kTreeThreads)
+    cpm_chunk_sums_kernel(const T* __restrict__ values, i64 n,
+                          double* __restrict__ partials, double scale = 1.0) {
+    __shared__ double tree[kTreeThreads];
+    const i64 r = blockIdx.y;
+    const i64 start = static_cast<i64>(blockIdx.x) * kTreeThreads + threadIdx.x;
+    double acc = 0.0;
+    for (i64 v = start; v < n; v += static_cast<i64>(gridDim.x) * kTreeThreads)
+        acc = __dadd_rn(acc, static_cast<double>(values[r * n + v]));
+    const double sum = tree1024_finish(acc, tree);
+    if (threadIdx.x == 0) partials[r * gridDim.x + blockIdx.x] = sum * scale;
+}
+
 // A block per replica: TREE1024 over its communities' t_c, ascending ids.
 __global__ void __launch_bounds__(kTreeThreads)
     quality_tree_kernel(const double* __restrict__ t,
                         const int* __restrict__ repmask, i64 C, int R,
-                        i64 two_m, double gamma, Control* ctl) {
+                        i64 two_m, double gamma, const i64* __restrict__ sizes,
+                        i64 n, Control* ctl) {
     using Scan = cub::BlockScan<int, kTreeThreads>;
     __shared__ typename Scan::TempStorage scan_tmp;
     __shared__ double buf[kTreeThreads];
@@ -377,10 +453,12 @@ __global__ void __launch_bounds__(kTreeThreads)
     const int r = blockIdx.x;
     const int j = threadIdx.x;
     double acc = 0.0;
-    if (two_m > 0) {
+    // For CPM, t holds row gains and sizes holds community sizes.
+    auto term = [&](i64 c) { return sizes ? cpm_pair_term(sizes[c]) : t[c]; };
+    if (sizes || two_m > 0) {
         if (R == 1) {
             for (i64 c = j; c < C; c += kTreeThreads)
-                acc = __dadd_rn(acc, t[c]);
+                acc = __dadd_rn(acc, term(c));
         } else {
             i64 seq = 0;  // items of replica r before this chunk
             for (i64 c0 = 0; c0 < C; c0 += kTreeThreads) {
@@ -391,7 +469,7 @@ __global__ void __launch_bounds__(kTreeThreads)
                 const int f = (mask & (1 << r)) ? 1 : 0;
                 int pos = 0, total = 0;
                 Scan(scan_tmp).ExclusiveSum(f, pos, total);
-                if (f) buf[pos] = t[c];
+                if (f) buf[pos] = term(c);
                 __syncthreads();
                 const int k = static_cast<int>(
                     (j - seq % kTreeThreads + kTreeThreads) % kTreeThreads);
@@ -402,14 +480,25 @@ __global__ void __launch_bounds__(kTreeThreads)
         }
     }
     const double sum = tree1024_finish(acc, tree);
+    double gain = 0.0;
+    if (sizes) {
+        for (i64 v = j; v < n; v += kTreeThreads)
+            gain = __dadd_rn(gain, t[r * n + v]);
+        gain = tree1024_finish(gain, tree);
+    }
     if (j == 0) {
         const i64 l = ctl->l_hat[r];
         ctl->sum_t[r] = sum;
-        ctl->q[r] =
-            two_m > 0
-                ? __dsub_rn(__ddiv_rn(__ll2double_rn(l), __ll2double_rn(two_m)),
-                            __dmul_rn(gamma, sum))
-                : 0.0;
+        if (sizes) {
+            // The row gains already include the penalty for present edges.
+            const double missing = sum - __ll2double_rn(l);
+            ctl->q[r] = __dsub_rn(gain, __dmul_rn(gamma, missing));
+        } else {
+            ctl->q[r] = two_m > 0 ? __dsub_rn(__ddiv_rn(__ll2double_rn(l),
+                                                        __ll2double_rn(two_m)),
+                                              __dmul_rn(gamma, sum))
+                                  : 0.0;
+        }
     }
 }
 
@@ -420,11 +509,11 @@ inline void singleton_quality(const i64* khat, const Strength* kstr, i64 n,
                               Control* ctl, cudaStream_t s) {
     cuda_check(cudaMemsetAsync(ctl->l_hat, 0, sizeof(i64), s),
                "leiden: clear singleton internal weight");
-    volume_terms_kernel<<<grid_items(n), kBlock, 0, s>>>(khat, kstr, n, two_m,
-                                                         fb.t);
+    volume_terms_kernel<<<grid_items(n), kBlock, 0, s>>>(kstr ? nullptr : khat,
+                                                         kstr, n, two_m, fb.t);
     CUDA_CHECK_LAST_ERROR(volume_terms_kernel);
     quality_tree_kernel<<<1, kTreeThreads, 0, s>>>(fb.t, nullptr, n, 1, two_m,
-                                                   gamma, ctl);
+                                                   gamma, nullptr, 0, ctl);
     CUDA_CHECK_LAST_ERROR(quality_tree_kernel);
 }
 
@@ -434,8 +523,24 @@ inline void run_quality(const i64* indptr, const int* indices, RuntimeEdgeW w,
                         const i64* khat, const int* P, i64 n, int R, i64 C,
                         i64 two_m, double gamma, const FinalBufs& fb,
                         Control* ctl, cudaStream_t s, i64 nnz = 0,
-                        bool has_heavy = false,
-                        const Strength* kstr = nullptr) {
+                        bool has_heavy = false, const Strength* kstr = nullptr,
+                        CpmWeights input = {}) {
+    const bool cpm = input.data != nullptr;
+    if (cpm && gamma == 0.0 && R == 1 && input.f32 && input.weighted &&
+        input.all_counted) {
+        // At zero resolution every edge is internal. With no ignored
+        // entries the entire CSR can be reduced directly. An FP32 input
+        // summed in FP64 cannot overflow before halving the reciprocal sum.
+        const auto blocks = static_cast<unsigned>(
+            std::min(n, (nnz + kTreeThreads - 1) / kTreeThreads));
+        cpm_chunk_sums_kernel<<<blocks, kTreeThreads, 0, s>>>(
+            static_cast<const float*>(input.data), nnz, fb.t);
+        CUDA_CHECK_LAST_ERROR(cpm_chunk_sums_kernel);
+        cpm_chunk_sums_kernel<<<1, kTreeThreads, 0, s>>>(fb.t, blocks, ctl->q,
+                                                         0.5);
+        CUDA_CHECK_LAST_ERROR(cpm_chunk_sums_kernel);
+        return;
+    }
     cuda_check(cudaMemsetAsync(ctl->l_hat, 0, sizeof(ctl->l_hat), s),
                "leiden: clear L_hat");
     if (C > 0) {
@@ -451,27 +556,50 @@ inline void run_quality(const i64* indptr, const int* indices, RuntimeEdgeW w,
     if (n > 0 && C > 0) {
         const i64 rows = static_cast<i64>(R) * n;
         const bool split_heavy = has_heavy && nnz > kHeavyRowDeg;
-        quality_rows_kernel<<<grid_occ(quality_rows_kernel, rows,
-                                       kWarpsPerBlock),
-                              kBlock, 0, s>>>(indptr, indices, w, khat, kstr, P,
-                                              n, R, C, split_heavy, fb.K,
-                                              fb.Kstr, fb.rep, ctl);
-        CUDA_CHECK_LAST_ERROR(quality_rows_kernel);
-        if (split_heavy) {
-            const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
-            quality_rows_heavy_kernel<<<
-                grid_occ(quality_rows_heavy_kernel, ntiles, 1), kBlock, 0, s>>>(
-                indptr, indices, w, P, n, nnz, R, C, ctl);
-            CUDA_CHECK_LAST_ERROR(quality_rows_heavy_kernel);
-        }
+        auto launch = [&](auto mode) {
+            constexpr bool CPM = decltype(mode)::value;
+            const auto grid =
+                grid_occ(quality_rows_kernel<CPM>, rows, kWarpsPerBlock);
+            quality_rows_kernel<CPM><<<grid, kBlock, 0, s>>>(
+                indptr, indices, w, kstr ? nullptr : khat, kstr, P, n, R, C,
+                split_heavy, kstr ? nullptr : fb.K, kstr ? fb.Kstr : nullptr,
+                fb.rep, ctl, input, gamma, CPM ? fb.t : nullptr);
+            CUDA_CHECK_LAST_ERROR(quality_rows_kernel);
+            if (split_heavy) {
+                const i64 ntiles = (nnz + kHeavyTile - 1) / kHeavyTile;
+                // CPM reductions must be independent of device occupancy,
+                // and the row gain buffer holds n entries per replica.
+                const unsigned blocks =
+                    CPM ? static_cast<unsigned>(std::min(n, ntiles))
+                        : grid_occ(quality_rows_heavy_kernel<CPM>, ntiles, 1);
+                quality_rows_heavy_kernel<CPM>
+                    <<<blocks, kBlock, 0, s>>>(indptr, indices, w, P, n, nnz, R,
+                                               C, ctl, input, gamma, fb.t);
+                CUDA_CHECK_LAST_ERROR(quality_rows_heavy_kernel);
+            }
+        };
+        if (cpm)
+            launch(std::true_type{});
+        else
+            launch(std::false_type{});
     }
-    if (C > 0 && two_m > 0) {
+    if (!cpm && C > 0 && two_m > 0) {
         volume_terms_kernel<<<grid_items(C), kBlock, 0, s>>>(
             kstr ? nullptr : fb.K, kstr ? fb.Kstr : nullptr, C, two_m, fb.t);
         CUDA_CHECK_LAST_ERROR(volume_terms_kernel);
     }
-    quality_tree_kernel<<<R, kTreeThreads, 0, s>>>(fb.t, fb.rep, C, R, two_m,
-                                                   gamma, ctl);
+    double* terms = fb.t;
+    i64 count = n;
+    if (cpm && n > 32 * kTreeThreads) {
+        count = (n + kTreeThreads - 1) / kTreeThreads;
+        // The label sort scratch is idle until ranking and holds R*n words.
+        terms = reinterpret_cast<double*>(fb.keys_in);
+        cpm_chunk_sums_kernel<<<dim3(static_cast<unsigned>(count), R),
+                                kTreeThreads, 0, s>>>(fb.t, n, terms);
+        CUDA_CHECK_LAST_ERROR(cpm_chunk_sums_kernel);
+    }
+    quality_tree_kernel<<<R, kTreeThreads, 0, s>>>(
+        terms, fb.rep, C, R, two_m, gamma, cpm ? fb.K : nullptr, count, ctl);
     CUDA_CHECK_LAST_ERROR(quality_tree_kernel);
 }
 

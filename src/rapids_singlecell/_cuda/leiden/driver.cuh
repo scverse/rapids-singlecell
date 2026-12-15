@@ -65,8 +65,11 @@ inline bool iteration_final(int T, int it, bool stop) {
 // partition does not change is called a stable iteration"); NetworKit
 // ParallelLeiden.cpp:60 iterates "while (changed && numberOfIterations > 0)".
 inline bool until_stable_done(bool moved, double q, double q_prev, int it,
-                              int max_it) {
-    return !moved || q - q_prev < kDeltaQStop || it + 1 >= max_it;
+                              int max_it, bool cpm = false) {
+    const double tol = (cpm && std::isfinite(q_prev))
+                           ? kDeltaQStop * std::max(std::abs(q_prev), 1e-12)
+                           : kDeltaQStop;
+    return !moved || q - q_prev < tol || it + 1 >= max_it;
 }
 
 // Driver schedule defaults (fixed for the shipped algorithm).
@@ -81,6 +84,7 @@ constexpr i64 kReplicaNnzBudget = 1ll << 19;
 struct DriverParams {
     int n_iterations = 2;  // >= 1, or -1 (Python maps > 20 to -1)
     int max_replicas = kMaxReplicas;
+    bool cpm = false;
 };
 
 // The level loop's next step after local moving at level lvl (n vertices) gave
@@ -123,11 +127,15 @@ inline int n_replicas(i64 entries, i64 n, int max_replicas, i64 budget) {
 }
 
 inline WKind call_wkind(const IngestInfo& info, bool weighted, bool f32,
-                        bool directed, const std::vector<double>& gammas) {
+                        bool directed, const std::vector<double>& gammas, i64 n,
+                        bool cpm) {
     WKind k = directed ? WKind::I64 : WKind::UNIT;
     bool first = true;
     for (double g : gammas) {
-        const int s = scale_for_gamma(scale_s0(info.n_counted, info.wmax), g);
+        if (cpm && g > info.wmax) continue;
+        const int s =
+            cpm ? scale_for_cpm(info.n_counted, info.wmax, n, g)
+                : scale_for_gamma(scale_s0(info.n_counted, info.wmax), g);
         const WKind kg = directed ? directed_level0_kind(info, s)
                                   : level0_kind(info.flags, weighted, f32, s);
         k = first ? kg : (kg == k ? k : WKind::I64);
@@ -260,8 +268,13 @@ class LeidenDriver {
         : L_(L), dp_(dp), s_(s) {
     }
 
-    void set_level0(const QuantizeResult& q, i64 n, i64 nnz) {
+    void set_level0(const QuantizeResult& q, i64 n, i64 nnz, CpmWeights input) {
         q_ = q;
+        if (dp_.cpm) {
+            // Prefer the device copy if quantization already made one.
+            cpm_weights_ = input;
+            if (q.wf32) cpm_weights_.data = q.wf32;
+        }
         n_ = n;
         nnz_ = nnz;
         g0_ = LevelGraph{};
@@ -281,9 +294,18 @@ class LeidenDriver {
         g0_.heavy_rows = q.heavy_rows;
     }
 
-    // lam_hat = gamma / 2m_hat (one IEEE division) and the seed.
     void set_resolution(double gamma, u32 seed) {
-        lam_ = gamma / static_cast<double>(q_.two_m_hat);
+        if (dp_.cpm) {
+            // Compare singleton pairs on the same integer grid as their
+            // edge weights. Flooring the penalty alone can turn a losing
+            // move into a gain. If the floor already agrees with the
+            // rounded weight, keep the fractional part for larger groups.
+            const double scaled = std::ldexp(gamma, q_.s);
+            lam_ =
+                scaled >= 1.0 ? std::max(scaled, std::round(scaled)) : scaled;
+        } else {
+            lam_ = gamma / static_cast<double>(q_.two_m_hat);
+        }
         gamma_ = gamma;
         seed_ = seed;
         s64_ = seed64(seed);
@@ -348,7 +370,8 @@ class LeidenDriver {
                 // Q_r of each replica with one copy's 2m_hat
                 run_quality(g0_.indptr, g0_.indices, g0_.runtime_w(), g0_.khat,
                             P0, n, R, Cu, two_m, gamma, L_.final_, L_.ctl, s_,
-                            g0_.nnz, g0_.heavy_rows > 0, g0_.kstr);
+                            g0_.nnz, g0_.heavy_rows > 0, g0_.kstr,
+                            cpm_weights_);
                 const Control c = readback();
                 int best = 0;
                 for (int r = 1; r < R; ++r)
@@ -386,7 +409,7 @@ class LeidenDriver {
             }
             if (!final && T == -1) {  // is the next iteration final?
                 stop = until_stable_done(moved, best_Q, q_prev, it,
-                                         kMaxIterUntilStable);
+                                         kMaxIterUntilStable, dp_.cpm);
                 q_prev = best_Q;
             }
             if (final) break;
@@ -406,9 +429,12 @@ class LeidenDriver {
         // A batch of individually profitable moves can lose quality. Check
         // the implicit start lazily: its score can never be positive.
         if (!init && C < n && out.modularity < 0.0) {
-            singleton_quality(g0_.khat, g0_.kstr, n, two_m, gamma, L_.final_,
-                              L_.ctl, s_);
-            const double baseline = readback().q[0];
+            double baseline = 0.0;  // CPM has no singleton pair penalty.
+            if (!dp_.cpm) {
+                singleton_quality(g0_.khat, g0_.kstr, n, two_m, gamma,
+                                  L_.final_, L_.ctl, s_);
+                baseline = readback().q[0];
+            }
             if (baseline > out.modularity) {
                 std::iota(labels_out, labels_out + n, 0);
                 out.modularity = baseline;
@@ -422,6 +448,7 @@ class LeidenDriver {
     DriverParams dp_;
     cudaStream_t s_;
     QuantizeResult q_;
+    CpmWeights cpm_weights_;
     LevelGraph g0_;
     i64 n_ = 0, nnz_ = 0;
     double lam_ = 0.0, gamma_ = 0.0;
@@ -586,7 +613,7 @@ class LeidenDriver {
     void launch_quality(const int* P, i64 C) {
         run_quality(g0_.indptr, g0_.indices, g0_.runtime_w(), g0_.khat, P, n_,
                     1, C, q_.two_m_hat, gamma_, L_.final_, L_.ctl, s_, g0_.nnz,
-                    g0_.heavy_rows > 0, g0_.kstr);
+                    g0_.heavy_rows > 0, g0_.kstr, cpm_weights_);
     }
     Control quality(const int* P, i64 C) {
         launch_quality(P, C);
@@ -817,6 +844,10 @@ struct DriverInput {
 // The layout follows from the input; a call without a workspace sizes it.
 inline DriverResult run_leiden(const DriverInput& in, const DriverParams& dp,
                                cudaStream_t s) {
+    if (in.directed && dp.cpm)
+        throw std::invalid_argument(
+            "leiden: incoming weights require modularity in the single-graph "
+            "driver");
     throw_structure_errors(in.info.flags);
     if (in.info.flags & (kFlagNegative | kFlagNonFinite))
         throw std::invalid_argument(
@@ -834,7 +865,7 @@ inline DriverResult run_leiden(const DriverInput& in, const DriverParams& dp,
     p.nnz = in.nnz;
     p.directed = in.directed;
     p.wkind = call_wkind(in.info, in.use_weights, in.data_f32, in.directed,
-                         in.gammas);
+                         in.gammas, in.n, dp.cpm);
     p.idx64_input = in.indices.is64;
     p.host_input = in.host_input;
     const int R = n_replicas(in.info.n_counted ? in.nnz : 0, in.n,
@@ -860,20 +891,24 @@ inline DriverResult run_leiden(const DriverInput& in, const DriverParams& dp,
         const double gamma = in.gammas[i];
         int* labels = in.labels_out + static_cast<i64>(i) * in.n;
         ResolutionResult r;
-        if (in.info.n_counted == 0) {  // no counted entry: trivial result
+        if (in.info.n_counted == 0 || (dp.cpm && gamma > in.info.wmax)) {
             r.n_clusters = in.n;
             std::iota(labels, labels + in.n, 0);
             out.res.push_back(std::move(r));
             continue;
         }
         const int sg =
-            scale_for_gamma(scale_s0(in.info.n_counted, in.info.wmax), gamma);
+            dp.cpm ? scale_for_cpm(in.info.n_counted, in.info.wmax, in.n, gamma)
+                   : scale_for_gamma(scale_s0(in.info.n_counted, in.info.wmax),
+                                     gamma);
         if (sg != s_prev) {  // I2 (+ I4) for the new scale
             drv.set_level0(
                 run_quantize(in.indptr, in.indices, in.data, in.data_f32, in.n,
                              in.nnz, in.use_weights, gamma, in.info, L,
-                             ClassThresholds{}, s, in.incoming),
-                in.n, in.nnz);
+                             ClassThresholds{}, s, in.incoming, dp.cpm),
+                in.n, in.nnz,
+                CpmWeights{in.data, in.data_f32, in.use_weights,
+                           in.info.n_counted == in.nnz});
             s_prev = sg;
         }
         drv.run_resolution(gamma, in.seeds[i], in.init, R, labels, r);
@@ -1135,10 +1170,11 @@ inline void register_api(nb::module_& m) {
            std::vector<std::uint32_t> seeds, int n_iterations,
            optional_gpu_array<const int> initial_membership, int max_replicas,
            std::uintptr_t stream, nb::object arena_alloc, nb::object arena_free,
-           bool size_if_small, std::optional<any_ro_array> incoming) {
+           bool size_if_small, std::optional<any_ro_array> incoming, bool cpm) {
             DriverParams dp;
             dp.n_iterations = n_iterations;
             dp.max_replicas = check_max_replicas(max_replicas);
+            dp.cpm = cpm;
             return result_dict(call_leiden(
                 indptr, indices, data, use_weights, check, workspace, pinned,
                 labels_out, resolutions, seeds, initial_membership, dp, stream,
@@ -1152,8 +1188,8 @@ inline void register_api(nb::module_& m) {
         "initial_membership"_a.noconvert().none() = nb::none(),
         "max_replicas"_a = kMaxReplicas, "stream"_a = 0,
         "arena_alloc"_a = nb::none(), "arena_free"_a = nb::none(),
-        "size_if_small"_a = false,
-        "incoming"_a.noconvert().none() = nb::none());
+        "size_if_small"_a = false, "incoming"_a.noconvert().none() = nb::none(),
+        "cpm"_a = false);
 }
 
 }  // namespace leiden

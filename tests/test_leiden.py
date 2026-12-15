@@ -194,6 +194,16 @@ def test_return_labels(adata_neighbors, monkeypatch):
     assert "leiden" not in adata_neighbors.uns
 
 
+@pytest.mark.parametrize("n", [127, 128, 10_001])
+def test_leiden_label_categories(n):
+    codes = np.arange(n, dtype=np.int32)[::-1]
+    part = SimpleNamespace(n_clusters=n, membership=codes)
+    actual = _leiden._leiden_labels(None, part, restrict_to=None, indices=None)
+    expected = pd.Categorical.from_codes(codes, categories=[str(i) for i in range(n)])
+    pd.testing.assert_extension_array_equal(actual, expected)
+    pd.testing.assert_index_equal(actual.categories, expected.categories, exact=True)
+
+
 def test_restricted_output_key_is_literal(adata_neighbors, monkeypatch):
     pytest.importorskip("anndata.acc")
     _record_flavor_calls(monkeypatch)
@@ -488,7 +498,7 @@ def test_host_zero_copy_misaligned_scipy_csr():
         ),
         shape=(2, 2),
     )
-    aligned_graph, aligned_info, _ = _leiden._ingest(a, use_weights=True, host_input=True)
+    aligned_graph, aligned_info, *_ = _leiden._ingest(a, use_weights=True, host_input=True)
     assert aligned_info["nnz_counted"] == 2
     assert aligned_graph.indptr is a.indptr
     assert aligned_graph.indices is a.indices
@@ -499,7 +509,7 @@ def test_host_zero_copy_misaligned_scipy_csr():
     a.data = weights
     a.indices = misaligned_host(np.array([1, 0], dtype=np.int32))
     a.indptr = misaligned_host(np.array([0, 1, 2], dtype=np.int32))
-    graph, info, _ = _leiden._ingest(a, use_weights=True, host_input=True)
+    graph, info, *_ = _leiden._ingest(a, use_weights=True, host_input=True)
     assert info["nnz_counted"] == 2
     assert graph.indptr.flags.aligned
     assert graph.indices.flags.aligned
@@ -997,8 +1007,15 @@ def test_leiden_random_state(rng_arg):
 @pytest.mark.parametrize("flavor", FLAVORS)
 def test_leiden_objective_function(adata_neighbors, flavor):
     rsc.tl.leiden(adata_neighbors, flavor=flavor, objective_function="modularity")
-    with pytest.raises(NotImplementedError, match="objective_function='modularity'"):
-        rsc.tl.leiden(adata_neighbors, flavor=flavor, objective_function="CPM")
+    assert "objective_function" not in adata_neighbors.uns["leiden"]["params"]
+    if flavor == "cugraph":
+        with pytest.raises(NotImplementedError, match="objective_function='modularity'"):
+            rsc.tl.leiden(adata_neighbors, flavor=flavor, objective_function="CPM")
+    else:
+        rsc.tl.leiden(adata_neighbors, flavor=flavor, objective_function="CPM", resolution=0.05)
+        assert adata_neighbors.uns["leiden"]["params"]["objective_function"] == "cpm"
+        with pytest.raises(ValueError, match="objective_function"):
+            rsc.tl.leiden(adata_neighbors, flavor=flavor, objective_function="invalid")
 
 
 @pytest.mark.parametrize("flavor", FLAVORS)
@@ -2061,6 +2078,21 @@ def test_directed_orientation(reverse):
 
 
 @needs_native
+@pytest.mark.parametrize("reverse_weight", [0.0, 1.0])
+def test_directed_cpm_resolution_sweep(reverse_weight):
+    # Joining the pair earns the sum of both arcs and costs twice the resolution.
+    adata = AnnData(shape=(2, 0))
+    adata.obsp["arcs"] = sparse.csr_matrix([[0.0, 1.0], [reverse_weight, 0.0]])
+    rsc.tl.leiden(adata, use="obsp.arcs", directed=True, objective_function="cpm", resolution=[0.25, 0.75])
+    np.testing.assert_array_equal(adata.obs["leiden_0.25"].cat.codes, [0, 0])
+    np.testing.assert_array_equal(adata.obs["leiden_0.75"].cat.codes, [0, 0] if reverse_weight else [0, 1])
+    result = adata.uns["leiden"]
+    assert result["modularity"] == pytest.approx([0.5 + reverse_weight, max(0.0, reverse_weight - 0.5)])
+    assert result["params"]["directed"] is True
+    assert result["params"]["objective_function"] == "cpm"
+
+
+@needs_native
 @pytest.mark.parametrize("use_weights", [True, False])
 def test_directed_modularity(use_weights):
     a = _graph("pbmc68k")
@@ -2324,7 +2356,7 @@ def test_directed_prescaled_stored_order_duplicate_sum_parity(device, monkeypatc
         )
         seen_lossy.clear()
         csr_dup = cpx_sparse.csr_matrix(dup_mat) if device else dup_mat
-        graph, info, _ = _leiden._ingest(csr_dup, use_weights=True, host_input=False, directed=True)
+        graph, info, *_ = _leiden._ingest(csr_dup, use_weights=True, host_input=False, directed=True)
         assert seen_lossy and all(t > 0.0 for t in seen_lossy)
         shift = int(dup_mat.nnz).bit_length() + 2
         expected_scaled = float(np.ldexp(expected_sum, -shift))
@@ -2433,7 +2465,7 @@ def test_directed_complex_pack_fallback(dtype, device, monkeypatch):
     assert host_pack_calls >= 2
     if not device:
         # Cover host-return branch directly (even on non-ATS GPUs).
-        host_sym = _leiden._symmetrize(
+        host_sym, _ = _leiden._symmetrize(
             SimpleNamespace(indptr=arcs.indptr, indices=arcs.indices, data=arcs.data, nnz=arcs.nnz, host=True),
             arcs.shape[0],
             float(arcs.data.max()),
@@ -2470,7 +2502,7 @@ def test_directed_int64_indices_hub_and_determinism(monkeypatch):
     vals = np.concatenate([np.full(leaves.size, 0.5, dtype=np.float32), np.ones(leaves.size, dtype=np.float32)])
     hub = sparse.csr_matrix((vals, (rows, cols)), shape=(n, n))
     hub.sort_indices()
-    _, info_sym, _ = _leiden._ingest(hub, use_weights=True, host_input=False, directed=True)
+    _, info_sym, *_ = _leiden._ingest(hub, use_weights=True, host_input=False, directed=True)
     assert info_sym["has_heavy"] is True
     parts = native(hub, [0.5, 1.0], directed=True)
     assert_same(parts, native(hub, [0.5, 1.0], directed=True))
@@ -2478,7 +2510,7 @@ def test_directed_int64_indices_hub_and_determinism(monkeypatch):
         assert part.modularity == pytest.approx(_fp64_modularity(hub, part.membership, res, directed=True), abs=1e-9)
         assert _disconnected(hub, part.membership) == 0
     monkeypatch.setattr(_leiden, "_DIRECTED_PACK_THRESHOLD", 0)
-    _, info_pack, _ = _leiden._ingest(hub, use_weights=True, host_input=False, directed=True)
+    _, info_pack, *_ = _leiden._ingest(hub, use_weights=True, host_input=False, directed=True)
     assert info_pack["has_heavy"] is True
     assert_same(native(hub, [0.5, 1.0], directed=True), parts)
 
@@ -3663,6 +3695,245 @@ def test_cugraph_helpers():
     groups = _leiden._vertex_groups(frame, 6)
     assert groups[[0, 2, 4]].tolist() == [1, 0, 1]
     assert len({groups[1], groups[3], groups[5], 0, 1}) == 5
+
+
+def _cpm_dense_quality(adj, labels: np.ndarray, gamma: float) -> float:
+    mat = adj.toarray().astype(np.float64) if sparse.issparse(adj) else np.asarray(adj, dtype=np.float64)
+    np.fill_diagonal(mat, 0.0)
+    labels = np.asarray(labels, dtype=np.int64)
+    same = labels[:, None] == labels[None, :]
+    observed = float(mat[same].sum())
+    counts = np.bincount(labels).astype(np.float64)
+    possible = float(np.sum(counts * (counts - 1.0)))
+    return 0.5 * (observed - gamma * possible)
+
+
+@needs_native
+@pytest.mark.parametrize("n_iterations", [1, 2, -1])
+def test_leiden_cpm_star_preserves_singleton_quality(n_iterations):
+    leaves = np.arange(1, 501)
+    star = sparse.csr_matrix((np.ones(leaves.size), (leaves, np.zeros_like(leaves))), shape=(501, 501))
+    graph = (star + star.T).tocsr()
+    adata = AnnData(shape=(501, 0), obsp={"g": graph})
+    rsc.tl.leiden(adata, use="obsp.g", resolution=0.25, objective_function="cpm", n_iterations=n_iterations, rng=0)
+
+    labels = adata.obs["leiden"].cat.codes.to_numpy()
+    score = _cpm_dense_quality(graph, labels, 0.25)
+    assert score >= 0.0  # Starting from singletons gives zero CPM quality.
+    assert adata.uns["leiden"]["modularity"] == score
+
+
+@needs_native
+@pytest.mark.parametrize("warm_start", [False, True])
+def test_leiden_cpm_near_threshold_uses_input_weights(warm_start):
+    # Rounding edge weights while flooring the penalty would make every
+    # pair appear profitable even though only the first pair improves CPM.
+    n = 2**16
+    gamma = 0.9
+    weights = np.full(n, gamma - 2**-34)
+    weights[:2] = gamma + 1e-6
+    ids = np.arange(n, dtype=np.int32)
+    graph = sparse.csr_matrix((weights, ids ^ 1, np.arange(n + 1)), shape=(n, n))
+    adata = AnnData(shape=(n, 0), obsp={"g": graph})
+    if warm_start:
+        ids[1] = ids[0]  # The first edge alone is profitable.
+    rsc.tl.leiden(
+        adata,
+        use="obsp.g",
+        resolution=gamma,
+        objective_function="cpm",
+        initial_membership=ids if warm_start else None,
+        rng=0,
+    )
+    labels = adata.obs["leiden"].cat.codes.to_numpy()
+    joined = labels[::2] == labels[1::2]
+    assert joined[0] and joined.sum() == 1
+    assert adata.uns["leiden"]["modularity"] == pytest.approx(weights[0] - gamma, abs=1e-15)
+
+
+@needs_native
+@pytest.mark.parametrize("use_weights", [True, False])
+def test_leiden_cpm_missing_pair_and_ignored_entries(use_weights):
+    # The path has two edges, one stored zero pair, and three self-loops.
+    data = np.array([4.0, 2.0, 0.0, 2.0, 4.0, 3.0, 0.0, 3.0, 4.0])
+    graph = sparse.csr_matrix((data, np.tile(np.arange(3), 3), np.arange(0, 10, 3)), shape=(3, 3))
+    adata = AnnData(shape=(3, 0), obsp={"g": graph})
+    rsc.tl.leiden(adata, use="obsp.g", resolution=0.25, objective_function="cpm", use_weights=use_weights, rng=0)
+    assert adata.obs["leiden"].nunique() == 1
+    assert adata.uns["leiden"]["modularity"] == (5.0 if use_weights else 2.0) - 0.25 * 3
+
+
+@needs_native
+@pytest.mark.parametrize("self_loops", [False, True])
+def test_leiden_cpm_zero_resolution_total_weight(self_loops):
+    # With no ignored entries, direct summation should agree with the
+    # upper-triangle path even when doubling an edge would overflow float32.
+    w = np.finfo(np.float32).max
+    graph = sparse.csr_matrix(([w, w, w / 2, w / 2], ([0, 1, 2, 3], [1, 0, 3, 2])), shape=(4, 4), dtype=np.float32)
+    if self_loops:
+        graph.setdiag(w)
+    for a in (graph, cpx_sparse.csr_matrix(graph)):
+        part = native(a, 0.0, objective_function="cpm")[0]
+        assert part.modularity == float(w) * 1.5
+        assert part.n_clusters == 2
+
+
+@needs_native
+@pytest.mark.parametrize("use_weights", [True, False])
+def test_leiden_cpm_tiled_hubs(use_weights):
+    # Two high-degree rows overlap a tile. The leaf edge also contributes
+    # to the ordinary row reduction. All vertices are in one community.
+    n = 5002
+    leaves = np.arange(2, n)
+    row = np.repeat([0, 1], leaves.size)
+    data = np.repeat([0.75, 1.5], leaves.size)
+    links = sparse.csr_matrix((data, (row, np.tile(leaves, 2))), shape=(n, n))
+    links += sparse.csr_matrix(([0.5], ([2], [3])), shape=(n, n))
+    graph = (links + links.T).tocsr()
+    gamma = 2.0**-16
+    observed = links.sum() if use_weights else links.nnz
+    expected = observed - gamma * (n * (n - 1) // 2)
+    for a in (graph, cpx_sparse.csr_matrix(graph)):
+        part = native(
+            a, gamma, initial_membership=np.zeros(n, dtype=np.int32), use_weights=use_weights, objective_function="cpm"
+        )[0]
+        assert part.n_clusters == 1
+        assert part.modularity == expected
+
+
+@needs_native
+def test_leiden_cpm_finite_quality_at_float64_limit():
+    # Rounding each edge up by one ulp would overflow the total.
+    limit = np.finfo(float).max
+    graph = sparse.csr_matrix((np.full(64, limit / 32), np.arange(64) ^ 1, np.arange(65)), shape=(64, 64))
+    adata = AnnData(shape=(64, 0), obsp={"g": graph})
+    rsc.tl.leiden(adata, use="obsp.g", resolution=0.0, objective_function="cpm", rng=0)
+    assert adata.uns["leiden"]["modularity"] == limit
+
+
+@needs_native
+def test_leiden_cpm_rejects_unrepresentable_quality():
+    # Canonical, symmetric weights require no rescaling during input preparation.
+    edge = sparse.csr_matrix([[0.0, 1e308], [1e308, 0.0]])
+    adata = AnnData(shape=(4, 0), obsp={"g": sparse.block_diag([edge, edge], format="csr")})
+    with pytest.raises(ValueError, match="CPM quality exceeds float64 range"):
+        rsc.tl.leiden(adata, use="obsp.g", resolution=1.0, objective_function="cpm", rng=0)
+    assert "leiden" not in adata.obs
+    assert "leiden" not in adata.uns
+
+
+def test_leiden_cpm_exact_quality_and_resolution_sweep():
+    # Two dense 6-node cliques (edge weight 1.0) connected by a weak bridge (0.05).
+    n = 12
+    mat = np.zeros((n, n), dtype=np.float64)
+    for block in (range(0, 6), range(6, 12)):
+        for i in block:
+            for j in block:
+                if i != j:
+                    mat[i, j] = 1.0
+    mat[0, 6] = mat[6, 0] = 0.05
+    csr = sparse.csr_matrix(mat)
+    adata = AnnData(shape=(n, 0), obsp={"connectivities": csr})
+
+    # gamma=0 merges connected component; gamma=0.5 splits into the two cliques;
+    # gamma=1.5 > wmax splits every vertex into its own singleton.
+    resolutions = [0.0, 0.5, 1.5]
+    rsc.tl.leiden(
+        adata, flavor="rsc", use="obsp.connectivities", resolution=resolutions, objective_function="cpm", rng=0
+    )
+    assert adata.uns["leiden"]["params"]["objective_function"] == "cpm"
+    scores = adata.uns["leiden"]["modularity"]
+    assert len(scores) == len(resolutions)
+
+    codes_0 = adata.obs["leiden_0.0"].cat.codes.to_numpy()
+    codes_mid = adata.obs["leiden_0.5"].cat.codes.to_numpy()
+    codes_hi = adata.obs["leiden_1.5"].cat.codes.to_numpy()
+
+    assert len(np.unique(codes_0)) == 1
+    assert len(np.unique(codes_mid)) == 2
+    assert len(np.unique(codes_mid[:6])) == 1
+    assert len(np.unique(codes_mid[6:])) == 1
+    assert codes_mid[0] != codes_mid[6]
+    assert len(np.unique(codes_hi)) == n
+    assert scores[2] == 0.0
+
+    for codes, gamma, q in zip((codes_0, codes_mid, codes_hi), resolutions, scores, strict=True):
+        assert q == pytest.approx(_cpm_dense_quality(csr, codes, gamma), rel=1e-11, abs=1e-11)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_leiden_cpm_host_gpu_bitwise_determinism(dtype):
+    rng = np.random.default_rng(17)
+    n = 48
+    mat = np.zeros((n, n), dtype=dtype)
+    for b in range(4):
+        sl = slice(b * 12, (b + 1) * 12)
+        sub = rng.uniform(0.6, 1.0, size=(12, 12)).astype(dtype)
+        sub = 0.5 * (sub + sub.T)
+        np.fill_diagonal(sub, 0.0)
+        mat[sl, sl] = sub
+    for i in range(0, n - 12, 12):
+        mat[i, i + 12] = mat[i + 12, i] = dtype(0.05)
+    csr_cpu = sparse.csr_matrix(mat)
+    csr_gpu = cpx_sparse.csr_matrix(csr_cpu)
+
+    a_cpu = AnnData(shape=(n, 0), obsp={"g": csr_cpu})
+    a_gpu = AnnData(shape=(n, 0), obsp={"g": csr_gpu})
+    rsc.tl.leiden(a_cpu, flavor="rsc", use="obsp.g", resolution=0.3, objective_function="cpm", n_iterations=-1, rng=7)
+    rsc.tl.leiden(a_gpu, flavor="rsc", use="obsp.g", resolution=0.3, objective_function="cpm", n_iterations=-1, rng=7)
+    pd.testing.assert_series_equal(a_cpu.obs["leiden"], a_gpu.obs["leiden"])
+    assert float.hex(a_cpu.uns["leiden"]["modularity"]) == float.hex(a_gpu.uns["leiden"]["modularity"])
+    codes = a_cpu.obs["leiden"].cat.codes.to_numpy()
+    assert a_cpu.uns["leiden"]["modularity"] == pytest.approx(_cpm_dense_quality(csr_cpu, codes, 0.3), rel=1e-6)
+
+
+def test_leiden_cpm_unweighted_init_restrict_and_empty():
+    n = 8
+    mat = np.zeros((n, n), dtype=np.float32)
+    for b in (range(0, 4), range(4, 8)):
+        for i in b:
+            for j in b:
+                if i != j:
+                    mat[i, j] = 5.0
+    mat[0, 4] = mat[4, 0] = 5.0
+    csr = sparse.csr_matrix(mat)
+    adata = AnnData(shape=(n, 0), obsp={"connectivities": csr})
+
+    # Unweighted: all edges have weight 1.0, so gamma=0.5 splits the two cliques.
+    rsc.tl.leiden(
+        adata,
+        flavor="rsc",
+        use="obsp.connectivities",
+        resolution=0.5,
+        use_weights=False,
+        objective_function="cpm",
+        initial_membership=np.zeros(n, dtype=np.int32),
+        rng=0,
+    )
+    codes = adata.obs["leiden"].cat.codes.to_numpy()
+    assert len(np.unique(codes)) == 2
+    unit_csr = csr.copy()
+    unit_csr.data[:] = 1.0
+    assert adata.uns["leiden"]["modularity"] == pytest.approx(_cpm_dense_quality(unit_csr, codes, 0.5), rel=1e-12)
+
+    # out=True works with objective_function="cpm"
+    out_cat = rsc.tl.leiden(
+        adata,
+        flavor="rsc",
+        use="obsp.connectivities",
+        resolution=0.5,
+        use_weights=False,
+        objective_function="cpm",
+        out=True,
+        rng=0,
+    )
+    assert len(out_cat.categories) == 2
+
+    # Empty graph returns singletons with quality 0.0
+    empty = AnnData(shape=(5, 0), obsp={"connectivities": sparse.csr_matrix((5, 5), dtype=np.float32)})
+    rsc.tl.leiden(empty, flavor="rsc", use="obsp.connectivities", resolution=0.5, objective_function="cpm", rng=0)
+    assert empty.obs["leiden"].nunique() == 5
+    assert empty.uns["leiden"]["modularity"] == 0.0
 
 
 @needs_native
