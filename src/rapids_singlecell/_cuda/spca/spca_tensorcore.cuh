@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_fp16.h>
+#include <cuda_pipeline_primitives.h>
 #include <mma.h>
 
 // Each 32-row slab of two 64-feature tiles is reduced independently. The scale
@@ -9,6 +10,7 @@ namespace tensor_gram {
 constexpr int features = 64;
 constexpr int slab = 32;
 constexpr int threads = 128;
+constexpr int block_rows = 8;
 constexpr int split_block_rows = 8;
 static_assert(slab % split_block_rows == 0);
 
@@ -39,7 +41,9 @@ __global__ void feature_range(const float* x, unsigned* ranges, int n, int p) {
 __device__ inline int scale_exponent(unsigned bits) {
     // Map the column maximum to [2^14, 2^15). The rounded high part
     // then has absolute error <= 8, so its residual scaled by 2^12 fits FP16.
-    return bits && bits < 0x7f800000U ? ilogbf(__uint_as_float(bits)) - 14 : 0;
+    if (!bits || bits >= 0x7f800000U) return 0;
+    unsigned e = bits >> 23;
+    return e ? int(e) - (127 + 14) : -132 - __clz(bits);
 }
 
 __global__ void split(const float* x, const unsigned* ranges, __half* hi,
@@ -64,17 +68,36 @@ __device__ inline bool wide_range(const unsigned* ranges, int col, int p) {
     return hi >= 0x7f800000U || scale_exponent(hi) - scale_exponent(lo) > 28;
 }
 
+constexpr int panel_rows = 16;
+static_assert(slab == 2 * panel_rows);
 struct Panels {
     // Skew each row by eight halves to reduce shared-memory bank conflicts.
-    __half a[slab][features + 8], b[slab][features + 8];
-    __half da[slab][features + 8], db[slab][features + 8];
+    __half a[panel_rows][features + 8], b[panel_rows][features + 8];
+    __half da[panel_rows][features + 8], db[panel_rows][features + 8];
 };
+
+// Each lane copies eight adjacent halves at a time. On SM80+ these
+// transfers go straight to shared memory while the previous slab runs.
+__device__ __forceinline__ void prefetch(Panels& panel, const __half* hi,
+                                         const __half* lo, int k, int ld, int y,
+                                         int z) {
+    static_assert(threads * 8 == panel_rows * features);
+    int r = threadIdx.x / (features / 8),
+        c = (threadIdx.x % (features / 8)) * 8;
+    size_t off = size_t(k + r) * unsigned(ld) + c;
+    __pipeline_memcpy_async(&panel.a[r][c], hi + off + y, 16);
+    __pipeline_memcpy_async(&panel.da[r][c], lo + off + y, 16);
+    __pipeline_memcpy_async(&panel.b[r][c], hi + off + z, 16);
+    __pipeline_memcpy_async(&panel.db[r][c], lo + off + z, 16);
+}
 
 __global__ void upper(const float* x, const __half* hi, const __half* lo,
                       const unsigned* ranges, double* gram, int n, int p,
                       int ld) {
     using namespace nvcuda::wmma;
-    int y = blockIdx.y * features, z = blockIdx.x * features;
+    // Visit nearby output blocks together, reusing both input panels in L2.
+    int y = (blockIdx.y * block_rows + blockIdx.x % block_rows) * features;
+    int z = (blockIdx.x / block_rows) * features;
     if (y > z) return;
     const int t = threadIdx.x;
     // Mark features needing the FP64 reduction below.
@@ -89,7 +112,7 @@ __global__ void upper(const float* x, const __half* hi, const __half* lo,
     __syncthreads();
 
     __shared__ __align__(32) union {
-        Panels panel;
+        Panels panels[3];
         float out[2][features][features];
         double partial[threads];
     } shared;
@@ -106,21 +129,12 @@ __global__ void upper(const float* x, const __half* hi, const __half* lo,
             fill_fragment(error[i][j], 0.f);
         }
 
+    prefetch(shared.panels[0], hi, lo, 0, ld, y, z);
+    __pipeline_commit();
+    prefetch(shared.panels[1], hi, lo, panel_rows, ld, y, z);
+    __pipeline_commit();
+    int current = 0;
     for (int k = 0; k < n; k += slab) {
-#pragma unroll
-        for (int u = t; u < slab * features / 8; u += threads) {
-            int r = u / (features / 8), c = (u % (features / 8)) * 8;
-            size_t off = size_t(k + r) * ld + c;
-            *reinterpret_cast<uint4*>(&shared.panel.a[r][c]) =
-                *reinterpret_cast<const uint4*>(hi + off + y);
-            *reinterpret_cast<uint4*>(&shared.panel.da[r][c]) =
-                *reinterpret_cast<const uint4*>(lo + off + y);
-            *reinterpret_cast<uint4*>(&shared.panel.b[r][c]) =
-                *reinterpret_cast<const uint4*>(hi + off + z);
-            *reinterpret_cast<uint4*>(&shared.panel.db[r][c]) =
-                *reinterpret_cast<const uint4*>(lo + off + z);
-        }
-        __syncthreads();
         C main[2][2], residual[2][2];
 #pragma unroll
         for (int i = 0; i < 2; ++i)
@@ -129,17 +143,28 @@ __global__ void upper(const float* x, const __half* hi, const __half* lo,
                 fill_fragment(residual[i][j], 0.f);
             }
 #pragma unroll
-        for (int q = 0; q < slab; q += 16) {
+        for (int q = 0; q < slab; q += panel_rows) {
+            // Read the oldest of two pending panels. The barrier also
+            // protects the third panel from reuse until all warps are done.
+            __pipeline_wait_prior(1);
+            __syncthreads();
+            int next = current == 0 ? 2 : current - 1;
+            if (k + slab < n)
+                prefetch(shared.panels[next], hi, lo, k + q + slab, ld, y, z);
+            // Commit even an empty group to drain the last real copy.
+            __pipeline_commit();
+            auto& panel = shared.panels[current];
+            current = current == 2 ? 0 : current + 1;
             A a[2], da[2];
             B b[2], db[2];
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 int col = wy + i * 16;
-                load_matrix_sync(a[i], &shared.panel.a[q][col], features + 8);
-                load_matrix_sync(da[i], &shared.panel.da[q][col], features + 8);
+                load_matrix_sync(a[i], &panel.a[0][col], features + 8);
+                load_matrix_sync(da[i], &panel.da[0][col], features + 8);
                 col = wz + i * 16;
-                load_matrix_sync(b[i], &shared.panel.b[q][col], features + 8);
-                load_matrix_sync(db[i], &shared.panel.db[q][col], features + 8);
+                load_matrix_sync(b[i], &panel.b[0][col], features + 8);
+                load_matrix_sync(db[i], &panel.db[0][col], features + 8);
             }
 #pragma unroll
             for (int i = 0; i < 2; ++i)
@@ -162,8 +187,8 @@ __global__ void upper(const float* x, const __half* hi, const __half* lo,
                     error[i][j].x[f] += (a - (s - b_round)) + (b - b_round);
                     sum[i][j].x[f] = s;
                 }
-        __syncthreads();
     }
+    __syncthreads();  // Reuse the panel storage for the output fragments.
 #pragma unroll
     for (int i = 0; i < 2; ++i)
         for (int j = 0; j < 2; ++j) {
@@ -182,7 +207,9 @@ __global__ void upper(const float* x, const __half* hi, const __half* lo,
             int scale = scale_exponent(ranges[a]) + scale_exponent(ranges[b]);
             double value = double(shared.out[0][i / features][i % features]) +
                            shared.out[1][i / features][i % features];
-            gram[size_t(a) * p + b] += scalbn(value, scale);
+            // Even two subnormal FP32 inputs give a normal FP64 scale.
+            double factor = __longlong_as_double((size_t(scale + 1023) << 52));
+            gram[size_t(a) * p + b] += value * factor;
         }
     }
 #endif
@@ -253,8 +280,11 @@ void bind(nb::module_& m) {
                     dim3(32, split_block_rows), 0, s>>>(x.data(), ranges.data(),
                                                         hi, lo, n, p, ld);
             CUDA_CHECK_LAST_ERROR(split);
-            upper<<<dim3(ld / features, ld / features), threads, 0, s>>>(
-                x.data(), hi, lo, ranges.data(), gram.data(), n, p, ld);
+            const int blocks = ld / features;
+            upper<<<dim3(blocks * block_rows,
+                         (blocks + block_rows - 1) / block_rows),
+                    threads, 0, s>>>(x.data(), hi, lo, ranges.data(),
+                                     gram.data(), n, p, ld);
             CUDA_CHECK_LAST_ERROR(upper);
         },
         "x"_a.noconvert(), "planes"_a.noconvert(), "ranges"_a.noconvert(),

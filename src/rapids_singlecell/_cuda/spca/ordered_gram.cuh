@@ -86,9 +86,9 @@ __device__ Word mantissa(T v, int unit, int& shift, bool& negative) {
         negative = raw >> 63;
         unsigned exponent = (raw >> 52) & 2047;
         shift = int(exponent) - (1023 + 52) - unit;
-        return (raw << 1) == 0
-                   ? 0
-                   : (raw & ((Word(1) << 52) - 1)) | (Word(1) << 52);
+        // Every nonzero product here is normal. Reuse its exponent to
+        // clear the implicit bit for either sign of zero.
+        return (raw & ((Word(1) << 52) - 1)) | (Word(exponent != 0) << 52);
     }
 }
 
@@ -156,11 +156,18 @@ __global__ void product(const I* ptr, const I* col, const T* data,
                     int shift;
                     bool negative;
                     Word m = mantissa(val, unit, shift, negative);
-                    Word magnitude = shift_mantissa(m, shift);
+                    // _gram_parameters bounds FP64 products to 113 bits,
+                    // so a nonzero 53-bit mantissa shifts left by 0..60.
+                    // Mask the irrelevant shift for zero. FP32 can exceed 63.
+                    Word magnitude = sizeof(T) == 8 ? m << (shift & 63)
+                                                    : shift_mantissa(m, shift);
                     if constexpr (mode >= split48) {
                         Word top;
                         if constexpr (mode == split48)
                             top = magnitude >> 48;
+                        else if constexpr (sizeof(T) == 8)
+                            top = shift < radix ? m >> ((radix - shift) & 63)
+                                                : m << ((shift - radix) & 63);
                         else
                             top = shift_mantissa(m, shift - radix);
                         high_sums[j] += negative ? -High(top) : High(top);

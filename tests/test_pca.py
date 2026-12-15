@@ -221,6 +221,8 @@ def test_sparse_pca_binding_dimensions():
         kernels.pca_column_sums(ptr, cols, data, cp.empty(1, dtype=cp.float64), stream)
     with pytest.raises(ValueError, match="pca_center_csr"):
         kernels.pca_center_csr(ptr[:1], cols, data, data.astype(cp.float64), tile, stream)
+    with pytest.raises(ValueError, match="top_eigenpairs"):
+        kernels.top_eigenpairs(cp.empty((3, 3)), cp.empty(2), 1, stream, cp.cuda.device.get_cusolver_handle())
     index = cp.empty((1, 1), dtype=cp.uint64)
     partial = cp.empty((1, data.itemsize), dtype=cp.uint8)
     with pytest.raises(ValueError, match="ordered_gram"):
@@ -372,13 +374,15 @@ def test_tensorcore_gram_small_slabs_and_cancellation():
     np.testing.assert_array_equal(gram.get(), np.triu(reference.T @ reference))
 
 
-def test_tensorcore_gram_partial_tiles_and_exceptional_features():
+@pytest.mark.parametrize("cols", [131, 513])
+def test_tensorcore_gram_partial_tiles_and_exceptional_features(cols):
     from rapids_singlecell._cuda import _spca_cuda
 
     rng = np.random.default_rng(8)
     # Odd dimensions, a zero column, and two wide-range columns in different panels.
-    x = rng.standard_normal((113, 131)).astype(np.float32)
+    x = rng.standard_normal((113, cols)).astype(np.float32)
     x[:, [0, 64, 130]] = 0
+    x[:, 129] = np.finfo(np.float32).smallest_subnormal
     x[0, 0] = 2.0**66
     x[1, 0] = 2.0**-45
     x[1, 64] = 1
@@ -394,7 +398,7 @@ def test_tensorcore_gram_partial_tiles_and_exceptional_features():
     x[4:6, 65:67] = [[1.13, 1.13], [-1.13, -1.13]]
     reference = x.astype(np.float64).T @ x.astype(np.float64)
     gpu_x = cp.asarray(x)
-    planes = cp.empty((2, 128, 192), dtype=cp.uint16)
+    planes = cp.empty((2, 128, (cols + 63) // 64 * 64), dtype=cp.uint16)
     ranges = cp.empty((2, x.shape[1]), dtype=cp.uint32)
     stream = cp.cuda.get_current_stream().ptr
 
@@ -825,6 +829,49 @@ def test_pca_shapes(solver):
 
     with pytest.raises(ValueError):
         rsc.pp.pca(adata, n_comps=100, svd_solver=solver)
+
+
+@pytest.mark.parametrize("center", [True, False])
+def test_covariance_empty_column_vs_zero_mean(center):
+    x = sparse.csr_matrix([[1.0, 0.0], [-1.0, 2.0], [0.0, 1.0]])
+    _covariance_pca(x, n_comps=1, zero_center=center)
+    with pytest.raises(ValueError, match="zero expression"):
+        _covariance_pca(sparse.hstack([x, np.zeros((3, 1))], format="csr"), n_comps=1, zero_center=center)
+
+
+@pytest.mark.parametrize(("use_csr", "center"), [(False, True), (True, True), (True, False)])
+def test_covariance_leading_eigenpairs(use_csr, center):
+    rng = np.random.default_rng(895)
+    x = rng.standard_normal((64, 1025))
+    if use_csr:
+        x[rng.random(x.shape) > 0.18] = 0
+        x[0] = 1  # Every column must have an entry.
+    reference = x - x.mean(axis=0) if center else x
+    divisor = len(x) if use_csr and center else len(x) - 1
+    # The small row Gram has the same nonzero spectrum as the wide covariance.
+    eigen = np.linalg.eigvalsh(reference @ reference.T / divisor)[::-1]
+    with cp.cuda.Stream(non_blocking=True):
+        data = cusparse.csr_matrix(cp.asarray(x)) if use_csr else cp.asarray(x)
+        first = _covariance_pca(data, n_comps=7, zero_center=center)
+        second = _covariance_pca(data, n_comps=7, zero_center=center)
+    for a, b in zip(first, second, strict=True):
+        np.testing.assert_array_equal(a, b)
+    scores, axes, ratio, variance = first
+    np.testing.assert_allclose(variance, eigen[:7], rtol=1e-11)
+    np.testing.assert_allclose(ratio, eigen[:7] / eigen.sum(), rtol=1e-11)
+    np.testing.assert_allclose(axes @ axes.T, np.eye(7), atol=1e-12)
+    np.testing.assert_allclose(scores, reference @ axes.T, atol=1e-12)
+    np.testing.assert_allclose(reference.T @ scores / divisor, axes.T * variance, atol=1e-11)
+
+
+def test_covariance_leading_eigenpairs_overflowing_trace():
+    # Both eigenvalues fit, but their sum exceeds float64. Only one is returned.
+    x = np.zeros((4, 1024))
+    x[:2, :512] = np.array([[0.75], [-0.75]]) * 2.0**508
+    x[2:, 512:] = np.array([[0.6], [-0.6]]) * 2.0**508
+    _, _, ratio, variance = _covariance_pca(x, n_comps=1)
+    np.testing.assert_allclose(np.ldexp(variance, -1024), [0.75], rtol=1e-12)
+    np.testing.assert_allclose(ratio, [0.75 / (0.75 + 0.48)], rtol=1e-12)
 
 
 @pytest.mark.parametrize("use_csr", [False, True], ids=["dense", "csr"])

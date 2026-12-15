@@ -17,6 +17,21 @@ from ._ordered import _gram_parameters, _ordered_gram
 from ._tiled import _centered_covariance, _centered_tiles, _use_tensor_gram
 
 
+def _eigenpairs(covariance, k, *, in_memory):
+    p = covariance.shape[0]
+    # Back-transforming only the leading vectors pays off for wide FP64
+    # matrices with few PCs. Preserve the trace before the in-place solve.
+    if in_memory and covariance.dtype == cp.float64 and 1024 <= p <= 8192 and 0 < k <= p // 8:
+        diagonal = covariance.diagonal().copy()
+        values = cp.empty(p, dtype=covariance.dtype)
+        _spca.top_eigenpairs(
+            covariance, values, k, cp.cuda.get_current_stream().ptr, cp.cuda.device.get_cusolver_handle()
+        )
+        return values[:k], covariance[:k][::-1].copy(order="C"), diagonal
+    values, vectors = cp.linalg.eigh(covariance, UPLO="U")
+    return values, vectors.T[::-1][:k].copy(order="C"), None
+
+
 class CovariancePCA:
     def __init__(self, n_components: int | None, *, zero_center: bool = True) -> None:
         self.n_components = n_components
@@ -26,7 +41,8 @@ class CovariancePCA:
     def fit_transform(self, x: cp.ndarray | csr_matrix | DaskArray):
         if isinstance(x, csr_matrix):
             x = _canonical_csr(x)
-            _check_matrix_for_zero_genes(x)
+            if not self.zero_center or not x.shape[0]:
+                _check_matrix_for_zero_genes(x)
         elif isinstance(x, cp.ndarray):
             if x.ndim != 2 or min(x.shape) < 2:
                 raise ValueError("Dense PCA requires at least two rows and two features.")
@@ -51,21 +67,27 @@ class CovariancePCA:
         else:
             covariance = self._covariance(x)
 
-        values, vectors = cp.linalg.eigh(covariance, UPLO="U")
-        self.components_ = vectors.T[::-1][: self.n_components_].copy(order="C")
-        del covariance, vectors
+        values, self.components_, diagonal = _eigenpairs(
+            covariance, self.n_components_, in_memory=not isinstance(x, DaskArray)
+        )
+        del covariance
         if isinstance(x, cp.ndarray):
             pivot = cp.abs(self.components_).argmax(axis=1)
             self.components_ *= cp.where(self.components_[cp.arange(len(pivot)), pivot] < 0, -1, 1)[:, None]
         scores = self._transform_dask(x) if isinstance(x, DaskArray) else self._transform_cupy(x)
         self.components_ = self.components_.get()
         # Covariance is positive semidefinite. Discard negative roundoff and
-        # scale the full spectrum by a power of two so its sum cannot overflow.
+        # scale by a power of two so neither the sum nor the trace overflows.
         values = np.maximum(values.get()[::-1], 0)
-        scaled = np.ldexp(values, -np.frexp(values[0])[1])
+        exponent = -np.frexp(values[0])[1]
+        scaled = np.ldexp(values, exponent)
+        total = scaled.sum()
+        if diagonal is not None:
+            # Roundoff can put the retained sum just above the trace.
+            total = max(total, np.ldexp(diagonal.get(), exponent).sum())
         self.explained_variance_ = values[: self.n_components_]
         with np.errstate(invalid="ignore"):
-            self.explained_variance_ratio_ = scaled[: self.n_components_] / scaled.sum()
+            self.explained_variance_ratio_ = scaled[: self.n_components_] / total
         if not self.zero_center:
             # Undo any input scaling and normalize in one step after eigh.
             self.explained_variance_ = self.explained_variance_ * (4.0**shift / (x.shape[0] - 1))
@@ -76,6 +98,10 @@ class CovariancePCA:
         sparse = isinstance(x, csr_matrix)
         if sparse:
             self.mean_ = _csr_mean(x)
+            # A nonzero mean proves that the column has stored entries.
+            # Check the indices only when a column is empty or sums to zero.
+            if bool(cp.any(self.mean_ == 0)):
+                _check_matrix_for_zero_genes(x)
             # Tensor Core tiles overtake CSR sooner on wide FP32 matrices.
             direct_limit = 0.4 * n_cols
             if _use_tensor_gram(x.dtype):
