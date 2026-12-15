@@ -78,6 +78,8 @@ def draw_graph(
             Where to write the coordinates, e.g. `A.obsm['fa']`; the parameters go to `.uns` under the same key.
             If `True`, the coordinates are returned instead.
             If `False`, they are written to `.obsm['X_draw_graph_fa']` and `.uns['draw_graph']`.
+        key_added
+            Key for the coordinates in `.obsm` and parameters in `.uns`. A `{layout}` placeholder expands to `fa`.
 
     Returns
     -------

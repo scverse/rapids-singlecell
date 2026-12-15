@@ -96,6 +96,8 @@ def highly_variable_genes(
         use
             Which matrix to use for expression values, e.g. `A.X` or `A.layers['counts']`.
             Strings are resolved by :meth:`anndata.acc.AdAcc.resolve`, e.g. `'layers.counts'`.
+        layer
+            Input layer name, e.g. `layer='counts'` selects `use=A.layers['counts']`.
         min_mean
             If n_top_genes unequals None, this and all other cutoffs for the means and the normalized dispersions are ignored.
         max_mean
@@ -133,8 +135,12 @@ def highly_variable_genes(
         batch
             If specified (e.g. `A.obs['batch']` or `'obs.batch'`),
             highly-variable genes are selected within each batch separately and merged.
+        batch_key
+            Name of the column in `.obs` that identifies each cell's batch.
         out
             If `True`, return the metrics as a :class:`~pandas.DataFrame` instead of writing them.
+        inplace
+            If `False`, return the per-gene metrics as a :class:`~pandas.DataFrame`.
 
     Returns
     -------

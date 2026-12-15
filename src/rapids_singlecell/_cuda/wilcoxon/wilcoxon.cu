@@ -582,6 +582,57 @@ static void def_csr_column_range_gather_device(nb::module_& m) {
         "stream"_a = 0);
 }
 
+template <typename T>
+static host_vec<T> empty_host_array(const nb::callable& empty, size_t size,
+                                    const char* dtype) {
+    auto array = nb::cast<host_vec<T>>(empty(size, dtype), false);
+    nb_require(array.shape(0) == size, "allocator returned incorrect length");
+    return array;
+}
+
+template <typename T, typename IndexT>
+static void def_csr_column_range_gather_host(nb::module_& m) {
+    m.def(
+        "csr_column_range_gather_host",
+        [](host_vec<const T> data, host_vec<const IndexT> indices,
+           host_vec<const IndexT> indptr, int start, int stop,
+           const nb::callable& empty) {
+            const size_t n = indptr.shape(0);
+            nb_require(n > 0 && n - 1 <= INT_MAX && start >= 0 && stop >= start,
+                       "invalid CSR shape or column range");
+            const auto* ptr = indptr.data();
+            nb_require(data.shape(0) == indices.shape(0) && ptr[0] >= 0 &&
+                           (size_t)ptr[n - 1] <= indices.shape(0),
+                       "indptr must index into data and indices");
+            int rows = (int)(n - 1);
+            auto offsets = empty_host_array<IndexT>(
+                empty, n, sizeof(IndexT) == 4 ? "int32" : "int64");
+            std::vector<IndexT> cursor(rows);
+            IndexT nnz;
+            {
+                nb::gil_scoped_release release;
+                nb_require(std::is_sorted(ptr, ptr + n),
+                           "indptr must be sorted");
+                nnz = prepare_csr_range_batch<IndexT, IndexT, IndexT>(
+                    indices.data(), ptr, ptr + 1, rows, start, stop,
+                    cursor.data(), nullptr, offsets.data(), "CSR column range");
+            }
+            auto values = empty_host_array<T>(
+                empty, nnz, sizeof(T) == 4 ? "float32" : "float64");
+            auto cols = empty_host_array<int>(empty, nnz, "int32");
+            if (nnz) {
+                nb::gil_scoped_release release;
+                materialize_csr_range_row_block<int>(
+                    data.data(), indices.data(), ptr, 0, rows, start,
+                    cursor.data(), offsets.data(), 0, values.data(),
+                    cols.data());
+            }
+            return nb::make_tuple(values, cols, offsets);
+        },
+        "data"_a.noconvert(), "indices"_a.noconvert(), "indptr"_a.noconvert(),
+        "start"_a, "stop"_a, nb::kw_only(), "empty"_a);
+}
+
 template <typename IndexT, typename IndptrT>
 static void def_csr_row_boundaries_host(nb::module_& m) {
     m.def(
@@ -842,6 +893,10 @@ NB_MODULE(_wilcoxon_cuda, m) {
         [](size_t bytes) { return std::exchange(pageable_stage_bytes, bytes); },
         "bytes"_a);
     register_scratch_allocator(m);
+    def_csr_column_range_gather_host<float, int>(m);
+    def_csr_column_range_gather_host<double, int>(m);
+    def_csr_column_range_gather_host<float, int64_t>(m);
+    def_csr_column_range_gather_host<double, int64_t>(m);
     def_csr_row_boundaries_host<int, int>(m);
     def_csr_row_boundaries_host<int64_t, int64_t>(m);
     def_has_canonical_format_host<int>(m);

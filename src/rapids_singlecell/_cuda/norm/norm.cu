@@ -75,6 +75,28 @@ static inline void launch_masked_sum_major(const IdxT* indptr,
 }
 
 template <typename T, typename IdxT>
+static inline void launch_sum_minor(const IdxT* indices, const T* data,
+                                    double* sums, long long nnz,
+                                    cudaStream_t stream) {
+    if (nnz <= 0) return;
+    unsigned int grid = strided_grid(nnz, BLOCK_SIZE);
+    sum_minor_kernel<T, IdxT>
+        <<<grid, BLOCK_SIZE, 0, stream>>>(indices, data, sums, nnz);
+    CUDA_CHECK_LAST_ERROR(sum_minor_kernel);
+}
+
+template <typename T, typename IdxT>
+static inline void launch_prescaled_mul_csc(const IdxT* indices, T* data,
+                                            const T* scales, long long nnz,
+                                            cudaStream_t stream) {
+    if (nnz <= 0) return;
+    unsigned int grid = strided_grid(nnz, BLOCK_SIZE);
+    prescaled_mul_csc_kernel<T, IdxT>
+        <<<grid, BLOCK_SIZE, 0, stream>>>(indices, data, scales, nnz);
+    CUDA_CHECK_LAST_ERROR(prescaled_mul_csc_kernel);
+}
+
+template <typename T, typename IdxT>
 static inline void launch_prescaled_mul_csr(const IdxT* indptr, T* data,
                                             const T* scales, int nrows,
                                             cudaStream_t stream) {
@@ -198,6 +220,35 @@ void def_masked_sum_major(nb::module_& m) {
 }
 
 template <typename T, typename IdxT, typename Device>
+void def_sum_minor(nb::module_& m) {
+    m.def(
+        "sum_minor",
+        [](gpu_array_c<const IdxT, Device> indices,
+           gpu_array_c<const T, Device> data, gpu_array_c<double, Device> sums,
+           long long nnz, std::uintptr_t stream) {
+            launch_sum_minor<T, IdxT>(indices.data(), data.data(), sums.data(),
+                                      nnz, (cudaStream_t)stream);
+        },
+        "indices"_a, "data"_a, nb::kw_only(), "sums"_a, "nnz"_a,
+        "stream"_a = 0);
+}
+
+template <typename T, typename IdxT, typename Device>
+void def_prescaled_mul_csc(nb::module_& m) {
+    m.def(
+        "prescaled_mul_csc",
+        [](gpu_array_c<const IdxT, Device> indices, gpu_array_c<T, Device> data,
+           gpu_array_c<const T, Device> scales, long long nnz,
+           std::uintptr_t stream) {
+            launch_prescaled_mul_csc<T, IdxT>(indices.data(), data.data(),
+                                              scales.data(), nnz,
+                                              (cudaStream_t)stream);
+        },
+        "indices"_a, "data"_a, nb::kw_only(), "scales"_a, "nnz"_a,
+        "stream"_a = 0);
+}
+
+template <typename T, typename IdxT, typename Device>
 void def_prescaled_mul_csr(nb::module_& m) {
     m.def(
         "prescaled_mul_csr",
@@ -281,6 +332,16 @@ void register_bindings(nb::module_& m) {
     def_sum_major<float, long long, Device>(m);
     def_sum_major<double, int, Device>(m);
     def_sum_major<double, long long, Device>(m);
+
+    def_sum_minor<float, int, Device>(m);
+    def_sum_minor<float, long long, Device>(m);
+    def_sum_minor<double, int, Device>(m);
+    def_sum_minor<double, long long, Device>(m);
+
+    def_prescaled_mul_csc<float, int, Device>(m);
+    def_prescaled_mul_csc<float, long long, Device>(m);
+    def_prescaled_mul_csc<double, int, Device>(m);
+    def_prescaled_mul_csc<double, long long, Device>(m);
 
     def_find_hi_genes_csr<float, int, Device>(m);
     def_find_hi_genes_csr<float, long long, Device>(m);

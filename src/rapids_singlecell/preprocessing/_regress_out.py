@@ -26,7 +26,7 @@ from rapids_singlecell.get._out import (
 )
 from rapids_singlecell.get._utils import AdRef, _to_numpy_1d
 
-from ._utils import _check_gpu_X, _sparse_to_dense
+from ._utils import _check_gpu_X, _sparse_to_dense, _sum_dask_partials
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -83,10 +83,20 @@ def regress_out(
 
         verbose
             Print debugging information
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
+        inplace
+            If `False`, return the corrected matrix.
+        copy
+            If `True`, return a modified copy of the input :class:`~anndata.AnnData`.
+        keys
+            Names of the `.obs` columns to regress out, e.g. `keys=['n_counts']` selects
+            `covariates=[A.obs['n_counts']]`.
 
     Returns
     -------
-    The corrected matrix if `out=True`, else `None`.
+    The corrected matrix for `out=True` or `inplace=False`, a modified copy for `copy=True`,
+    or `None` when writing in place.
     """
     if batchsize != "all" and type(batchsize) not in [int, type(None)]:
         raise ValueError("batchsize must be `int`, `None` or `'all'`")
@@ -103,7 +113,7 @@ def regress_out(
 
     X = _get_arr(adata, dim="obs", **src)
 
-    _check_gpu_X(X, allow_dask=True)
+    _check_gpu_X(X, allow_dask=True, allow_dense_gene_chunks=True)
 
     if not sparse.issparse(X) and not isinstance(X, DaskArray) and out is not False:
         X = cp.array(X)
@@ -228,7 +238,6 @@ def _regress_out_categorical_dask(X, categorical_series):
 
     codes_cp = cp.asarray(categorical_series.cat.codes.to_numpy(), dtype=cp.int32)
     n_cats = len(categorical_series.cat.categories)
-    n_genes = X.shape[1]
 
     # Build a dask array of codes aligned with X's row chunks
     codes_dask = da.from_array(codes_cp, chunks=(X.chunks[0],))
@@ -236,34 +245,30 @@ def _regress_out_categorical_dask(X, categorical_series):
     # Phase 1: Compute partial group sums per chunk (float64 matches non-dask path)
     def _partial_sums(X_part, codes_part):
         codes_part = codes_part.ravel()
-        partial = cp.zeros((n_cats, n_genes), dtype=cp.float64)
+        partial = cp.zeros((n_cats, X_part.shape[1]), dtype=cp.float64)
         cp.add.at(partial, codes_part, X_part)
-        return partial[None, ...]  # (1, n_cats, n_genes)
+        return partial
 
-    n_blocks = len(X.chunks[0])
-    partial_sums = da.map_blocks(
-        _partial_sums,
-        X,
-        codes_dask[..., None],
-        new_axis=(1,),
-        chunks=((1,) * n_blocks, (n_cats,), (n_genes,)),
-        dtype=cp.float64,
-        meta=cp.array([]),
-    )
-    global_sums = partial_sums.sum(axis=0).compute()
-
+    sums = _sum_dask_partials(X, 0, _partial_sums, codes_dask[..., None], n_sums=n_cats)
     counts = cp.bincount(codes_cp, minlength=n_cats).reshape(-1, 1)
-    means = (global_sums / counts).astype(X.dtype)
+    if X.numblocks[0] == 1:
+        means = (sums / counts).astype(X.dtype)
+    else:
+        # Finish the row reduction before revisiting its input chunks.
+        means = da.from_array((sums.compute() / counts).astype(X.dtype), chunks=(-1, X.chunks[1]))
 
     # Phase 2: Subtract group means per chunk
-    def _subtract_means(X_part, codes_part):
+    def _subtract_means(X_part, codes_part, means_part):
         codes_part = codes_part.ravel()
-        return X_part - means[codes_part]
+        fitted = means_part[codes_part]
+        return cp.subtract(X_part, fitted, out=fitted)
 
     return da.map_blocks(
         _subtract_means,
         X,
         codes_dask[..., None],
+        means,
+        chunks=X.chunks,
         dtype=X.dtype,
         meta=_meta_dense(X.dtype),
     )
@@ -274,7 +279,6 @@ def _regress_out_continuous_dask(X, cov):
     X = _maybe_densify(X)
 
     dim_regressor = cov.shape[1] + 1
-    n_genes = X.shape[1]
 
     # Build full regressors array on GPU (matching the non-dask path)
     regressors, gram = _prepare_regressors(cov, n_obs=X.shape[0], dtype=X.dtype, order="C")
@@ -289,31 +293,29 @@ def _regress_out_continuous_dask(X, cov):
     # Phase 1: Compute partial R^T @ X per chunk, widened so that summing the
     # blocks does not make the result depend on how X is chunked
     def _partial_rtx(X_part, R_part):
-        return (R_part.T @ X_part).astype(cp.float64)[None, ...]
+        return (R_part.T @ X_part).astype(cp.float64)
 
-    n_blocks = len(X.chunks[0])
-    partial_rtx = da.map_blocks(
-        _partial_rtx,
-        X,
-        regressors_dask,
-        new_axis=(1,),
-        chunks=((1,) * n_blocks, (dim_regressor,), (n_genes,)),
-        dtype=cp.float64,
-        meta=cp.array([]),
-    )
-    global_rtx = partial_rtx.sum(axis=0).compute()
+    rtx = _sum_dask_partials(X, 0, _partial_rtx, regressors_dask, n_sums=dim_regressor)
 
-    # Solve the normal equations for the coefficients
-    coeff = cp.linalg.solve(gram, global_rtx).astype(X.dtype, copy=False)
+    def solve(part):
+        return cp.linalg.solve(gram, part).astype(X.dtype, copy=False)
+
+    if X.numblocks[0] == 1:
+        coeff = rtx.map_blocks(solve, meta=_meta_dense(X.dtype))
+    else:
+        coeff = da.from_array(solve(rtx.compute()), chunks=(-1, X.chunks[1]))
 
     # Phase 2: Subtract R @ coeff per chunk
-    def _subtract_fit(X_part, R_part):
-        return X_part - R_part @ coeff
+    def _subtract_fit(X_part, R_part, coeff_part):
+        fitted = R_part @ coeff_part
+        return cp.subtract(X_part, fitted, out=fitted)
 
     return da.map_blocks(
         _subtract_fit,
         X,
         regressors_dask,
+        coeff,
+        chunks=X.chunks,
         dtype=X.dtype,
         meta=_meta_dense(X.dtype),
     )

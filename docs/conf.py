@@ -74,6 +74,8 @@ myst_url_schemes = ("http", "https", "mailto", "ftp")
 typehints_defaults = "braces"
 
 # scverse core packages, Python, NumPy, SciPy, pandas and Matplotlib come from the registry
+# NVIDIA inventories can take over 20 seconds to respond.
+intersphinx_timeout = 60
 intersphinx_mapping = intersphinx("squidpy", "spatialdata", "pertpy", "decoupler") | {
     "cupy": ("https://docs.cupy.dev/en/stable/", None),
     "cuml": ("https://docs.rapids.ai/api/cuml/stable/", None),
@@ -84,6 +86,8 @@ intersphinx_mapping = intersphinx("squidpy", "spatialdata", "pertpy", "decoupler
     "statsmodels": ("https://www.statsmodels.org/stable/", None),
     "omnipath": ("https://omnipath.readthedocs.io/en/latest/", None),
     "dask": ("https://docs.dask.org/en/stable/", None),
+    "dask_cuda": ("https://docs.rapids.ai/api/dask-cuda/stable/", None),
+    "zarr": ("https://zarr.readthedocs.io/en/stable/", None),
 }
 
 # List of patterns, relative to source directory, that match files and
@@ -145,6 +149,8 @@ nitpick_ignore = [
     ],
     ("py:data", "typing.Union"),
     ("py:class", "cuml.linear_model.LogisticRegression"),
+    # zarr documents it as `zarr.storage.StoreLike`, a type alias intersphinx cannot resolve
+    ("py:obj", "zarr.core.group.StoreLike"),
     *[
         ("py:class", f"anndata._core.aligned_mapping.{cls}{kind}")
         for cls in "Layers AxisArrays PairwiseArrays".split()

@@ -67,8 +67,8 @@ class Method(MethodMeta):
     ):
         """Keep execution defaults separate from the method's scientific metadata.
 
-        ``batch_on="backed"`` processes in-memory and Dask input together, but
-        still honors ``bsize`` for backed input. ``dense=False`` preserves CSR.
+        ``batch_on="backed"`` uses all observations for in-memory input and
+        honors ``bsize`` for backed input. ``dense=False`` preserves CSR.
         ``prepare`` adjusts call arguments once, before extraction and batching.
         """
         super().__init__(
