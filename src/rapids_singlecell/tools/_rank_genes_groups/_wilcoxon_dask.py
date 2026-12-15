@@ -426,7 +426,10 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
     try:
         while start < X.shape[1]:
             stop = min(start + width, X.shape[1])
-            if prefix is None:
+            if saved is not None:
+                # Reuse the exact partition boundaries from the original projection.
+                edges, stop = saved[0], int(saved[0][-1])
+            elif prefix is None:
                 edges = np.linspace(start, stop, min(len(wlist), stop - start) + 1, dtype=int)
             else:
                 lim = int(np.searchsorted(prefix, prefix[start] + cap * len(wlist), side="right")) - 1
@@ -439,7 +442,7 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
             cols, jobs, batches, st = None, None, None, {"peak": 0, "wave": wave, "full": max_full}
             try:
                 if saved is not None:
-                    cols, saved, nxt_w = saved, None, stop - start
+                    cols, saved, nxt_w = saved[1], None, stop - start
                 else:
                     ea = prefix is None and start == 0 and stop == X.shape[1] and X.numblocks[0] >= 8
                     sp = ea and bool(host_budget) and X.shape[1] >= 4 * len(wlist) and half_w == (X.shape[1] + 1) // 2
@@ -458,7 +461,8 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
                     wave, max_full = st["wave"], st["full"]
                     if sp and cols:
                         if len(cols) > len(wlist):
-                            saved, cols = cols[len(wlist) :], cols[: len(wlist)]
+                            saved = (edges[len(wlist) :], cols[len(wlist) :])
+                            cols = cols[: len(wlist)]
                         else:
                             width = max_w = half_w
                         edges, stop = edges[: len(wlist) + 1], half_w
@@ -482,8 +486,10 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
                             raise
                         batches = client.gather(jobs, direct=False)
             except MemoryError:
-                _release(client, cols, jobs)
-                cols = jobs = None
+                # Retrying the first half must never consume the second half's
+                # records at the first half's offset. Free them for the retry.
+                _release(client, cols, jobs, saved)
+                cols = jobs = saved = None
                 client.run(_free_gpu, workers=wlist)
                 conc = min(conc, st["peak"]) if st["peak"] else conc
                 if conc > len(wlist):
@@ -528,11 +534,7 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
     workers = client.nthreads() if client is not None and hasattr(client, "nthreads") else {}
     fmt = getattr(X._meta, "format", None)
     eb = X.itemsize + (X._meta.indices.itemsize if fmt is not None else 0)
-    tgt_b, host_b, pool_b = parse_bytes(dask.config.get("array.chunk-size")), 0, None
-    if client is not None and workers and (isinstance(X._meta, cp.ndarray) or cpsp.issparse(X._meta)):
-        mem = client.run(_worker_rank_memory, workers=list(workers))
-        tgt_b, host_b = _rank_budgets(mem.values(), X.nbytes)
-        pool_b = _worker_pool_bytes(mem.values())
+    tgt_b = parse_bytes(dask.config.get("array.chunk-size"))
     is_gpu = isinstance(X._meta, cp.ndarray) or (cpsp.issparse(X._meta) and fmt in ("csr", "csc"))
     row_blk = is_gpu and X.numblocks[0] > 1 and X.numblocks[1] == 1 and X.shape[1] > 0
     fits = X.dtype == np.float32 and X.shape[0] < 2**31 and len(rg.group_sizes) <= _MAX_RECORD_GROUPS
@@ -570,7 +572,10 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
                 break
             start = stop
 
-    if use_rec:
+    if client is not None and use_rec:
+        mem = client.run(_worker_rank_memory, workers=list(workers))
+        tgt_b, host_b = _rank_budgets(mem.values(), X.nbytes)
+        pool_b = _worker_pool_bytes(mem.values())
         cfg = dask.config.get("rapids-singlecell.wilcoxon.host-batch-size", default=None)
         if (host_b := host_b if cfg is None else parse_bytes(cfg)) < 0:
             raise ValueError("Wilcoxon host-batch-size must be nonnegative.")
@@ -583,7 +588,8 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
     stats: dict[str, np.ndarray] = {}
     for start, batch in batches:
         for name, vals in batch.items():
-            out = stats.setdefault(name, np.empty((vals.shape[0], X.shape[1]), dtype=vals.dtype))
-            out[:, start : start + vals.shape[1]] = vals
+            if name not in stats:
+                stats[name] = np.empty((vals.shape[0], X.shape[1]), dtype=vals.dtype)
+            stats[name][:, start : start + vals.shape[1]] = vals
     rg.pts, rg.pts_rest = stats.get("pts"), stats.get("pts_rest")
     return groups, stats["scores"], stats["pvals"], stats["logfoldchanges"]

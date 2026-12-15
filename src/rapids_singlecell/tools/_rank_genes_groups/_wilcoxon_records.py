@@ -48,7 +48,12 @@ def _acquire_stage(dev: int):
             q = _HOST_STAGE_POOLS[dev] = queue.SimpleQueue()
             q.put(None)
             q.put(None)
-    slot = q.get()
+        # A concurrent cleanup can retire this queue. When both slots are
+        # busy, use a regular copy instead of blocking another ranking task.
+        try:
+            slot = q.get_nowait()
+        except queue.Empty:
+            return None, None
     try:
         if slot is None or slot[3] < _STAGE_BYTES:
             if slot is not None:
@@ -301,10 +306,10 @@ def _rank_columns(blocks, context, options, budget, *, recover_oom: bool = True)
     failed, rec = np.zeros(n_cols, bool), ((MemoryError,) if recover_oom else ())
     max_e, max_c = max(1, min(2**28, budget // 16)), max(1, min(4096, budget // (128 * len(context.group_sizes))))
     p_max, host_blocks = max(1, min(max_e, budget // 20)), None
-    pipe = fut = lb = pkw = sf = go = kick = kw = pref = ex = None
+    pipe = fut = wb = lb = pkw = sf = go = kick = kw = pref = ex = None
 
     def close():
-        nonlocal pipe, fut, lb, pkw, sf, go, kick, kw, pref, ex
+        nonlocal pipe, fut, wb, lb, pkw, sf, go, kick, kw, pref, ex
         if pipe is not None:
             q, stg, cs, pool, _ = pipe
             with suppress(Exception):
@@ -314,7 +319,7 @@ def _rank_columns(blocks, context, options, budget, *, recover_oom: bool = True)
             cs.synchronize()
             pool.shutdown(wait=True)
             q.put(stg)
-        pipe = fut = lb = pkw = sf = go = kick = kw = pref = ex = None
+        pipe = fut = wb = lb = pkw = sf = go = kick = kw = pref = ex = None
 
     with _blocks_device(blocks):
         try:
@@ -342,6 +347,11 @@ def _rank_columns(blocks, context, options, budget, *, recover_oom: bool = True)
                     q, stg = _acquire_stage(dev_id)
                     if stg is not None:
                         try:
+                            # Wait for dictionary uploads and stream-ordered buffer
+                            # allocations before either nonblocking stream uses them.
+                            ready = cp.cuda.get_current_stream().record()  # type: ignore[attr-defined]
+                            cs.wait_event(ready)  # type: ignore[attr-defined]
+                            stg[0].wait_event(ready)
                             ex = ThreadPoolExecutor(max_workers=1)
                             sf = partial(_stage_host_panel, blocks, staging=stg, w_buf=wb, l_buf=lb, dev_id=dev_id)
                             go = lambda s: (e := end_of(s, p_max), sf(s, e))
