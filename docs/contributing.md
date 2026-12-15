@@ -289,8 +289,13 @@ They are included in the source distribution for self-compilation.
 
 ### CUDA architectures
 
-CUDA 12 wheels target: `75` (Turing), `80` (Ampere), `86` (Ampere), `89` (Ada), `90` (Hopper + PTX for forward compatibility).
-CUDA 13 wheels target: `75` (Turing), `80` (Ampere), `86` (Ampere), `89` (Ada), `90` (Hopper), `100` (Blackwell), `120` (Blackwell).
+CUDA 12 wheels target `75` (Turing), `80` and `86` (Ampere), `89` (Ada), and `90` (Hopper).
+CUDA 13 wheels also include `100` and `120` (Blackwell).
+Each wheel includes PTX for its highest target to support future GPUs.
+
+NVCC compresses the compiled GPU code for each target in the wheel.
+CUDA 13 builds use [`--compress-mode=size`](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-compiler-driver-nvcc/index.html#compress-mode-default-size-speed-balance-none-compress-mode), which trades some decompression time for smaller binaries.
+CUDA 12 builds use `-Xfatbin=-compress-all` to stay compatible with drivers released before CUDA 12.4.
 
 Source builds (`pip install rapids-singlecell`) compile for the local GPU architecture by default (`CMAKE_CUDA_ARCHITECTURES=native`).
 

@@ -30,6 +30,15 @@ function(add_nb_cuda_module target src)
     nanobind_add_module(${target} STABLE_ABI LTO
         ${src}
     )
+    # Compress the GPU images in distribution wheels. Keep CUDA 12 wheels
+    # readable by drivers that predate the CUDA 12.4 compression format.
+    if (CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "native")
+      if (CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13)
+        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--compress-mode=size>)
+      else()
+        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xfatbin=-compress-all>)
+      endif()
+    endif()
     target_link_libraries(${target} PRIVATE CUDA::cudart)
     install(TARGETS ${target} LIBRARY DESTINATION rapids_singlecell/_cuda)
     # Generate type stubs at install time (for wheel installs)
