@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import cupy as cp
+import numpy as np
 import pytest
 from cupyx.scipy import sparse
 
@@ -23,6 +24,20 @@ def test_clip_sparse(storage, dtype):
         expected = _clip_square_sum_dense(x, limits)
         for result, target in zip(actual, expected, strict=True):
             cp.testing.assert_array_equal(result, target)
+
+
+@pytest.mark.parametrize("storage", [sparse.csr_matrix, sparse.csc_matrix])
+def test_clip_repeatable(storage):
+    x = cp.asarray(np.maximum(np.random.default_rng(792).standard_normal((1933, 73)), 0))
+    compressed = storage(x)
+    limits = cp.linspace(0.1, 2.5, x.shape[1])
+    first = _clip_square_sum_sparse(compressed, limits)
+    for result, target in zip(first, _clip_square_sum_dense(x, limits), strict=True):
+        cp.testing.assert_allclose(result, target, rtol=1e-12)
+    for _ in range(2):
+        actual = _clip_square_sum_sparse(compressed, limits)
+        for result, target in zip(actual, first, strict=True):
+            cp.testing.assert_array_equal(result.view(cp.uint8), target.view(cp.uint8))
 
 
 @pytest.mark.parametrize("dtype", [cp.int32, cp.int64])

@@ -46,44 +46,17 @@ __global__ void mean_var_major_kernel(const IdxT* __restrict__ indptr,
     }
 }
 
-/// Minor-axis sum / sum-of-squares per column (see minor_tiles.cuh).
 template <typename T>
 struct MeanVarOp {
     const T* data;
     double* means;
     double* vars;
-    int tile_size;
-    static constexpr size_t bytes_per_col = 2 * sizeof(double);
-    static constexpr bool needs_rows = false;
-    __device__ bool row_active(int) const {
-        return true;
+    static constexpr bool squares = true, counts = false;
+    __device__ T value(long long q, int) const {
+        return data[q];
     }
-    __device__ void zero_col(char* acc, int g, int) const {
-        double* s = reinterpret_cast<double*>(acc);
-        s[g] = 0.0;
-        s[tile_size + g] = 0.0;
-    }
-    __device__ void add(char* acc, long long q, int g) const {
-        double* s = reinterpret_cast<double*>(acc);
-        const double v = static_cast<double>(data[q]);
-        atomicAdd(&s[g], v);
-        atomicAdd(&s[tile_size + g], v * v);
-    }
-    __device__ void flush_col(const char* acc, int, int col, int g) const {
-        const double* s = reinterpret_cast<const double*>(acc);
-        const double sum = s[g];
-        const double sq = s[tile_size + g];
-        // Both zero only when nothing landed in this column (or it cancelled
-        // exactly, where adding zero is a no-op). Testing the squares alone
-        // would drop tiny values whose squares underflow.
-        if (sum != 0.0 || sq != 0.0) {
-            atomicAdd(&means[col], sum);
-            atomicAdd(&vars[col], sq);
-        }
-    }
-    __device__ void add_global(long long q, int col, int) const {
-        const double v = static_cast<double>(data[q]);
-        atomicAdd(&means[col], v);
-        atomicAdd(&vars[col], v * v);
+    __device__ void finish(size_t k, double sum, double sq, int) const {
+        means[k] += sum;
+        vars[k] += sq;
     }
 };

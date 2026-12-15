@@ -4,7 +4,7 @@
 #include <optional>
 
 #include "../nb_types.h"
-#include "../grouped_minor.cuh"
+#include "../minor_tiles.cuh"
 
 #include "kernels_aggr.cuh"
 
@@ -46,8 +46,7 @@ constexpr int BLOCK_SIZE_DENSE = 256;
                 "provided");                                                 \
     }
 
-// CSC keeps the per-gene block kernel (genes are the compressed axis). CSR
-// uses the grouped minor-axis reduction.
+// CSC has one contiguous segment per gene. CSR uses the grouped minor axis.
 template <typename T, typename IdxT, int MASK>
 static inline void launch_sparse_aggr(
     bool is_csc, const IdxT* indptr, const IdxT* index, const T* data,
@@ -56,15 +55,24 @@ static inline void launch_sparse_aggr(
     long long nnz, bool assume_unsorted, cudaStream_t stream) {
     if (!n_cells || !n_genes || !nnz || !n_groups) return;
     if (is_csc) {
-        dim3 block(BLOCK_SIZE_SPARSE);
-        dim3 grid((unsigned)n_genes);
-        csc_aggr_kernel<T, IdxT, MASK><<<grid, block, 0, stream>>>(
-            indptr, index, data, out_sum, out_count, out_sqsum, cats, mask,
-            n_cells, n_genes, n_groups, nnz);
-        CUDA_CHECK_LAST_ERROR(csc_aggr_kernel);
+        // Replicate small histograms across lanes to avoid contention. Four
+        // warps with 512 bins and three doubles per bin fit in 48 KiB.
+        constexpr int warps = 4;
+        int slots = n_groups <= 512 ? n_groups : 0;
+        int shift = 0;
+        while (slots && slots <= 64 && shift < 5) {
+            slots *= 2;
+            ++shift;
+        }
+        const size_t bytes = warps * csc_planes<MASK> * slots * sizeof(double);
+        csc_aggr_warp_kernel<T, IdxT, MASK>
+            <<<strided_grid(n_genes, warps), warps * 32, bytes, stream>>>(
+                indptr, index, data, out_sum, out_count, out_sqsum, cats, mask,
+                n_cells, n_genes, n_groups, nnz, slots, shift);
+        CUDA_CHECK_LAST_ERROR(csc_aggr_warp_kernel);
         return;
     }
-    AggrOp<T, MASK> op{data, out_sum, out_count, out_sqsum, n_genes, 0};
+    AggrOp<T, MASK> op{data, out_sum, out_count, out_sqsum};
     grouped_minor_reduce<IdxT>(indptr, index, op, (int)n_cells, (int)n_genes,
                                nnz, assume_unsorted, stream, cats, mask,
                                n_groups);

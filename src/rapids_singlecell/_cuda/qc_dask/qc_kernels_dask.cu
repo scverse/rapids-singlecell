@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include "../nb_types.h"
+#include "../rmm_scratch.h"
 
 #include "../qc/kernels_qc.cuh"
 #include "kernels_qcd.cuh"
@@ -71,7 +72,7 @@ void def_sparse_qc_csr_genes(nb::module_& m) {
                        "sparse_qc_csr_genes: invalid index or data length");
             const int minor = qc_length(sums_genes, gene_ex);
             QcOp<T> op{data.data(), sums_genes.data(), gene_ex.data(),
-                       positive_only, 0};
+                       positive_only};
             minor_reduce_flat<IdxT>(index.data(), op, nnz, (cudaStream_t)stream,
                                     minor);
         },
@@ -131,4 +132,5 @@ void register_bindings(nb::module_& m) {
 
 NB_MODULE(_qc_dask_cuda, m) {
     REGISTER_GPU_BINDINGS(register_bindings, m);
+    register_scratch_allocator(m);
 }

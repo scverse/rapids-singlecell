@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include "../nb_types.h"
+#include "../rmm_scratch.h"
 
 #include "kernels_qc.cuh"
 
@@ -26,7 +27,7 @@ static inline void launch_qc_sparse(
     row_reduce<T, IdxT>(indptr.data(), index.data(), data.data(), nullptr,
                         sums_major.data(), ex_major.data(), major, data.size(),
                         stream);
-    QcOp<T> op{data.data(), sums_minor.data(), ex_minor.data(), false, 0};
+    QcOp<T> op{data.data(), sums_minor.data(), ex_minor.data(), false};
     minor_reduce<IdxT>(indptr.data(), index.data(), op, major, minor,
                        data.shape(0), assume_unsorted, stream);
 }
@@ -108,7 +109,7 @@ void def_sparse_qc_genes(nb::module_& m) {
             require_csr_arrays("sparse_qc_genes", indptr, index, data);
             const int minor = qc_length(sums_genes, gene_ex);
             QcOp<T> op{data.data(), sums_genes.data(), gene_ex.data(),
-                       positive_only, 0};
+                       positive_only};
             minor_reduce<IdxT>(indptr.data(), index.data(), op,
                                (int)(indptr.shape(0) - 1), minor, data.shape(0),
                                assume_unsorted, (cudaStream_t)stream);
@@ -151,7 +152,7 @@ void def_sparse_qc_csc_sub(nb::module_& m) {
                     mask.ndim() == 1 && mask.shape(0) == (size_t)n_genes &&
                     sums_cells.ndim() == 1 && sums_cells.shape(0) <= INT_MAX,
                 "sparse_qc_csc_sub: invalid sums or gene mask length");
-            MinorSumOp<T> op{data.data(), sums_cells.data(), mask.data(), 0};
+            MinorSumOp<T> op{data.data(), sums_cells.data(), mask.data()};
             minor_reduce<IdxT>(indptr.data(), index.data(), op, n_genes,
                                (int)sums_cells.shape(0),
                                (long long)data.shape(0), assume_unsorted,
@@ -237,4 +238,5 @@ void register_bindings(nb::module_& m) {
 
 NB_MODULE(_qc_cuda, m) {
     REGISTER_GPU_BINDINGS(register_bindings, m);
+    register_scratch_allocator(m);
 }

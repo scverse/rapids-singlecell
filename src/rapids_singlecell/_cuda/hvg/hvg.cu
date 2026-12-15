@@ -42,44 +42,19 @@ __device__ inline double clip_min(double value, double clip) {
     return (value < clip || value != value) ? value : clip;
 }
 
-/// Per-column sum and sum-of-squares of min(value, clip[col]) for seurat_v3
-/// (see minor_tiles.cuh). Layout: double sq-sums, double sums, double clips.
 template <typename T>
 struct ClipSumOp {
     const T* data;
     const double* clip;
     double* sq_sum;
     double* sum;
-    int tile_size;
-    static constexpr size_t bytes_per_col = 3 * sizeof(double);
-    static constexpr bool needs_rows = false;
-    __device__ bool row_active(int) const {
-        return true;
+    static constexpr bool squares = true, counts = false;
+    __device__ double value(long long q, int col) const {
+        return clip_min(data[q], clip[col]);
     }
-    __device__ void zero_col(char* acc, int g, int col) const {
-        double* s = reinterpret_cast<double*>(acc);
-        s[g] = 0.0;
-        s[tile_size + g] = 0.0;
-        s[2 * tile_size + g] = clip[col];
-    }
-    __device__ void add(char* acc, long long q, int g) const {
-        double* s = reinterpret_cast<double*>(acc);
-        const double e =
-            clip_min(static_cast<double>(data[q]), s[2 * tile_size + g]);
-        atomicAdd(&s[g], e * e);
-        atomicAdd(&s[tile_size + g], e);
-    }
-    __device__ void flush_col(const char* acc, int, int col, int g) const {
-        const double* s = reinterpret_cast<const double*>(acc);
-        if (s[g] != 0.0 || s[tile_size + g] != 0.0) {
-            atomicAdd(&sq_sum[col], s[g]);
-            atomicAdd(&sum[col], s[tile_size + g]);
-        }
-    }
-    __device__ void add_global(long long q, int col, int) const {
-        const double e = clip_min(static_cast<double>(data[q]), clip[col]);
-        atomicAdd(&sq_sum[col], e * e);
-        atomicAdd(&sum[col], e);
+    __device__ void finish(size_t k, double total, double sq, int) const {
+        sum[k] += total;
+        sq_sum[k] += sq;
     }
 };
 
@@ -156,7 +131,7 @@ void def_clip_square_sum(nb::module_& m) {
                 clip_val.data(), sq_sum.data(), sum.data(), genes, major);
             CUDA_CHECK_LAST_ERROR(init_clip_sums);
             ClipSumOp<T> op{data.data(), clip_val.data(), sq_sum.data(),
-                            sum.data(), 0};
+                            sum.data()};
             minor_reduce<IdxT>(indptr.data(), indices.data(), op, major, genes,
                                data.size(), assume_unsorted, s);
         },

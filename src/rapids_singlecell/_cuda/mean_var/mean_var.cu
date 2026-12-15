@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include "../nb_types.h"
+#include "../rmm_scratch.h"
 
 #include "kernels_mv.cuh"
 
@@ -34,7 +35,7 @@ void def_mean_var_major(nb::module_& m) {
         "major"_a, "minor"_a, "stream"_a = 0);
 }
 
-// Order-agnostic minor-axis sums (one atomic per nonzero); no indptr needed.
+// Minor-axis sums given just the index and data vectors.
 template <typename T, typename IdxT, typename Device>
 void def_mean_var_minor(nb::module_& m) {
     m.def(
@@ -51,7 +52,7 @@ void def_mean_var_minor(nb::module_& m) {
                            (size_t)nnz <= data.size() &&
                            means.size() <= INT_MAX,
                        "mean_var: inconsistent input lengths");
-            MeanVarOp<T> op{data.data(), means.data(), vars.data(), 0};
+            MeanVarOp<T> op{data.data(), means.data(), vars.data()};
             minor_reduce_flat<IdxT>(indices.data(), op, nnz,
                                     (cudaStream_t)stream, (int)means.size());
         },
@@ -59,7 +60,7 @@ void def_mean_var_minor(nb::module_& m) {
         nb::kw_only(), "nnz"_a, "stream"_a = 0);
 }
 
-// Shared-memory tile sweep with atomic fallback.
+// Minor-axis reduction with CSR row metadata for the shared-memory path.
 template <typename T, typename IdxT, typename Device>
 void def_mean_var_minor_tiled(nb::module_& m) {
     m.def(
@@ -78,7 +79,7 @@ void def_mean_var_minor_tiled(nb::module_& m) {
                            means.size() == (size_t)minor && nnz >= 0 &&
                            (size_t)nnz == data.size(),
                        "mean_var: inconsistent major, minor or nnz");
-            MeanVarOp<T> op{data.data(), means.data(), vars.data(), 0};
+            MeanVarOp<T> op{data.data(), means.data(), vars.data()};
             minor_reduce<IdxT>(indptr.data(), indices.data(), op, major, minor,
                                nnz, assume_unsorted, (cudaStream_t)stream);
         },
@@ -109,7 +110,7 @@ void def_tile_plan(nb::module_& m) {
             return d;
         },
         "nnz"_a, "n_rows"_a, "n_cols"_a,
-        "bytes_per_col"_a = 2 * sizeof(double));
+        "bytes_per_col"_a = 2 * sizeof(unsigned));
 }
 
 template <typename Device>
@@ -133,4 +134,5 @@ void register_bindings(nb::module_& m) {
 NB_MODULE(_mean_var_cuda, m) {
     REGISTER_GPU_BINDINGS(register_bindings, m);
     def_tile_plan(m);
+    register_scratch_allocator(m);
 }

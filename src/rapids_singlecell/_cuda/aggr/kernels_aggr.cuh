@@ -11,65 +11,24 @@ constexpr int AGGR_SUM = 1;    // sum of values
 constexpr int AGGR_COUNT = 2;  // count of nonzero entries
 constexpr int AGGR_SQSUM = 4;  // sum of squared values
 
-// Grouped CSR aggregate: per (group, gene) sum / count / sum of squares via the
-// tile sweep (see minor_tiles.cuh); rows are pre-sorted by group so a block
-// accumulates for one group. Layout: one double plane per requested MASK bit.
 template <typename T, int MASK>
 struct AggrOp {
     const T* data;
     double* out_sum;
     double* out_count;
     double* out_sqsum;
-    size_t n_genes;
-    int tile_size;
-    static constexpr int n_planes = ((MASK & AGGR_SUM) ? 1 : 0) +
-                                    ((MASK & AGGR_COUNT) ? 1 : 0) +
-                                    ((MASK & AGGR_SQSUM) ? 1 : 0);
-    static constexpr int i_sum = 0;
-    static constexpr int i_count = (MASK & AGGR_SUM) ? 1 : 0;
-    static constexpr int i_sqsum = i_count + ((MASK & AGGR_COUNT) ? 1 : 0);
-    static constexpr size_t bytes_per_col = n_planes * sizeof(double);
-    static constexpr bool needs_rows = true;
-    __device__ double* plane(char* acc, int i) const {
-        return reinterpret_cast<double*>(acc) + (size_t)i * tile_size;
+    static constexpr bool squares = MASK & AGGR_SQSUM,
+                          counts = MASK & AGGR_COUNT;
+    __device__ T value(long long q, int) const {
+        return data[q];
     }
-    __device__ bool row_active(int) const {
-        return true;
+    __device__ bool count(double v) const {
+        return v != 0.;
     }
-    __device__ void zero_col(char* acc, int g, int) const {
-        for (int i = 0; i < n_planes; ++i) plane(acc, i)[g] = 0.0;
-    }
-    __device__ void add(char* acc, long long q, int g) const {
-        const double v = static_cast<double>(data[q]);
-        if constexpr (MASK & AGGR_SUM) atomicAdd(&plane(acc, i_sum)[g], v);
-        if constexpr (MASK & AGGR_COUNT) {
-            if (v != 0.0) atomicAdd(&plane(acc, i_count)[g], 1.0);
-        }
-        if constexpr (MASK & AGGR_SQSUM)
-            atomicAdd(&plane(acc, i_sqsum)[g], v * v);
-    }
-    __device__ void flush_col(const char* acc, int group, int col,
-                              int g) const {
-        char* a = const_cast<char*>(acc);
-        bool any = false;
-        for (int i = 0; i < n_planes; ++i) any |= plane(a, i)[g] != 0.0;
-        if (!any) return;
-        const size_t idx = (size_t)group * n_genes + (size_t)col;
-        if constexpr (MASK & AGGR_SUM)
-            atomicAdd(&out_sum[idx], plane(a, i_sum)[g]);
-        if constexpr (MASK & AGGR_COUNT)
-            atomicAdd(&out_count[idx], plane(a, i_count)[g]);
-        if constexpr (MASK & AGGR_SQSUM)
-            atomicAdd(&out_sqsum[idx], plane(a, i_sqsum)[g]);
-    }
-    __device__ void add_global(long long q, int col, int group) const {
-        const size_t idx = (size_t)group * n_genes + (size_t)col;
-        const double v = static_cast<double>(data[q]);
-        if constexpr (MASK & AGGR_SUM) atomicAdd(&out_sum[idx], v);
-        if constexpr (MASK & AGGR_COUNT) {
-            if (v != 0.0) atomicAdd(&out_count[idx], 1.0);
-        }
-        if constexpr (MASK & AGGR_SQSUM) atomicAdd(&out_sqsum[idx], v * v);
+    __device__ void finish(size_t k, double sum, double sq, int n) const {
+        if constexpr (MASK & AGGR_SUM) out_sum[k] += sum;
+        if constexpr (counts) out_count[k] += n;
+        if constexpr (squares) out_sqsum[k] += sq;
     }
 };
 
@@ -100,25 +59,24 @@ __global__ void csr_aggr_kernel(
     }
 }
 
-// sparse -> dense aggregate (CSC by genes), mask per cell, cats per cell
+// The host-streaming rank kernels launch one block per staged column.
 template <typename T, typename IdxT, int MASK>
 __global__ void csc_aggr_kernel(
     const IdxT* __restrict__ indptr, const IdxT* __restrict__ index,
     const T* __restrict__ data, double* __restrict__ out_sum,
     double* __restrict__ out_count, double* __restrict__ out_sqsum,
     const int* __restrict__ cats, const bool* __restrict__ mask, size_t n_cells,
-    size_t n_genes, size_t n_groups = SIZE_MAX, long long nnz = LLONG_MAX) {
+    size_t n_genes) {
     size_t gene = blockIdx.x;
     if (gene >= n_genes) return;
     const long long gene_start = indptr[gene];
     const long long gene_end = indptr[gene + 1];
-    if (gene_start < 0 || gene_start >= gene_end || gene_end > nnz) return;
+    if (gene_start < 0 || gene_start >= gene_end) return;
     for (long long p = gene_start + threadIdx.x; p < gene_end;
          p += blockDim.x) {
         size_t cell = static_cast<size_t>(index[p]);
-        if (cell >= n_cells || !mask[cell]) continue;
+        if (cell >= n_cells || !mask[cell] || cats[cell] < 0) continue;
         size_t group = static_cast<size_t>(cats[cell]);
-        if (group >= n_groups) continue;
         size_t idx = group * n_genes + gene;
         double v = static_cast<double>(data[p]);
         if constexpr (MASK & AGGR_SUM) atomicAdd(&out_sum[idx], v);
@@ -126,6 +84,104 @@ __global__ void csc_aggr_kernel(
             if (v != 0.0) atomicAdd(&out_count[idx], 1.0);
         }
         if constexpr (MASK & AGGR_SQSUM) atomicAdd(&out_sqsum[idx], v * v);
+    }
+}
+
+template <int MASK>
+constexpr int csc_planes =
+    !!(MASK & AGGR_SUM) + !!(MASK & AGGR_COUNT) + !!(MASK & AGGR_SQSUM);
+
+template <int MASK>
+__device__ inline void add_csc_totals(double* sums, double* counts,
+                                      double* squares, size_t i, double s,
+                                      double c, double sq) {
+    if constexpr (MASK & AGGR_SUM) sums[i] += s;
+    if constexpr (MASK & AGGR_COUNT) counts[i] += c;
+    if constexpr (MASK & AGGR_SQSUM) squares[i] += sq;
+}
+
+// One warp owns a gene. Each group has 2^shift adjacent bins, so lanes
+// processing a common group can accumulate independently. Large histograms
+// (slots == 0) use the output directly, with no scratch or extra passes.
+template <typename T, typename IdxT, int MASK>
+__global__ void csc_aggr_warp_kernel(const IdxT* indptr, const IdxT* index,
+                                     const T* data, double* out_sum,
+                                     double* out_count, double* out_sqsum,
+                                     const int* cats, const bool* mask,
+                                     size_t n_cells, size_t n_genes,
+                                     int n_groups, long long nnz, int slots,
+                                     int shift) {
+    constexpr unsigned full = 0xffffffffu;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const size_t gene = blockIdx.x * (blockDim.x / 32) + warp;
+    if (gene >= n_genes) return;
+    const long long start = indptr[gene], end = indptr[gene + 1];
+    if (start < 0 || start >= end || end > nnz) return;
+
+    extern __shared__ double csc_bins[];
+    double* sums = csc_bins + warp * csc_planes<MASK> * slots;
+    double* counts = sums + ((MASK & AGGR_SUM) ? slots : 0);
+    double* squares = counts + ((MASK & AGGR_COUNT) ? slots : 0);
+    for (int i = lane; i < slots; i += 32) {
+        if constexpr (MASK & AGGR_SUM) sums[i] = 0.;
+        if constexpr (MASK & AGGR_COUNT) counts[i] = 0.;
+        if constexpr (MASK & AGGR_SQSUM) squares[i] = 0.;
+    }
+    __syncwarp();
+
+    const int shard = lane & ((1 << shift) - 1);
+    for (long long base = start; base < end; base += 32) {
+        const long long p = base + lane;
+        const size_t cell = p < end ? static_cast<size_t>(index[p]) : n_cells;
+        const int group = cell < n_cells && mask[cell] ? cats[cell] : -1;
+        const double v = p < end ? static_cast<double>(data[p]) : 0.;
+        const int key = group >= 0 && group < n_groups && v != 0.
+                            ? (group << shift) + shard
+                            : -1;
+        if (shift == 5) {
+            // Each lane owns its bins throughout the entire column.
+            if (key >= 0)
+                add_csc_totals<MASK>(sums, counts, squares, key, v, 1., v * v);
+            continue;
+        }
+        const unsigned peers = __match_any_sync(full, key);
+        if (key >= 0) {
+            // Only the first peer writes. Gather the remaining values in
+            // increasing lane order, even when the cells are unsorted.
+            double s = v, sq = v * v;
+            if constexpr (MASK & (AGGR_SUM | AGGR_SQSUM)) {
+                for (unsigned m = peers & (peers - 1); m; m &= m - 1) {
+                    const double x = __shfl_sync(peers, v, __ffs(m) - 1);
+                    s += x;
+                    sq += x * x;
+                }
+            }
+            if (lane == __ffs(peers) - 1) {
+                const double c = __popc(peers);
+                if (slots)
+                    add_csc_totals<MASK>(sums, counts, squares, key, s, c, sq);
+                else
+                    add_csc_totals<MASK>(out_sum, out_count, out_sqsum,
+                                         group * n_genes + gene, s, c, sq);
+            }
+        }
+        // A different lane may own this bin in the next chunk.
+        __syncwarp();
+    }
+
+    for (int base = 0; base < slots; base += 32) {
+        const int i = base + lane;
+        double s = i < slots && (MASK & AGGR_SUM) ? sums[i] : 0.;
+        double c = i < slots && (MASK & AGGR_COUNT) ? counts[i] : 0.;
+        double sq = i < slots && (MASK & AGGR_SQSUM) ? squares[i] : 0.;
+        for (int step = (1 << shift) / 2; step; step /= 2) {
+            s += __shfl_down_sync(full, s, step);
+            c += __shfl_down_sync(full, c, step);
+            sq += __shfl_down_sync(full, sq, step);
+        }
+        if (i < slots && shard == 0)
+            add_csc_totals<MASK>(out_sum, out_count, out_sqsum,
+                                 (i >> shift) * n_genes + gene, s, c, sq);
     }
 }
 

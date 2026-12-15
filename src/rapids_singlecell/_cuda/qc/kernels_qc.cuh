@@ -53,39 +53,17 @@ template <typename T>
 struct QcOp {
     const T* data;
     T* sums;
-    int* counts;
+    int* detected;
     bool positive_only;
-    int tile_size;
-    static constexpr size_t bytes_per_col = sizeof(double) + sizeof(int);
-    static constexpr bool needs_rows = false;
-
-    __device__ bool detected(T v) const {
-        return positive_only ? v > T(0) : v != T(0);
+    static constexpr bool squares = false, counts = true;
+    __device__ T value(long long q, int) const {
+        return data[q];
     }
-    __device__ bool row_active(int) const {
-        return true;
+    __device__ bool count(double v) const {
+        return positive_only ? v > 0 : v != 0;
     }
-    __device__ void zero_col(char* pad, int g, int) const {
-        auto* s = reinterpret_cast<double*>(pad);
-        s[g] = 0.0;
-        reinterpret_cast<int*>(s + tile_size)[g] = 0;
-    }
-    __device__ void add(char* pad, long long q, int g) const {
-        auto* s = reinterpret_cast<double*>(pad);
-        const T v = data[q];
-        atomicAdd(&s[g], static_cast<double>(v));
-        if (detected(v))
-            atomicAdd(&reinterpret_cast<int*>(s + tile_size)[g], 1);
-    }
-    __device__ void flush_col(const char* pad, int, int col, int g) const {
-        const auto* s = reinterpret_cast<const double*>(pad);
-        const int c = reinterpret_cast<const int*>(s + tile_size)[g];
-        if (s[g] != 0.0) atomicAdd(&sums[col], static_cast<T>(s[g]));
-        if (c != 0) atomicAdd(&counts[col], c);
-    }
-    __device__ void add_global(long long q, int col, int) const {
-        const T v = data[q];
-        atomicAdd(&sums[col], v);
-        if (detected(v)) atomicAdd(&counts[col], 1);
+    __device__ void finish(size_t k, double sum, double, int n) const {
+        sums[k] += static_cast<T>(sum);
+        detected[k] += n;
     }
 };

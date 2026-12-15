@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include "../minor_tiles.cuh"
 #include "../nb_types.h"
+#include "../rmm_scratch.h"
 
 #include "kernels_pr.cuh"
 #include "kernels_pr_hvg.cuh"
@@ -62,7 +63,7 @@ static inline void launch_sparse_sum_csc(const IdxT* indptr, const IdxT* index,
                                          cudaStream_t stream) {
     row_reduce<T, IdxT>(indptr, index, data, nullptr, sums_genes, nullptr,
                         n_genes, nnz, stream);
-    MinorSumOp<T> op{data, sums_cells, nullptr, 0};
+    MinorSumOp<T> op{data, sums_cells, nullptr};
     minor_reduce<IdxT>(indptr, index, op, n_genes, n_cells, nnz,
                        assume_unsorted, stream);
 }
@@ -266,4 +267,5 @@ void register_bindings(nb::module_& m) {
 
 NB_MODULE(_pr_cuda, m) {
     REGISTER_GPU_BINDINGS(register_bindings, m);
+    register_scratch_allocator(m);
 }

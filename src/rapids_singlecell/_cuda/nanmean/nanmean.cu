@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include "../nb_types.h"
+#include "../rmm_scratch.h"
 
 #include "kernels_nanmean.cuh"
 
@@ -19,7 +20,7 @@ static inline void launch_nan_mean_major(const IdxT* indptr, const IdxT* index,
     CUDA_CHECK_LAST_ERROR(nan_mean_major_kernel);
 }
 
-// Order-agnostic minor-axis sums (one atomic per nonzero); no indptr needed.
+// Minor-axis sums given just the index and data vectors.
 template <typename T, typename IdxT, typename Device>
 void def_nan_mean_minor(nb::module_& m) {
     m.def(
@@ -38,8 +39,8 @@ void def_nan_mean_minor(nb::module_& m) {
                            (size_t)nnz <= data.size() &&
                            means.size() <= INT_MAX,
                        "nanmean: inconsistent input lengths");
-            NanMeanOp<T> op{data.data(), means.data(), nans.data(), mask.data(),
-                            0};
+            NanMeanOp<T> op{data.data(), means.data(), nans.data(),
+                            mask.data()};
             minor_reduce_flat<IdxT>(index.data(), op, nnz, (cudaStream_t)stream,
                                     (int)means.size());
         },
@@ -47,7 +48,7 @@ void def_nan_mean_minor(nb::module_& m) {
         "nans"_a.noconvert(), "mask"_a, "nnz"_a, "stream"_a = 0);
 }
 
-// Shared-memory tile sweep with atomic fallback.
+// Minor-axis reduction with CSR row metadata for the shared-memory path.
 template <typename T, typename IdxT, typename Device>
 void def_nan_mean_minor_tiled(nb::module_& m) {
     m.def(
@@ -69,8 +70,8 @@ void def_nan_mean_minor_tiled(nb::module_& m) {
                            means.size() == (size_t)minor && nnz >= 0 &&
                            (size_t)nnz == data.size(),
                        "nanmean: inconsistent major, minor or nnz");
-            NanMeanOp<T> op{data.data(), means.data(), nans.data(), mask.data(),
-                            0};
+            NanMeanOp<T> op{data.data(), means.data(), nans.data(),
+                            mask.data()};
             minor_reduce<IdxT>(indptr.data(), index.data(), op, major, minor,
                                nnz, assume_unsorted, (cudaStream_t)stream);
         },
@@ -116,4 +117,5 @@ void register_bindings(nb::module_& m) {
 
 NB_MODULE(_nanmean_cuda, m) {
     REGISTER_GPU_BINDINGS(register_bindings, m);
+    register_scratch_allocator(m);
 }

@@ -53,58 +53,27 @@ __global__ void nan_mean_major_kernel(const IdxT* __restrict__ indptr,
 }
 
 /// Minor-axis NaN-aware sum and NaN count per masked column (see
-/// minor_tiles.cuh). Layout: double sums, int NaN counts, bool mask.
+/// minor_tiles.cuh).
 template <typename T>
 struct NanMeanOp {
     const T* data;
     double* means;
     int* nans;
     const bool* mask;
-    int tile_size;
-    static constexpr size_t bytes_per_col =
-        sizeof(double) + sizeof(int) + sizeof(bool);
-    static constexpr bool needs_rows = false;
-    __device__ double* s_sum(char* acc) const {
-        return reinterpret_cast<double*>(acc);
+    static constexpr bool squares = false, counts = true;
+    __device__ T value(long long q, int col) const {
+        return mask[col] ? data[q] : T(0);
     }
-    __device__ int* s_nan(char* acc) const {
-        return reinterpret_cast<int*>(acc + (size_t)tile_size * sizeof(double));
+    __device__ bool count(double v) const {
+        return isnan(v);
     }
-    __device__ bool* s_mask(char* acc) const {
-        return reinterpret_cast<bool*>(
-            acc + (size_t)tile_size * (sizeof(double) + sizeof(int)));
-    }
-    __device__ bool row_active(int) const {
-        return true;
-    }
-    __device__ void zero_col(char* acc, int g, int col) const {
-        s_sum(acc)[g] = 0.0;
-        s_nan(acc)[g] = 0;
-        s_mask(acc)[g] = mask[col];
-    }
-    __device__ void add(char* acc, long long q, int g) const {
-        if (!s_mask(acc)[g]) return;
-        const double v = static_cast<double>(data[q]);
-        if (isnan(v)) {
-            atomicAdd(&s_nan(acc)[g], 1);
-        } else {
-            atomicAdd(&s_sum(acc)[g], v);
-        }
-    }
-    __device__ void flush_col(const char* acc, int, int col, int g) const {
-        char* a = const_cast<char*>(acc);
-        const int n = s_nan(a)[g];
-        const double s = s_sum(a)[g];
-        if (n != 0) atomicAdd(&nans[col], n);
-        if (s != 0.0) atomicAdd(&means[col], s);
-    }
-    __device__ void add_global(long long q, int col, int) const {
-        if (!mask[col]) return;
-        const double v = static_cast<double>(data[q]);
-        if (isnan(v)) {
-            atomicAdd(&nans[col], 1);
-        } else {
-            atomicAdd(&means[col], v);
-        }
+    __device__ void finish(size_t k, double sum, double, int n) const {
+        means[k] += sum;
+        nans[k] += n;
     }
 };
+
+template <typename T>
+__device__ double minor_summand(NanMeanOp<T>, double v) {
+    return isnan(v) ? 0. : v;
+}

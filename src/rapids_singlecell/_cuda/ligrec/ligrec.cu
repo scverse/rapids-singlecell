@@ -1,6 +1,6 @@
 #include <cuda_runtime.h>
 #include "../nb_types.h"
-#include "../grouped_minor.cuh"
+#include "../minor_tiles.cuh"
 
 #include "kernels_ligrec.cuh"
 
@@ -27,7 +27,7 @@ static inline void launch_sum_count_sparse(
     const IdxT* indptr, const IdxT* index, const T* data, const int* clusters,
     T* sum, int* count, int rows, int ncls, int n_genes, long long nnz,
     bool assume_unsorted, cudaStream_t stream) {
-    LigrecOp<T, true> op{data, sum, count, ncls, 0};
+    LigrecOp<T, true> op{data, sum, count, ncls, n_genes};
     grouped_minor_reduce<IdxT>(indptr, index, op, rows, n_genes, nnz,
                                assume_unsorted, stream, clusters, nullptr,
                                ncls);
@@ -51,7 +51,7 @@ static inline void launch_mean_sparse(const IdxT* indptr, const IdxT* index,
                                       int rows, int ncls, int n_genes,
                                       long long nnz, bool assume_unsorted,
                                       cudaStream_t stream) {
-    LigrecOp<T, false> op{data, g, nullptr, ncls, 0};
+    LigrecOp<T, false> op{data, g, nullptr, ncls, n_genes};
     grouped_minor_reduce<IdxT>(indptr, index, op, rows, n_genes, nnz,
                                assume_unsorted, stream, clusters, nullptr,
                                ncls);

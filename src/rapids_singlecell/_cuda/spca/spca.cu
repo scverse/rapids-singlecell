@@ -114,11 +114,11 @@ void def_check_zero_genes(nb::module_& m) {
             auto s = reinterpret_cast<cudaStream_t>(stream);
             MinorCountOp op{out.data(), 0};
             if (!indptr) {
-                minor_reduce_flat<IdxT>(indices.data(), op, nnz, s, num_genes);
+                launch_flat<IdxT>(indices.data(), op, nnz, s, num_genes);
                 return;
             }
             const int rows = validate_offsets(*indptr, nnz, s);
-            minor_reduce<IdxT>(indptr->data(), indices.data(), op, rows,
+            launch_minor<IdxT>(indptr->data(), indices.data(), op, rows,
                                num_genes, nnz, assume_unsorted, s);
         },
         "indices"_a, nb::kw_only(), "out"_a.noconvert(), "nnz"_a, "num_genes"_a,

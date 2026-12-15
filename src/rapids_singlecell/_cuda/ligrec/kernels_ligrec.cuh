@@ -138,54 +138,25 @@ __global__ void res_mean_kernel(const int* __restrict__ interactions,
 
 /// Per (gene, cluster) sum and optionally count of positive values via the
 /// grouped tile sweep (see minor_tiles.cuh); output is gene-major with the
-/// cluster fastest. Layout: double sums, then int counts.
+/// cluster fastest.
 template <typename T, bool WITH_COUNT>
 struct LigrecOp {
     const T* data;
     T* sum;
-    int* count;  // unused when !WITH_COUNT
+    int* count_out;
     int n_cls;
-    int tile_size;
-    static constexpr size_t bytes_per_col =
-        sizeof(double) + (WITH_COUNT ? sizeof(int) : 0);
-    static constexpr bool needs_rows = true;
-    __device__ double* s_sum(char* acc) const {
-        return reinterpret_cast<double*>(acc);
-    }
-    __device__ int* s_cnt(char* acc) const {
-        return reinterpret_cast<int*>(acc + (size_t)tile_size * sizeof(double));
-    }
-    __device__ bool row_active(int) const {
-        return true;
-    }
-    __device__ void zero_col(char* acc, int g, int) const {
-        s_sum(acc)[g] = 0.0;
-        if constexpr (WITH_COUNT) s_cnt(acc)[g] = 0;
-    }
-    __device__ void add(char* acc, long long q, int g) const {
+    int n_genes;
+    static constexpr bool squares = false, counts = WITH_COUNT;
+    __device__ T value(long long q, int) const {
         const T v = data[q];
-        if (v > (T)0) {
-            atomicAdd(&s_sum(acc)[g], static_cast<double>(v));
-            if constexpr (WITH_COUNT) atomicAdd(&s_cnt(acc)[g], 1);
-        }
+        return v > 0 ? v : T(0);
     }
-    __device__ void flush_col(const char* acc, int group, int col,
-                              int g) const {
-        char* a = const_cast<char*>(acc);
-        const double s = s_sum(a)[g];
-        const long long idx = (long long)col * n_cls + group;
-        if (s != 0.0) atomicAdd(&sum[idx], static_cast<T>(s));
-        if constexpr (WITH_COUNT) {
-            const int c = s_cnt(a)[g];
-            if (c != 0) atomicAdd(&count[idx], c);
-        }
+    __device__ bool count(double v) const {
+        return v > 0.;
     }
-    __device__ void add_global(long long q, int col, int group) const {
-        const T v = data[q];
-        if (v > (T)0) {
-            const long long idx = (long long)col * n_cls + group;
-            atomicAdd(&sum[idx], v);
-            if constexpr (WITH_COUNT) atomicAdd(&count[idx], 1);
-        }
+    __device__ void finish(size_t k, double s, double, int n) const {
+        const size_t idx = (k % n_genes) * n_cls + k / n_genes;
+        sum[idx] += static_cast<T>(s);
+        if constexpr (counts) count_out[idx] += n;
     }
 };
