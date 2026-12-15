@@ -104,7 +104,7 @@ def pca(
          - Sparse
          - Dask
        * - `zero_center=True`
-         - cuML PCA (`'full'`)
+         - cuML PCA (`'auto'`) or `'covariance_eigh'`
          - Custom (`'lanczos'` if n_vars > 8k, else `'covariance_eigh'`)
          - Custom (`'covariance_eigh'`)
        * - `zero_center=False`
@@ -145,8 +145,9 @@ def pca(
         `None`
             Choose automatically based on data type (see table above).
         `'covariance_eigh'`
-            Eigendecomposition of the covariance matrix. Fast for sparse matrices
-            with fewer than ~8,000 features. Works with Dask arrays.
+            Eigendecomposition of the covariance matrix for dense, sparse, or Dask
+            input. In-memory dense input requires `zero_center=True`. For uncentered
+            dense input, use the default solver. In-memory covariance reductions are deterministic.
         `'lanczos'`
             Lanczos bidiagonalization with implicit restarts. Memory efficient for
             large sparse matrices (>8,000 features). Best singular value accuracy.
@@ -341,7 +342,13 @@ def _pca_compute(
             )
         _check_gpu_X(X, allow_dask=True)
     if mask is not None:
-        X = X[:, mask]
+        if isspmatrix_csr(X):
+            from ._sparse_pca._helper import _prepare_csr
+
+            with X.data.device:
+                X = _prepare_csr(X)[:, mask]
+        else:
+            X = X[:, mask]
 
     if n_comps is None:
         min_dim = min(X.shape[0], X.shape[1])
@@ -375,7 +382,7 @@ def _pca_compute(
     elif zero_center:
         if chunked:
             pca_func, X_pca = _run_chunked_pca(X, n_comps, chunk_size)
-        elif cpissparse(X) or issparse(X):
+        elif svd_solver == "covariance_eigh" or cpissparse(X) or issparse(X):
             if svd_solver in ("lanczos", "randomized"):
                 pca_func, X_pca = _run_sparse_svd_pca(
                     X,
@@ -422,19 +429,17 @@ def _as_numpy(X):
 
 
 def _run_covariance_pca(X, n_comps, zero_center):
-    """Run PCA using covariance matrix eigendecomposition."""
+    from ._sparse_pca._sparse_pca import CovariancePCA
+
+    model = CovariancePCA(n_components=n_comps, zero_center=zero_center)
+    if isinstance(X, DaskArray):
+        return model, model.fit_transform(X)
     if issparse(X):
-        X = X_to_GPU(X)
-    from ._sparse_pca._sparse_pca import PCA_sparse
-
-    if not isspmatrix_csr(X) and not isinstance(X, DaskArray):
-        X = X.tocsr()
-    if issparse_cupy(X):
-        X.sort_indices()
-
-    pca_func = PCA_sparse(n_components=n_comps, zero_center=zero_center)
-    X_pca = pca_func.fit_transform(X)
-    return pca_func, X_pca
+        X = X_to_GPU(X.tocsr())
+    elif not (cpissparse(X) or isinstance(X, cp.ndarray)):
+        X = cp.asarray(X)
+    with X.data.device:
+        return model, model.fit_transform(X.tocsr() if cpissparse(X) else X)
 
 
 def _run_sparse_svd_pca(

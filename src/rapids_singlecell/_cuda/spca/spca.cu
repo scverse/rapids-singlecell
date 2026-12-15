@@ -1,7 +1,12 @@
 #include <cuda_runtime.h>
+#include "../cublas_helpers.cuh"
 #include "../nb_types.h"
+#include "../rmm_scratch.h"
 
 #include "kernels_spca.cuh"
+#include "ordered_gram.cuh"
+#include "spca_tensorcore.cuh"
+#include "csr_pca_tiles.cuh"
 
 using namespace nb::literals;
 
@@ -114,6 +119,59 @@ void def_check_zero_genes(nb::module_& m) {
 
 template <typename Device>
 void register_bindings(nb::module_& m) {
+    m.def(
+        "top_eigenpairs",
+        [](gpu_array_c<double, Device> cov, gpu_array_c<double, Device> values,
+           int k, std::uintptr_t stream, std::uintptr_t solver) {
+            nb_require(cov.ndim() == 2 && cov.shape(0) == cov.shape(1) &&
+                           cov.shape(0) <= 32768 && values.ndim() == 1 &&
+                           values.size() == cov.shape(0) && k > 0 &&
+                           size_t(k) <= values.size() && solver,
+                       "top_eigenpairs: invalid covariance, values or "
+                       "component count");
+            auto handle = reinterpret_cast<cusolverDnHandle_t>(solver);
+            auto s = reinterpret_cast<cudaStream_t>(stream);
+            cusolver_check(cusolverDnSetStream(handle, s),
+                           "cusolverDnSetStream");
+            // cuSOLVER sees the C-order upper triangle as column-major
+            // lower. It overwrites the first k rows with ascending
+            // eigenvectors.
+            constexpr auto job = CUSOLVER_EIG_MODE_VECTOR;
+            constexpr auto range = CUSOLVER_EIG_RANGE_I;
+            constexpr auto lower = CUBLAS_FILL_MODE_LOWER;
+            int n = cov.shape(0), count = 0, lwork = 0;
+            cusolver_check(cusolverDnDsyevdx_bufferSize(
+                               handle, job, range, lower, n, cov.data(), n, 0,
+                               0, n - k + 1, n, &count, values.data(), &lwork),
+                           "cusolverDnDsyevdx_bufferSize");
+            RmmScratchPool pool;
+            double* work;
+            int* info;
+            pool.alloc_all(work, lwork, info, 1);
+            nb::gil_scoped_release release;
+            cusolver_check(
+                cusolverDnDsyevdx(handle, job, range, lower, n, cov.data(), n,
+                                  0, 0, n - k + 1, n, &count, values.data(),
+                                  work, lwork, info),
+                "cusolverDnDsyevdx");
+            int status;
+            cuda_check(cudaMemcpyAsync(&status, info, sizeof(int),
+                                       cudaMemcpyDeviceToHost, s),
+                       "copy eigensolver status");
+            cuda_check(cudaStreamSynchronize(s), "wait for eigensolver");
+            if (status || count != k)
+                throw std::runtime_error(
+                    "cusolverDnDsyevdx returned info=" +
+                    std::to_string(status) + " and " + std::to_string(count) +
+                    " of " + std::to_string(k) + " requested eigenpairs");
+        },
+        "cov"_a.noconvert(), "values"_a.noconvert(), "k"_a, "stream"_a,
+        "solver"_a);
+    tensor_gram::bind<Device>(m);
+    ordered_gram::bind<float, int, Device>(m);
+    ordered_gram::bind<float, long long, Device>(m);
+    ordered_gram::bind<double, int, Device>(m);
+    ordered_gram::bind<double, long long, Device>(m);
     def_gram_csr_upper<float, int, Device>(m);
     def_gram_csr_upper<float, long long, Device>(m);
     def_gram_csr_upper<double, int, Device>(m);
@@ -124,6 +182,11 @@ void register_bindings(nb::module_& m) {
 
     def_cov_from_gram<float, Device>(m);
     def_cov_from_gram<double, Device>(m);
+
+    register_pca_tiles<float, int, Device>(m);
+    register_pca_tiles<float, long long, Device>(m);
+    register_pca_tiles<double, int, Device>(m);
+    register_pca_tiles<double, long long, Device>(m);
 
     def_check_zero_genes<int, Device>(m);
     def_check_zero_genes<long long, Device>(m);
