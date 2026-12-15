@@ -342,7 +342,13 @@ def _pca_compute(
             )
         _check_gpu_X(X, allow_dask=True)
     if mask is not None:
-        X = X[:, mask]
+        if isspmatrix_csr(X):
+            from ._sparse_pca._helper import _prepare_csr
+
+            with X.data.device:
+                X = _prepare_csr(X)[:, mask]
+        else:
+            X = X[:, mask]
 
     if n_comps is None:
         min_dim = min(X.shape[0], X.shape[1])

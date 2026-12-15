@@ -217,38 +217,47 @@ __global__ void upper(const float* x, const __half* hi, const __half* lo,
 
 template <typename Device>
 void bind(nb::module_& m) {
-    m.def("gram_tensorcore", [](gpu_array_c<const float, Device> x,
-                                gpu_array_c<unsigned short, Device> planes,
-                                gpu_array_c<unsigned, Device> ranges,
-                                gpu_array_c<double, Device> gram,
-                                std::uintptr_t stream) {
-        if (x.ndim() != 2)
-            throw std::invalid_argument("expected a 2D PCA tile");
-        int n = x.shape(0), p = x.shape(1);
-        int nr = (n + slab - 1) / slab * slab,
-            ld = (p + features - 1) / features * features;
-        if (n <= 0 || p <= 0 || planes.ndim() != 3 || planes.shape(0) != 2 ||
-            planes.shape(1) < size_t(nr) || planes.shape(2) != size_t(ld) ||
-            ranges.size() < 2 * size_t(p) || gram.ndim() != 2 ||
-            gram.shape(0) != size_t(p) || gram.shape(1) != size_t(p))
-            throw std::invalid_argument(
-                "incompatible Tensor Core Gram workspace");
-        cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-        cuda_check(cudaMemsetAsync(ranges.data(), 0,
-                                   2 * size_t(p) * sizeof(unsigned), s),
-                   "reset PCA feature ranges");
-        feature_range<<<dim3((p + 31) / 32, (n + 63) / 64), threads, 0, s>>>(
-            x.data(), ranges.data(), n, p);
-        CUDA_CHECK_LAST_ERROR(feature_range);
-        __half* hi = reinterpret_cast<__half*>(planes.data());
-        __half* lo = hi + planes.shape(1) * ld;
-        split<<<dim3((ld + 31) / 32, nr / split_block_rows),
-                dim3(32, split_block_rows), 0, s>>>(x.data(), ranges.data(), hi,
-                                                    lo, n, p, ld);
-        CUDA_CHECK_LAST_ERROR(split);
-        upper<<<dim3(ld / features, ld / features), threads, 0, s>>>(
-            x.data(), hi, lo, ranges.data(), gram.data(), n, p, ld);
-        CUDA_CHECK_LAST_ERROR(upper);
-    });
+    using namespace nb::literals;
+    m.def(
+        "gram_tensorcore",
+        [](gpu_array_c<const float, Device> x,
+           gpu_array_c<unsigned short, Device> planes,
+           gpu_array_c<unsigned, Device> ranges,
+           gpu_array_c<double, Device> gram, std::uintptr_t stream) {
+            if (x.ndim() != 2)
+                throw std::invalid_argument("expected a 2D PCA tile");
+            int n = x.shape(0), p = x.shape(1);
+            int nr = (n + slab - 1) / slab * slab,
+                ld = (p + features - 1) / features * features;
+            if (n <= 0 || p <= 0 || planes.ndim() != 3 ||
+                planes.shape(0) != 2 || planes.shape(1) < size_t(nr) ||
+                planes.shape(2) != size_t(ld) ||
+                ranges.size() < 2 * size_t(p) || gram.ndim() != 2 ||
+                gram.shape(0) != size_t(p) || gram.shape(1) != size_t(p))
+                throw std::invalid_argument(
+                    "incompatible Tensor Core Gram workspace");
+            const auto address =
+                reinterpret_cast<std::uintptr_t>(planes.data());
+            nb_require(address % alignof(uint4) == 0,
+                       "gram_tensorcore: planes must be 16-byte aligned");
+            cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+            cuda_check(cudaMemsetAsync(ranges.data(), 0,
+                                       2 * size_t(p) * sizeof(unsigned), s),
+                       "reset PCA feature ranges");
+            feature_range<<<dim3((p + 31) / 32, (n + 63) / 64), threads, 0,
+                            s>>>(x.data(), ranges.data(), n, p);
+            CUDA_CHECK_LAST_ERROR(feature_range);
+            __half* hi = reinterpret_cast<__half*>(planes.data());
+            __half* lo = hi + planes.shape(1) * ld;
+            split<<<dim3((ld + 31) / 32, nr / split_block_rows),
+                    dim3(32, split_block_rows), 0, s>>>(x.data(), ranges.data(),
+                                                        hi, lo, n, p, ld);
+            CUDA_CHECK_LAST_ERROR(split);
+            upper<<<dim3(ld / features, ld / features), threads, 0, s>>>(
+                x.data(), hi, lo, ranges.data(), gram.data(), n, p, ld);
+            CUDA_CHECK_LAST_ERROR(upper);
+        },
+        "x"_a.noconvert(), "planes"_a.noconvert(), "ranges"_a.noconvert(),
+        "gram"_a.noconvert(), "stream"_a);
 }
 }  // namespace tensor_gram

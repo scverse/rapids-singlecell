@@ -238,90 +238,98 @@ __global__ void finish(const unsigned char* storage, T* out, size_t triangle,
 
 template <typename T, typename I, typename Device>
 void bind(nb::module_& m) {
+    using namespace nb::literals;
     if constexpr (sizeof(I) == 4) {
-        m.def("gram_bounds",
-              [](gpu_array_c<const T, Device> data,
-                 gpu_array_c<unsigned, Device> limits, std::uintptr_t stream) {
-                  nb_require(limits.ndim() == 1 && limits.size() == 2,
-                             "gram_bounds: expected two exponent limits");
-                  // The kernel updates the caller's zero-initialized maxima.
-                  if (!data.size()) return;
-                  int grid = min((data.size() + 255) / 256, size_t(2048));
-                  bounds<<<grid, 256, 0, (cudaStream_t)stream>>>(
-                      data.data(), data.size(), limits.data());
-                  CUDA_CHECK_LAST_ERROR(bounds);
-              });
+        m.def(
+            "gram_bounds",
+            [](gpu_array_c<const T, Device> data,
+               gpu_array_c<unsigned, Device> limits, std::uintptr_t stream) {
+                nb_require(limits.ndim() == 1 && limits.size() == 2,
+                           "gram_bounds: expected two exponent limits");
+                // The kernel updates the caller's zero-initialized maxima.
+                if (!data.size()) return;
+                int grid = min((data.size() + 255) / 256, size_t(2048));
+                bounds<<<grid, 256, 0, (cudaStream_t)stream>>>(
+                    data.data(), data.size(), limits.data());
+                CUDA_CHECK_LAST_ERROR(bounds);
+            },
+            "data"_a.noconvert(), "limits"_a.noconvert(), "stream"_a);
     }
-    m.def("ordered_gram", [](gpu_array_c<const I, Device> ptr,
-                             gpu_array_c<const I, Device> col,
-                             gpu_array_c<const T, Device> data,
-                             gpu_array_c<Word, Device> index,
-                             gpu_array_c<unsigned char, Device> partial,
-                             gpu_array_c<T, Device> gram, int unit, int bits,
-                             std::uintptr_t stream) {
-        nb_require(ptr.ndim() == 1 && ptr.size() && col.ndim() == 1 &&
-                       data.ndim() == 1 && col.size() == data.size() &&
-                       gram.ndim() == 2 && gram.shape(0) == gram.shape(1) &&
-                       gram.shape(0) <= size_t(INT_MAX),
-                   "ordered_gram: invalid CSR arrays or Gram matrix");
-        int p = gram.shape(0);
-        size_t n = ptr.size() - 1;
-        if (!p) return;
-        auto s = (cudaStream_t)stream;
-        if (!n || !data.size()) {
-            cuda_check(cudaMemsetAsync(gram.data(), 0, gram.nbytes(), s),
-                       "zero empty Gram");
-            return;
-        }
-        int groups = (p - 1) / 32 + 1;
-        size_t triangle = size_t(p) * (p + size_t(1)) / 2;
-        size_t entries = bits < 0 ? size_t(p) * p : triangle;
-        size_t item = bits < 0 ? sizeof(T) : (bits ? 16 : 8);
-        size_t alignment = bits < 0 ? alignof(T) : alignof(Word);
-        nb_require(
-            ((bits >= -1 && bits <= 52) || bits == 64) && unit >= -4096 &&
-                unit <= 4096 && index.ndim() == 2 &&
-                index.shape(0) == size_t(groups) && index.shape(1) > 0 &&
-                index.shape(1) <= 32768 && partial.ndim() == 2 &&
-                partial.shape(0) > 0 && partial.shape(0) <= 8 &&
-                reinterpret_cast<std::uintptr_t>(partial.data()) % alignment ==
-                    0 &&
-                partial.shape(1) / item == entries &&
-                partial.shape(1) % item == 0,
-            "ordered_gram: invalid mode or workspace");
-        int chunk = index.shape(1), parts = partial.shape(0);
-        auto launch = [&](auto kind) {
-            constexpr Mode mode = decltype(kind)::value;
-            int shared = warps * width *
-                         (mode == floating   ? sizeof(T)
-                          : mode == one_word ? 8
-                          : mode == split48  ? 12
-                                             : 16);
-            for (size_t start = 0; start < n; start += chunk) {
-                int rows = min(size_t(chunk), n - start);
-                group_index<<<(rows + 7) / 8, dim3(32, 8), 0, s>>>(
-                    ptr.data() + start, col.data(), size_t(rows), groups,
-                    index.data());
-                CUDA_CHECK_LAST_ERROR(group_index);
-                product<mode><<<dim3(p, parts, (p - 1) / width + 1), 32 * warps,
-                                shared, s>>>(
-                    ptr.data() + start, col.data(), data.data(), index.data(),
-                    rows, partial.data(), triangle, p, unit, bits, start != 0);
-                CUDA_CHECK_LAST_ERROR(product);
+    m.def(
+        "ordered_gram",
+        [](gpu_array_c<const I, Device> ptr, gpu_array_c<const I, Device> col,
+           gpu_array_c<const T, Device> data, gpu_array_c<Word, Device> index,
+           gpu_array_c<unsigned char, Device> partial,
+           gpu_array_c<T, Device> gram, int unit, int bits,
+           std::uintptr_t stream) {
+            nb_require(ptr.ndim() == 1 && ptr.size() && col.ndim() == 1 &&
+                           data.ndim() == 1 && col.size() == data.size() &&
+                           gram.ndim() == 2 && gram.shape(0) == gram.shape(1) &&
+                           gram.shape(0) <= size_t(INT_MAX),
+                       "ordered_gram: invalid CSR arrays or Gram matrix");
+            int p = gram.shape(0);
+            size_t n = ptr.size() - 1;
+            if (!p) return;
+            auto s = (cudaStream_t)stream;
+            if (!n || !data.size()) {
+                cuda_check(cudaMemsetAsync(gram.data(), 0, gram.nbytes(), s),
+                           "zero empty Gram");
+                return;
             }
-            dim3 grid((p - 1) / 32 + 1, min((p - 1) / 8 + 1, 65535));
-            finish<mode><<<grid, dim3(32, 8), 0, s>>>(
-                partial.data(), gram.data(), triangle, p, parts, unit);
-            CUDA_CHECK_LAST_ERROR(finish);
-        };
-        if (bits < 0)
-            launch(std::integral_constant<Mode, floating>{});
-        else if (!bits)
-            launch(std::integral_constant<Mode, one_word>{});
-        else if (bits == 64)
-            launch(std::integral_constant<Mode, split48>{});
-        else
-            launch(std::integral_constant<Mode, split>{});
-    });
+            int groups = (p - 1) / 32 + 1;
+            size_t triangle = size_t(p) * (p + size_t(1)) / 2;
+            size_t entries = bits < 0 ? size_t(p) * p : triangle;
+            size_t item = bits < 0 ? sizeof(T) : (bits ? 16 : 8);
+            size_t alignment = bits < 0 ? alignof(T) : alignof(Word);
+            nb_require(((bits >= -1 && bits <= 52) || bits == 64) &&
+                           unit >= -4096 && unit <= 4096 && index.ndim() == 2 &&
+                           index.shape(0) == size_t(groups) &&
+                           index.shape(1) > 0 && index.shape(1) <= 32768 &&
+                           partial.ndim() == 2 && partial.shape(0) > 0 &&
+                           partial.shape(0) <= 8 &&
+                           reinterpret_cast<std::uintptr_t>(partial.data()) %
+                                   alignment ==
+                               0 &&
+                           partial.shape(1) / item == entries &&
+                           partial.shape(1) % item == 0,
+                       "ordered_gram: invalid mode or workspace");
+            int chunk = index.shape(1), parts = partial.shape(0);
+            auto launch = [&](auto kind) {
+                constexpr Mode mode = decltype(kind)::value;
+                int shared = warps * width *
+                             (mode == floating   ? sizeof(T)
+                              : mode == one_word ? 8
+                              : mode == split48  ? 12
+                                                 : 16);
+                for (size_t start = 0; start < n; start += chunk) {
+                    int rows = min(size_t(chunk), n - start);
+                    group_index<<<(rows + 7) / 8, dim3(32, 8), 0, s>>>(
+                        ptr.data() + start, col.data(), size_t(rows), groups,
+                        index.data());
+                    CUDA_CHECK_LAST_ERROR(group_index);
+                    product<mode><<<dim3(p, parts, (p - 1) / width + 1),
+                                    32 * warps, shared, s>>>(
+                        ptr.data() + start, col.data(), data.data(),
+                        index.data(), rows, partial.data(), triangle, p, unit,
+                        bits, start != 0);
+                    CUDA_CHECK_LAST_ERROR(product);
+                }
+                dim3 grid((p - 1) / 32 + 1, min((p - 1) / 8 + 1, 65535));
+                finish<mode><<<grid, dim3(32, 8), 0, s>>>(
+                    partial.data(), gram.data(), triangle, p, parts, unit);
+                CUDA_CHECK_LAST_ERROR(finish);
+            };
+            if (bits < 0)
+                launch(std::integral_constant<Mode, floating>{});
+            else if (!bits)
+                launch(std::integral_constant<Mode, one_word>{});
+            else if (bits == 64)
+                launch(std::integral_constant<Mode, split48>{});
+            else
+                launch(std::integral_constant<Mode, split>{});
+        },
+        "ptr"_a.noconvert(), "col"_a.noconvert(), "data"_a.noconvert(),
+        "index"_a.noconvert(), "partial"_a.noconvert(), "gram"_a.noconvert(),
+        "unit"_a, "bits"_a, "stream"_a);
 }
 }  // namespace ordered_gram

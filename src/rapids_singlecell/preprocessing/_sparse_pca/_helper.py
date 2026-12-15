@@ -79,13 +79,25 @@ def _canonical_csr_rows(ptr, cols, data, out_cols, out_data):
     return cp.searchsorted(starts, ptr).astype(ptr.dtype, copy=False), count
 
 
+def _prepare_csr(X):
+    """CuPy column slicing and the PCA kernels use contiguous buffers and a common index type."""
+    if (
+        X.indices.dtype == X.indptr.dtype
+        and X.indices.flags.c_contiguous
+        and X.indptr.flags.c_contiguous
+        and X.data.flags.c_contiguous
+    ):
+        return X
+    index_dtype = cp.promote_types(X.indices.dtype, X.indptr.dtype)
+    X = copy(X)
+    X.indices = cp.ascontiguousarray(X.indices, dtype=index_dtype)
+    X.indptr = cp.ascontiguousarray(X.indptr, dtype=index_dtype)
+    X.data = cp.ascontiguousarray(X.data)
+    return X
+
+
 def _canonical_csr(X):
-    if X.indices.dtype != X.indptr.dtype:
-        # The PCA kernels share a single index type for row pointers and columns.
-        index_dtype = cp.promote_types(X.indices.dtype, X.indptr.dtype)
-        X = copy(X)
-        X.indices = X.indices.astype(index_dtype, copy=False)
-        X.indptr = X.indptr.astype(index_dtype, copy=False)
+    X = _prepare_csr(X)
     if X.has_canonical_format or not X.nnz:
         return X
     # Bound sort scratch by processing whole rows, including any oversized row.

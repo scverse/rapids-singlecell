@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import cupy as cp
 import dask
+import numpy as np
 from cupyx.scipy.sparse import csr_matrix
 
 from rapids_singlecell._compat import (
@@ -12,7 +13,7 @@ from rapids_singlecell._cuda import _spca_cuda as _spca
 from rapids_singlecell.preprocessing._utils import _get_mean_var
 
 from ._helper import _canonical_csr, _check_matrix_for_zero_genes, _compute_cov, _copy_gram, _csr_mean
-from ._ordered import _needs_centered_gram, _ordered_gram
+from ._ordered import _gram_parameters, _ordered_gram
 from ._tiled import _centered_covariance, _centered_tiles, _use_tensor_gram
 
 
@@ -25,6 +26,7 @@ class CovariancePCA:
     def fit_transform(self, x: cp.ndarray | csr_matrix | DaskArray):
         if isinstance(x, csr_matrix):
             x = _canonical_csr(x)
+            _check_matrix_for_zero_genes(x)
         elif isinstance(x, cp.ndarray):
             if x.ndim != 2 or min(x.shape) < 2:
                 raise ValueError("Dense PCA requires at least two rows and two features.")
@@ -36,47 +38,53 @@ class CovariancePCA:
                 x = x.astype(cp.float32)
         self._project_centered_tiles = False
         self.n_components_ = min(x.shape) if self.n_components is None else self.n_components
+        shift = 0
         if isinstance(x, DaskArray):
             covariance, self.mean_ = _cov_dask(x, self.zero_center)
+        elif isinstance(x, csr_matrix) and not self.zero_center:
+            if x.shape[0] < 2:
+                raise ValueError("Uncentered PCA requires at least two rows to compute explained variance.")
+            self.mean_ = None
+            params = _gram_parameters(x, uncentered=True)
+            covariance = _ordered_gram(x, params=params)
+            shift = params.shift
         else:
             covariance = self._covariance(x)
 
         values, vectors = cp.linalg.eigh(covariance, UPLO="U")
         self.components_ = vectors.T[::-1][: self.n_components_].copy(order="C")
         del covariance, vectors
-        self.explained_variance_ = values[::-1][: self.n_components_]
-        self.explained_variance_ratio_ = self.explained_variance_ / values[::-1].sum()
-        if not self.zero_center:
-            self.explained_variance_ = self.explained_variance_ / (x.shape[0] - 1)
         if isinstance(x, cp.ndarray):
             pivot = cp.abs(self.components_).argmax(axis=1)
             self.components_ *= cp.where(self.components_[cp.arange(len(pivot)), pivot] < 0, -1, 1)[:, None]
         scores = self._transform_dask(x) if isinstance(x, DaskArray) else self._transform_cupy(x)
         self.components_ = self.components_.get()
-        self.explained_variance_ = self.explained_variance_.get()
-        self.explained_variance_ratio_ = self.explained_variance_ratio_.get()
+        # Covariance is positive semidefinite. Discard negative roundoff and
+        # scale the full spectrum by a power of two so its sum cannot overflow.
+        values = np.maximum(values.get()[::-1], 0)
+        scaled = np.ldexp(values, -np.frexp(values[0])[1])
+        self.explained_variance_ = values[: self.n_components_]
+        with np.errstate(invalid="ignore"):
+            self.explained_variance_ratio_ = scaled[: self.n_components_] / scaled.sum()
+        if not self.zero_center:
+            # Undo any input scaling and normalize in one step after eigh.
+            self.explained_variance_ = self.explained_variance_ * (4.0**shift / (x.shape[0] - 1))
         return scores
 
     def _covariance(self, x):
         n_rows, n_cols = x.shape
         sparse = isinstance(x, csr_matrix)
         if sparse:
-            _check_matrix_for_zero_genes(x)
-            if not self.zero_center:
-                self.mean_ = None
-                return _ordered_gram(x)
             self.mean_ = _csr_mean(x)
             # Tensor Core tiles overtake CSR sooner on wide FP32 matrices.
             direct_limit = 0.4 * n_cols
             if _use_tensor_gram(x.dtype):
                 direct_limit = min(direct_limit, max(160, 0.08 * n_cols))
             if x.nnz <= n_rows * direct_limit:
-                gram = _ordered_gram(x)
-                gram *= 1 / n_rows
-                if not _needs_centered_gram(gram, self.mean_):
+                gram = _ordered_gram(x, mean=self.mean_)
+                if gram is not None:
                     mean = self.mean_.astype(x.dtype, copy=False)
                     return _compute_cov(gram, gram, mean)
-                del gram
         else:
             self.mean_ = x.mean(axis=0, dtype=cp.float64)
             if not cp.all(cp.isfinite(self.mean_)):
