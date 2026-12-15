@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from unittest.mock import patch
 
 import cupy as cp
@@ -7,12 +8,16 @@ import numpy as np
 import pytest
 import scanpy as sc
 from anndata import AnnData
+from cupy._core import _routines_linalg
 from cupyx.scipy import sparse as cusparse
 from scanpy.datasets import pbmc3k, pbmc3k_processed
 from scipy import sparse
 
 import rapids_singlecell as rsc
+from rapids_singlecell._cuda import _spca_cuda as kernels
+from rapids_singlecell.preprocessing._sparse_pca import _helper, _sparse_pca
 from rapids_singlecell.preprocessing._sparse_pca._block_lanczos import randomized_svd
+from rapids_singlecell.preprocessing._sparse_pca._ordered import _gram_parameters, _ordered_gram
 from rapids_singlecell.preprocessing._sparse_pca._svd_lanczos import lanczos_svd
 
 A = pytest.importorskip("anndata.acc").A
@@ -130,52 +135,57 @@ def _covariance_pca(x, n_comps=2, **kwargs):
     return rsc.pp.pca(x, n_comps=n_comps, svd_solver="covariance_eigh", dtype=x.dtype, return_info=True, **kwargs)
 
 
-@pytest.mark.parametrize(
-    ("dtype", "density", "ptr_dtype", "index_dtype"),
-    [
-        (np.float32, 0.13, cp.int32, cp.int32),
-        (np.float64, 0.13, cp.int32, cp.int32),
-        # Exercise both mixed index orders on direct CSR and centered tiles.
-        (np.float64, 0.13, cp.int32, cp.int64),
-        (np.float64, 0.13, cp.int64, cp.int32),
-        (np.float64, 0.70, cp.int32, cp.int64),
-        (np.float64, 0.70, cp.int64, cp.int32),
-    ],
+def _gpu_csr(x, ptr_dtype, index_dtype=None):
+    gpu = cusparse.csr_matrix(x)
+    assert gpu.has_canonical_format
+    gpu.indptr = gpu.indptr.astype(ptr_dtype, copy=False)
+    gpu.indices = gpu.indices.astype(index_dtype or ptr_dtype, copy=False)
+    return gpu
+
+
+def _assert_repeatable(first, repeated):
+    for a, b in zip(first, repeated, strict=True):
+        np.testing.assert_array_equal(a, b, strict=True)
+        assert a.tobytes() == b.tobytes()
+
+
+def _check_covariance(result, reference, divisor, *, n_comps, tol=1e-11, atol=1e-12):
+    scores, axes, ratio, variance = result
+    # The smaller of the two Gram matrices has the same nonzero spectrum.
+    tall = reference if reference.shape[0] >= reference.shape[1] else reference.T
+    eigen = np.linalg.eigvalsh(tall.T @ tall / divisor)[::-1]
+    np.testing.assert_allclose(variance, eigen[:n_comps], rtol=tol)
+    np.testing.assert_allclose(ratio, eigen[:n_comps] / eigen.sum(), rtol=tol)
+    np.testing.assert_allclose(scores, reference @ axes.T, rtol=tol, atol=atol)
+
+
+_MIXED_INDICES = [(cp.int32, cp.int64), (cp.int64, cp.int32)]
+_COVARIANCE_CASES = pytest.mark.parametrize(
+    ("use_csr", "zero_center"), [(False, True), (True, True), (True, False)], ids=["dense", "csr", "uncentered-csr"]
 )
+
+
+@pytest.mark.parametrize(("ptr_dtype", "index_dtype"), [(cp.int32, cp.int32), *_MIXED_INDICES])
+@pytest.mark.parametrize(("dtype", "density"), [(np.float32, 0.13), (np.float64, 0.13), (np.float64, 0.70)])
 def test_in_memory_sparse_covariance_reproducible(dtype, density, ptr_dtype, index_dtype):
     rng = np.random.default_rng(91)
     x = sparse.random(8193, 97, density=density, format="csr", dtype=dtype, random_state=rng)
     x.data *= (1 + x.indices % 17).astype(dtype)
-    x_gpu = cusparse.csr_matrix(x)
-    assert x_gpu.has_canonical_format
-    x_gpu.indptr = x_gpu.indptr.astype(ptr_dtype, copy=False)
-    x_gpu.indices = x_gpu.indices.astype(index_dtype, copy=False)
-    results = [
-        rsc.pp.pca(x_gpu, n_comps=9, svd_solver=solver, dtype=dtype, return_info=True)
-        for solver in (None, "covariance_eigh", "covariance_eigh")
-    ]
+    x_gpu = _gpu_csr(x, ptr_dtype, index_dtype)
+    result = rsc.pp.pca(x_gpu, n_comps=9, dtype=dtype, return_info=True)
+    for _ in range(2):
+        _assert_repeatable(result, _covariance_pca(x_gpu, n_comps=9))
     assert (x_gpu.indptr.dtype, x_gpu.indices.dtype) == (ptr_dtype, index_dtype)
-    scores, components, ratio, variance = results[0]
-    for repeated in results[1:]:
-        for original, actual in zip(results[0], repeated, strict=True):
-            assert actual.tobytes() == original.tobytes()
-
     dense = x.toarray().astype(np.float64)
-    dense -= dense.mean(axis=0)
-    eigen = np.linalg.eigvalsh(dense.T @ dense / len(dense))[::-1]
     tol = 2e-5 if dtype == np.float32 else 1e-11
-    np.testing.assert_allclose(variance, eigen[:9], rtol=tol)
-    np.testing.assert_allclose(ratio, eigen[:9] / eigen.sum(), rtol=tol)
-    np.testing.assert_allclose(scores, dense @ components.T, rtol=tol, atol=tol)
+    _check_covariance(result, dense - dense.mean(axis=0), len(dense), n_comps=9, tol=tol, atol=tol)
 
 
-@pytest.mark.parametrize(("ptr_dtype", "index_dtype"), [(cp.int32, cp.int64), (cp.int64, cp.int32)])
+@pytest.mark.parametrize(("ptr_dtype", "index_dtype"), _MIXED_INDICES)
 @pytest.mark.parametrize("automatic", [False, True], ids=["array", "anndata"])
 def test_sparse_pca_mixed_indices_with_mask(ptr_dtype, index_dtype, automatic):
     data = cp.arange(1, 9, dtype=cp.float64).reshape(4, 2)
-    x = cusparse.csr_matrix(cp.column_stack((data, data[:, 0])))
-    x.indptr = x.indptr.astype(ptr_dtype, copy=False)
-    x.indices = x.indices.astype(index_dtype, copy=False)
+    x = _gpu_csr(cp.column_stack((data, data[:, 0])), ptr_dtype, index_dtype)
     mask = np.array([True, True, False])
     if automatic:
         adata = AnnData(x)
@@ -200,16 +210,12 @@ def test_sparse_pca_strided_data(zero_center):
     expected = np.diag([1.0, 3.0, 5.0, 7.0])
     if zero_center:
         expected -= expected.mean(axis=0)
-    scores, axes, _, variance = _covariance_pca(x, zero_center=zero_center)
-    singular = np.linalg.svd(expected, compute_uv=False)
-    np.testing.assert_allclose(variance, singular[:2] ** 2 / (4 if zero_center else 3), rtol=1e-12)
-    np.testing.assert_allclose(scores, expected @ axes.T, atol=1e-12)
+    result = _covariance_pca(x, zero_center=zero_center)
+    _check_covariance(result, expected, 4 if zero_center else 3, n_comps=2, tol=1e-12)
     assert not x.data.flags.c_contiguous
 
 
 def test_sparse_pca_binding_dimensions():
-    from rapids_singlecell._cuda import _spca_cuda as kernels
-
     ptr = cp.asarray([0, 1], dtype=cp.int32)
     cols = cp.zeros(1, dtype=cp.int32)
     data = cp.ones(1, dtype=cp.float32)
@@ -225,24 +231,18 @@ def test_sparse_pca_binding_dimensions():
         kernels.top_eigenpairs(cp.empty((3, 3)), cp.empty(2), 1, stream, cp.cuda.device.get_cusolver_handle())
     index = cp.empty((1, 1), dtype=cp.uint64)
     partial = cp.empty((1, data.itemsize), dtype=cp.uint8)
-    with pytest.raises(ValueError, match="ordered_gram"):
-        kernels.ordered_gram(ptr, cols, data, index, partial[:, :0], tile, 0, -1, stream)
-    with pytest.raises(ValueError, match="ordered_gram"):
-        kernels.ordered_gram(ptr, cols, data, index[:, :0], partial, tile, 0, -1, stream)
     unaligned = cp.empty((1, 1 + data.itemsize), dtype=cp.uint8)[:, 1:]
-    with pytest.raises(ValueError, match="ordered_gram"):
-        kernels.ordered_gram(ptr, cols, data, index, unaligned, tile, 0, -1, stream)
+    for idx, workspace in [(index, partial[:, :0]), (index[:, :0], partial), (index, unaligned)]:
+        with pytest.raises(ValueError, match="ordered_gram"):
+            kernels.ordered_gram(ptr, cols, data, idx, workspace, tile, 0, -1, stream)
 
 
 def test_pca_bindings_reject_temporary_buffers():
-    from rapids_singlecell._cuda import _spca_cuda as kernels
-
     stream = cp.cuda.get_current_stream().ptr
     data = cp.ones(4, dtype=cp.float64)
-    with pytest.raises(TypeError):
-        kernels.gram_bounds(data[::2], cp.zeros(2, dtype=cp.uint32), stream)
-    with pytest.raises(TypeError):
-        kernels.gram_bounds(data, cp.zeros(2, dtype=cp.uint64), stream)
+    for values, dtype in [(data[::2], cp.uint32), (data, cp.uint64)]:
+        with pytest.raises(TypeError):
+            kernels.gram_bounds(values, cp.zeros(2, dtype=dtype), stream)
 
     planes = cp.empty(2 * 32 * 64 + 1, dtype=cp.uint16)[1:].reshape(2, 32, 64)
     tile = cp.ones((2, 2), dtype=cp.float32)
@@ -251,8 +251,6 @@ def test_pca_bindings_reject_temporary_buffers():
 
 
 def test_sparse_pca_empty_kernel_inputs():
-    from rapids_singlecell._cuda import _spca_cuda as kernels
-
     ptr = cp.zeros(1, dtype=cp.int32)
     cols = cp.empty(0, dtype=cp.int32)
     data = cp.empty(0, dtype=cp.float32)
@@ -260,9 +258,8 @@ def test_sparse_pca_empty_kernel_inputs():
     limits = cp.zeros(2, dtype=cp.uint32)
     kernels.gram_bounds(data, limits, stream)
     cp.testing.assert_array_equal(limits, [0, 0])
-    gram = cp.full((2, 2), cp.nan, dtype=cp.float32)
     for bits in (-1, 0, 41, 64):
-        gram.fill(cp.nan)
+        gram = cp.full((2, 2), cp.nan, dtype=cp.float32)
         kernels.ordered_gram(
             ptr, cols, data, cp.empty((1, 1), cp.uint64), cp.empty((1, 48), cp.uint8), gram, 0, bits, stream
         )
@@ -272,8 +269,6 @@ def test_sparse_pca_empty_kernel_inputs():
 
 
 def test_tiled_pca_csr_centering():
-    from rapids_singlecell._cuda import _spca_cuda
-
     rng = np.random.default_rng(7)
     # Cross two 512-column histogram boundaries, with empty rows in every block.
     dense = rng.integers(-8, 9, size=(73, 1025)).astype(np.float32)
@@ -283,20 +278,18 @@ def test_tiled_pca_csr_centering():
     x.sort_indices()
     partial = cp.empty((3, x.shape[1]), dtype=cp.float64)
     stream = cp.cuda.get_current_stream().ptr
-    _spca_cuda.pca_column_sums(x.indptr, x.indices, x.data, partial, stream)
+    kernels.pca_column_sums(x.indptr, x.indices, x.data, partial, stream)
     total = partial.sum(axis=0)
     np.testing.assert_array_equal(total.get(), dense.sum(axis=0, dtype=np.float64))
 
     mean = total / len(dense)
     tile = cp.empty((17, x.shape[1]), dtype=x.dtype)
-    _spca_cuda.pca_center_csr(x.indptr[11:29], x.indices, x.data, mean, tile, stream)
+    kernels.pca_center_csr(x.indptr[11:29], x.indices, x.data, mean, tile, stream)
     expected = dense[11:28] - dense.mean(axis=0, dtype=np.float64)
     np.testing.assert_array_equal(tile.get(), expected.astype(x.dtype))
 
 
 def test_unsorted_csr_without_duplicates(monkeypatch):
-    from rapids_singlecell.preprocessing._sparse_pca import _helper
-
     monkeypatch.setattr(_helper, "_CSR_SORT_BATCH_NNZ", 8)
     n_cols = 29  # One row exceeds the batch target.
     indices = np.r_[np.arange(n_cols)[::-1], 4, 1, 3].astype(np.int32)
@@ -314,8 +307,6 @@ def test_unsorted_csr_without_duplicates(monkeypatch):
 
 @pytest.mark.parametrize("column_offset", [0, 2**31])
 def test_tiled_pca_csr_duplicates(column_offset, monkeypatch):
-    from rapids_singlecell.preprocessing._sparse_pca import _helper
-
     monkeypatch.setattr(_helper, "_CSR_SORT_BATCH_NNZ", 5)
     # Row 0 requires FP64 accumulation. Row 2 must cancel the large pair before adding 1.
     values = cp.asarray([2**30, 4, 1, 3, -(2**30), 0.125, 2**60, 0.125, -(2**60), 1], dtype=cp.float32)
@@ -336,19 +327,15 @@ def test_tiled_pca_csr_duplicates(column_offset, monkeypatch):
 
 @pytest.mark.parametrize(("dtype", "index_dtype", "pcs"), [(np.float32, cp.int32, 1), (np.float64, cp.int64, 17)])
 def test_sparse_pca_fixed_projection(dtype, index_dtype, pcs):
-    from rapids_singlecell.preprocessing._sparse_pca._sparse_pca import CovariancePCA
-
     rng = np.random.default_rng(81)
     x = rng.normal(size=(257, 513)).astype(dtype)
     x[rng.random(x.shape) < 0.95] = 0
     x[::13] = 0
     x[1] = rng.normal(size=x.shape[1])
-    gpu = cusparse.csr_matrix(sparse.csr_matrix(x))
-    gpu.indices = gpu.indices.astype(index_dtype)
-    gpu.indptr = gpu.indptr.astype(index_dtype)
+    gpu = _gpu_csr(sparse.csr_matrix(x), index_dtype)
     weights = rng.normal(size=(x.shape[1], pcs)).astype(dtype)
     mean = x.mean(axis=0, dtype=np.float64).astype(dtype)
-    pca = CovariancePCA(n_components=pcs)
+    pca = _sparse_pca.CovariancePCA(n_components=pcs)
     pca.mean_, pca.components_ = cp.asarray(mean), cp.asarray(weights.T)
     scores = pca._transform_cupy(gpu)
     np.testing.assert_array_equal(scores, pca._transform_cupy(gpu))
@@ -357,9 +344,23 @@ def test_sparse_pca_fixed_projection(dtype, index_dtype, pcs):
     )
 
 
-def test_tensorcore_gram_small_slabs_and_cancellation():
-    from rapids_singlecell._cuda import _spca_cuda
+def _tensor_gram(x, *, split=1):
+    rows, cols = x.shape
+    planes = cp.empty((2, (rows + 31) // 32 * 32, (cols + 63) // 64 * 64), dtype=cp.uint16)
+    ranges = cp.empty((2, cols), dtype=cp.uint32)
+    tiles = cp.split(cp.asarray(x), split)
 
+    results = []
+    for _ in range(2):
+        gram = cp.zeros((cols, cols), dtype=cp.float64)
+        for tile in tiles:
+            kernels.gram_tensorcore(tile, planes, ranges, gram, cp.cuda.get_current_stream().ptr)
+        results.append(gram.get())
+    np.testing.assert_array_equal(*results)
+    return results[0]
+
+
+def test_tensorcore_gram_small_slabs_and_cancellation():
     x = np.tile(np.array([[3.75], [-3.75]], dtype=np.float32), (2048, 3))
     x[:32] = np.tile([[16384], [-16384]], (16, 3))
     # The first feature's small slabs each contribute less than half an ULP
@@ -367,50 +368,27 @@ def test_tensorcore_gram_small_slabs_and_cancellation():
     x[-32:, 1] = x[:32, 1]
     x[-32:, 2] = -x[:32, 2]
     reference = x.astype(np.float64)
-    planes = cp.empty((2, 4096, 64), dtype=cp.uint16)
-    ranges = cp.empty((2, 3), dtype=cp.uint32)
-    gram = cp.zeros((3, 3), dtype=cp.float64)
-    _spca_cuda.gram_tensorcore(cp.asarray(x), planes, ranges, gram, cp.cuda.get_current_stream().ptr)
-    np.testing.assert_array_equal(gram.get(), np.triu(reference.T @ reference))
+    np.testing.assert_array_equal(_tensor_gram(x), np.triu(reference.T @ reference))
 
 
 @pytest.mark.parametrize("cols", [131, 513])
 def test_tensorcore_gram_partial_tiles_and_exceptional_features(cols):
-    from rapids_singlecell._cuda import _spca_cuda
-
     rng = np.random.default_rng(8)
     # Odd dimensions, a zero column, and two wide-range columns in different panels.
     x = rng.standard_normal((113, cols)).astype(np.float32)
     x[:, [0, 64, 130]] = 0
     x[:, 129] = np.finfo(np.float32).smallest_subnormal
-    x[0, 0] = 2.0**66
-    x[1, 0] = 2.0**-45
-    x[1, 64] = 1
-    x[2, 64] = -(2.0**80)
-    # The only overlap between the last two columns is below the high plane's range.
-    x[:, 127:129] = 0
-    x[[0, 1], 127] = [2.0**35, -(2.0**35)]
-    x[[2, 3], 128] = [2.0**35, -(2.0**35)]
-    x[4:6, 127:129] = [[1, 1], [-1, -1]]
-    x[:, 65:67] = 0
-    x[[0, 1], 65] = [2.0**26, -(2.0**26)]
-    x[[2, 3], 66] = [2.0**26, -(2.0**26)]
-    x[4:6, 65:67] = [[1.13, 1.13], [-1.13, -1.13]]
+    x[:2, 0] = [2.0**66, 2.0**-45]
+    x[1:3, 64] = [1, -(2.0**80)]
+    # Only small values overlap, including one pair below the high plane's range.
+    for col, large, small in [(127, 2.0**35, 1.0), (65, 2.0**26, 1.13)]:
+        pair = x[:, col : col + 2]
+        pair.fill(0)
+        pair[:2, 0] = pair[2:4, 1] = [large, -large]
+        pair[4:6] = [[small], [-small]]
     reference = x.astype(np.float64).T @ x.astype(np.float64)
-    gpu_x = cp.asarray(x)
-    planes = cp.empty((2, 128, (cols + 63) // 64 * 64), dtype=cp.uint16)
-    ranges = cp.empty((2, x.shape[1]), dtype=cp.uint32)
-    stream = cp.cuda.get_current_stream().ptr
-
-    def run():
-        gram = cp.zeros(reference.shape, dtype=cp.float64)
-        # Reuse the same workspace for a smaller final tile.
-        for tile in (gpu_x[:101], gpu_x[101:]):
-            _spca_cuda.gram_tensorcore(tile, planes, ranges, gram, stream)
-        return gram.get()
-
-    actual = run()
-    np.testing.assert_array_equal(actual, run())
+    # Reuse the same workspace for a smaller final tile.
+    actual = _tensor_gram(x, split=[101])
     np.testing.assert_array_equal(actual[[0, 127], [64, 128]], [2.0**-45, 2.0])
     np.testing.assert_allclose(actual[65, 66], reference[65, 66], rtol=2e-6)
     scale = np.sqrt(reference.diagonal())
@@ -419,21 +397,16 @@ def test_tensorcore_gram_partial_tiles_and_exceptional_features(cols):
 
 
 @pytest.mark.parametrize(
-    ("dtype", "exponent", "two_bins"), [(np.float32, 3, False), (np.float32, 12, True), (np.float64, 12, True)]
+    ("dtype", "exponent", "bits"),
+    [(np.float32, 3, 0), (np.float32, 12, 52), (np.float32, 20, 52), (np.float64, 12, 52)],
 )
-def test_sparse_gram_exact_products(dtype, exponent, two_bins):
-    import math
-
-    from rapids_singlecell.preprocessing._sparse_pca._ordered import _gram_parameters, _ordered_gram
-
+def test_sparse_gram_exact_products(dtype, exponent, bits):
     big, small = 2.0**exponent, 2.0**-exponent
     # The cross term cancels to a value much smaller than either large product.
     near = np.nextafter(dtype(1), dtype(2))
     x = np.array([[big, big], [small, small], [big, -big], [near, near], [near, -near]], dtype=dtype)
     gpu_x = cusparse.csr_matrix(cp.asarray(x))
-    bits = _gram_parameters(gpu_x).bits
-    assert bits >= 0
-    assert bool(bits) == two_bins
+    assert _gram_parameters(gpu_x).bits == bits
     reference = np.zeros((2, 2), dtype=dtype)
     for i, j in zip(*np.triu_indices(2), strict=True):
         reference[i, j] = math.fsum(x[:, i] * x[:, j])
@@ -443,8 +416,6 @@ def test_sparse_gram_exact_products(dtype, exponent, two_bins):
 
 @pytest.mark.parametrize("extra", [0, 1])
 def test_sparse_gram_carry_rounding(extra):
-    from rapids_singlecell.preprocessing._sparse_pca._ordered import _gram_parameters, _ordered_gram
-
     # Integer carries and borrows leave 256 plus a half ULP (or just above).
     count = 128 + extra
     near = np.nextafter(1.0, 2.0)
@@ -456,21 +427,23 @@ def test_sparse_gram_carry_rounding(extra):
     assert _ordered_gram(gpu_x[::-1].copy())[0, 1].item() == expected
 
 
-def test_sparse_gram_cancellation_across_integer_words():
-    from rapids_singlecell.preprocessing._sparse_pca._ordered import _ordered_gram
+def test_sparse_gram_full_batch_carry():
+    # A full batch in a single part nearly fills both signed accumulators.
+    n = 32768
+    a = np.nextafter(32.0, 0.0)
+    data = cp.tile(cp.asarray([a, -a, 0.5]), n)
+    x = cusparse.csr_matrix((data, cp.tile(cp.arange(3), n), cp.arange(0, data.size + 1, 3)), shape=(n, 2048))
+    assert _gram_parameters(x).bits == 64
+    assert _ordered_gram(x)[0, 1].item() == -(a * a) * n
 
+
+def test_sparse_gram_cancellation_across_integer_words():
     big, small = 1.5 * 2**13, 2.0**-14
     # The two large squares cancel. Only one ULP of small**2 survives.
-    x = np.array(
-        [
-            [big, big],
-            [2 * small, 2 * small],
-            [small, np.nextafter(small, np.inf)],
-            [small, -small],
-            [2 * small, -2 * small],
-            [big, -big],
-        ]
-    )
+    magnitudes = [big, 2 * small, small, small, 2 * small, big]
+    x = np.column_stack((magnitudes, magnitudes))
+    x[2, 1] = np.nextafter(small, np.inf)
+    x[3:, 1] *= -1
     for rows in (x, x[::-1]):
         gram = _ordered_gram(cusparse.csr_matrix(cp.asarray(rows)))
         assert gram[0, 1].item() == 2.0**-80
@@ -478,8 +451,6 @@ def test_sparse_gram_cancellation_across_integer_words():
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_sparse_gram_subnormal_sum(dtype):
-    from rapids_singlecell.preprocessing._sparse_pca._ordered import _ordered_gram
-
     info = np.finfo(dtype)
     value = dtype(2.0 ** (info.minexp // 2))
     larger = np.nextafter(value, dtype(np.inf))
@@ -491,18 +462,13 @@ def test_sparse_gram_subnormal_sum(dtype):
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_sparse_gram_wide_range(dtype):
-    from rapids_singlecell.preprocessing._sparse_pca._ordered import _gram_parameters, _ordered_gram
-
     # The only overlapping values in the two columns have a tiny product.
     x = np.array([[2.0**40, 0], [0, -(2.0**40)], [2.0**-40, -(2.0**-40)]], dtype=dtype)
-    gpu_x = cusparse.csr_matrix(cp.asarray(x))
-    assert _gram_parameters(gpu_x).bits == -1
     expected = np.triu(x.T @ x)
-    np.testing.assert_array_equal(_ordered_gram(gpu_x).get(), expected)
-    gpu_x.indices = gpu_x.indices.astype(cp.int64)
-    np.testing.assert_array_equal(_ordered_gram(gpu_x).get(), expected)
-    gpu_x.indptr = gpu_x.indptr.astype(cp.int64)
-    np.testing.assert_array_equal(_ordered_gram(gpu_x).get(), expected)
+    for ptr_dtype, index_dtype in [(cp.int32, cp.int32), *_MIXED_INDICES, (cp.int64, cp.int64)]:
+        gpu_x = _gpu_csr(cp.asarray(x), ptr_dtype, index_dtype)
+        assert _gram_parameters(gpu_x).bits == -1
+        np.testing.assert_array_equal(_ordered_gram(gpu_x).get(), expected)
     # The integer conversion must also exclude a product overflowing the input dtype.
     limit = 2.0 ** (np.finfo(dtype).maxexp // 2)
     overflowing = cusparse.csr_matrix(cp.asarray([[limit, 0], [0, 1]], dtype=dtype))
@@ -515,9 +481,6 @@ def test_sparse_gram_wide_range(dtype):
     [(np.float32, cp.int32, 32), (np.float32, cp.int64, 128), (np.float64, cp.int32, 128), (np.float64, cp.int64, 128)],
 )
 def test_sparse_gram_csr_fallback(dtype, index_dtype, stride):
-    from rapids_singlecell._cuda import _spca_cuda as kernels
-    from rapids_singlecell.preprocessing._sparse_pca._ordered import _gram_parameters, _ordered_gram
-
     rng = np.random.default_rng(17)
     # Long, short and empty rows, including products across the 2048-column panel boundary.
     x = np.zeros((137, 2051), dtype=dtype)
@@ -527,9 +490,7 @@ def test_sparse_gram_csr_fallback(dtype, index_dtype, stride):
     x[::7] = 0
     x[1, 0], x[2, -1] = 2.0**40, 2.0**-40
     host = sparse.csr_matrix(x)
-    gpu = cusparse.csr_matrix(host)
-    gpu.indices = gpu.indices.astype(index_dtype, copy=False)
-    gpu.indptr = gpu.indptr.astype(index_dtype, copy=False)
+    gpu = _gpu_csr(host, index_dtype)
     assert _gram_parameters(gpu).bits == -1
 
     with patch.object(cusparse.csr_matrix, "tocsc", side_effect=AssertionError("expected direct CSR accumulation")):
@@ -571,14 +532,12 @@ def test_dense_solver_dispatch(solver):
     ],
 )
 def test_centered_csr_density_cutoff(dtype, tensor_gram, n_cols, direct_nnz):
-    from rapids_singlecell.preprocessing._sparse_pca import _sparse_pca as solver
-
     x = np.zeros((25, n_cols), dtype=dtype)
     x.flat[:direct_nnz] = 1
-    with patch.object(solver, "_use_tensor_gram", return_value=tensor_gram):
+    with patch.object(_sparse_pca, "_use_tensor_gram", return_value=tensor_gram):
         for extra in (0, 1):
             x.flat[direct_nnz] = extra
-            model = solver.CovariancePCA(n_components=2)
+            model = _sparse_pca.CovariancePCA(n_components=2)
             model.fit_transform(cusparse.csr_matrix(cp.asarray(x)))
             assert model._project_centered_tiles == bool(extra)
 
@@ -606,10 +565,18 @@ def test_covariance_pca(dtype, use_csr):
         X += 2**20  # Center before forming the dense Gram matrix to avoid cancellation.
         x = cp.asfortranarray(cp.asarray(X))
     adata = AnnData(x)
-    rsc.pp.pca(adata, n_comps=4, svd_solver="covariance_eigh", dtype=dtype)
-    scores, axes = adata.obsm["X_pca"], adata.varm["PCs"].T
-    ratios, variances = adata.uns["pca"]["variance_ratio"], adata.uns["pca"]["variance"]
-    assert adata.uns["pca"]["params"] == {"zero_center": True, "mask_var": None}
+
+    def run():
+        rsc.pp.pca(adata, n_comps=4, svd_solver="covariance_eigh", dtype=dtype)
+        info = adata.uns["pca"]
+        assert info["params"] == {"zero_center": True, "mask_var": None}
+        return adata.obsm["X_pca"], adata.varm["PCs"].T, info["variance_ratio"], info["variance"]
+
+    result = run()
+    scores, axes, ratios, variances = result
+    assert all(a.dtype == dtype for a in result)
+    if dtype == np.float32:
+        _assert_repeatable(result, run())
     data = X.astype(np.float64) - X[0].astype(np.float64)
     centered = data - data.mean(axis=0)
     _, singular, vt = np.linalg.svd(centered, full_matrices=False)
@@ -622,47 +589,26 @@ def test_covariance_pca(dtype, use_csr):
     np.testing.assert_allclose(scores * signs, centered @ vt[:4].T, atol=10 * tol, rtol=tol)
     np.testing.assert_allclose(ratios, energy[:4] / energy.sum(), rtol=tol)
     np.testing.assert_allclose(variances, energy[:4] / (len(X) if use_csr else len(X) - 1), rtol=tol)
-    assert all(a.dtype == dtype for a in (scores, axes, variances, ratios))
-    if dtype == np.float32:
-        rsc.pp.pca(adata, n_comps=4, svd_solver="covariance_eigh", dtype=dtype)
-        for first, second in zip(
-            (scores, axes, variances, ratios),
-            (
-                adata.obsm["X_pca"],
-                adata.varm["PCs"].T,
-                adata.uns["pca"]["variance"],
-                adata.uns["pca"]["variance_ratio"],
-            ),
-            strict=True,
-        ):
-            np.testing.assert_array_equal(first, second)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_sparse_covariance_large_offset(dtype):
-    from rapids_singlecell.preprocessing._sparse_pca import _sparse_pca as solver
-
     rng = np.random.default_rng(18)
     X = np.zeros((103, 3), dtype=dtype)
     X[:, 0] = (2**20 if dtype == np.float32 else 2**40) + rng.choice([-0.125, 0.0, 0.25], len(X))
     # Stay below 40% occupancy so cancellation triggers the centered retry.
     X[::12, 1] = 2
     X[::13, 2] = -4
-    x = cusparse.csr_matrix(cp.asarray(X))
-    x.indices = x.indices.astype(cp.int64)
-    x.indptr = x.indptr.astype(cp.int64)
+    x = _gpu_csr(cp.asarray(X), cp.int64)
     with (
-        patch.object(solver, "_ordered_gram", wraps=solver._ordered_gram) as direct,
-        patch.object(solver, "_centered_covariance", wraps=solver._centered_covariance) as tiled,
+        patch.object(_sparse_pca, "_ordered_gram", wraps=_ordered_gram) as direct,
+        patch.object(_sparse_pca, "_centered_covariance", wraps=_sparse_pca._centered_covariance) as tiled,
     ):
-        scores, axes, _, variance = _covariance_pca(x, n_comps=3)
+        result = _covariance_pca(x, n_comps=3)
     direct.assert_called_once()
     tiled.assert_called_once()
-    centered = X.astype(np.float64) - X.mean(axis=0, dtype=np.float64)
-    expected_variance = np.linalg.svd(centered, compute_uv=False) ** 2 / len(X)
     tol = 2e-5 if dtype == np.float32 else 1e-10
-    np.testing.assert_allclose(variance, expected_variance, rtol=tol)
-    np.testing.assert_allclose(scores, centered @ axes.T, rtol=tol, atol=tol)
+    _check_covariance(result, X - X.mean(axis=0, dtype=np.float64), len(X), n_comps=3, tol=tol, atol=tol)
 
 
 def test_sparse_covariance_fp32_fallback_leading_component():
@@ -839,28 +785,22 @@ def test_covariance_empty_column_vs_zero_mean(center):
         _covariance_pca(sparse.hstack([x, np.zeros((3, 1))], format="csr"), n_comps=1, zero_center=center)
 
 
-@pytest.mark.parametrize(("use_csr", "center"), [(False, True), (True, True), (True, False)])
-def test_covariance_leading_eigenpairs(use_csr, center):
+@_COVARIANCE_CASES
+def test_covariance_leading_eigenpairs(use_csr, zero_center):
     rng = np.random.default_rng(895)
     x = rng.standard_normal((64, 1025))
     if use_csr:
         x[rng.random(x.shape) > 0.18] = 0
         x[0] = 1  # Every column must have an entry.
-    reference = x - x.mean(axis=0) if center else x
-    divisor = len(x) if use_csr and center else len(x) - 1
-    # The small row Gram has the same nonzero spectrum as the wide covariance.
-    eigen = np.linalg.eigvalsh(reference @ reference.T / divisor)[::-1]
+    reference = x - x.mean(axis=0) if zero_center else x
+    divisor = len(x) if use_csr and zero_center else len(x) - 1
     with cp.cuda.Stream(non_blocking=True):
         data = cusparse.csr_matrix(cp.asarray(x)) if use_csr else cp.asarray(x)
-        first = _covariance_pca(data, n_comps=7, zero_center=center)
-        second = _covariance_pca(data, n_comps=7, zero_center=center)
-    for a, b in zip(first, second, strict=True):
-        np.testing.assert_array_equal(a, b)
-    scores, axes, ratio, variance = first
-    np.testing.assert_allclose(variance, eigen[:7], rtol=1e-11)
-    np.testing.assert_allclose(ratio, eigen[:7] / eigen.sum(), rtol=1e-11)
+        first = _covariance_pca(data, n_comps=7, zero_center=zero_center)
+        _assert_repeatable(first, _covariance_pca(data, n_comps=7, zero_center=zero_center))
+    _check_covariance(first, reference, divisor, n_comps=7)
+    scores, axes, _, variance = first
     np.testing.assert_allclose(axes @ axes.T, np.eye(7), atol=1e-12)
-    np.testing.assert_allclose(scores, reference @ axes.T, atol=1e-12)
     np.testing.assert_allclose(reference.T @ scores / divisor, axes.T * variance, atol=1e-11)
 
 
@@ -916,13 +856,9 @@ def test_uncentered_csr_subnormal_variance(dtype, exponent):
     np.testing.assert_allclose(ratio, [1.0], rtol=1e-5)
 
 
-@pytest.mark.parametrize(
-    ("use_csr", "zero_center"), [(False, True), (True, True), (True, False)], ids=["dense", "csr", "uncentered-csr"]
-)
+@_COVARIANCE_CASES
 @pytest.mark.parametrize(("dtype", "magnitude", "tol"), [(np.float32, 2.0**60, 1e-6), (np.float64, 2.0**507, 1e-12)])
 def test_native_covariance_overflow_before_normalization(use_csr, zero_center, dtype, magnitude, tol):
-    from cupy._core import _routines_linalg
-
     n = 4096
     x = np.tile(np.array([[1, 1], [-1, 1], [1, -1], [-1, -1]], dtype=dtype), (n // 4, 1))
     x[:, 0] *= magnitude

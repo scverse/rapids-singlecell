@@ -55,8 +55,9 @@ class CovariancePCA:
         self._project_centered_tiles = False
         self.n_components_ = min(x.shape) if self.n_components is None else self.n_components
         shift = 0
-        if isinstance(x, DaskArray):
-            covariance, self.mean_ = _cov_dask(x, self.zero_center)
+        distributed = isinstance(x, DaskArray)
+        if distributed:
+            covariance, self.mean_ = self._cov_dask(x)
         elif isinstance(x, csr_matrix) and not self.zero_center:
             if x.shape[0] < 2:
                 raise ValueError("Uncentered PCA requires at least two rows to compute explained variance.")
@@ -67,14 +68,12 @@ class CovariancePCA:
         else:
             covariance = self._covariance(x)
 
-        values, self.components_, diagonal = _eigenpairs(
-            covariance, self.n_components_, in_memory=not isinstance(x, DaskArray)
-        )
+        values, self.components_, diagonal = _eigenpairs(covariance, self.n_components_, in_memory=not distributed)
         del covariance
         if isinstance(x, cp.ndarray):
             pivot = cp.abs(self.components_).argmax(axis=1)
             self.components_ *= cp.where(self.components_[cp.arange(len(pivot)), pivot] < 0, -1, 1)[:, None]
-        scores = self._transform_dask(x) if isinstance(x, DaskArray) else self._transform_cupy(x)
+        scores = self._transform_dask(x) if distributed else self._transform_cupy(x)
         self.components_ = self.components_.get()
         # Covariance is positive semidefinite. Discard negative roundoff and
         # scale by a power of two so neither the sum nor the trace overflows.
@@ -121,25 +120,17 @@ class CovariancePCA:
     def _transform_cupy(self, X):
         if X.shape[1] != self.components_.shape[1]:
             raise ValueError("PCA input and loadings have different numbers of features")
+        pcs = len(self.components_)
+        scores = cp.empty((X.shape[0], pcs), dtype=X.dtype)
         if self._project_centered_tiles:
-            scores = cp.empty((X.shape[0], len(self.components_)), dtype=X.dtype)
             for start, tile in _centered_tiles(X, self.mean_):
                 cp.matmul(tile, self.components_.T, out=scores[start : start + len(tile)])
-            return scores.get()
-        dtype = cp.result_type(X.dtype, self.components_.dtype)
-        weights = cp.ascontiguousarray(self.components_.T, dtype=dtype)
-        pcs = weights.shape[1]
-        offset = self.mean_.astype(dtype, copy=False) @ weights if self.zero_center else cp.zeros(pcs, dtype=dtype)
-        scores = cp.empty((X.shape[0], pcs), dtype=dtype)
-        _spca.pca_project_csr(
-            X.indptr,
-            X.indices,
-            X.data.astype(dtype, copy=False),
-            weights,
-            offset,
-            scores,
-            cp.cuda.get_current_stream().ptr,
-        )
+        else:
+            weights = cp.ascontiguousarray(self.components_.T)
+            offset = self.mean_.astype(X.dtype, copy=False) @ weights if self.zero_center else cp.zeros(pcs, X.dtype)
+            _spca.pca_project_csr(
+                X.indptr, X.indices, X.data, weights, offset, scores, cp.cuda.get_current_stream().ptr
+            )
         return scores.get()
 
     def _transform_dask(self, X: DaskArray) -> DaskArray:
@@ -167,47 +158,46 @@ class CovariancePCA:
 
         return X_pca
 
+    def _cov_dask(self, x: DaskArray):
+        n_cols = x.shape[1]
+        if isinstance(x._meta, csr_matrix):
+            # Gram matrix for CSR matrix
+            def __gram_block(x_part):
+                gram_matrix = cp.zeros((n_cols, n_cols), dtype=x.dtype)
 
-def _cov_dask(x, zero_center):
-    n_cols = x.shape[1]
-    if isinstance(x._meta, csr_matrix):
-        # Gram matrix for CSR matrix
-        def __gram_block(x_part):
-            gram_matrix = cp.zeros((n_cols, n_cols), dtype=x.dtype)
+                _spca.gram_csr_upper(
+                    x_part.indptr,
+                    x_part.indices,
+                    x_part.data,
+                    nrows=x_part.shape[0],
+                    ncols=n_cols,
+                    out=gram_matrix,
+                    stream=cp.cuda.get_current_stream().ptr,
+                )
+                return gram_matrix[None, ...]  # need new axis for summing
+        else:
+            # Gram matrix for DaskArray of CuPy NDArray
+            def __gram_block(x_part):
+                gram_matrix = x_part.T.dot(x_part)
+                return gram_matrix[None, ...]
 
-            _spca.gram_csr_upper(
-                x_part.indptr,
-                x_part.indices,
-                x_part.data,
-                nrows=x_part.shape[0],
-                ncols=n_cols,
-                out=gram_matrix,
-                stream=cp.cuda.get_current_stream().ptr,
-            )
-            return gram_matrix[None, ...]  # need new axis for summing
-    else:
-        # Gram matrix for DaskArray of CuPy NDArray
-        def __gram_block(x_part):
-            gram_matrix = x_part.T.dot(x_part)
-            return gram_matrix[None, ...]
-
-    n_blocks = x.blocks.size
-    gram_matrix = x.map_blocks(
-        __gram_block,
-        new_axis=(1,),
-        chunks=((1,) * n_blocks, (x.shape[1],), (x.shape[1],)),
-        meta=cp.array([]),
-        dtype=x.dtype,
-    ).sum(axis=0)
-    if zero_center:
-        mean, _ = _get_mean_var(x, axis=0)
-        gram_matrix, mean = dask.compute(gram_matrix, mean)
-        mean = mean.astype(x.dtype)
-    else:
-        gram_matrix, mean = gram_matrix.compute(), None
-    if isinstance(x._meta, csr_matrix):
-        gram_matrix = _copy_gram(gram_matrix, n_cols)
-    if zero_center:
-        gram_matrix *= 1 / x.shape[0]
-        gram_matrix = _compute_cov(gram_matrix, gram_matrix, mean)
-    return gram_matrix, mean
+        n_blocks = x.blocks.size
+        gram_matrix = x.map_blocks(
+            __gram_block,
+            new_axis=(1,),
+            chunks=((1,) * n_blocks, (x.shape[1],), (x.shape[1],)),
+            meta=cp.array([]),
+            dtype=x.dtype,
+        ).sum(axis=0)
+        if self.zero_center:
+            mean, _ = _get_mean_var(x, axis=0)
+            gram_matrix, mean = dask.compute(gram_matrix, mean)
+            mean = mean.astype(x.dtype)
+        else:
+            gram_matrix, mean = gram_matrix.compute(), None
+        if isinstance(x._meta, csr_matrix):
+            gram_matrix = _copy_gram(gram_matrix, n_cols)
+        if self.zero_center:
+            gram_matrix *= 1 / x.shape[0]
+            gram_matrix = _compute_cov(gram_matrix, gram_matrix, mean)
+        return gram_matrix, mean

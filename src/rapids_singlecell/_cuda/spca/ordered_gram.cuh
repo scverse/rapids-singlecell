@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cub/thread/thread_search.cuh>
+
 #include <cmath>
 #include <type_traits>
 
@@ -7,6 +9,16 @@ namespace ordered_gram {
 using Word = unsigned long long;
 constexpr int width = 256;
 constexpr int warps = 8;
+
+template <typename T>
+__device__ auto raw_bits(T value) {
+    if constexpr (sizeof(T) == 4)
+        return __float_as_uint(value);
+    else
+        return Word(__double_as_longlong(value));
+}
+template <typename T>
+constexpr int fraction = sizeof(T) == 4 ? 23 : 52;
 
 // The maximum exponent and inverted minimum exponent share a zero initializer.
 template <typename T>
@@ -17,11 +29,8 @@ __global__ void bounds(const T* data, size_t n, unsigned* out) {
          k += size_t(gridDim.x) * blockDim.x) {
         T v = data[k];
         if (!v) continue;
-        unsigned e;
-        if constexpr (sizeof(T) == 4)
-            e = (__float_as_uint(v) >> 23) & mask;
-        else
-            e = (__double_as_longlong(v) >> 52) & mask;
+        auto raw = raw_bits(v);
+        unsigned e = mask & (raw >> fraction<T>);
         hi = max(hi, e);
         inverse = max(inverse, mask - e);
     }
@@ -44,27 +53,29 @@ __global__ void group_index(const I* ptr, const I* cols, size_t rows,
     if (row >= rows) return;
     I start = ptr[row], end = ptr[row + 1];
     for (int g = threadIdx.x; g < groups; g += 32) {
-        I left = start, right = end;
-        while (left < right) {
-            I mid = left + (right - left) / 2;
-            if (cols[mid] / 32 < g)
-                left = mid + 1;
-            else
-                right = mid;
-        }
-        I first = left;
+        I first = cub::LowerBound(cols + start, end - start, I(g * 32));
         unsigned mask = 0;
-        for (; left < end && cols[left] / 32 == g; ++left)
-            mask |= 1u << (cols[left] % 32);
-        bounds[size_t(g) * rows + row] = (Word(first - start) << 32) | mask;
+        for (I i = start + first; i < end && cols[i] / 32 == g; ++i)
+            mask |= 1u << (cols[i] % 32);
+        bounds[size_t(g) * rows + row] = (Word(first) << 32) | mask;
     }
 }
 
 // A 64-bit product splits into 48 low bits and at most 16 high bits.
-// Each warp sees at most 4,096 rows per batch, so both local sums fit.
+// With at most 32,768 rows per batch, the block sums fit in signed
+// 64 and 32 bits respectively, even when all products have the same sign.
 enum Mode { floating, one_word, split48, split };
 
-__device__ size_t upper_offset(size_t row, size_t p) {
+// Shared memory uses two narrow bins for wide products. Combine them
+// before writing a partial sum so later batches add the full integer.
+template <Mode mode, typename T>
+using Partial = std::conditional_t<
+    mode == floating, T,
+    std::conditional_t<mode == one_word, long long, __int128>>;
+
+template <Mode mode>
+__device__ size_t row_offset(size_t row, size_t p) {
+    if constexpr (mode == floating) return row * p;
     return row * p - row * (row + 1) / 2;
 }
 
@@ -73,42 +84,35 @@ __device__ Word shift_mantissa(Word m, int shift) {
     return shift < 0 ? m >> -shift : m << shift;
 }
 
+// _gram_parameters keeps every nonzero product normal. The implicit
+// leading bit is clear only for positive or negative zero.
 template <typename T>
 __device__ Word mantissa(T v, int unit, int& shift, bool& negative) {
-    if constexpr (sizeof(T) == 4) {
-        unsigned raw = __float_as_uint(v);
-        negative = raw >> 31;
-        unsigned exponent = (raw >> 23) & 255;
-        shift = int(exponent) - (127 + 23) - unit;
-        return (raw << 1) == 0 ? 0 : (raw & 0x7fffff) | (1u << 23);
-    } else {
-        Word raw = __double_as_longlong(v);
-        negative = raw >> 63;
-        unsigned exponent = (raw >> 52) & 2047;
-        shift = int(exponent) - (1023 + 52) - unit;
-        // Every nonzero product here is normal. Reuse its exponent to
-        // clear the implicit bit for either sign of zero.
-        return (raw & ((Word(1) << 52) - 1)) | (Word(exponent != 0) << 52);
-    }
+    constexpr int bias = sizeof(T) == 4 ? 127 : 1023;
+    constexpr int f = fraction<T>;
+    auto raw = raw_bits(v);
+    negative = raw >> (8 * sizeof(T) - 1);
+    int exponent = (raw >> f) & (2 * bias + 1);
+    shift = exponent - bias - f - unit;
+    return (raw & ((Word(1) << f) - 1)) | (Word(exponent != 0) << f);
 }
 
 template <Mode mode, typename T, typename I>
 __global__ void product(const I* ptr, const I* col, const T* data,
                         const Word* index, int rows, unsigned char* storage,
-                        size_t triangle, int p, int unit, int bits,
+                        size_t entries, int p, int unit, int bits,
                         bool accumulate) {
-    using Low = std::conditional_t<mode == floating, T, Word>;
+    using Low = std::conditional_t<mode == floating, T, long long>;
     using High = std::conditional_t<mode == split48, int, long long>;
     extern __shared__ double scratch[];
+    auto* low_words = reinterpret_cast<Low(*)[width]>(scratch);
+    auto* high_words = reinterpret_cast<High(*)[width]>(low_words + warps);
     int anchor = blockIdx.x, panel = blockIdx.z * width;
     int low = max(anchor, panel), high = min(p, panel + width);
     if (low >= high) return;
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    auto* low_words = reinterpret_cast<Low*>(scratch);
-    auto* high_words = reinterpret_cast<High*>(low_words + warps * width);
-    Low* sums = low_words + warp * width;
-    High* high_sums = nullptr;
-    if constexpr (mode >= split48) high_sums = high_words + warp * width;
+    Low* sums = low_words[warp];
+    High* high_sums = mode >= split48 ? high_words[warp] : nullptr;
     for (int j = low + lane; j < high; j += 32) {
         sums[j - panel] = 0;
         if constexpr (mode >= split48) high_sums[j - panel] = 0;
@@ -156,62 +160,43 @@ __global__ void product(const I* ptr, const I* col, const T* data,
                     int shift;
                     bool negative;
                     Word m = mantissa(val, unit, shift, negative);
-                    // _gram_parameters bounds FP64 products to 113 bits,
-                    // so a nonzero 53-bit mantissa shifts left by 0..60.
-                    // Mask the irrelevant shift for zero. FP32 can exceed 63.
+                    // FP64 shifts at most 60 bits. FP32 can move entirely
+                    // into the upper word. Ignore the shift for zero.
                     Word magnitude = sizeof(T) == 8 ? m << (shift & 63)
                                                     : shift_mantissa(m, shift);
                     if constexpr (mode >= split48) {
-                        Word top;
-                        if constexpr (mode == split48)
-                            top = magnitude >> 48;
-                        else if constexpr (sizeof(T) == 8)
-                            top = shift < radix ? m >> ((radix - shift) & 63)
-                                                : m << ((shift - radix) & 63);
-                        else
-                            top = shift_mantissa(m, shift - radix);
+                        Word top = shift > radix ? m << ((shift - radix) & 63)
+                                                 : m >> ((radix - shift) & 63);
                         high_sums[j] += negative ? -High(top) : High(top);
                         magnitude &= (Word(1) << radix) - 1;
                     }
-                    sums[j] += negative ? -magnitude : magnitude;
+                    sums[j] += negative ? -Low(magnitude) : Low(magnitude);
                 }
             }
             __syncwarp();
         }
     }
     __syncthreads();
-    auto* partial = reinterpret_cast<Low*>(storage);
-    size_t base =
-        mode == floating ? size_t(anchor) * p : upper_offset(anchor, p);
-    size_t entries = mode == floating ? size_t(p) * p : triangle;
+    auto* partial = reinterpret_cast<Partial<mode, T>*>(storage);
+    size_t base = row_offset<mode>(anchor, p);
     for (int j = low + threadIdx.x; j < high; j += blockDim.x) {
         size_t at = part * entries + base + j;
-        if constexpr (mode < split48) {
-            Low sum = 0;
+        Low lo = 0;
+        High hi = 0;
 #pragma unroll
-            for (int w = 0; w < warps; ++w)
-                sum += low_words[w * width + j - panel];
-            partial[at] = accumulate ? partial[at] + sum : sum;
-        } else {
-            auto* upper = partial + gridDim.y * triangle;
-            __int128 sum = 0;
-            if (accumulate)
-                sum = __int128((long long)upper[at]) * (__int128(1) << 64) +
-                      partial[at];
-#pragma unroll
-            for (int w = 0; w < warps; ++w) {
-                int i = w * width + j - panel;
-                sum += __int128(high_words[i]) * (__int128(1) << radix) +
-                       (long long)low_words[i];
-            }
-            partial[at] = Word(sum);
-            upper[at] = Word(sum >> 64);
+        for (int w = 0; w < warps; ++w) {
+            lo += low_words[w][j - panel];
+            if constexpr (mode >= split48) hi += high_words[w][j - panel];
         }
+        Partial<mode, T> sum = lo;
+        if constexpr (mode >= split48)
+            sum += __int128(hi) * (__int128(1) << radix);
+        partial[at] = accumulate ? partial[at] + sum : sum;
     }
 }
 
 template <Mode mode, typename T>
-__global__ void finish(const unsigned char* storage, T* out, size_t triangle,
+__global__ void finish(const unsigned char* storage, T* out, size_t entries,
                        int p, int parts, int unit) {
     size_t row = size_t(blockIdx.y) * blockDim.y + threadIdx.y;
     size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -219,25 +204,15 @@ __global__ void finish(const unsigned char* storage, T* out, size_t triangle,
     for (; row < size_t(p); row += size_t(gridDim.y) * blockDim.y) {
         T result = 0;
         if (row <= col) {
-            size_t j = upper_offset(row, p) + col;
-            if constexpr (mode == floating) {
-                auto* v = reinterpret_cast<const T*>(storage);
-                for (int part = 0; part < parts; part++)
-                    result += v[(size_t(part) * p + row) * p + col];
-            } else {
-                auto* v = reinterpret_cast<const Word*>(storage);
-                __int128 total = 0;
-                for (int part = 0; part < parts; part++) {
-                    size_t i = part * triangle + j;
-                    if constexpr (mode >= split48)
-                        total += __int128((long long)v[i + parts * triangle]) *
-                                     (__int128(1) << 64) +
-                                 v[i];
-                    else
-                        total += (long long)v[i];
-                }
+            auto* v = reinterpret_cast<const Partial<mode, T>*>(storage);
+            size_t i = row_offset<mode>(row, p) + col;
+            Partial<mode, T> total = 0;
+            for (int part = 0; part < parts; part++)
+                total += v[part * entries + i];
+            if constexpr (mode == floating)
+                result = total;
+            else
                 result = ldexp(T(total), unit);
-            }
         }
         out[row * p + col] = result;
     }
@@ -284,46 +259,41 @@ void bind(nb::module_& m) {
                 return;
             }
             int groups = (p - 1) / 32 + 1;
-            size_t triangle = size_t(p) * (p + size_t(1)) / 2;
-            size_t entries = bits < 0 ? size_t(p) * p : triangle;
+            size_t entries =
+                bits < 0 ? size_t(p) * p : size_t(p) * (p + size_t(1)) / 2;
             size_t item = bits < 0 ? sizeof(T) : (bits ? 16 : 8);
-            size_t alignment = bits < 0 ? alignof(T) : alignof(Word);
-            nb_require(((bits >= -1 && bits <= 52) || bits == 64) &&
-                           unit >= -4096 && unit <= 4096 && index.ndim() == 2 &&
-                           index.shape(0) == size_t(groups) &&
-                           index.shape(1) > 0 && index.shape(1) <= 32768 &&
-                           partial.ndim() == 2 && partial.shape(0) > 0 &&
-                           partial.shape(0) <= 8 &&
-                           reinterpret_cast<std::uintptr_t>(partial.data()) %
-                                   alignment ==
-                               0 &&
-                           partial.shape(1) / item == entries &&
-                           partial.shape(1) % item == 0,
-                       "ordered_gram: invalid mode or workspace");
+            nb_require(
+                ((bits >= -1 && bits <= 52) || bits == 64) && unit >= -4096 &&
+                    unit <= 4096 && index.ndim() == 2 &&
+                    index.shape(0) == size_t(groups) && index.shape(1) > 0 &&
+                    index.shape(1) <= 32768 && partial.ndim() == 2 &&
+                    partial.shape(0) > 0 && partial.shape(0) <= 8 &&
+                    reinterpret_cast<std::uintptr_t>(partial.data()) % item ==
+                        0 &&
+                    partial.shape(1) / item == entries &&
+                    partial.shape(1) % item == 0,
+                "ordered_gram: invalid mode or workspace");
             int chunk = index.shape(1), parts = partial.shape(0);
             auto launch = [&](auto kind) {
                 constexpr Mode mode = decltype(kind)::value;
-                int shared = warps * width *
-                             (mode == floating   ? sizeof(T)
-                              : mode == one_word ? 8
-                              : mode == split48  ? 12
-                                                 : 16);
                 for (size_t start = 0; start < n; start += chunk) {
                     int rows = min(size_t(chunk), n - start);
                     group_index<<<(rows + 7) / 8, dim3(32, 8), 0, s>>>(
                         ptr.data() + start, col.data(), size_t(rows), groups,
                         index.data());
                     CUDA_CHECK_LAST_ERROR(group_index);
+                    constexpr int bytes =
+                        mode == split48 ? 12 : sizeof(Partial<mode, T>);
                     product<mode><<<dim3(p, parts, (p - 1) / width + 1),
-                                    32 * warps, shared, s>>>(
+                                    32 * warps, bytes * warps * width, s>>>(
                         ptr.data() + start, col.data(), data.data(),
-                        index.data(), rows, partial.data(), triangle, p, unit,
+                        index.data(), rows, partial.data(), entries, p, unit,
                         bits, start != 0);
                     CUDA_CHECK_LAST_ERROR(product);
                 }
                 dim3 grid((p - 1) / 32 + 1, min((p - 1) / 8 + 1, 65535));
                 finish<mode><<<grid, dim3(32, 8), 0, s>>>(
-                    partial.data(), gram.data(), triangle, p, parts, unit);
+                    partial.data(), gram.data(), entries, p, parts, unit);
                 CUDA_CHECK_LAST_ERROR(finish);
             };
             if (bits < 0)

@@ -81,12 +81,8 @@ def _canonical_csr_rows(ptr, cols, data, out_cols, out_data):
 
 def _prepare_csr(X):
     """CuPy column slicing and the PCA kernels use contiguous buffers and a common index type."""
-    if (
-        X.indices.dtype == X.indptr.dtype
-        and X.indices.flags.c_contiguous
-        and X.indptr.flags.c_contiguous
-        and X.data.flags.c_contiguous
-    ):
+    arrays = X.indices, X.indptr, X.data
+    if X.indices.dtype == X.indptr.dtype and all(a.flags.c_contiguous for a in arrays):
         return X
     index_dtype = cp.promote_types(X.indices.dtype, X.indptr.dtype)
     X = copy(X)
@@ -108,8 +104,8 @@ def _canonical_csr(X):
     ends = cp.stack((cuts, X.indptr[cuts]), axis=1).get().tolist()
     ends.append((X.shape[0], nnz))
     result = copy(X)
-    result.indices = cp.empty(nnz, dtype=X.indices.dtype)
-    result.data = cp.empty(nnz, dtype=X.dtype)
+    result.indices = cp.empty_like(X.indices)
+    result.data = cp.empty_like(X.data)
     result.indptr = cp.empty_like(X.indptr)
     row = start = written = 0
     for next_row, stop in ends:

@@ -8,34 +8,26 @@
 // and FP16 residual preserve small differences between nearby FP32 values.
 namespace tensor_gram {
 constexpr int features = 64;
-constexpr int slab = 32;
+constexpr int panel_rows = 16;
+constexpr int slab = 2 * panel_rows;
 constexpr int threads = 128;
 constexpr int block_rows = 8;
 constexpr int split_block_rows = 8;
 static_assert(slab % split_block_rows == 0);
 
 __global__ void feature_range(const float* x, unsigned* ranges, int n, int p) {
-    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    int col = blockIdx.x * 32 + lane;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= p) return;
     unsigned hi = 0, neg_lo = 0;
-    for (int row = blockIdx.y * 64 + warp;
-         col < p && row < min(n, int((blockIdx.y + 1) * 64)); row += 4) {
+    int start = blockIdx.y * 64;
+#pragma unroll 8
+    for (int row = start; row < min(n, start + 64); ++row) {
         unsigned bits = __float_as_uint(fabsf(x[size_t(row) * p + col]));
         hi = max(hi, bits);
         if (bits != 0) neg_lo = max(neg_lo, 0x7fffffffU - bits);
     }
-    __shared__ unsigned upper[4][32], lower[4][32];
-    upper[warp][lane] = hi;
-    lower[warp][lane] = neg_lo;
-    __syncthreads();
-    if (warp == 0 && col < p) {
-        for (int w = 1; w < 4; ++w) {
-            hi = max(hi, upper[w][lane]);
-            neg_lo = max(neg_lo, lower[w][lane]);
-        }
-        atomicMax(ranges + col, hi);
-        atomicMax(ranges + p + col, neg_lo);
-    }
+    atomicMax(ranges + col, hi);
+    atomicMax(ranges + p + col, neg_lo);
 }
 
 __device__ inline int scale_exponent(unsigned bits) {
@@ -68,8 +60,6 @@ __device__ inline bool wide_range(const unsigned* ranges, int col, int p) {
     return hi >= 0x7f800000U || scale_exponent(hi) - scale_exponent(lo) > 28;
 }
 
-constexpr int panel_rows = 16;
-static_assert(slab == 2 * panel_rows);
 struct Panels {
     // Skew each row by eight halves to reduce shared-memory bank conflicts.
     __half a[panel_rows][features + 8], b[panel_rows][features + 8];
@@ -101,47 +91,32 @@ __global__ void upper(const float* x, const __half* hi, const __half* lo,
     if (y > z) return;
     const int t = threadIdx.x;
     // Mark features needing the FP64 reduction below.
-    __shared__ unsigned masks[4];
+    __shared__ bool wide[threads];
 #if __CUDA_ARCH__ >= 700
-    bool wide = wide_range(ranges, (t < features ? y : z) + t % features, p);
+    wide[t] = wide_range(ranges, (t < features ? y : z) + t % features, p);
 #else
-    bool wide = true;
+    wide[t] = true;
 #endif
-    unsigned mask = __ballot_sync(0xffffffffU, wide);
-    if (t % 32 == 0) masks[t / 32] = mask;
-    __syncthreads();
+    bool has_wide = __syncthreads_or(wide[t]);
 
     __shared__ __align__(32) union {
         Panels panels[3];
         float out[2][features][features];
-        double partial[threads];
     } shared;
 #if __CUDA_ARCH__ >= 700
     int wy = (t / 64) * 32, wz = ((t / 32) % 2) * 32;
     using A = fragment<matrix_a, 16, 16, 16, __half, col_major>;
     using B = fragment<matrix_b, 16, 16, 16, __half, row_major>;
     using C = fragment<accumulator, 16, 16, 16, float>;
-    C sum[2][2], error[2][2];
+    C sum[2][2]{}, error[2][2]{};
 #pragma unroll
-    for (int i = 0; i < 2; ++i)
-        for (int j = 0; j < 2; ++j) {
-            fill_fragment(sum[i][j], 0.f);
-            fill_fragment(error[i][j], 0.f);
-        }
-
-    prefetch(shared.panels[0], hi, lo, 0, ld, y, z);
-    __pipeline_commit();
-    prefetch(shared.panels[1], hi, lo, panel_rows, ld, y, z);
-    __pipeline_commit();
+    for (int i = 0; i < 2; ++i) {
+        prefetch(shared.panels[i], hi, lo, i * panel_rows, ld, y, z);
+        __pipeline_commit();
+    }
     int current = 0;
     for (int k = 0; k < n; k += slab) {
-        C main[2][2], residual[2][2];
-#pragma unroll
-        for (int i = 0; i < 2; ++i)
-            for (int j = 0; j < 2; ++j) {
-                fill_fragment(main[i][j], 0.f);
-                fill_fragment(residual[i][j], 0.f);
-            }
+        C main[2][2]{}, residual[2][2]{};
 #pragma unroll
         for (int q = 0; q < slab; q += panel_rows) {
             // Read the oldest of two pending panels. The barrier also
@@ -200,9 +175,7 @@ __global__ void upper(const float* x, const __half* hi, const __half* lo,
     __syncthreads();
     for (int i = t; i < features * features; i += threads) {
         int a = y + i / features, b = z + i % features;
-        bool exact =
-            (masks[(i / features) / 32] & (1u << ((i / features) % 32))) ||
-            (masks[2 + (i % features) / 32] & (1u << (i % 32)));
+        bool exact = wide[i / features] || wide[features + i % features];
         if (a <= b && b < p && !exact) {
             int scale = scale_exponent(ranges[a]) + scale_exponent(ranges[b]);
             double value = double(shared.out[0][i / features][i % features]) +
@@ -213,32 +186,21 @@ __global__ void upper(const float* x, const __half* hi, const __half* lo,
         }
     }
 #endif
-    if (!(masks[0] | masks[1] | masks[2] | masks[3])) return;
-    __syncthreads();
-    for (int group = 0; group < 4; ++group) {
-        for (unsigned bits = masks[group]; bits; bits &= bits - 1) {
-            int fixed =
-                (group < 2 ? y : z) + (group % 2) * 32 + __ffs(bits) - 1;
-            int other = (group < 2 ? z : y) + t % features;
-            int a = group < 2 ? fixed : other, b = group < 2 ? other : fixed;
-            // A pair with two exceptional features was already visited by its
-            // row.
-            bool needed =
-                a <= b && b < p &&
-                (group < 2 || !(masks[(t % features) / 32] & (1u << (t % 32))));
-            double partial = 0;
-            if (needed) {
-                for (int k = t / features; k < n; k += threads / features)
-                    partial += double(x[size_t(k) * p + fixed]) *
-                               x[size_t(k) * p + other];
-            }
-            shared.partial[t] = partial;
-            __syncthreads();
-            if (t < features && needed)
-                gram[size_t(a) * p + b] +=
-                    shared.partial[t] + shared.partial[t + features];
-            __syncthreads();
-        }
+    if (!has_wide) return;
+    // Two adjacent lanes reduce even and odd rows for each exceptional pair.
+    int other = t / 2;
+    for (int i = 0; i < threads; ++i) {
+        if (!wide[i]) continue;
+        bool row = i < features;
+        int a = y + (row ? i : other), b = z + (row ? other : i - features);
+        // Pairs with two exceptional features were already handled by row.
+        bool needed = a <= b && b < p && (row || !wide[other]);
+        double partial = 0;
+        if (needed)
+            for (int k = t % 2; k < n; k += 2)
+                partial += double(x[size_t(k) * p + a]) * x[size_t(k) * p + b];
+        partial += __shfl_xor_sync(0xffffffff, partial, 1);
+        if (t % 2 == 0 && needed) gram[size_t(a) * p + b] += partial;
     }
 }
 
@@ -251,18 +213,17 @@ void bind(nb::module_& m) {
            gpu_array_c<unsigned short, Device> planes,
            gpu_array_c<unsigned, Device> ranges,
            gpu_array_c<double, Device> gram, std::uintptr_t stream) {
-            if (x.ndim() != 2)
-                throw std::invalid_argument("expected a 2D PCA tile");
+            nb_require(x.ndim() == 2, "expected a 2D PCA tile");
             int n = x.shape(0), p = x.shape(1);
             int nr = (n + slab - 1) / slab * slab,
                 ld = (p + features - 1) / features * features;
-            if (n <= 0 || p <= 0 || planes.ndim() != 3 ||
-                planes.shape(0) != 2 || planes.shape(1) < size_t(nr) ||
-                planes.shape(2) != size_t(ld) ||
-                ranges.size() < 2 * size_t(p) || gram.ndim() != 2 ||
-                gram.shape(0) != size_t(p) || gram.shape(1) != size_t(p))
-                throw std::invalid_argument(
-                    "incompatible Tensor Core Gram workspace");
+            nb_require(
+                n > 0 && p > 0 && planes.ndim() == 3 && planes.shape(0) == 2 &&
+                    planes.shape(1) >= size_t(nr) &&
+                    planes.shape(2) == size_t(ld) &&
+                    ranges.size() >= 2 * size_t(p) && gram.ndim() == 2 &&
+                    gram.shape(0) == size_t(p) && gram.shape(1) == size_t(p),
+                "incompatible Tensor Core Gram workspace");
             const auto address =
                 reinterpret_cast<std::uintptr_t>(planes.data());
             nb_require(address % alignof(uint4) == 0,
@@ -271,8 +232,8 @@ void bind(nb::module_& m) {
             cuda_check(cudaMemsetAsync(ranges.data(), 0,
                                        2 * size_t(p) * sizeof(unsigned), s),
                        "reset PCA feature ranges");
-            feature_range<<<dim3((p + 31) / 32, (n + 63) / 64), threads, 0,
-                            s>>>(x.data(), ranges.data(), n, p);
+            feature_range<<<dim3((p + threads - 1) / threads, (n + 63) / 64),
+                            threads, 0, s>>>(x.data(), ranges.data(), n, p);
             CUDA_CHECK_LAST_ERROR(feature_range);
             __half* hi = reinterpret_cast<__half*>(planes.data());
             __half* lo = hi + planes.shape(1) * ld;

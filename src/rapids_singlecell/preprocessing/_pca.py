@@ -360,8 +360,7 @@ def _pca_compute(
     # Auto-select sparse solver based on matrix dimensions
     # Lanczos is faster for large feature counts (>8000)
     # Covariance is faster for smaller matrices due to optimized kernels
-    sparse = cpissparse(X) or issparse(X)
-    if svd_solver is None and sparse:
+    if svd_solver is None and (cpissparse(X) or issparse(X)):
         n_vars = X.shape[1]
         if n_vars > 8000:
             svd_solver = "lanczos"
@@ -380,24 +379,41 @@ def _pca_compute(
         else:
             pca_func, X_pca = _run_covariance_pca(X, n_comps, zero_center)
 
-    elif zero_center and chunked:
-        pca_func, X_pca = _run_chunked_pca(X, n_comps, chunk_size)
-    elif sparse and svd_solver in ("lanczos", "randomized"):
-        pca_func, X_pca = _run_sparse_svd_pca(
-            X,
-            n_comps,
-            svd_solver,
-            zero_center=zero_center,
-            rng=rng,
-            n_oversamples=kwargs.get("n_oversamples"),
-            n_iter=kwargs.get("n_iter"),
-        )
-    elif sparse or (zero_center and svd_solver == "covariance_eigh"):
-        pca_func, X_pca = _run_covariance_pca(X, n_comps, zero_center)
     elif zero_center:
-        pca_func, X_pca = _run_cuml_pca(X, n_comps, svd_solver=svd_solver)
-    else:
-        pca_func, X_pca = _run_cuml_tsvd(X, n_comps, svd_solver=svd_solver)
+        if chunked:
+            pca_func, X_pca = _run_chunked_pca(X, n_comps, chunk_size)
+        elif svd_solver == "covariance_eigh" or cpissparse(X) or issparse(X):
+            if svd_solver in ("lanczos", "randomized"):
+                pca_func, X_pca = _run_sparse_svd_pca(
+                    X,
+                    n_comps,
+                    svd_solver,
+                    zero_center=zero_center,
+                    rng=rng,
+                    n_oversamples=kwargs.get("n_oversamples"),
+                    n_iter=kwargs.get("n_iter"),
+                )
+            else:
+                pca_func, X_pca = _run_covariance_pca(X, n_comps, zero_center)
+        else:
+            pca_func, X_pca = _run_cuml_pca(X, n_comps, svd_solver=svd_solver)
+
+    else:  # not zero_center
+        if cpissparse(X) or issparse(X):
+            if svd_solver in ("lanczos", "randomized"):
+                pca_func, X_pca = _run_sparse_svd_pca(
+                    X,
+                    n_comps,
+                    svd_solver,
+                    zero_center=zero_center,
+                    rng=rng,
+                    n_oversamples=kwargs.get("n_oversamples"),
+                    n_iter=kwargs.get("n_iter"),
+                )
+            else:
+                pca_func, X_pca = _run_covariance_pca(X, n_comps, zero_center)
+        else:
+            pca_func, X_pca = _run_cuml_tsvd(X, n_comps, svd_solver=svd_solver)
 
     if X_pca.dtype.descr != np.dtype(dtype).descr:
         X_pca = X_pca.astype(dtype)
@@ -422,10 +438,8 @@ def _run_covariance_pca(X, n_comps, zero_center):
         X = X_to_GPU(X.tocsr())
     elif not (cpissparse(X) or isinstance(X, cp.ndarray)):
         X = cp.asarray(X)
-    with X.data.device if cpissparse(X) else X.device:
-        if cpissparse(X):
-            X = X.tocsr()
-        return model, model.fit_transform(X)
+    with X.data.device:
+        return model, model.fit_transform(X.tocsr() if cpissparse(X) else X)
 
 
 def _run_sparse_svd_pca(
@@ -486,7 +500,7 @@ def _run_chunked_pca(X, n_comps, chunk_size):
 def _run_cuml_pca(X, n_comps, *, svd_solver: str | None):
     from cuml.decomposition import PCA
 
-    if svd_solver is None:
+    if svd_solver is None or svd_solver == "covariance_eigh":
         svd_solver = "auto"
     pca_func = PCA(
         n_components=n_comps,

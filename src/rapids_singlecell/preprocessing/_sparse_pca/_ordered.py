@@ -62,14 +62,14 @@ def _ordered_gram(x, *, mean=None, params=None):
     With a mean, return the second moment or None if cancellation calls for
     explicit centering. Uncentered PCA supplies its own scaling parameters.
     """
-    p = x.shape[1]
+    n, p = x.shape
     if not x.nnz:
         return cp.zeros((p, p), dtype=x.dtype)
     x = _prepare_csr(x)
     stream = cp.cuda.get_current_stream().ptr
     unit, bits, shift = _gram_parameters(x) if params is None else params
     groups = (p + 31) // 32
-    rows = min(x.shape[0], 32768, max(1, (16 << 20) // (groups * 8)))
+    rows = min(n, 32768, max(1, (16 << 20) // (groups * 8)))
     index = cp.empty((groups, rows), dtype=cp.uint64)
     itemsize = x.dtype.itemsize if bits < 0 else (16 if bits else 8)
     entries = p * p if bits < 0 else p * (p + 1) // 2
@@ -78,25 +78,16 @@ def _ordered_gram(x, *, mean=None, params=None):
     partial = cp.empty((parts, part_bytes), dtype=cp.uint8)
     # Reuse a single floating-point matrix. Release multi-part workspaces after reduction.
     gram = partial.view(x.dtype).reshape(p, p) if bits < 0 and parts == 1 else cp.empty((p, p), dtype=x.dtype)
-    _spca.ordered_gram(
-        x.indptr,
-        x.indices,
-        x.data * 2.0**-shift if shift else x.data,
-        index,
-        partial,
-        gram,
-        unit,
-        bits,
-        stream,
-    )
+    data = x.data * 2.0**-shift if shift else x.data
+    _spca.ordered_gram(x.indptr, x.indices, data, index, partial, gram, unit, bits, stream)
     if mean is not None:
-        gram *= 1 / x.shape[0]
+        gram *= 1 / n
         # Integer sums round once. The floating fallback splits each batch
         # across eight warps per part, then adds the batch sums in order.
         additions = 1
         if bits < 0:
             warps = 8 * parts
-            additions = (rows + warps - 1) // warps + 8 + (x.shape[0] + rows - 1) // rows
+            additions = (rows + warps - 1) // warps + 8 + (n + rows - 1) // rows
         if _needs_centered_gram(gram, mean, additions):
             return None
     return gram
