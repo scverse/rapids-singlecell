@@ -319,18 +319,35 @@ __global__ void mpx_comm_pen_kernel(const MpxKAcc* __restrict__ K,
                                     const double* __restrict__ alpha, i64 C,
                                     int L, const u64* __restrict__ sorted,
                                     const i64* __restrict__ cstart,
-                                    double* __restrict__ pen_out) {
+                                    double* __restrict__ pen_out,
+                                    bool directed = false) {
     const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
     for (i64 c = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; c < C;
          c += stride) {
         double acc = 0.0;
         const MpxKAcc* kc = K + c * L;
+        if (directed) {
+            const int n_alpha = L >> 1;
 #pragma unroll 4
-        for (int l = 0; l < L; ++l) {
-            const double kl_sub =
-                (K_f64 != nullptr) ? fmax(K_f64[c * L + l], 0.0) : 0.0;
-            const double kl = __dadd_rn(mpx_acc_to_f64(kc[l]), kl_sub);
-            acc = __dadd_rn(acc, __dmul_rn(alpha[l], __dmul_rn(kl, kl)));
+            for (int l = 0; l < n_alpha; ++l) {
+                const int lo = 2 * l;
+                const int li = lo + 1;
+                const double al_sub =
+                    (K_f64 != nullptr) ? fmax(K_f64[c * L + lo], 0.0) : 0.0;
+                const double bl_sub =
+                    (K_f64 != nullptr) ? fmax(K_f64[c * L + li], 0.0) : 0.0;
+                const double ac = __dadd_rn(mpx_acc_to_f64(kc[lo]), al_sub);
+                const double bc = __dadd_rn(mpx_acc_to_f64(kc[li]), bl_sub);
+                acc = __dadd_rn(acc, __dmul_rn(alpha[l], __dmul_rn(ac, bc)));
+            }
+        } else {
+#pragma unroll 4
+            for (int l = 0; l < L; ++l) {
+                const double kl_sub =
+                    (K_f64 != nullptr) ? fmax(K_f64[c * L + l], 0.0) : 0.0;
+                const double kl = __dadd_rn(mpx_acc_to_f64(kc[l]), kl_sub);
+                acc = __dadd_rn(acc, __dmul_rn(alpha[l], __dmul_rn(kl, kl)));
+            }
         }
         // A move in another layer can reorder size-ranked labels. Sum
         // unchanged communities in the same order, keyed by first vertex.
@@ -344,7 +361,7 @@ inline double mpx_compute_quality(const i64* indptr, const int* indices,
                                   const double* k_sub, bool has_subfloor,
                                   const double* alpha, i64 n, i64 nnz, int L,
                                   const int* P, i64 C, MpxWorkspace& ws,
-                                  cudaStream_t s) {
+                                  cudaStream_t s, bool directed = false) {
     if (n <= 0 || C <= 0) return 0.0;
     double* row_l = ws.f64_a.as<double>(static_cast<std::size_t>(n));
     double* out2 = ws.ext_v.as<double>(2);
@@ -388,8 +405,8 @@ inline double mpx_compute_quality(const i64* indptr, const int* indices,
     mpx_compute_K_from_P(n, L, C, P, k_acc, K, nullptr, ws, s, &sorted, &cstart,
                          nullptr, has_subfloor ? k_sub : nullptr, K_f64,
                          nullptr, false);
-    mpx_comm_pen_kernel<<<grid_items(C), kBlock, 0, s>>>(K, K_f64, alpha, C, L,
-                                                         sorted, cstart, row_l);
+    mpx_comm_pen_kernel<<<grid_items(C), kBlock, 0, s>>>(
+        K, K_f64, alpha, C, L, sorted, cstart, row_l, directed);
     CUDA_CHECK_LAST_ERROR(mpx_comm_pen_kernel);
     mpx_tree1024_sum_kernel<<<1, kTreeThreads, 0, s>>>(row_l, n, out2 + 1);
     CUDA_CHECK_LAST_ERROR(mpx_tree1024_sum_kernel);
@@ -1359,7 +1376,7 @@ inline nb::tuple run_multiplex_leiden(
     nb::handle indptr_obj, nb::handle indices_obj, nb::handle data_obj,
     nb::handle k_norm_obj, nb::handle alpha_obj, int n_iterations,
     std::uint64_t seed, nb::object init_labels, nb::handle labels_out_obj,
-    std::uintptr_t stream) {
+    std::uintptr_t stream, bool directed = false) {
     auto indptr =
         mpx_cast_ndarray_noconvert<any_ro_array>(indptr_obj, "indptr");
     auto indices =
@@ -1389,7 +1406,10 @@ inline nb::tuple run_multiplex_leiden(
                    k_norm.shape(1) >= 1,
                "k_norm must have shape (n, L) with L >= 1");
     const int L = static_cast<int>(k_norm.shape(1));
-    nb_require(alpha.ndim() == 1 && static_cast<int>(alpha.shape(0)) == L,
+    nb_require(!directed || (L >= 2 && (L & 1) == 0),
+               "directed k_norm must have shape (n, 2 * L_layers)");
+    const int n_alpha = directed ? (L >> 1) : L;
+    nb_require(alpha.ndim() == 1 && static_cast<int>(alpha.shape(0)) == n_alpha,
                "alpha must have shape (L,)");
     nb_require(
         labels_out.ndim() == 1 && static_cast<i64>(labels_out.size()) == n,
@@ -1512,11 +1532,12 @@ inline nb::tuple run_multiplex_leiden(
     MpxDevBuf alpha_buf(s);
     const double* d_alpha = alpha.data();
     if (alpha.device_type() == nb::device::cpu::value) {
-        double* dst = alpha_buf.as<double>(static_cast<std::size_t>(L));
-        cuda_check(cudaMemcpyAsync(dst, alpha.data(),
-                                   static_cast<std::size_t>(L) * sizeof(double),
-                                   cudaMemcpyHostToDevice, s),
-                   "multiplex_leiden: upload alpha");
+        double* dst = alpha_buf.as<double>(static_cast<std::size_t>(n_alpha));
+        cuda_check(
+            cudaMemcpyAsync(dst, alpha.data(),
+                            static_cast<std::size_t>(n_alpha) * sizeof(double),
+                            cudaMemcpyHostToDevice, s),
+            "multiplex_leiden: upload alpha");
         d_alpha = dst;
     }
 
@@ -1550,10 +1571,10 @@ inline nb::tuple run_multiplex_leiden(
                        "multiplex_leiden: clear init flags");
             u32* d_err = reinterpret_cast<u32*>(d_flags + 1);
             const i64 n_chk =
-                std::max<i64>(std::max<i64>(n, nnz), static_cast<i64>(L));
+                std::max<i64>(std::max<i64>(n, nnz), static_cast<i64>(n_alpha));
             mpx_validate_fused_inputs_kernel<<<grid_items(n_chk), kBlock, 0,
-                                               s>>>(d_indptr, d_indices, d_data,
-                                                    d_alpha, n, nnz, L, d_err);
+                                               s>>>(
+                d_indptr, d_indices, d_data, d_alpha, n, nnz, n_alpha, d_err);
             CUDA_CHECK_LAST_ERROR(mpx_validate_fused_inputs_kernel);
 
             if (n > 0) {
@@ -1587,7 +1608,7 @@ inline nb::tuple run_multiplex_leiden(
                 best_C = n;
                 best_Q = mpx_compute_quality(
                     d_indptr, d_indices, d_data, d_kacc0, d_ksub0, has_subfloor,
-                    d_alpha, n, 0, L, d_labels_out, n, ws, s);
+                    d_alpha, n, 0, L, d_labels_out, n, ws, s, directed);
                 cuda_check(cudaStreamSynchronize(s),
                            "multiplex_leiden: sync empty");
                 return;
@@ -1611,7 +1632,7 @@ inline nb::tuple run_multiplex_leiden(
                 best_C = C_cur;
                 best_Q = mpx_compute_quality(
                     d_indptr, d_indices, d_data, d_kacc0, d_ksub0, has_subfloor,
-                    d_alpha, n, nnz, L, P_best, best_C, ws, s);
+                    d_alpha, n, nnz, L, P_best, best_C, ws, s, directed);
                 has_best = true;
             } else {
                 mpx_iota_kernel<<<grid_items(n), kBlock, 0, s>>>(P_cur, n);
@@ -1627,7 +1648,7 @@ inline nb::tuple run_multiplex_leiden(
                     best_Q = mpx_compute_quality(d_indptr, d_indices, d_data,
                                                  d_kacc0, d_ksub0, has_subfloor,
                                                  d_alpha, n, nnz, L, P_best,
-                                                 best_C, ws, s);
+                                                 best_C, ws, s, directed);
                 }
                 cuda_check(
                     cudaMemcpyAsync(d_labels_out, P_best,
@@ -1677,17 +1698,17 @@ inline nb::tuple run_multiplex_leiden(
                         cur_ip, cur_ix, cur_da, cur_kn, cur_kn_f64, cur_ksub,
                         has_subfloor, d_alpha, cur_n, L, cur_P, cur_C, s64,
                         static_cast<u32>(it), static_cast<u32>(lvl), kPhaseDown,
-                        move_sweeps, ws, s);
+                        move_sweeps, ws, s, directed);
                     cur_C = C_after;
                     if (cur_C >= cur_n || lvl + 1 >= kMaxLevels) break;
 
                     MpxDevBuf R_buf(s);
                     int* R_lvl = R_buf.as<int>(static_cast<std::size_t>(cur_n));
-                    i64 n_next = mpx_refine(cur_ip, cur_ix, cur_da, cur_kn,
-                                            cur_kn_f64, cur_ksub, has_subfloor,
-                                            d_alpha, cur_n, L, cur_P, cur_C,
-                                            R_lvl, s64, static_cast<u32>(it),
-                                            static_cast<u32>(lvl), ws, s);
+                    i64 n_next = mpx_refine(
+                        cur_ip, cur_ix, cur_da, cur_kn, cur_kn_f64, cur_ksub,
+                        has_subfloor, d_alpha, cur_n, L, cur_P, cur_C, R_lvl,
+                        s64, static_cast<u32>(it), static_cast<u32>(lvl), ws, s,
+                        directed);
 
                     if (n_next >= cur_n) {
                         // Fallback: connected components of cur_P.
@@ -1755,7 +1776,7 @@ inline nb::tuple run_multiplex_leiden(
                     auto [C_pol, pol_moves] = mpx_local_move(
                         d_indptr, d_indices, d_data, d_kacc0, d_knorm, d_ksub0,
                         has_subfloor, d_alpha, n, L, P_work, cur_C, s64,
-                        static_cast<u32>(it), 0u, kPhaseUp, 4, ws, s);
+                        static_cast<u32>(it), 0u, kPhaseUp, 4, ws, s, directed);
                     cur_C = C_pol;
                 }
 
@@ -1765,7 +1786,7 @@ inline nb::tuple run_multiplex_leiden(
                 mpx_rank_labels(P_work, n, C_new, P_cand, ws, s);
                 const double Q_new = mpx_compute_quality(
                     d_indptr, d_indices, d_data, d_kacc0, d_ksub0, has_subfloor,
-                    d_alpha, n, nnz, L, P_cand, C_new, ws, s);
+                    d_alpha, n, nnz, L, P_cand, C_new, ws, s, directed);
 
                 const double tol_q = 1e-6 * std::max(std::abs(best_Q), 1e-12);
                 const bool improved = (!has_best) || (Q_new > best_Q + tol_q);
@@ -1819,11 +1840,18 @@ inline void register_multiplex_api(nb::module_& m) {
 
     m.def("multiplex_layer_modularity", &run_multiplex_layer_modularity,
           "indptr"_a, "indices"_a, "data"_a, "use_weights"_a, "labels"_a, "C"_a,
-          "k_raw"_a, "volume"_a, "gamma"_a, "stream"_a = 0, "val_shift"_a = 0);
+          "k_raw"_a, "volume"_a, "gamma"_a, "stream"_a = 0, "val_shift"_a = 0,
+          "k_in_raw"_a = nb::none());
+
+    m.def("multiplex_layer_cpm", &run_multiplex_layer_cpm, "indptr"_a,
+          "indices"_a, "data"_a, "use_weights"_a, "labels"_a, "C"_a, "gamma"_a,
+          "directed"_a = false, "stream"_a = 0, "val_shift"_a = 0,
+          "scale_exp"_a = 0);
 
     m.def("multiplex_leiden", &run_multiplex_leiden, "indptr"_a, "indices"_a,
           "data"_a, "k_norm"_a, "alpha"_a, "n_iterations"_a, "seed"_a,
-          "init_labels"_a.none(), "labels_out"_a, "stream"_a = 0);
+          "init_labels"_a.none(), "labels_out"_a, "stream"_a = 0,
+          "directed"_a = false);
 }
 
 }  // namespace leiden

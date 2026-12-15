@@ -91,7 +91,7 @@ def leiden(
     *,
     restrict_to: tuple[str, Sequence[str]] | None = None,
     rng: SeedLike | RNGLike | None = None,
-    directed: bool | None = None,
+    directed: bool | Sequence[bool] | Mapping[str, bool] | None = None,
     use_weights: bool = True,
     n_iterations: int = 2,
     flavor: Literal["rsc", "cugraph"] = _DEFAULT_FLAVOR,
@@ -159,7 +159,12 @@ def leiden(
         zero-weight layers are excluded from the union graph (their modularities
         are still reported).
     directed
-        Must not be ``True``: the graph is treated as undirected.
+        On a single graph, must not be ``True``: the graph is treated as
+        undirected. In multiplex mode, ``True``, a sequence of booleans, or a
+        modality mapping enables directed modularity (using each layer's
+        outgoing and incoming strengths and weakly connected union communities)
+        for the selected layers; ``False`` or ``None`` (default) treats every
+        layer as undirected.
     use_weights
         If ``True``, use the graph's edge weights. Native Leiden requires every
         stored weight to be finite and non-negative in this mode. If ``False``,
@@ -226,8 +231,8 @@ def leiden(
         only the default 0, which merges along the best edge, is supported),
         ``initial_membership`` (1-D integer ids of length ``n_obs``; when
         ``restrict_to`` is set, either length ``n_obs`` or the restricted
-        subset length) and
-        ``objective_function='modularity'``.
+        subset length), and ``objective_function`` (``'modularity'`` or
+        ``'cpm'``, case-insensitive; default ``'modularity'``).
         ``flavor='cugraph'`` accepts ``max_iter`` (maximum number of levels,
         default 100) and ``objective_function='modularity'``.
 
@@ -254,15 +259,15 @@ def leiden(
         spanning many orders of magnitude or a resolution near ``2**20``
         (``flavor='cugraph'``: cuGraph's value). Use
         :func:`scanpy.metrics.modularity` for the score with gamma = 1 (it
-        counts self-loops). For multiplex Leiden this is a list of per-layer
+        counts self-loops). For single-graph CPM, this field holds the CPM
+        quality computed from the input weights in float64. The fixed-point
+        grid is used for move decisions.
+        For multiplex Leiden this is a list of per-layer
         modularities in input order. The unnormalized weighted sum optimized by
         the algorithm is recorded in ``adata.uns[key_added]['quality']``.
     """
     is_multiplex = isinstance(use, Mapping | Sequence) and not isinstance(use, str)
     if is_multiplex:
-        if directed:
-            msg = "directed=True is not supported for multiplex/multilayer Leiden."
-            raise ValueError(msg)
         if use_dask:
             msg = "Multiplex Leiden does not support `use_dask=True`; it runs on one GPU with flavor='rsc'."
             raise ValueError(msg)
@@ -272,9 +277,12 @@ def leiden(
         if theta is not None:
             msg = "Multiplex Leiden does not support `theta`; use `beta` instead."
             raise ValueError(msg)
+    elif isinstance(directed, Mapping | Sequence) and not isinstance(directed, str):
+        msg = "Per-layer `directed` requires multiple graphs in `use`."
+        raise ValueError(msg)
     flavor = _validate_flavor(
         flavor,
-        directed=directed,
+        directed=False if is_multiplex else directed,
         use_dask=use_dask,
         theta=theta,
         clustering_args=clustering_args,
@@ -300,6 +308,7 @@ def leiden(
             use,
             resolution,
             layer_weights,
+            directed=directed,
             use_weights=use_weights,
             restrict_to=restrict_to,
             key=key,
@@ -396,6 +405,8 @@ def leiden(
         # Column names preserve the spelling of a resolution (e.g. 1 and 1.0).
         labels[res if out is True else f"{res}"] = cat
     params = {"n_iterations": n_iterations, **meta_random_state}
+    if flavor == "rsc" and str(clustering_args.get("objective_function", "modularity")).lower() == "cpm":
+        params["objective_function"] = "cpm"
     if flavor == "cugraph":
         params["max_iter"] = clustering_args.get("max_iter", _CUGRAPH_MAX_ITER)
     logg.info(
@@ -411,6 +422,12 @@ def leiden(
 def _leiden_labels(adata, part, *, restrict_to, indices):
     if restrict_to is None:
         # The codes are size-ordered, so this equals the natsorted strings.
+        # CPM can produce many thousands of categories. When pandas uses
+        # Arrow strings, cast the whole range without building Python strings.
+        # For small partitions the setup costs more than the conversion.
+        if part.n_clusters >= 128 and getattr(pd.api.types.pandas_dtype(str), "storage", None) == "pyarrow":
+            names = pd.array(np.arange(part.n_clusters), dtype=str)
+            return pd.Categorical.from_codes(part.membership, categories=names)
         return pd.Categorical.from_codes(part.membership, categories=[str(i) for i in range(part.n_clusters)])
     groups = _rename_groups(
         adata,
@@ -474,7 +491,9 @@ def _layer_values(value, use, *, name: str):
         if not isinstance(use, Mapping) or value.keys() != use.keys():
             raise ValueError(f"`{name}` must have the same modality keys as `use`.")
         return [value[k] for k in use]
-    values = [value] * len(use) if isinstance(value, Real) else list(value)
+    if isinstance(value, str | bytes):
+        raise ValueError(f"`{name}` must be a scalar or sequence with one value per layer.")
+    values = [value] * len(use) if isinstance(value, Real | np.bool_) else list(value)
     if len(values) != len(use):
         raise ValueError(f"`{name}` needs one value per layer ({len(use)} layers).")
     return values
@@ -497,6 +516,7 @@ def _leiden_layers(
     resolution,
     layer_weights,
     *,
+    directed=None,
     use_weights,
     restrict_to,
     key,
@@ -515,9 +535,15 @@ def _leiden_layers(
     if _ld is None or not hasattr(_ld, "multiplex_leiden"):
         msg = "Multiplex Leiden requires native multiplex bindings in `_leiden_cuda`."
         raise NotImplementedError(msg)
-    _validate_rsc_options(beta, objective_function)
+    objective = _validate_rsc_options(beta, objective_function)
     resolutions = _validate_resolutions(_layer_values(resolution, use, name="resolution"), multiplex=True)
     raw_weights = _layer_values(1.0 if layer_weights is None else layer_weights, use, name="layer_weights")
+    raw_directed = _layer_values(False if directed is None else directed, use, name="directed")
+    directions: list[bool] = []
+    for raw_d in raw_directed:
+        if not isinstance(raw_d, bool | np.bool_):
+            raise ValueError(f"`directed` values must be bool, but {raw_d!r} was passed.")
+        directions.append(bool(raw_d))
     weights: list[float] = []
     for raw_w in raw_weights:
         w = _as_finite_float(raw_w)
@@ -597,10 +623,12 @@ def _leiden_layers(
             graphs,
             resolutions,
             weights,
+            directed=directions,
             use_weights=use_weights,
             n_iterations=-1 if n_iterations > _N_ITER_WARN else n_iterations,
             rng=rng,
             initial_membership=initial_membership,
+            objective_function=objective,
             compute_quality=out is not True,
         )
     except BaseException as err:
@@ -612,14 +640,19 @@ def _leiden_layers(
     if out is True:
         return labels
     adata.obs[key] = labels
+    params = {
+        "layers": names,
+        "resolution": resolutions,
+        "layer_weights": weights,
+        "n_iterations": n_iterations,
+        **meta_random_state,
+    }
+    if any(directions):
+        params["directed"] = directions
+    if objective == "cpm":
+        params["objective_function"] = "cpm"
     adata.uns[key] = {
-        "params": {
-            "layers": names,
-            "resolution": resolutions,
-            "layer_weights": weights,
-            "n_iterations": n_iterations,
-            **meta_random_state,
-        },
+        "params": params,
         "modularity": part.modularity,
         "quality": part.quality,
     }
@@ -702,16 +735,21 @@ def _validate_resolutions(resolution: float | Sequence[float], *, multiplex: boo
     return parsed
 
 
-def _validate_rsc_options(beta: float, objective_function: str) -> None:
-    if objective_function.lower() != "modularity":
-        msg = "flavor='rsc' supports objective_function='modularity' (CPM: planned)."
-        raise NotImplementedError(msg)
+def _validate_rsc_options(beta: float, objective_function: str) -> str:
+    if not isinstance(objective_function, str):
+        msg = f"flavor='rsc' supports objective_function='modularity' or 'cpm', got {objective_function!r}."
+        raise ValueError(msg)
+    objective = objective_function.lower()
+    if objective not in ("modularity", "cpm"):
+        msg = f"flavor='rsc' supports objective_function='modularity' or 'cpm', got {objective_function!r}."
+        raise ValueError(msg)
     if not (math.isfinite(beta) and beta >= 0):
         msg = f"beta must be finite and >= 0, but {beta!r} was passed."
         raise ValueError(msg)
     if beta > 0:
         msg = "flavor='rsc' merges along the best edge (beta=0); randomized refinement (beta > 0) is planned."
         raise NotImplementedError(msg)
+    return objective
 
 
 def _leiden_rsc(
@@ -726,29 +764,46 @@ def _leiden_rsc(
     objective_function: str = "modularity",
 ) -> list[SimpleNamespace]:
     """Run every resolution in one native call (`_leiden_cuda.leiden`)."""
-    _validate_rsc_options(beta, objective_function)
+    objective = _validate_rsc_options(beta, objective_function)
+    is_cpm = objective == "cpm"
     if n_iterations > _N_ITER_WARN:  # warned about in `leiden`
         n_iterations = -1
     with _cuda_memory_errors():
-        n, graph, info, use_weights, membership = _prepare_graph(
+        n, graph, info, use_weights, membership, scale_exp = _prepare_graph(
             adjacency, use_weights=use_weights, initial_membership=initial_membership
         )
     if info["nnz_counted"] == 0:
         return [
             SimpleNamespace(membership=np.arange(n, dtype=np.int32), modularity=0.0, n_clusters=n) for _ in resolutions
         ]
+    eff_resolutions = [
+        math.ldexp(float(res), -scale_exp) if is_cpm and scale_exp else float(res) for res in resolutions
+    ]
     args = {
         "indices": graph.indices,
         "data": graph.data,
         "use_weights": use_weights,
         "check": info,
-        "resolutions": [float(res) for res in resolutions],
+        "resolutions": eff_resolutions,
         "seeds": [_seed_from_rng(rng, allow_none=False) & 0xFFFFFFFF for _ in resolutions],
         "n_iterations": int(n_iterations),
         "initial_membership": membership,
         "stream": cp.cuda.get_current_stream().ptr,
+        "cpm": is_cpm,
     }
-    return _leiden_single(graph, args, n)
+    parts = _leiden_single(graph, args, n)
+    if is_cpm:
+        for part in parts:
+            try:
+                scaled_q = math.ldexp(part.modularity, scale_exp)
+            except OverflowError as err:
+                msg = "CPM quality exceeds float64 range. Rescale the graph weights."
+                raise ValueError(msg) from err
+            if not math.isfinite(scaled_q):
+                msg = "CPM quality exceeds float64 range. Rescale the graph weights."
+                raise ValueError(msg)
+            part.modularity = scaled_q
+    return parts
 
 
 @contextmanager
@@ -793,13 +848,13 @@ def _prepare_graph(adjacency, *, use_weights: bool, initial_membership):
     if source not in (None, home):
         csr = X_to_GPU(csr, device=home)
     n = csr.shape[0]
-    graph, info = None, {"nnz_counted": 0}
+    graph, info, scale_exp = None, {"nnz_counted": 0}, 0
     if csr.nnz:
         host_input = _HOST_ZERO_COPY and source is None and _reads_host_memory(home)
-        graph, info, use_weights, _ = _ingest(csr, use_weights=use_weights, host_input=host_input)
+        graph, info, use_weights, scale_exp = _ingest(csr, use_weights=use_weights, host_input=host_input)
     del csr
     membership = _compact_initial_membership(initial_membership, n)
-    return n, graph, info, use_weights, membership
+    return n, graph, info, use_weights, membership, scale_exp
 
 
 class _ArenaBlocks:
