@@ -7,8 +7,11 @@ from functools import cache
 import cupy as cp
 
 from ._csr_adjoint_block import _block_adjoint
+from ._csr_canonical import _CompactCSR, _long_rows
+from ._csr_column_index import _ColumnIndex
 
 _TILE = 256
+_LONG_TILE = 1024
 _THREADS = 64
 _PARTIAL_BYTES = 128 << 20
 
@@ -56,7 +59,8 @@ __device__ void gene_tile_span(const Rows& rows, const Columns& cols, const Boun
         a = bucket ? start + bounds[(bucket - 1)*nrows + r] : start;
         b = (bucket + 1)*interval < ncols ? start + bounds[bucket*nrows + r] : stop;
     }
-    if (col0 % interval) a = gene_lower_bound(cols, a, b, col0);
+    // Byte columns restart at zero in each 256-feature interval.
+    if (col0 % interval) a = gene_lower_bound(cols, a, b, sizeof(cols[a]) == 1 ? col0 % 256 : col0);
     if (exact && col1 % interval && col1 < ncols) b = gene_lower_bound(cols, a, b, col1);
 }
 """
@@ -88,26 +92,42 @@ _bounds_kernel = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stu
 )
 
 
-_first_row = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
-    "raw I rows, raw J cols, raw X data",
+_reference_row = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
+    "raw I rows, raw J cols, raw X data, int64 row",
     "X reference",
     """
-    const I stop = rows[1], j = gene_lower_bound(cols, I(0), stop, i);
+    const I stop = rows[row+1], j = gene_lower_bound(cols, rows[row], stop, i);
     reference = j < stop && cols[j] == i ? data[j] : X(0);
     """,
-    "svd_csr_first_row",
+    "svd_csr_reference_row",
     preamble=_lower_bound,
 )
 
 _column_mean = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
-    "float64 shifted_sum, float64 count, X reference, int64 nrows",
-    "float64 mean, float64 offset, float64 low, float64 zero_energy, int32 sensitive",
+    "float64 shifted_sum, float64 count, float64 magnitude, X reference, int64 nrows, "
+    "raw I rows, raw J cols, raw X data, float64 scale",
+    "float64 mean, float64 low, float64 zero_energy, int32 sensitive",
     """
     const double missing = nrows - count;
     const double shifted = fma(-missing, double(reference), shifted_sum);
-    offset = shifted / nrows;
-    if (missing > count) {
-        const double total = fma(count, double(reference), shifted_sum);
+    const double offset = shifted / nrows;
+    double total = fma(count, double(reference), shifted_sum);
+    // Shifting a column with opposite signs can erase a small net sum.
+    // Only rescan columns with severe cancellation, using Neumaier summation.
+    const double bound = magnitude + fabs(double(reference)) * count;
+    const bool cancelled = bound > 0 && fabs(total) <= 0x1p-26 * bound;
+    if (cancelled) {
+        double sum = 0, correction = 0;
+        for (ptrdiff_t r = 0; r < nrows; ++r) {
+            const I stop = rows[r + 1], j = gene_lower_bound(cols, rows[r], stop, i);
+            if (j == stop || cols[j] != i) continue;
+            const double x = data[j], t = sum + x;
+            correction += fabs(sum) >= fabs(x) ? (sum - t) + x : (x - t) + sum;
+            sum = t;
+        }
+        total = sum + correction;
+    }
+    if (cancelled || missing > count) {
         mean = total / nrows;
         low = fma(-double(nrows), mean, total) / nrows;
     } else {
@@ -116,34 +136,45 @@ _column_mean = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
         // Recover the rounding errors in both the addition and the division.
         low = (double(reference) - (mean - y)) + (offset - y) + fma(-double(nrows), offset, shifted) / nrows;
     }
-    zero_energy = (missing * mean) * mean;
+    zero_energy = (missing * scale * mean) * mean;
     // Missing zeros provide an ordinary-scale deviation for sparse columns.
     // A fully populated column can lose half its input precision when centering.
     const double tol = sizeof(X) == 4 ? sqrt(0x1p-23) : 0x1p-26;
     sensitive = count == nrows && reference != 0 && fabs(offset) <= tol * fabs(double(reference));
     """,
     "svd_csr_column_mean",
+    preamble=_lower_bound,
 )
 
+_center_delta = """
+// Use the same precision test for training rows and subsequent transforms.
+template <typename M>
+__device__ double center_delta(double x, double mean, double low, M rounded, int* sensitive) {
+    const double delta = (x - mean) - low;
+    const double mean_error = (mean - double(rounded)) + low;
+    const double tol = sizeof(M) == 4 ? sqrt(0x1p-23) : 0x1p-26;
+    if (x != 0 && (fabs(delta) <= 0x1p-26 * fabs(x) || fabs(mean_error) > tol * fabs(delta)))
+        atomicExch(sensitive, 1);
+    return delta;
+}
+"""
+
 _centered_energy = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
-    "raw X data, raw I cols, raw X reference, raw float64 offset, raw float64 zeros, "
-    "int64 nnz, int64 ncols, int64 stride",
+    "raw X data, raw I cols, raw float64 mean, raw float64 low, raw float64 zeros, "
+    "int64 nnz, int64 ncols, int64 stride, float64 scale",
     "float64 partial, raw int32 sensitive",
     """
     double energy = 0;
     for (ptrdiff_t col = i; col < ncols; col += stride) energy += zeros[col];
     for (ptrdiff_t j = i; j < nnz; j += stride) {
         const I col = cols[j];
-        const double delta = (double(data[j]) - double(reference[col])) - offset[col];
-        // Implicitly subtracting two products loses at least half of double
-        // precision when this entry nearly equals its nonzero column mean.
-        if (data[j] != 0 && fabs(delta) <= 0x1p-26 * fabs(double(data[j])))
-            atomicExch(&sensitive[col], 1);
-        energy += delta * delta;
+        const double delta = center_delta(data[j], mean[col], low[col], X(mean[col]), &sensitive[col]);
+        energy += (delta * scale) * delta;
     }
     partial = energy;
     """,
     "svd_csr_centered_energy",
+    preamble=_center_delta,
 )
 
 _centered_panel = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
@@ -165,13 +196,10 @@ _screen_centered = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-s
     "raw int32 sensitive",
     """
     const ptrdiff_t col = dense_width ? i % dense_width : ptrdiff_t(cols[i]);
-    const double delta = (double(x) - mean[col]) - low[col];
-    const double mean_error = (mean[col] - double(rounded[col])) + low[col];
-    const double tol = sizeof(M) == 4 ? sqrt(0x1p-23) : 0x1p-26;
-    if (x != 0 && (fabs(delta) <= 0x1p-26 * fabs(double(x)) || fabs(mean_error) > tol * fabs(delta)))
-        atomicExch(&sensitive[col], 1);
+    center_delta(x, mean[col], low[col], rounded[col], &sensitive[col]);
     """,
     "svd_screen_centered",
+    preamble=_center_delta,
 )
 
 
@@ -185,7 +213,7 @@ def _select_center(sensitive, mean, low):
 # Each warp owns its counters. When lanes handle different rows, they take
 # turns updating a shared column in ascending lane order.
 @cache
-def _adjoint_kernel(width, lanes, *, moments, packed, wide_block):
+def _adjoint_kernel(width, lanes, *, moments, packed, wide_block, tile):
     return cp.ElementwiseKernel(
         "raw I rows, raw J cols, raw X data, raw B bounds, raw V rhs, int64 nrows, int64 ncols, "
         "int64 ntiles, int64 interval, int64 groups, int64 rhs_width, int64 rhs_start",
@@ -219,6 +247,7 @@ def _adjoint_kernel(width, lanes, *, moments, packed, wide_block):
                     #if MOMENTS
                     sums[warp][f][0] += value - A(rhs[col0 + f]);
                     sums[warp][f][1] += A(1);
+                    sums[warp][f][2] += abs(value);
                     #else
                     #pragma unroll
                     for (int k = 0; k < WIDTH; ++k)
@@ -229,10 +258,10 @@ def _adjoint_kernel(width, lanes, *, moments, packed, wide_block):
                 };
                 if (LANES == 32) {
                     for (ptrdiff_t j = begin + lane; j < end; j += 32)
-                        add(cols[j] - col0, A(data[j]));
+                        add(cols[j] - J(col0), A(data[j]));
                 } else {
                     for (ptrdiff_t j = begin + lane % LANES; __any_sync(0xffffffff, j < end); j += LANES) {
-                        const int f = j < end ? int(cols[j] - col0) : TILE;
+                        const int f = j < end ? int(cols[j] - J(col0)) : TILE;
                         const unsigned peers = __match_any_sync(0xffffffff, f);
                         if (j < end) {
                             const A value = A(data[j]);
@@ -256,9 +285,9 @@ def _adjoint_kernel(width, lanes, *, moments, packed, wide_block):
             }
         __syncthreads();
         """,
-        f"svd_csr_adjoint_{width}_{lanes}_{int(moments)}_{int(packed)}_{int(wide_block)}",
+        f"svd_csr_adjoint_{tile}_{width}_{lanes}_{int(moments)}_{int(packed)}_{int(wide_block)}",
         preamble=_span_lookup
-        + f"#define TILE {_TILE}\n#define WIDTH {width}\n#define LANES {lanes}\n"
+        + f"#define TILE {tile}\n#define WIDTH {width}\n#define LANES {lanes}\n"
         + f"#define WARPS {_THREADS // 32}\n#define MOMENTS {int(moments)}\n#define PACKED {int(packed)}",
     )
 
@@ -269,7 +298,22 @@ class _CSRAdjoint:
     def __init__(self, X):
         self.X = X
         nrows, ncols = X.shape
-        self.interval = _TILE
+        self.columns = X.indices
+        if isinstance(X, _CompactCSR) and X.low is not None:
+            self.columns = X.low
+            self.bounds = X.bounds
+            self.interval = _TILE
+            self.index = None
+            self.packed = False
+            return
+        # With few entries per tile, indexing only occupied positions avoids
+        # searching every row for every feature tile on each iteration.
+        self.index = _ColumnIndex.build(X)
+        if self.index is not None:
+            return
+        # Longer rows amortize one lookup over a wider span. Vector products
+        # can use the full span while blocks search within it as needed.
+        self.interval = _LONG_TILE if ncols > _LONG_TILE and _long_rows(X) else _TILE
         # Widen the search intervals if a fine table would exceed 1/16 of the
         # CSR storage or 1 GiB. A binary search handles subdivisions on demand.
         max_offset = int(cp.diff(X.indptr).max()) if ncols > 65535 and nrows else max(ncols, 1)
@@ -279,7 +323,7 @@ class _CSRAdjoint:
         # Four adjacent tiles share a 12-bit row offset and four 5-bit prefixes.
         # A saturated prefix uses binary search for that tile.
         full_bytes = nrows * max(0, (ncols - 1) // _TILE) * offset_dtype.itemsize
-        self.packed = max_offset < 4096 and nrows * n_bounds * 4 <= limit < full_bytes
+        self.packed = self.interval == _TILE and max_offset < 4096 and nrows * n_bounds * 4 <= limit < full_bytes
         if self.packed:
             self.interval = 4 * _TILE
             offset_dtype = cp.uint32
@@ -294,13 +338,15 @@ class _CSRAdjoint:
     def _run(self, rhs, *, moments):
         X = self.X
         nrows, ncols = X.shape
-        cols = 2 if moments else (1 if rhs.ndim == 1 else rhs.shape[1])
+        cols = 3 if moments else (1 if rhs.ndim == 1 else rhs.shape[1])
         dtype = cp.dtype(cp.float64) if moments else cp.result_type(X.dtype, rhs.dtype)
         acc_dtype = cp.dtype(cp.complex128 if dtype.kind == "c" else cp.float64)
         out = cp.empty((ncols, cols), dtype=dtype)
         if not out.size or not nrows:
             out.fill(0)
             return out
+        if self.index is not None:
+            return self.index.product(X.data, rhs, out, moments=moments)
         max_width = _PARTIAL_BYTES // (ncols * acc_dtype.itemsize)
         row_tiles = nrows * ((ncols + _TILE - 1) // _TILE)
         sparse_tiles = X.nnz <= 4 * row_tiles
@@ -311,23 +357,30 @@ class _CSRAdjoint:
         )
         if wide_block:
             width = 64 if cols > 32 and max_width >= 64 else 32
-            tile, threads = 64, 256
+            tile, threads = 32, 128
         else:
-            width = min(2 if moments else 4, cols)
+            width = min(4, cols)
             tile, threads = _TILE, _THREADS
+            if (width == 1 or moments) and not self.packed and _long_rows(X) and ncols > _LONG_TILE:
+                if self.interval >= _LONG_TILE:
+                    tile = _LONG_TILE
+                # A few thousand blocks saturate the device. Further row splits
+                # just add partial outputs and reduction traffic.
+                max_width = min(max_width, max(1, (32 << 20) // (ncols * acc_dtype.itemsize)))
         groups = min((nrows + 63) // 64, max(1, max_width // width))
         ntiles = (ncols + tile - 1) // tile
         parts = cp.empty((groups, ncols, width), dtype=acc_dtype)
-        rhs = cp.ascontiguousarray(rhs)
+        if rhs.ndim == 2 and rhs.strides[1] != rhs.itemsize:
+            rhs = cp.ascontiguousarray(rhs)
         # Share a warp across rows when a tile has few entries per row.
         lanes = 32
         if sparse_tiles:
             lanes = 1 if width > 1 else (4 if X.nnz > 2 * row_tiles else 2)
-        kernel = _adjoint_kernel(width, lanes, moments=moments, packed=self.packed, wide_block=wide_block)
+        kernel = _adjoint_kernel(width, lanes, moments=moments, packed=self.packed, wide_block=wide_block, tile=tile)
         for start in range(0, cols, width):
             kernel(
                 X.indptr,
-                X.indices,
+                self.columns,
                 X.data,
                 self.bounds,
                 rhs,
@@ -358,7 +411,8 @@ class _CSRAdjoint:
             out = self._run(V, moments=False)
         return out[:, 0] if V.ndim == 1 else out
 
-    def centered_stats(self):
+    def centered_stats(self, *, scale=1.0, reference_row=0, check_genes=False):
+        """Return column means and the centered sum of squares scaled before reduction."""
         X = self.X
         nrows, ncols = X.shape
         self.precise_center = None
@@ -367,13 +421,24 @@ class _CSRAdjoint:
             return cp.full(ncols, cp.nan, dtype=cp.float64), cp.asarray(0, dtype=cp.float64)
         # Center relative to an observed row to retain small differences even
         # when a column's mean lies between two representable values.
-        reference = _first_row(X.indptr, X.indices, X.data, size=ncols)
-        sums, counts = self._run(reference, moments=True).T
-        mean, offset, low, zeros, sensitive = _column_mean(sums, counts, reference, nrows)
+        reference = _reference_row(X.indptr, X.indices, X.data, reference_row, size=ncols)
+        sums, counts, magnitude = self._run(reference, moments=True).T
+        if check_genes:
+            from ._helper import _check_gene_counts
+
+            _check_gene_counts(counts)
+        mean, low, zeros, sensitive = _column_mean(
+            sums, counts, magnitude, reference, nrows, X.indptr, X.indices, X.data, scale
+        )
         # Coalesced partial sums bound the reduction workspace to 2 MiB.
         stride = min(1 << 18, (max(X.nnz, ncols) + 15) // 16)
         energy = cp.empty(stride, dtype=cp.float64)
-        _centered_energy(X.data, X.indices, reference, offset, zeros, X.nnz, ncols, stride, energy, sensitive)
+        # No row boundaries enter this reduction. Traverse the original
+        # buffers contiguously even when CSR rows are viewed in reverse.
+        data, indices = X.data, X.indices
+        if data.strides[0] < 0:
+            data, indices = data[::-1], indices[::-1]
+        _centered_energy(data, indices, mean, low, zeros, X.nnz, ncols, stride, scale, energy, sensitive)
         self.center = mean, low, sensitive
         self.precise_center = _select_center(sensitive, mean, low)
         return mean, energy.sum()

@@ -122,6 +122,12 @@ def pca(
         The (annotated) data matrix of shape `n_obs` × `n_vars`. Rows correspond
         to cells and columns to genes. If a matrix is passed instead of an
         :class:`~anndata.AnnData` object, the PCA representation is returned.
+        Sparse Lanczos and randomized SVD choose column indices independently
+        of the row offsets. They use up to 16 bits for at most 65,535 features,
+        32 bits for 65,536 through 2,147,483,647 features, and 64 bits beyond
+        that. SciPy CSR inputs transfer compact indices directly. For CuPy
+        inputs, the fit leaves the original matrix unchanged and reuses its
+        indices if they already fit or a temporary allocation fails.
 
     n_comps
         Number of principal components to compute. Defaults to 50, or 1 - minimum
@@ -161,8 +167,8 @@ def pca(
         Random seed or :class:`~numpy.random.Generator` for initialization.
         For repeatable sparse Lanczos or randomized SVD, pass the same integer
         seed on each call (e.g. `rng=42`). Reusing a generator advances its state.
-        Both solvers compute transpose products directly from CSR rows using
-        a compact index of column ranges. For bitwise repeatability, use the
+        Both solvers read the original CSR values in a fixed order using an
+        index of stored entries or column ranges. For bitwise repeatability, use the
         same input, GPU and software versions and run on a single stream.
         The superseded `random_state` argument is still accepted.
 
@@ -203,7 +209,7 @@ def pca(
         Additional arguments for specific SVD solvers.
         For `svd_solver='randomized'`:
 
-        - `n_oversamples`: Extra random vectors for better approximation.
+        - `n_oversamples`: Nonnegative number of extra random vectors for better approximation.
           Higher values improve accuracy. Default is 10.
         - `n_iter`: Number of power iterations. Higher values improve
           accuracy for matrices with slowly decaying singular values. Default is 2.
@@ -437,9 +443,11 @@ def _run_sparse_svd_pca(
     n_iter: int | None = None,
 ):
     """Run PCA using SVD solvers (lanczos, randomized)."""
-    if issparse(X):
-        X = X_to_GPU(X.tocsr())
+    from ._sparse_pca._csr_canonical import _upload_csr
     from ._sparse_pca._sparse_svd_pca import PCA_sparse_svd
+
+    if issparse(X):
+        X = _upload_csr(X.tocsr())
 
     # Build kwargs for PCA_sparse_svd
     kwargs = {

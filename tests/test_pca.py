@@ -237,9 +237,13 @@ def test_sparse_solver_complex_projection_and_variance(svd_solver, dtype):
 
 
 @pytest.mark.parametrize("svd_solver", ["lanczos", "randomized"])
-def test_centered_sparse_solver_variance_large_offset(svd_solver):
+@pytest.mark.parametrize("tiled", [False, True])
+def test_centered_sparse_solver_variance_large_offset(svd_solver, tiled, monkeypatch):
+    from rapids_singlecell.preprocessing._sparse_pca import _operators
     from rapids_singlecell.preprocessing._sparse_pca._sparse_svd_pca import PCA_sparse_svd
 
+    if tiled:
+        monkeypatch.setattr(_operators, "_PANEL_CAPACITY", 16)
     rng = np.random.default_rng(43)
     X = rng.binomial(1, 0.25, (48, 16)).astype(np.float64)
     X[:, 0] = 1e16 + np.tile([0, 2], 24)  # The exact mean is halfway between representable values.
@@ -838,6 +842,37 @@ def _check_svd_results(U, s, Vt, A, k, *, atol=1e-10, rtol=1e-7):
 class TestSVDSolvers:
     """Unit tests for SVD solvers following sklearn/scipy test patterns."""
 
+    @pytest.mark.parametrize("svd_solver", ["lanczos", "randomized"])
+    @pytest.mark.parametrize("k", [0, 4])
+    def test_invalid_component_count(self, svd_solver, k):
+        with pytest.raises(ValueError, match="smaller matrix dimension"):
+            rsc.pp.pca(sparse.eye(3, format="csr"), n_comps=k, svd_solver=svd_solver)
+
+    def test_negative_oversampling(self):
+        with pytest.raises(ValueError, match="n_oversamples"):
+            randomized_svd(cp.eye(3), k=2, n_oversamples=-1)
+
+    @pytest.mark.parametrize("deficient", [True, False])
+    def test_tall_float32_qr(self, deficient, monkeypatch):
+        from rapids_singlecell.preprocessing._sparse_pca._block_lanczos import _cholesky_qr2
+
+        # A tall matrix should retain the fast path even for small, independent columns.
+        block = cp.zeros((100_000, 4), dtype=cp.float32)
+        block[:4] = cp.diag(cp.array([1, 1e-8, 8, 2], dtype=cp.float32))
+        if deficient:
+            block[:, 1] = block[:, 0]
+        qr = cp.linalg.qr
+        calls = []
+
+        def track_qr(*args, **kwargs):
+            calls.append(True)
+            return qr(*args, **kwargs)
+
+        monkeypatch.setattr(cp.linalg, "qr", track_qr)
+        q = _cholesky_qr2(block)
+        assert bool(calls) == deficient
+        np.testing.assert_allclose((q.T @ q).get(), np.eye(4), atol=1e-6)
+
     @pytest.mark.parametrize(
         "matrix", [[[3, 4]], [[1, 2, 0, -1], [0, 3, -2, 1]], [[3], [4]]], ids=["one-row", "two-rows", "one-column"]
     )
@@ -1168,9 +1203,13 @@ class TestSVDSolvers:
     @pytest.mark.parametrize(
         ("width", "rhs_dtype", "order"), [(24, np.float32, "C"), (71, np.float32, "C"), (71, np.float64, "F")]
     )
-    def test_wide_csr_adjoint(self, width, rhs_dtype, order):
+    @pytest.mark.parametrize("indexed", [True, False])
+    def test_wide_csr_adjoint(self, width, rhs_dtype, order, indexed, monkeypatch):
+        from rapids_singlecell.preprocessing._sparse_pca import _csr_column_index
         from rapids_singlecell.preprocessing._sparse_pca._csr_adjoint import _CSRAdjoint
 
+        if not indexed:
+            monkeypatch.setattr(_csr_column_index, "_INDEX_BYTES", 0)
         rng = np.random.default_rng(63)
         X = sparse.random(193, 778, density=0.007, format="csr", random_state=rng, dtype=np.float32)
         X = sparse.hstack((np.ones((193, 1), dtype=np.float32), X), format="csr")
@@ -1179,6 +1218,7 @@ class TestSVDSolvers:
         X_gpu.indices = X_gpu.indices.astype(cp.int64)
         adjoint = _CSRAdjoint(X_gpu)
 
+        assert (adjoint.index is not None) == indexed
         rhs = rng.standard_normal((193, width)).astype(rhs_dtype, order=order)
         operand = cp.array(rhs, order=order)
         result = adjoint.dot(operand).get()
@@ -1186,10 +1226,54 @@ class TestSVDSolvers:
         np.testing.assert_allclose(result, expected, rtol=4 * np.finfo(rhs_dtype).eps, atol=1e-12)
         assert result.tobytes() == adjoint.dot(operand).get().tobytes()
 
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+    @pytest.mark.parametrize("grouped", [True, False])
+    def test_indexed_csr_adjoint(self, dtype, grouped, monkeypatch):
+        from rapids_singlecell.preprocessing._sparse_pca import _csr_adjoint, _csr_column_index
+
+        def reject(*args, **kwargs):
+            pytest.fail("The sparse index must skip empty feature tiles")
+
+        monkeypatch.setattr(_csr_adjoint, "_adjoint_kernel", reject)
+        rng = np.random.default_rng(42)
+        if grouped:
+            # Exercise row groups and a short final group with a small matrix.
+            monkeypatch.setattr(_csr_column_index, "_GROUP_BITS", 14)
+            X = sparse.random(1003, 512, density=0.08, format="csr", random_state=rng, dtype=dtype)
+        else:
+            X = sparse.random(1024, 4096, density=0.001, format="csr", random_state=rng, dtype=dtype)
+        X = sparse.hstack((X, np.ones((X.shape[0], 1), dtype=dtype)), format="csr")
+        X_gpu = cusparse.csr_matrix(X)
+        op = _csr_adjoint._CSRAdjoint(X_gpu)
+        assert op.index is not None
+        assert (op.index.groups > 1) == grouped
+        # The dense last column sums about 1000 terms in a different order than SciPy.
+        tol = max(1e-12, 4 * np.finfo(dtype).eps)
+        for width in [1, 3, 32, 33]:
+            v = rng.standard_normal((X.shape[0], width)).astype(dtype)
+            if np.issubdtype(dtype, np.complexfloating):
+                v += 1j * rng.standard_normal(v.shape)
+            if width == 1:
+                v = v.ravel()
+            operand = cp.asarray(v)
+            actual = op.dot(operand).get()
+            expected = X.astype(np.result_type(dtype, np.float64)).conj().T @ v
+            np.testing.assert_allclose(actual, expected, rtol=tol, atol=tol)
+            assert actual.tobytes() == op.dot(operand).get().tobytes()
+        if np.issubdtype(dtype, np.floating):
+            mean, energy = op.centered_stats()
+            expected_mean = np.asarray(X.astype(np.float64).mean(axis=0)).ravel()
+            np.testing.assert_allclose(mean.get(), expected_mean, atol=1e-14)
+            expected_energy = np.square(X.data.astype(np.float64)).sum() - X.shape[0] * (expected_mean @ expected_mean)
+            np.testing.assert_allclose(energy.get(), expected_energy, rtol=1e-12)
+
     @pytest.mark.parametrize("dense_row", [False, True])
-    def test_csr_adjoint_shared_peaks(self, dense_row):
+    def test_csr_adjoint_shared_peaks(self, dense_row, monkeypatch):
+        from rapids_singlecell.preprocessing._sparse_pca import _csr_column_index
         from rapids_singlecell.preprocessing._sparse_pca._csr_adjoint import _CSRAdjoint
 
+        # Exercise the bounded tile fallback even with a small test matrix.
+        monkeypatch.setattr(_csr_column_index, "_INDEX_BYTES", 0)
         rng = np.random.default_rng(31)
         peaks = 131_073
         X = sparse.random(97, peaks, density=0.009, random_state=rng, format="csr")

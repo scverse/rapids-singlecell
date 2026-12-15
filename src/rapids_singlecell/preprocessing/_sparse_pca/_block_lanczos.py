@@ -28,9 +28,9 @@ if TYPE_CHECKING:
     from rapids_singlecell._utils._random import RNGLike, SeedLike
 
 _valid_pivots = cp.ReductionKernel(
-    "T pivot, float64 tol",
+    "T pivot, T norm2, float64 tol",
     "bool valid",
-    "isfinite(pivot) && pivot >= tol",
+    "isfinite(pivot) && pivot > 0 && norm2 > 0 && double(pivot) * pivot >= tol * norm2",
     "a && b",
     "valid = a",
     "true",
@@ -38,19 +38,66 @@ _valid_pivots = cp.ReductionKernel(
 )
 
 
+_QR_TILE_BYTES = 16 << 20
+
+
+def _householder_qr(Q):
+    """Orthonormalize a tall block in place with a two-level TSQR."""
+    m, n = Q.shape
+    # Use at least n rows per block, even for the short final block. Balance
+    # the number of blocks with the height of the second, stacked QR.
+    blocks = min((Q.nbytes + _QR_TILE_BYTES - 1) // _QR_TILE_BYTES, int((m // n) ** 0.5))
+    if blocks < 2:
+        return cp.linalg.qr(Q, mode="reduced")[0]
+
+    factors = cp.empty((blocks, n, n), dtype=Q.dtype)
+    for i in range(blocks):
+        panel = Q[i * m // blocks : (i + 1) * m // blocks]
+        panel[:], factors[i] = cp.linalg.qr(panel, mode="reduced")
+    weights = cp.linalg.qr(factors.reshape(-1, n), mode="reduced")[0].reshape(blocks, n, n)
+    for i in range(blocks):
+        panel = Q[i * m // blocks : (i + 1) * m // blocks]
+        panel[:] = panel @ weights[i]
+    return Q
+
+
 def _cholesky_qr2(Q: cp.ndarray) -> cp.ndarray:
     """Orthonormalize a block with two Cholesky passes, falling back to Householder QR."""
-    tol = cp.finfo(Q.dtype).eps * max(Q.shape) * 100
+    # Compare each squared pivot to its original column energy. A tolerance
+    # on the absolute pivot would reject even unit columns in tall float32
+    # blocks. Cap the relative threshold for very large row counts.
+    tol = min(cp.finfo(Q.dtype).eps * Q.shape[0], 0.25)
     for _ in range(2):
         try:
-            L = cp.linalg.cholesky(Q.T.conj() @ Q)
+            gram = Q.T.conj() @ Q
+            L = cp.linalg.cholesky(gram)
         except cp.linalg.LinAlgError:
-            return cp.linalg.qr(Q, mode="reduced")[0]
+            return _householder_qr(Q)
         # The Gram matrix may overflow even when the input block is finite.
-        if not _valid_pivots(L.diagonal().real, tol):
-            return cp.linalg.qr(Q, mode="reduced")[0]
+        if not _valid_pivots(L.diagonal().real, gram.diagonal().real, tol):
+            return _householder_qr(Q)
         Q = cpla.solve_triangular(L.conj(), Q.T, lower=True, overwrite_b=True).T
     return Q
+
+
+_LEFT_TILE_BYTES = 16 << 20
+
+
+def _left_pivots(Q, Uhat):
+    """Keep only the largest entry per column of each row tile of Q @ Uhat."""
+    m, k = Q.shape[0], Uhat.shape[1]
+    step = max(1, _LEFT_TILE_BYTES // (k * Q.itemsize))
+    if m <= step:
+        return Q @ Uhat
+
+    pivots = cp.empty(((m + step - 1) // step, k), dtype=Q.dtype)
+    cols = cp.arange(k)
+    for i, start in enumerate(range(0, m, step)):
+        block = Q[start : start + step] @ Uhat
+        # Preserve row order so ties still select the first maximum.
+        pivots[i] = block[cp.argmax(cp.abs(block), axis=0), cols]
+        del block
+    return pivots
 
 
 def randomized_svd(
@@ -60,7 +107,8 @@ def randomized_svd(
     n_oversamples: int = 10,
     n_iter: int = 2,
     rng: SeedLike | RNGLike | None = None,
-) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+    _return_left: bool = True,
+) -> tuple[cp.ndarray | None, cp.ndarray, cp.ndarray]:
     """
     Compute truncated SVD using randomized algorithm with GPU optimizations.
 
@@ -82,6 +130,8 @@ def randomized_svd(
         for matrices with slowly decaying singular values.
     rng
         Random seed or :class:`~numpy.random.Generator` for reproducibility.
+    _return_left
+        If False, return None for U and use its largest entries only to orient Vt.
 
     Returns
     -------
@@ -100,12 +150,16 @@ def randomized_svd(
            and Dense Matrices on Graphics Processors"
            https://arxiv.org/abs/2403.06218
     """
+    m, n = A.shape
+    if not 1 <= k <= min(m, n):
+        raise ValueError("k must be between 1 and the smaller matrix dimension.")
+    if n_oversamples < 0:
+        raise ValueError("n_oversamples must be nonnegative.")
     if issparse(A):
         A = mean_centered_operator(A)
     AH = A.H if isinstance(A, LinearOperator) else A.T.conj()
     dot = A.dot if hasattr(A, "dot") else A.__matmul__
     dot_h = AH.dot if hasattr(AH, "dot") else AH.__matmul__
-    m, n = A.shape
     dtype = A.dtype
     # CuPy generators are seeded, so this is where the host generator
     # collapses into an integer.
@@ -114,36 +168,30 @@ def randomized_svd(
     # Block size = k + oversamples, but cannot exceed matrix dimensions
     block_size = min(k + n_oversamples, m, n)
 
-    # Generate random starting matrix
-    Omega = rng.standard_normal(size=(n, block_size)).astype(dtype)
+    Omega = rng.standard_normal(size=(n, block_size)).astype(dtype, copy=False)
+    Q = dot(Omega)
+    del Omega
+    Q = _cholesky_qr2(Q)
 
-    # Build subspace via block power iteration
-    # Y = A @ Omega
-    Y = dot(Omega)
-    Y = _cholesky_qr2(Y)
-
-    # Power iterations: Y = (A @ A.H)^n_iter @ Y
+    # Release each basis before allocating its replacement or QR workspace.
     for _ in range(n_iter):
-        Z = dot_h(Y)
+        Z = dot_h(Q)
+        del Q
         Z = _cholesky_qr2(Z)
-        # Y = A @ Z
-        Y = dot(Z)
-        Y = _cholesky_qr2(Y)
+        Q = dot(Z)
+        del Z
+        Q = _cholesky_qr2(Q)
 
-    # Y now spans the approximate range of A.
-    Q = Y
     B = dot_h(Q).T.conj()  # Q.H @ A
 
     # SVD of the small matrix B
     Uhat, s, Vt = cp.linalg.svd(B, full_matrices=False)
+    del B
 
-    # Recover U
-    U = Q @ Uhat[:, :k]
-
-    # Truncate to k components
-    s = s[:k]
-    Vt = Vt[:k, :]
-
+    # PCA scores are computed from A @ V. Avoid a full, unused U in that case.
+    Uhat, s, Vt = Uhat[:, :k], s[:k], Vt[:k, :]
+    U = Q @ Uhat if _return_left else _left_pivots(Q, Uhat)
+    del Q
     _svd_flip(U, Vt)
 
-    return U, s, Vt
+    return U if _return_left else None, s, Vt
