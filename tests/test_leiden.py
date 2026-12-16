@@ -478,9 +478,6 @@ def test_misaligned_cupy_sparse_inputs():
 @needs_native
 def test_host_zero_copy_misaligned_scipy_csr():
     """Host zero-copy ingest aligns byte-offset SciPy CSR buffers while preserving aligned zero-copy."""
-    dev = cp.cuda.Device().id
-    if not cp.cuda.runtime.deviceGetAttribute(cp.cuda.runtime.cudaDevAttrPageableMemoryAccess, dev):
-        pytest.skip("GPU does not support pageable host memory access")
 
     def misaligned_host(arr: np.ndarray, *, offset: int = 1) -> np.ndarray:
         src = np.ascontiguousarray(arr)
@@ -498,6 +495,10 @@ def test_host_zero_copy_misaligned_scipy_csr():
         ),
         shape=(2, 2),
     )
+    if not _leiden._reads_host_memory(cp.cuda.Device().id):
+        with pytest.raises(ValueError, match="pageable host memory"):
+            _leiden._ingest(a, use_weights=True, host_input=True)
+        return
     aligned_graph, aligned_info, *_ = _leiden._ingest(a, use_weights=True, host_input=True)
     assert aligned_info["nnz_counted"] == 2
     assert aligned_graph.indptr is a.indptr
@@ -2211,14 +2212,11 @@ def test_symmetrize_directed_rejects_malformed_csr():
     for indptr, indices, data in cases:
         with pytest.raises(ValueError):
             _leiden._ld.symmetrize_directed(indptr, indices=indices, data=data, use_weights=True, stream=stream)
-    # Valid host NumPy arrays are accepted in place when the GPU supports pageable access, else rejected.
+    # The native binding must apply the same host access check as the Python entry point.
     h_ip = np.array([0, 1, 1], dtype=np.int32)
     h_ix = np.array([1], dtype=np.int32)
     h_w = np.array([1.0], dtype=np.float32)
-    pageable = bool(
-        cp.cuda.runtime.deviceGetAttribute(cp.cuda.runtime.cudaDevAttrPageableMemoryAccess, cp.cuda.Device().id)
-    )
-    if pageable:
+    if _leiden._reads_host_memory(cp.cuda.Device().id):
         got = _leiden._ld.symmetrize_directed(h_ip, indices=h_ix, data=h_w, use_weights=True, stream=stream)
         ref = _leiden._ld.symmetrize_directed(
             cp.asarray(h_ip), indices=cp.asarray(h_ix), data=cp.asarray(h_w), use_weights=True, stream=stream
@@ -2227,7 +2225,7 @@ def test_symmetrize_directed_rejects_malformed_csr():
             np.testing.assert_array_equal(cp.asnumpy(g), cp.asnumpy(r))
         assert got[4:] == ref[4:]
     else:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="pageable host memory"):
             _leiden._ld.symmetrize_directed(h_ip, indices=h_ix, data=h_w, use_weights=True, stream=stream)
 
 
