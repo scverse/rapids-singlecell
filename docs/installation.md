@@ -117,11 +117,22 @@ cuGraph is optional. To use ForceAtlas2 ({func}`~rapids_singlecell.tl.draw_graph
 
 For CUDA 12, use `rapids-singlecell-cu12[rapids,cugraph]`.
 
-```{note}
-If you pin cuGraph to RAPIDS 26.06 on CUDA 12 or 13, add
-`--extra-index-url=https://pypi.nvidia.com` to the install command.
-RAPIDS 26.08 also needs this flag on Linux x86-64 with CUDA 12
-because PyPI lacks the matching `libcugraph-cu12` wheel.
+#### Installing older cuGraph wheels
+
+If you pin a RAPIDS release, use the table below to check whether PyPI has all the cuGraph wheels for your Linux system.
+Without the `cugraph` extra, PyPI alone is sufficient for these releases.
+
+  | RAPIDS release  | CUDA 12                             | CUDA 13              |
+  | --------------- | ----------------------------------- | -------------------- |
+  | 26.12 and 26.10 | PyPI only                           | PyPI only            |
+  | 26.08           | Add the NVIDIA index on x86-64 only | PyPI only            |
+  | 26.06           | Add the NVIDIA index                | Add the NVIDIA index |
+
+For example, on Linux x86-64 with CUDA 12, use the NVIDIA index to get the missing `libcugraph-cu12` wheel for RAPIDS 26.08.
+
+```bash
+pip install --extra-index-url=https://pypi.nvidia.com \
+  'rapids-singlecell-cu12[rapids]' 'cugraph-cu12==26.8.*'
 ```
 
 ### Source distribution (self-compile)
