@@ -71,7 +71,8 @@ void def_sparse_qc_csr_genes(nb::module_& m) {
            gpu_array_c<int, Device> gene_ex, long long nnz, bool positive_only,
            std::optional<gpu_array_c<const IdxT, Device>> indptr,
            std::uintptr_t stream) {
-            const int rows = minor_rows(indptr, index, data, nnz);
+            const int rows =
+                minor_rows(indptr, index, data, nnz, sums_genes, gene_ex);
             nb_require(index.size() == data.size(),
                        "sparse_qc_csr_genes: invalid index or data length");
             const int minor = qc_length(sums_genes, gene_ex);

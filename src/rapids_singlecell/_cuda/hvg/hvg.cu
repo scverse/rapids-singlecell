@@ -114,6 +114,8 @@ void def_clip_square_sum(nb::module_& m) {
                     (!is_csc || indptr.size() == sum.size() + 1),
                 "clip_square_sum: clip_val, sq_sum and sum must have "
                 "one entry per column");
+            require_separate(sum, sq_sum, clip_val, indptr, indices, data);
+            require_separate(sq_sum, clip_val, indptr, indices, data);
             auto s = reinterpret_cast<cudaStream_t>(stream);
             const int major = validate_offsets(indptr, data.size(), s);
             const int genes = static_cast<int>(sum.size());

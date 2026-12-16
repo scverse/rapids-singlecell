@@ -9,6 +9,7 @@
 #include "ordered_minor.cuh"
 #include "packed_minor.cuh"
 #include "grouped_minor.cuh"
+#include "tiny_minor.cuh"
 
 // Minor-axis reductions over CSR (or CSC with the axes exchanged). A block
 // owns a set of rows. For each tile of columns it accumulates in shared memory,
@@ -28,10 +29,31 @@ inline void require_csr_arrays(const char* what, const IndptrArr& indptr,
             ": indices and data must be equal-length vectors");
 }
 
+// A block can publish its results while another still reads the inputs.
+inline bool minor_overlap(const void* out, size_t bytes, const void* src,
+                          size_t n) {
+    if (!out || !src || !n || !bytes) return false;
+    const auto x = reinterpret_cast<std::uintptr_t>(out);
+    const auto y = reinterpret_cast<std::uintptr_t>(src);
+    return x < y ? y - x < bytes : x - y < n;
+}
+
+template <class Output, class... Arrays>
+inline void require_separate(const Output& out, const Arrays&... arrays) {
+    nb_require(!(minor_overlap(out.data(), out.nbytes(), arrays.data(),
+                               arrays.nbytes()) ||
+                 ...),
+               "minor reduction: input and output buffers must not overlap");
+}
+
 // The flat bindings allow a prefix. A compressed matrix supplies every row.
-template <typename Ptr, typename Index, typename Data>
+template <class Ptr, class Index, class Data, class First, class Second,
+          class... Extra>
 inline int minor_rows(const Ptr& indptr, const Index& index, const Data& data,
-                      long long nnz) {
+                      long long nnz, const First& first, const Second& second,
+                      const Extra&... extra) {
+    require_separate(first, second, index, data, extra...);
+    require_separate(second, index, data, extra...);
     if (!indptr) {
         nb_require(index.ndim() == 1 && data.ndim() == 1 && nnz >= 0 &&
                        size_t(nnz) <= index.size() &&
@@ -39,6 +61,7 @@ inline int minor_rows(const Ptr& indptr, const Index& index, const Data& data,
                    "minor reduction: inconsistent input lengths");
         return 0;
     }
+    require_separate(*indptr, first, second);
     require_csr_arrays("minor reduction", *indptr, index, data);
     nb_require(
         nnz >= 0 && size_t(nnz) == data.size() && (!nnz || indptr->size() > 1),
@@ -423,6 +446,13 @@ template <typename IdxT, bool Grouped = false, typename Op>
 void minor_reduce(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
                   long long nnz, cudaStream_t stream, MinorRows labels = {}) {
     if (!cols || !nnz || !labels.count || (ptr && !rows)) return;
+    if constexpr (!Grouped && (Op::squares || Op::counts)) {
+        if (!labels.groups && !labels.mask && tiny_flat(cols, nnz)) {
+            launch_tiny_minor<false>(ptr, idx, op, rows, cols, int(nnz), labels,
+                                     stream);
+            return;
+        }
+    }
     if (packed_minor<Grouped>(ptr, idx, op, rows, cols, nnz, stream, labels))
         return;
     if (size_t(cols) * labels.count <= UINT_MAX)

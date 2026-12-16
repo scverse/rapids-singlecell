@@ -174,13 +174,68 @@ def test_qc_counts():
     np.testing.assert_array_equal(counts, np.bincount(idx, data > 0, minlength=N_COLS))
 
 
-def test_round_packed_square_once():
+@pytest.mark.parametrize(("index_dtype", "reset"), [(np.int32, False), (np.int64, True)])
+def test_tiny_minor_tiles(index_dtype, reset):
+    # A partial final load and a one-column tile. Only column 512 needs
+    # floating-point replay. Other tiles accumulate signed counts directly.
+    rows, cols, groups, width = 65, 513, 3, 125
+    ptr = np.arange(rows + 1, dtype=index_dtype) * width
+    rng = np.random.default_rng(792)
+    idx = rng.integers(cols - 1, size=(rows, width), dtype=index_dtype)
+    values = rng.integers(-3, 5, size=idx.shape).astype(np.float32)
+    idx[:, :7] = [512, 511, -1, 0, np.iinfo(index_dtype).max, 511, 512]
+    values[:, :7] = [0.125, -127, 99, 0, 99, 127, 128]
+    idx, values = idx.ravel(), values.ravel()
+    valid = (idx >= 0) & (idx < cols)
+    cats = np.arange(rows, dtype=np.int32) % groups
+    cats[::7] = -1
+    mask = np.arange(rows) % 4 != 0
+    csr = tuple(map(cp.asarray, (ptr, idx, values)))
+    codes, keep = cp.asarray(cats), cp.asarray(mask)
+
+    def run():
+        sums, counts = cp.zeros(cols, cp.float32), cp.zeros(cols, cp.int32)
+        row_sums, row_counts = cp.empty(rows, cp.float32), cp.empty(rows, cp.int32)
+        _qc_cuda.sparse_qc_csr(
+            *csr, sums_cells=row_sums, cell_ex=row_counts, sums_genes=sums, gene_ex=counts, n_cells=rows
+        )
+        totals, detected, squares = (cp.full((groups, cols), 7.0) for _ in range(3))
+        _aggr_cuda.sparse_aggr(
+            *csr,
+            out_sum=totals,
+            out_count=detected,
+            out_sqsum=squares,
+            cats=codes,
+            mask=keep,
+            n_cells=rows,
+            n_genes=cols,
+            is_csc=False,
+            reset=reset,
+        )
+        return row_sums, row_counts, sums, counts, totals, detected, squares
+
+    row_sums, row_counts, sums, counts, *grouped = _repeat(run)
+    np.testing.assert_array_equal(row_sums, values.reshape(rows, width).sum(axis=1))
+    np.testing.assert_array_equal(row_counts, np.count_nonzero(values.reshape(rows, width), axis=1))
+    mean_sums, squares = _mean_var(csr, n_cols=cols)
+    for result, weight in [(sums, values), (counts, values != 0), (mean_sums, values), (squares, values**2)]:
+        np.testing.assert_array_equal(result, np.bincount(idx[valid], weight[valid], minlength=cols))
+
+    active = valid & np.repeat(mask & (cats >= 0), width)
+    keys = np.repeat(cats, width)[active] * cols + idx[active]
+    for result, weight in zip(grouped, (values, values != 0, values**2), strict=True):
+        expected = np.bincount(keys, weight[active], minlength=result.size)
+        np.testing.assert_array_equal(result.ravel(), expected + (0 if reset else 7))
+
+
+@pytest.mark.parametrize("cols", [1, 32])
+def test_round_packed_square_once(cols):
     # 1264.25 + 2**-43 is halfway between doubles. The last square
     # breaks the tie, but would disappear if the fraction rounded first.
     values = np.array([32, 15.5, 2**-22, 2**-22, 2**-27], np.float32)
     csr = np.array([0, 5], np.int32), np.zeros(5, np.int32), values
-    _, squares = _mean_var(csr, n_cols=1)
-    assert squares.item() == np.nextafter(1264.25, np.inf)
+    _, squares = _mean_var(csr, n_cols=cols)
+    assert squares[0] == np.nextafter(1264.25, np.inf)
 
 
 def test_round_wide_square_once():
@@ -677,3 +732,160 @@ def test_sparse_reset_rejects_input_alias():
             reset=True,
         )
     cp.testing.assert_array_equal(data, cp.array([1.0, 2.0]))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("retry", [False, True])
+def test_nanmean_cache(dtype, retry):
+    # Each pair of columns 4096 apart competes for the same cache slot.
+    # Duplicates, a masked NaN and FP64 carries exercise both update paths.
+    rows, cols = 32768, 4100
+    idx = cp.tile(cp.array([0, 4096, 1, 4097, 2, 4098, 2, 4099], cp.int32), rows)
+    values = cp.tile(cp.array([1023.75, 512.5, 0.25, cp.nan, cp.nan, 0, 3.5, 1], dtype), rows)
+    if retry:
+        values[-1] = -0.5
+    mask = cp.arange(cols) != 4097
+    ptr = cp.arange(rows + 1, dtype=cp.int32) * 8
+
+    def run():
+        sums, nans = cp.full(cols, 3.0), cp.full(cols, 2, cp.int32)
+        _nanmean_cuda.nan_mean_minor(idx, values, indptr=ptr, means=sums, nans=nans, mask=mask, nnz=idx.size)
+        return sums, nans
+
+    sums, nans = _repeat(run)
+    expected = np.full(cols, 3.0)
+    expected[[0, 4096, 1, 2, 4099]] += np.array([1023.75, 512.5, 0.25, 3.5, 1]) * rows
+    if retry:
+        expected[4099] -= 1.5
+    np.testing.assert_array_equal(sums, expected)
+    np.testing.assert_array_equal(nans, 2 + rows * (np.arange(cols) == 2))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("kind", ["raw", "fixed", "duplicate", "additive"])
+@pytest.mark.parametrize("sum_only", [True, False])
+def test_direct_grouped_limits(dtype, kind, sum_only):
+    # At the row limit all the packed lanes approach their bounds. The
+    # fractional case wraps both totals and the low count bits repeatedly.
+    rows, cols = 4095, 17
+    row = np.full(cols, 511 if kind == "raw" else 15.875, dtype)
+    row[:3] = [-511, 0, 1] if kind == "raw" else [0.375, 0, 8]
+    ptr = cp.arange(rows + 1, dtype=cp.int32) * cols
+    idx = cp.arange(rows * cols, dtype=cp.int32) % cols
+    data = cp.tile(cp.asarray(row), rows)
+    if kind == "duplicate":
+        idx[-1] = idx[-2]
+    cats = cp.zeros(rows, dtype=cp.int32)
+    expected = {"out_sum": row.astype(np.float64)}
+    if not sum_only:
+        expected["out_sqsum"] = row.astype(np.float64) ** 2
+        expected["out_count"] = (row != 0).astype(np.float64)
+
+    def run():
+        outputs = {key: cp.zeros((1, cols)) for key in expected}
+        if kind == "additive":
+            outputs["out_sum"][0, 0] = 2.5
+        _aggr_cuda.sparse_aggr(
+            ptr, idx, data, cats=cats, mask=None, n_cells=rows, n_genes=cols, is_csc=False, **outputs
+        )
+        return outputs.values()
+
+    for out, (key, values) in zip(_repeat(run), expected.items(), strict=True):
+        total = values * rows
+        if kind == "duplicate":
+            total[-2] += values[-1]
+            total[-1] -= values[-1]
+        if kind == "additive" and key == "out_sum":
+            total[0] += 2.5
+        np.testing.assert_array_equal(out[0], total)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("fractional", [True, False])
+def test_cached_moment_carries(dtype, fractional):
+    # All keys compete for one slot. Both a cached subtotal and a direct
+    # global update can wrap. The winning column can change on each call.
+    n = 1 << 20
+    keys = np.arange(4, dtype=np.int32) * 2048
+    values = np.array([0.75, 4.5, 15.875, 3.125] if fractional else [2**31, 400_001, 2**23, 1], dtype)
+    ptr = cp.array([0, n], cp.int32)
+    idx, data = (cp.tile(cp.asarray(a), n // 4) for a in (keys, values))
+    sums, sq = _mean_var((ptr, idx, data), n_cols=8192)
+    for result, weights in [(sums, values.astype(np.float64)), (sq, values.astype(np.float64) ** 2)]:
+        expected = np.zeros(8192)
+        expected[keys] = weights * (n // 4)
+        np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("second", [-1, 1])
+def test_direct_sum_byte_overflow(second):
+    # The repeated key wraps the byte-sized FP64 overflow counter exactly.
+    n, cols = 65536, 1025
+    idx = cp.tile(cp.array([0, second], cp.int32), n // 2)
+    idx[-1] = 1
+
+    def run():
+        sums = cp.zeros((1, cols))
+        _aggr_cuda.sparse_aggr(
+            cp.array([0, n], cp.int32),
+            idx,
+            cp.full(n, 8.0),
+            out_sum=sums,
+            cats=cp.zeros(1, cp.int32),
+            mask=None,
+            n_cells=1,
+            n_genes=cols,
+            is_csc=False,
+        )
+        return (sums,)
+
+    (sums,) = _repeat(run)
+    np.testing.assert_array_equal(sums[0, :2], [4 * n, 8 if second < 0 else 4 * n])
+    assert not sums[0, 2:].any()
+
+
+def test_minor_overlapping_views():
+    values = cp.ones(1024)
+    indices = cp.zeros(1024, cp.int32)
+    with pytest.raises(ValueError, match="overlap"):
+        _mean_var_cuda.mean_var_minor(indices, values, values[1:65], cp.zeros(64), nnz=values.size)
+    nans = cp.zeros(64, cp.int32)
+    with pytest.raises(ValueError, match="overlap"):
+        _nanmean_cuda.nan_mean_minor(
+            indices, values, means=cp.zeros(64), nans=nans, mask=nans.view(cp.bool_)[:64], nnz=values.size
+        )
+
+
+def test_csc_sum_histogram_limits():
+    # A partial last block, one retry for a long gene and another for
+    # a fractional value. The first pair fits the uint32 histogram.
+    lengths = np.array([65535, 7, 65536, 1, 3], np.int32)
+    ptr = cp.asarray(np.insert(np.cumsum(lengths, dtype=np.int32), 0, 0))
+    data = cp.full(int(lengths.sum()), 65535.0)
+    data[-1] = -0.5
+    idx = cp.zeros(data.size, cp.int32)
+    codes = cp.zeros(1, cp.int32)
+
+    def run():
+        sums = cp.ones((3, len(lengths)))
+        _aggr_cuda.sparse_aggr(
+            ptr, idx, data, cats=codes, mask=None, out_sum=sums, n_cells=1, n_genes=len(lengths), is_csc=True
+        )
+        return (sums,)
+
+    (sums,) = _repeat(run)
+    expected = lengths * 65535.0 + 1
+    expected[-1] -= 65535.5
+    np.testing.assert_array_equal(sums[0], expected)
+    np.testing.assert_array_equal(sums[1:], 1)
+
+
+@pytest.mark.parametrize("cols", [1, 32])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_round_fractional_sum_once(cols, sign):
+    values = cp.array([float(sign), 0.125, 0.125 + 5 * 2**-55])
+    sums = cp.zeros(cols)
+    _nanmean_cuda.nan_mean_minor(
+        cp.zeros(3, cp.int32), values, means=sums, nans=cp.zeros(cols, cp.int32), mask=cp.ones(cols, cp.bool_), nnz=3
+    )
+    assert sums[0].item() == float(sign + 0.25 + 5 * 2**-55)

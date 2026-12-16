@@ -6,7 +6,7 @@
 #include "../nb_types.h"
 #include "../minor_tiles.cuh"
 
-#include "kernels_aggr.cuh"
+#include "direct_aggr.cuh"
 
 using namespace nb::literals;
 
@@ -111,6 +111,33 @@ static inline void launch_sparse_aggr(
                     "clear sparse output");
         }
     };
+    if constexpr (MASK & AGGR_SUM) {
+        if (!is_csc && n_cells && n_cells <= 2048 && n_genes <= 1024 &&
+            nnz <= 8192LL * std::max(n_groups, 2) && n_groups <= 32 && nnz &&
+            nnz <= (1 << 17)) {
+            if (reset) clear();
+            launch_tiny_minor<true>(indptr, index, op, int(n_cells),
+                                    int(n_genes), int(nnz), labels, stream);
+            return;
+        }
+    }
+    if constexpr (MASK == AGGR_SUM ||
+                  MASK == (AGGR_SUM | AGGR_SQSUM | AGGR_COUNT)) {
+        const bool fit = MASK == AGGR_SUM
+                             ? (sizeof(T) == sizeof(float)
+                                    ? n_cells <= (1u << 21)
+                                    : n_cells < 4096 && size <= (1u << 19))
+                             : (n_cells < 4096 && nnz < (1 << 22));
+        if (!is_csc && n_cells && fit &&
+            !(MASK == AGGR_SUM && n_cells > 65536 &&
+              size <= size_t(nnz) / 32) &&
+            nnz >= 65536 && size <= (1u << 21) && size <= size_t(nnz) * 2) {
+            if (reset) clear();
+            if (try_direct_aggr(indptr, index, op, int(n_cells), int(n_genes),
+                                nnz, labels, reset, stream))
+                return;
+        }
+    }
     // Bound the row permutation to 8 MiB and the serial prefix to 8192
     // groups. Skip mostly empty outputs. A failed attempt uses the same
     // dispatch and output reset as any other sparse reduction.
@@ -128,7 +155,7 @@ static inline void launch_sparse_aggr(
         }
     }
     const AggrMode mode =
-        !nnz || !n_cells || (is_csc && MASK != AGGR_SUM && MASK != AGGR_COUNT)
+        !nnz || !n_cells || (is_csc && MASK != AGGR_COUNT)
             ? AggrMode::general
             : aggr_mode(indptr, is_csc ? n_genes : n_cells, op, nnz, size,
                         n_genes, reset, index, labels, stream);
@@ -164,18 +191,20 @@ static inline void launch_sparse_aggr(
     } else if (is_csc) {
         // Replicate small histograms across lanes to avoid contention. Four
         // warps with 512 bins and three doubles per bin fit in 48 KiB.
-        constexpr int warps = 4;
+        const bool histogram = MASK == AGGR_SUM && n_groups <= 32;
+        const int parts = histogram ? 2 : 4;
         int slots = n_groups <= 512 ? n_groups : 0;
         int shift = 0;
         while (slots && slots < 32 && shift < 5) {
             slots *= 2;
             ++shift;
         }
-        const size_t bytes = warps * csc_planes<MASK> * slots * sizeof(double);
+        const size_t bytes = parts * csc_planes<MASK> * slots * sizeof(double);
         csc_aggr_warp_kernel<T, IdxT, MASK>
-            <<<strided_grid(n_genes, warps), warps * 32, bytes, stream>>>(
-                indptr, index, data, out_sum, out_count, out_sqsum, cats, mask,
-                n_cells, n_genes, n_groups, nnz, slots, shift);
+            <<<strided_grid(n_genes, parts), parts*(histogram ? 128 : 32),
+               bytes, stream>>>(indptr, index, data, out_sum, out_count,
+                                out_sqsum, cats, mask, n_cells, n_genes,
+                                n_groups, nnz, slots, shift);
         CUDA_CHECK_LAST_ERROR(csc_aggr_warp_kernel);
     } else {
         minor_reduce<IdxT, true>(indptr, index, op, (int)n_cells, (int)n_genes,
@@ -262,20 +291,14 @@ void def_sparse_aggr(nb::module_& m) {
             // Initialization clears the outputs, and the grouped kernel
             // relies on row labels and indices remaining immutable.
             const size_t bytes = size_t(n_groups) * n_genes * sizeof(double);
-            const auto overlaps = [bytes](double* out, const void* src,
-                                          size_t n) {
-                if (!out || !src || !n || !bytes) return false;
-                const auto x = reinterpret_cast<std::uintptr_t>(out);
-                const auto y = reinterpret_cast<std::uintptr_t>(src);
-                return x < y ? y - x < bytes : x - y < n;
-            };
-            nb_require(!overlaps(ps, pc, bytes) && !overlaps(ps, pq, bytes) &&
-                           !overlaps(pc, pq, bytes),
+            nb_require(!minor_overlap(ps, bytes, pc, bytes) &&
+                           !minor_overlap(ps, bytes, pq, bytes) &&
+                           !minor_overlap(pc, bytes, pq, bytes),
                        "sparse_aggr: output planes must not overlap");
             for (double* out : {ps, pc, pq}) {
                 if (!out) continue;
                 const auto aliases = [&](const auto& a) {
-                    return overlaps(out, a.data(), a.nbytes());
+                    return minor_overlap(out, bytes, a.data(), a.nbytes());
                 };
                 nb_require(
                     !aliases(indptr) && !aliases(index) && !aliases(data) &&

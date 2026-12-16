@@ -33,7 +33,8 @@ void def_nan_mean_minor(nb::module_& m) {
            gpu_array_c<int, Device> nans, gpu_array_c<const bool, Device> mask,
            long long nnz, std::optional<gpu_array_c<const IdxT, Device>> indptr,
            std::uintptr_t stream) {
-            const int rows = minor_rows(indptr, index, data, nnz);
+            const int rows =
+                minor_rows(indptr, index, data, nnz, means, nans, mask);
             nb_require(
                 means.ndim() == 1 && nans.ndim() == 1 &&
                     means.size() == nans.size() && mask.ndim() == 1 &&
@@ -41,6 +42,10 @@ void def_nan_mean_minor(nb::module_& m) {
                 "nanmean: expected equal-length output and mask vectors");
             NanMeanOp<T> op{data.data(), means.data(), nans.data(),
                             mask.data()};
+            if (try_fixed_nanmean(index.data(), op,
+                                  static_cast<int>(means.size()), nnz,
+                                  (cudaStream_t)stream))
+                return;
             minor_reduce<IdxT>(indptr ? indptr->data() : nullptr, index.data(),
                                op, rows, static_cast<int>(means.size()), nnz,
                                (cudaStream_t)stream);

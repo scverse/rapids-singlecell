@@ -3,6 +3,27 @@
 
 #include "wide_moments.cuh"
 
+__device__ inline bool minor_fraction(double v, PackedSum* remainder,
+                                      unsigned& whole) {
+    // For [2^-3, 2^9), place the significand directly in the
+    // 55-bit fractional format. The exponent bias is 1023.
+    const PackedSum raw = __double_as_longlong(v);
+    const unsigned shift = unsigned(raw >> 52) - (1023 - 3);
+    PackedSum bits;
+    if (shift < 12) {
+        whole = 0;
+        bits = ((raw & ((1ull << 52) - 1)) | (1ull << 52)) << shift;
+    } else {
+        whole = unsigned(v) & ~511u;
+        const double scaled = (v - whole) * 0x1p55;
+        bits = __double2ull_rz(scaled);
+        if (double(bits) != scaled) return false;
+    }
+    const PackedSum old = atomicAdd(remainder, bits);
+    if (old + bits < old) whole += 512;
+    return true;
+}
+
 // Keep a pair of integer totals in one atomic word. Fractional entries
 // use separate fixed-point words. A carry transfers 512 units to the
 // integer totals. Track negative magnitudes separately so cancellation
@@ -38,25 +59,6 @@ struct PackedMinor {
         p[i] = p[tile_size + i] = 0;
         if constexpr (extra) p[2 * tile_size + i] = 0;
     }
-    __device__ bool fraction(double v, size_t key, unsigned& whole) const {
-        // For [2^-3, 2^9), place the significand directly in the
-        // 55-bit fractional format. The exponent bias is 1023.
-        const PackedSum raw = __double_as_longlong(v);
-        const unsigned shift = unsigned(raw >> 52) - (1023 - 3);
-        PackedSum bits;
-        if (shift < 12) {
-            whole = 0;
-            bits = ((raw & ((1ull << 52) - 1)) | (1ull << 52)) << shift;
-        } else {
-            whole = unsigned(v) & ~511u;
-            const double scaled = (v - whole) * 0x1p55;
-            bits = __double2ull_rz(scaled);
-            if (double(bits) != scaled) return false;
-        }
-        const PackedSum old = atomicAdd(remainder + key, bits);
-        if (old + bits < old) whole += 512;
-        return true;
-    }
     __device__ bool convert(long long q, int col, size_t key, unsigned& value,
                             unsigned& high, bool& nonzero) const {
         const auto v = op.value(q, col);
@@ -75,9 +77,11 @@ struct PackedMinor {
         else
             high = 0;
         if (x != integer) {
-            if (x < 0 || !fraction(x, key, value)) return false;
+            if (x < 0 || !minor_fraction(x, remainder + key, value))
+                return false;
             if constexpr (Op::squares)
-                return fraction(__dmul_rn(x, x), size + key, high);
+                return minor_fraction(__dmul_rn(x, x), remainder + size + key,
+                                      high);
         } else if (integer < 0) {
             const unsigned n = -integer;
             const unsigned old = atomicAdd(negatives + key, n);
@@ -136,6 +140,31 @@ struct PackedMinor {
     }
 };
 template <typename Op>
+__device__ void finish_minor(Op op, size_t i, unsigned v, unsigned high,
+                             unsigned count, unsigned negative, PackedSum low,
+                             PackedSum frac) {
+    // Combine the signed whole and the 55 fractional bits before
+    // rounding. Converting either limb first can lose the tie breaker.
+    const long long whole = (long long)v - negative;
+    double sum = double(whole);
+    if (low) {
+        const PackedSum bits = (PackedSum(whole) << 55) + low;
+        const int hi = int(whole >> 9) + (bits < low);
+        sum = (hi < 0 ? -wide_square(-bits, -hi - (bits != 0))
+                      : wide_square(bits, hi)) *
+              0x1p-55;
+    }
+    double sq = 0.;
+    if constexpr (Op::squares) {
+        // Combine the whole and fractional words before rounding. Rounding
+        // the fractional part first can erase a bit that breaks a tie.
+        const PackedSum bits = (PackedSum(high) << 55) + frac;
+        sq = wide_square(bits, (high >> 9) + (bits < frac)) * 0x1p-55;
+    }
+    if (sum || sq || count) op.finish(i, sum, sq, count);
+}
+
+template <typename Op>
 __global__ void finish_packed_kernel(PackedMinor<Op> op, size_t size) {
     if (*op.invalid) return;
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -144,20 +173,6 @@ __global__ void finish_packed_kernel(PackedMinor<Op> op, size_t size) {
     const unsigned high = v >> 32;
     unsigned count = Op::counts ? high : 0;
     if constexpr (Op::counts && Op::squares) count = op.counts[i];
-    // Center the fractional part before rounding. Otherwise subtracting
-    // negative counts can erase a residual smaller than one ulp of the limb.
-    const auto low = op.remainder[i];
-    const long long tail = static_cast<long long>(low << 9) >> 9;
-    const double whole =
-        double(unsigned(v)) - op.negatives[i] + (low >> 55) + (tail < 0);
-    const double sum = whole + double(tail) * 0x1p-55;
-    double sq = 0.;
-    if constexpr (Op::squares) {
-        // Combine the whole and fractional words before rounding. Rounding
-        // the fractional part first can erase a bit that breaks a tie.
-        const PackedSum frac = op.remainder[size + i];
-        const PackedSum bits = (PackedSum(high) << 55) + frac;
-        sq = wide_square(bits, (high >> 9) + (bits < frac)) * 0x1p-55;
-    }
-    if (sum || sq || count) op.op.finish(i, sum, sq, count);
+    finish_minor(op.op, i, unsigned(v), high, count, op.negatives[i],
+                 op.remainder[i], Op::squares ? op.remainder[size + i] : 0);
 }

@@ -48,18 +48,17 @@ void def_mean_var_minor(nb::module_& m) {
            gpu_array_c<double, Device> vars, long long nnz,
            std::optional<gpu_array_c<const IdxT, Device>> indptr,
            std::uintptr_t stream) {
-            const int rows = minor_rows(indptr, indices, data, nnz);
+            const int rows =
+                minor_rows(indptr, indices, data, nnz, means, vars);
             nb_require(means.ndim() == 1 && vars.ndim() == 1 &&
                            means.size() == vars.size() &&
                            means.size() <= INT_MAX,
                        "mean_var: expected equal-length output vectors");
             MeanVarOp<T> op{data.data(), means.data(), vars.data()};
-            if constexpr (std::is_same_v<T, float>) {
-                if (try_wide_moments(indices.data(), op, nnz,
-                                     static_cast<int>(means.size()),
-                                     (cudaStream_t)stream))
-                    return;
-            }
+            if (try_wide_moments(indices.data(), op, nnz,
+                                 static_cast<int>(means.size()),
+                                 (cudaStream_t)stream))
+                return;
             minor_reduce<IdxT>(
                 indptr ? indptr->data() : nullptr, indices.data(), op, rows,
                 static_cast<int>(means.size()), nnz, (cudaStream_t)stream);

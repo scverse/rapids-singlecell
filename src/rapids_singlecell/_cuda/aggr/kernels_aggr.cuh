@@ -377,14 +377,46 @@ __global__ void csc_aggr_warp_kernel(const IdxT* indptr, const IdxT* index,
                                      int n_groups, long long nnz, int slots,
                                      int shift) {
     constexpr unsigned full = 0xffffffffu;
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    const size_t gene = blockIdx.x * (blockDim.x / 32) + warp;
-    if (gene >= n_genes) return;
-    const long long start = indptr[gene], end = indptr[gene + 1];
-    if (start < 0 || start >= end || end > nnz) return;
-
+    const int lane = threadIdx.x % 32;
+    const bool histogram = MASK == AGGR_SUM && n_groups <= 32;
+    const int lanes = histogram ? 128 : 32;
+    const int part = threadIdx.x / lanes;
+    const size_t gene = blockIdx.x * (blockDim.x / lanes) + part;
+    const long long start = gene < n_genes ? indptr[gene] : 0;
+    const long long end = gene < n_genes ? indptr[gene + 1] : 0;
+    const bool valid = start >= 0 && start < end && end <= nnz;
     extern __shared__ double csc_bins[];
-    double* sums = csc_bins + warp * csc_planes<MASK> * slots;
+    double* sums = csc_bins + part * csc_planes<MASK> * slots;
+    // Four warps share a short integer histogram. Each bin fits in
+    // 32 bits. If either column needs the general path, hand each
+    // column back to its first warp before publishing any results.
+    if (histogram) {
+        const int j = threadIdx.x % 128;
+        auto* bins = reinterpret_cast<unsigned*>(sums);
+        if (j < n_groups) bins[j] = 0;
+        __syncthreads();
+        bool bad = valid && end - start >= 65536;
+        if (valid && !bad) {
+            for (long long p = start + j; p < end; p += 128) {
+                const size_t cell = index[p];
+                if (cell >= n_cells || (mask && !mask[cell])) continue;
+                const int g = cats[cell];
+                if (g < 0 || g >= n_groups) continue;
+                const T v = data[p];
+                if (!(v >= 0 && v <= 65535 && v == int(v)))
+                    bad = true;
+                else
+                    atomicAdd(bins + g, unsigned(v));
+            }
+        }
+        if (!__syncthreads_or(bad)) {
+            if (valid && j < n_groups && bins[j])
+                atomicAdd(out_sum + j * n_genes + gene, double(bins[j]));
+            return;
+        }
+        if (j >= 32) return;
+    }
+    if (!valid) return;
     double* counts = sums + ((MASK & AGGR_SUM) ? slots : 0);
     double* squares = counts + ((MASK & AGGR_COUNT) ? slots : 0);
     for (int i = lane; i < slots; i += 32) {

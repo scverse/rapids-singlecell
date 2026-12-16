@@ -32,6 +32,24 @@ static inline void launch_qc_dense_sub(const T* data, T* sums_cells,
     CUDA_CHECK_LAST_ERROR(qc_dense_sub_kernel);
 }
 
+// The last blocks handle compressed rows in the same launch. Each warp
+// uses the standard row reduction, so its summation order is unchanged.
+template <typename T, typename IdxT>
+__global__ void __launch_bounds__(1024)
+    tiny_qc_kernel(const IdxT* ptr, const IdxT* idx, QcOp<T> op, T* sums,
+                   int* counts, int rows, int cols, int nnz, int tiles) {
+    if (blockIdx.x < tiles) {
+        tiny_minor<false, TINY_FLAT_COLS>(ptr, idx, op, rows, cols, nnz, {});
+        return;
+    }
+    const int row = (blockIdx.x - tiles) * 32 + threadIdx.x / 32;
+    if (row >= rows) return;
+    const IdxT start = ptr[row], end = ptr[row + 1];
+    if (start >= 0 && start <= end && end <= nnz)
+        reduce_row<32>(idx, op.data, nullptr, sums, counts, row, start, end,
+                       false, 0);
+}
+
 // In CSC, genes are the compressed axis and cells are the minor axis.
 template <typename T, typename IdxT, typename Device, bool CSC>
 void def_sparse_qc(nb::module_& m) {
@@ -51,11 +69,25 @@ void def_sparse_qc(nb::module_& m) {
                            indptr.size() == (size_t)major + 1,
                        "sparse_qc: inconsistent compressed dimension");
             const int minor = qc_length(sums_minor, ex_minor);
+            require_separate(sums_minor, ex_minor, sums_major, ex_major, indptr,
+                             index, data);
+            require_separate(ex_minor, sums_major, ex_major, indptr, index,
+                             data);
+            require_separate(sums_major, ex_major, indptr, index, data);
+            require_separate(ex_major, indptr, index, data);
             auto s = (cudaStream_t)stream;
+            QcOp<T> op{data.data(), sums_minor.data(), ex_minor.data(), false};
+            if (major && major <= 4096 && tiny_flat(minor, data.size())) {
+                const int tiles = (minor + TINY_FLAT_COLS - 1) / TINY_FLAT_COLS;
+                tiny_qc_kernel<<<tiles + (major + 31) / 32, 1024, 0, s>>>(
+                    indptr.data(), index.data(), op, sums_major.data(),
+                    ex_major.data(), major, minor, int(data.size()), tiles);
+                CUDA_CHECK_LAST_ERROR(tiny_qc_kernel);
+                return;
+            }
             row_reduce<T, IdxT>(indptr.data(), index.data(), data.data(),
                                 nullptr, sums_major.data(), ex_major.data(),
                                 major, data.size(), s);
-            QcOp<T> op{data.data(), sums_minor.data(), ex_minor.data(), false};
             minor_reduce<IdxT>(indptr.data(), index.data(), op, major, minor,
                                data.size(), s);
         },
