@@ -27,6 +27,9 @@ inline int validate_offsets(const Array& indptr, long long nnz,
                    indptr.size() - 1 <= INT_MAX,
                "indptr must be a non-empty 1-D array with at most INT_MAX "
                "compressed segments");
+    // Validity is reported synchronously to Python before touching outputs.
+    nb_require(!minor_capturing(stream),
+               "indptr validation cannot run during stream capture");
     const int major = static_cast<int>(indptr.size() - 1);
     RmmScratchPool pool;
     int* invalid = pool.alloc<int>(1);

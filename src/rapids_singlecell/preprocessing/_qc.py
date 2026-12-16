@@ -13,7 +13,7 @@ from rapids_singlecell.get import _get_arr
 from rapids_singlecell.get._out import DEPR_USE, _out_dests, _use_args, _write_dests
 from rapids_singlecell.get._utils import LayerAcc
 
-from ._utils import _as_float_counts, _check_gpu_X, _sum_dask_partials
+from ._utils import _as_float_counts, _check_gpu_X, _sparse_reduction_arrays, _sum_dask_partials
 
 if TYPE_CHECKING:
     from anndata import AnnData
@@ -192,9 +192,7 @@ def _basic_qc(
             raise ValueError("Please use a csr or csc matrix")
 
         sparse_qc(
-            X.indptr,
-            X.indices,
-            X.data,
+            *_sparse_reduction_arrays(X),
             sums_cells=sums_cells,
             sums_genes=sums_genes,
             cell_ex=genes_per_cell,
@@ -246,13 +244,14 @@ def _qc_block(X, axis, *, positive_only=False):
                 stream=stream,
             )
         else:
+            indptr, indices, data = _sparse_reduction_arrays(X)
             _qcd.sparse_qc_csr_genes(
-                X.indices,
-                X.data,
+                indices,
+                data,
                 sums_genes=sums,
                 gene_ex=detected,
                 nnz=X.nnz,
-                indptr=X.indptr if X.indptr.dtype == X.indices.dtype and X.indptr.flags.c_contiguous else None,
+                indptr=indptr,
                 positive_only=positive_only,
                 stream=stream,
             )
@@ -334,11 +333,9 @@ def _geneset_qc(X: ArrayTypesDask, mask: cp.ndarray) -> cp.ndarray:
             )
         elif sparse.isspmatrix_csc(X):
             _qc.sparse_qc_csc_sub(
-                X.indptr,
-                X.indices,
-                X.data,
+                *_sparse_reduction_arrays(X),
                 sums_cells=sums_cells_sub,
-                mask=mask,
+                mask=cp.ascontiguousarray(mask, dtype=cp.bool_),
                 n_genes=X.shape[1],
                 stream=cp.cuda.get_current_stream().ptr,
             )

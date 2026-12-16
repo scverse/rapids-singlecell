@@ -35,6 +35,7 @@ from ._utils import (
     _check_gpu_X,
     _check_nonnegative_integers,
     _get_mean_var,
+    _sparse_reduction_arrays,
     _sparse_to_dense,
     _sum_dask_partials,
 )
@@ -760,10 +761,9 @@ def normalize_pearson_residuals(
         if sparse.isspmatrix_csc(X):
             sums_genes = cp.zeros(n_genes, dtype=X.dtype)
             sums_cells = cp.zeros(n_cells, dtype=X.dtype)
+            arrays = _sparse_reduction_arrays(X)
             _pr.sparse_sum_csc(
-                X.indptr,
-                X.indices,
-                X.data,
+                *arrays,
                 sums_genes=sums_genes,
                 sums_cells=sums_cells,
                 n_genes=n_genes,
@@ -771,9 +771,7 @@ def normalize_pearson_residuals(
             )
             inv_sum_total = float(1.0 / sums_genes.sum())
             _pr.sparse_norm_res_csc(
-                X.indptr,
-                X.indices,
-                X.data,
+                *arrays,
                 sums_cells=sums_cells,
                 sums_genes=sums_genes,
                 residuals=residuals,

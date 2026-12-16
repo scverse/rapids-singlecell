@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import cupy as cp
 import numpy as np
 import pytest
@@ -971,7 +973,7 @@ def test_direct_sum_odd_rows(dtype, index_offset, data_offset):
 
 
 @pytest.mark.parametrize(("rows", "cols", "dtype"), [(256, 256, cp.float64), (4096, 513, cp.float32)])
-def test_direct_sum_rejects_capture_before_launch(rows, cols, dtype):
+def test_direct_sum_capture(rows, cols, dtype):
     with cp.cuda.Stream(non_blocking=True) as stream:
         ptr = cp.arange(rows + 1, dtype=cp.int32) * cols
         idx = cp.arange(rows * cols, dtype=cp.int32) % cols
@@ -996,12 +998,84 @@ def test_direct_sum_rejects_capture_before_launch(rows, cols, dtype):
 
         stream.begin_capture()
         try:
-            with pytest.raises(ValueError, match="stream capture"):
-                run()
+            run()
         finally:
-            stream.end_capture()
-        run()
-        np.testing.assert_array_equal(sums.get(), 1)
+            graph = stream.end_capture()
+        for value in (1, -0.125):
+            data.fill(value)
+            graph.launch(stream)
+            np.testing.assert_array_equal(sums.get(), value)
+
+
+@pytest.mark.parametrize(("width", "cols", "dtype"), [(6, 64, cp.float32), (512, 512, cp.float64), (0, 64, cp.float32)])
+@pytest.mark.parametrize("current", [False, True])
+def test_sparse_reduction_capture(width, cols, dtype, current):
+    # Check both an explicit stream and capture on CuPy's current stream.
+    # Neither a DLPack handoff nor a host status read can occur in capture.
+    rows = 3000
+    ptr = cp.arange(rows + 1, dtype=cp.int32) * width
+    idx = cp.arange(rows * width, dtype=cp.int32) % max(width, 1)
+    data = cp.ones(idx.size, dtype)
+    row = cp.arange(rows, dtype=cp.int32)
+    cats, mask = row % 3, row % 5 != 0
+    groups = cp.zeros((3, cols))
+    nan_sums, nans, gene_mask = cp.zeros(cols), cp.zeros(cols, cp.int32), cp.ones(cols, cp.bool_)
+    sums, sq = cp.zeros(cols), cp.zeros(cols)
+    cg, cc = cp.zeros(cols, cp.int32), cp.zeros(rows, cp.int32)
+    genes, cells = cp.zeros(cols, dtype), cp.zeros(rows, dtype)
+    stream = cp.cuda.Stream(non_blocking=True)
+    cp.cuda.get_current_stream().synchronize()
+    with stream if current else nullcontext():
+        stream.begin_capture()
+        try:
+            _aggr_cuda.sparse_aggr(
+                ptr,
+                idx,
+                data,
+                out_sum=groups,
+                cats=cats,
+                mask=mask,
+                n_cells=rows,
+                n_genes=cols,
+                is_csc=False,
+                stream=stream.ptr,
+            )
+            _mean_var_cuda.mean_var_minor(idx, data, sums, sq, nnz=idx.size, stream=stream.ptr)
+            _nanmean_cuda.nan_mean_minor(
+                idx, data, means=nan_sums, nans=nans, mask=gene_mask, nnz=idx.size, stream=stream.ptr
+            )
+            _qc_cuda.sparse_qc_csr(
+                ptr,
+                idx,
+                data,
+                sums_cells=cells,
+                cell_ex=cc,
+                sums_genes=genes,
+                gene_ex=cg,
+                n_cells=rows,
+                stream=stream.ptr,
+            )
+        finally:
+            graph = stream.end_capture()
+
+    active = np.arange(cols) < width
+    for value in (1, -0.125, -0.125):
+        data.fill(value)
+        for out in (groups, sums, sq, cg, cc, genes, cells, nan_sums, nans):
+            out.fill(3)
+        cp.cuda.get_current_stream().synchronize()
+        graph.launch(stream)
+        stream.synchronize()
+        # The compressed axis overwrites. Other outputs add to existing values.
+        np.testing.assert_array_equal(cc.get(), width)
+        np.testing.assert_array_equal(cells.get(), width * value)
+        np.testing.assert_array_equal(cg.get(), 3 + rows * active)
+        np.testing.assert_array_equal(genes.get(), 3 + rows * active * value)
+        np.testing.assert_array_equal(sums.get(), 3 + rows * active * value)
+        np.testing.assert_array_equal(nan_sums.get(), sums.get())
+        np.testing.assert_array_equal(nans.get(), 3)
+        np.testing.assert_array_equal(sq.get(), 3 + rows * active * value**2)
+        np.testing.assert_array_equal(groups.get(), np.tile(3 + 800 * active * value, (3, 1)))
 
 
 @pytest.mark.parametrize("second", [-1, 1])
@@ -1016,7 +1090,7 @@ def test_direct_sum_byte_overflow(second):
         _aggr_cuda.sparse_aggr(
             cp.array([0, n], cp.int32),
             idx,
-            cp.full(n, 8.0),
+            cp.full(n, 4.0),
             out_sum=sums,
             cats=cp.zeros(1, cp.int32),
             mask=None,
@@ -1027,7 +1101,7 @@ def test_direct_sum_byte_overflow(second):
         return (sums,)
 
     (sums,) = _repeat(run)
-    np.testing.assert_array_equal(sums[0, :2], [4 * n, 8 if second < 0 else 4 * n])
+    np.testing.assert_array_equal(sums[0, :2], [2 * n, 4 if second < 0 else 2 * n])
     assert not sums[0, 2:].any()
 
 

@@ -4,6 +4,7 @@
 #include <optional>
 
 #include "../nb_types.h"
+#include "../sparse_array.h"
 #include "../rmm_scratch.h"
 
 #include "kernels_nanmean.cuh"
@@ -28,11 +29,13 @@ template <typename T, typename IdxT, typename Device>
 void def_nan_mean_minor(nb::module_& m) {
     m.def(
         "nan_mean_minor",
-        [](gpu_array_c<const IdxT, Device> index,
-           gpu_array_c<const T, Device> data, gpu_array_c<double, Device> means,
-           gpu_array_c<int, Device> nans, gpu_array_c<const bool, Device> mask,
-           long long nnz, std::optional<gpu_array_c<const IdxT, Device>> indptr,
-           std::uintptr_t stream) {
+        [owner = cupy_fields()](
+            SparseArray<const IdxT, Device> index,
+            SparseArray<const T, Device> data,
+            SparseArray<double, Device> means, SparseArray<int, Device> nans,
+            SparseArray<const bool, Device> mask, long long nnz,
+            std::optional<SparseArray<const IdxT, Device>> indptr,
+            std::uintptr_t stream) {
             const int rows =
                 minor_rows(indptr, index, data, nnz, means, nans, mask);
             nb_require(
@@ -40,9 +43,12 @@ void def_nan_mean_minor(nb::module_& m) {
                     means.size() == nans.size() && mask.ndim() == 1 &&
                     mask.size() == means.size() && means.size() <= INT_MAX,
                 "nanmean: expected equal-length output and mask vectors");
+            if (owner && (stream == 0 || stream == uintptr_t(cudaStreamLegacy)))
+                owner->wait_for_producer();
             NanMeanOp<T> op{data.data(), means.data(), nans.data(),
                             mask.data()};
-            if (try_fixed_nanmean(index.data(), op,
+            if (!minor_capturing((cudaStream_t)stream) &&
+                try_fixed_nanmean(index.data(), op,
                                   static_cast<int>(means.size()), nnz,
                                   (cudaStream_t)stream))
                 return;
@@ -51,8 +57,8 @@ void def_nan_mean_minor(nb::module_& m) {
                                (cudaStream_t)stream);
         },
         "index"_a.noconvert(), "data"_a.noconvert(), nb::kw_only(),
-        "means"_a.noconvert(), "nans"_a.noconvert(), "mask"_a, "nnz"_a,
-        "indptr"_a.noconvert() = nb::none(), "stream"_a = 0);
+        "means"_a.noconvert(), "nans"_a.noconvert(), "mask"_a.noconvert(),
+        "nnz"_a, "indptr"_a.noconvert() = nb::none(), "stream"_a = 0);
 }
 
 template <typename T, typename IdxT, typename Device>

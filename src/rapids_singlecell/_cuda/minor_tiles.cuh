@@ -453,13 +453,18 @@ void minor_reduce(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
             return;
         }
     }
-    if (packed_minor<Grouped>(ptr, idx, op, rows, cols, nnz, stream, labels))
+    // Packed reductions read a status word on the host. A captured graph
+    // must pick one reduction that also handles changed values on replay.
+    const bool capture = minor_capturing(stream);
+    if (!capture &&
+        packed_minor<Grouped>(ptr, idx, op, rows, cols, nnz, stream, labels))
         return;
     if (size_t(cols) * labels.count <= UINT_MAX)
-        ordered_minor<unsigned>(ptr, idx, op, rows, cols, nnz, stream, labels);
+        ordered_minor<unsigned>(ptr, idx, op, rows, cols, nnz, stream, labels,
+                                capture);
     else
         ordered_minor<unsigned long long>(ptr, idx, op, rows, cols, nnz, stream,
-                                          labels);
+                                          labels, capture);
 }
 
 // ---- major-axis companion --------------------------------------------------

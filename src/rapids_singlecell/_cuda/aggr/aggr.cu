@@ -7,7 +7,7 @@
 #include "../minor_tiles.cuh"
 
 #include "direct_aggr.cuh"
-#include "sparse_array.h"
+#include "../sparse_array.h"
 
 using namespace nb::literals;
 
@@ -113,18 +113,15 @@ static inline void launch_sparse_aggr(
             return;
         }
     }
-    const auto prepare = [&]() {
-        // Both fast paths must inspect their status before returning.
-        // Reject capture before recording a clear or a stack pointer.
-        cudaStreamCaptureStatus capture;
-        cuda_check(cudaStreamIsCapturing(stream, &capture),
-                   "query sparse capture");
-        nb_require(capture == cudaStreamCaptureStatusNone,
-                   "sparse_aggr: direct reductions cannot run during "
-                   "stream capture");
+    // CSR range checks require a host read. Use the fixed-order device
+    // reduction throughout capture, even if the current data look integral.
+    if (!is_csc && MASK != AGGR_COUNT && minor_capturing(stream)) {
         if (reset) clear();
-    };
-    if constexpr (MASK == AGGR_SUM ||
+        minor_reduce<IdxT, true>(indptr, index, op, int(n_cells), int(n_genes),
+                                 nnz, stream, labels);
+        return;
+    }
+    if constexpr (MASK == AGGR_SUM || MASK == (AGGR_SUM | AGGR_SQSUM) ||
                   MASK == (AGGR_SUM | AGGR_SQSUM | AGGR_COUNT)) {
         const bool fit = MASK == AGGR_SUM
                              ? (sizeof(T) == sizeof(float)
@@ -135,7 +132,7 @@ static inline void launch_sparse_aggr(
             !(MASK == AGGR_SUM && n_cells > 65536 &&
               size <= size_t(nnz) / 32) &&
             nnz >= 65536 && size <= (1u << 21) && size <= size_t(nnz) * 2) {
-            prepare();
+            if (reset) clear();
             if (try_direct_aggr(indptr, index, op, int(n_cells), int(n_genes),
                                 nnz, labels, reset, stream))
                 return;
@@ -151,7 +148,7 @@ static inline void launch_sparse_aggr(
         if (!is_csc && n_cells && n_cells <= (1u << 21) && n_groups <= 8192 &&
             (wide || high_occupancy) && size <= INT_MAX &&
             size <= size_t(nnz)) {
-            prepare();
+            if (reset) clear();
             if (try_wide_aggr(indptr, index, op, (int)n_cells, (int)n_genes,
                               nnz, labels, reset, stream))
                 return;
@@ -333,8 +330,9 @@ void def_sparse_aggr(nb::module_& m) {
         "indptr"_a.noconvert(), "index"_a.noconvert(), "data"_a.noconvert(),
         nb::kw_only(), "out_sum"_a.noconvert() = nb::none(),
         "out_count"_a.noconvert() = nb::none(),
-        "out_sqsum"_a.noconvert() = nb::none(), "cats"_a, "mask"_a, "n_cells"_a,
-        "n_genes"_a, "is_csc"_a, "reset"_a = false, "stream"_a = 0);
+        "out_sqsum"_a.noconvert() = nb::none(), "cats"_a.noconvert(),
+        "mask"_a.noconvert(), "n_cells"_a, "n_genes"_a, "is_csc"_a,
+        "reset"_a = false, "stream"_a = 0);
 }
 
 template <typename T, typename DataContig, typename Device>

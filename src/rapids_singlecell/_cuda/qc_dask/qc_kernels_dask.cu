@@ -83,9 +83,10 @@ void def_sparse_qc_csr_genes(nb::module_& m) {
             minor_reduce<IdxT>(indptr ? indptr->data() : nullptr, index.data(),
                                op, rows, minor, nnz, (cudaStream_t)stream);
         },
-        "index"_a, "data"_a, nb::kw_only(), "sums_genes"_a.noconvert(),
-        "gene_ex"_a.noconvert(), "nnz"_a, "positive_only"_a = false,
-        "indptr"_a.noconvert() = nb::none(), "stream"_a = 0);
+        "index"_a.noconvert(), "data"_a.noconvert(), nb::kw_only(),
+        "sums_genes"_a.noconvert(), "gene_ex"_a.noconvert(), "nnz"_a,
+        "positive_only"_a = false, "indptr"_a.noconvert() = nb::none(),
+        "stream"_a = 0);
 }
 
 template <typename T, typename Device>

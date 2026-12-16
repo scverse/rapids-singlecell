@@ -14,6 +14,7 @@ from rapids_singlecell.preprocessing._utils import (
     _check_gpu_X,
     _check_nonnegative_integers,
     _get_mean_var,
+    _sparse_reduction_arrays,
 )
 
 if TYPE_CHECKING:
@@ -92,10 +93,9 @@ def _highly_variable_pearson_residuals(
             # Compute both sums directly from CSC.
             sums_genes = cp.zeros(n_genes, dtype=dtype)
             sums_cells = cp.zeros(n_cells, dtype=dtype)
+            arrays = _sparse_reduction_arrays(X_batch)
             _pr_cuda.sparse_sum_csc(
-                X_batch.indptr,
-                X_batch.indices,
-                X_batch.data,
+                *arrays,
                 sums_genes=sums_genes,
                 sums_cells=sums_cells,
                 n_genes=n_genes,
@@ -105,9 +105,7 @@ def _highly_variable_pearson_residuals(
             inv_sum_total = 1.0 / sum_total
 
             _pr_cuda.csc_hvg_res(
-                X_batch.indptr,
-                X_batch.indices,
-                X_batch.data,
+                *arrays,
                 sums_genes=sums_genes,
                 sums_cells=sums_cells,
                 residuals=residual_gene_var,

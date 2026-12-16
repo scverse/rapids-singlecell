@@ -66,8 +66,8 @@ struct MeanVarOp {
 };
 
 // Use a single atomic for most raw counts. Fractional inputs use separate
-// fixed-point totals with one 32-bit wrap counter each. With <= UINT_MAX
-// terms no counter can wrap, even with repeated indices.
+// fixed-point totals. Check both 32-bit high words on every increment,
+// including carries generated when the per-block cache is flushed.
 template <typename T, typename IdxT>
 __global__ void sum_moments(const IdxT* idx, const T* data, long long nnz,
                             int cols, PackedSum* sums, PackedSum* squares,
@@ -81,8 +81,9 @@ __global__ void sum_moments(const IdxT* idx, const T* data, long long nnz,
     if (!blockIdx.x && !threadIdx.x) invalid[1] = !integral;
     __shared__ MinorCache<2> cache;
     cache.clear();
+    bool bad = false;
     const auto add = [&](int col, int slot, PackedSum a, PackedSum b,
-                         bool negative) {
+                         bool negative, PackedSum upper) {
         const auto prev = cache.add(slot, 0, sums + col, a);
         const auto next = prev + a;
         if (integral) {
@@ -97,16 +98,20 @@ __global__ void sum_moments(const IdxT* idx, const T* data, long long nnz,
             const auto sq = cache.add(slot, 1, squares + col, b);
             const PackedSum overflow =
                 PackedSum(next < prev) | (PackedSum(sq + b < sq) << 32);
-            if (overflow) atomicAdd(carries + col, overflow);
+            const auto extra = upper + overflow;
+            if (extra) {
+                const auto old = atomicAdd(carries + col, extra);
+                if (old + extra < old || unsigned(old + extra) < unsigned(old))
+                    bad = true;
+            }
         }
     };
-    bool bad = false;
     for (long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
          p < nnz; p += (long long)gridDim.x * blockDim.x) {
         const IdxT col = idx[p];
         if (col < 0 || col >= cols) continue;
         const T x = data[p];
-        PackedSum a, b;
+        PackedSum a, b, upper = 0;
         if (integral) {
             if (!(x >= -0x1p31 && x <= 0x1p31 && x == trunc(double(x)))) {
                 bad = true;
@@ -121,27 +126,32 @@ __global__ void sum_moments(const IdxT* idx, const T* data, long long nnz,
             b = sq >> 32;
         } else if constexpr (sizeof(T) == sizeof(float)) {
             const float scaled = x * 0x1p27f;
-            if (!(scaled >= 0 && scaled <= 0x1p31f &&
+            if (!(scaled >= 0 && scaled <= 0x1p39f &&
                   scaled == truncf(scaled))) {
                 bad = true;
                 continue;
             }
-            a = __float2uint_rz(scaled);
+            a = __float2ull_rz(scaled);
             b = a * a;
+            upper = __umul64hi(a, a) << 32;
         } else {
             const double sq = __dmul_rn(x, x);
             if (x == 0.) continue;
-            if (!(x > 0 && x < 16 && sq >= 0.125)) {
+            if (!(x >= 0.125 && x < 4096)) {
                 bad = true;
                 continue;
             }
-            a = __double2ull_rz(x * 0x1p55);
-            b = __double2ull_rz(sq * 0x1p55);
+            // The input has at most 55 fractional bits, its rounded
+            // square at most 58. Count high words along with the carries.
+            a = moment_low<3>(x);
+            b = moment_low<6>(sq);
+            upper = __double2uint_rz(x * 0x1p-9) |
+                    (PackedSum(__double2uint_rz(sq * 0x1p-6)) << 32);
         }
-        add(int(col), cache.claim(int(col)), a, b, x < 0);
+        add(int(col), cache.claim(int(col)), a, b, x < 0, upper);
     }
     cache.flush([&](int col, int slot) {
-        add(col, -1, cache.values[0][slot], cache.values[1][slot], false);
+        add(col, -1, cache.values[0][slot], cache.values[1][slot], false, 0);
     });
     if (__any_sync(0xffffffffu, bad) && threadIdx.x % 32 == 0)
         atomicExch(invalid, 1);
@@ -158,7 +168,7 @@ __global__ void finish_moments(MeanVarOp<T> op, int cols, const PackedSum* sums,
     if (invalid[1]) {
         constexpr bool single = sizeof(T) == sizeof(float);
         op.finish(col, wide_square(sum, carry) * (single ? 0x1p-27 : 0x1p-55),
-                  wide_square(sq, counts >> 32) * (single ? 0x1p-54 : 0x1p-55),
+                  wide_square(sq, counts >> 32) * (single ? 0x1p-54 : 0x1p-58),
                   0);
     } else {
         const PackedSum low = (sq << 32) | (sum >> 32);

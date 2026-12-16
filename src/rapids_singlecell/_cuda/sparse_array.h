@@ -1,5 +1,6 @@
 #pragma once
-#include "../nb_types.h"
+#include "nb_types.h"
+#include <type_traits>
 #include <memory>
 
 namespace {

@@ -102,6 +102,20 @@ def test_invalid_offsets_leave_outputs_untouched(offsets):
         cp.testing.assert_array_equal(out, cp.full_like(out, 7))
 
 
+def test_validate_offsets_rejects_capture_before_launch():
+    ptr = cp.arange(3, dtype=cp.int32)
+    idx = cp.arange(2, dtype=cp.int32)
+    out = cp.zeros(2, cp.int32)
+    stream = cp.cuda.Stream(non_blocking=True)
+    cp.cuda.get_current_stream().synchronize()
+    stream.begin_capture()
+    try:
+        with pytest.raises(ValueError, match="stream capture"):
+            _spca_cuda.check_zero_genes(idx, out=out, nnz=2, num_genes=2, indptr=ptr, stream=stream.ptr)
+    finally:
+        stream.end_capture()
+
+
 def test_invalid_sparse_shapes():
     ptr = cp.array([0, 2], dtype=cp.int32)
     idx = cp.arange(2, dtype=cp.int32)

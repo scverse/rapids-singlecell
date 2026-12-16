@@ -183,9 +183,9 @@ void def_sparse_sum_csc(nb::module_& m) {
                 sums_cells.data(), n_genes, (int)sums_cells.shape(0),
                 (long long)data.shape(0), (cudaStream_t)stream);
         },
-        "indptr"_a, "index"_a, "data"_a, nb::kw_only(),
-        "sums_genes"_a.noconvert(), "sums_cells"_a.noconvert(), "n_genes"_a,
-        "stream"_a = 0);
+        "indptr"_a.noconvert(), "index"_a.noconvert(), "data"_a.noconvert(),
+        nb::kw_only(), "sums_genes"_a.noconvert(), "sums_cells"_a.noconvert(),
+        "n_genes"_a, "stream"_a = 0);
 }
 
 // Helper to define csc_hvg_res for a given dtype and index type

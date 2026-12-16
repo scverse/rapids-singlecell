@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include "../nb_types.h"
 #include "../rmm_scratch.h"
+#include "../sparse_array.h"
 
 #include "kernels_qc.cuh"
 
@@ -55,11 +56,14 @@ template <typename T, typename IdxT, typename Device, bool CSC>
 void def_sparse_qc(nb::module_& m) {
     m.def(
         CSC ? "sparse_qc_csc" : "sparse_qc_csr",
-        [](gpu_array_c<const IdxT, Device> indptr,
-           gpu_array_c<const IdxT, Device> index,
-           gpu_array_c<const T, Device> data, gpu_array_c<T, Device> sums_cells,
-           gpu_array_c<T, Device> sums_genes, gpu_array_c<int, Device> cell_ex,
-           gpu_array_c<int, Device> gene_ex, int major, std::uintptr_t stream) {
+        [owner = cupy_fields()](SparseArray<const IdxT, Device> indptr,
+                                SparseArray<const IdxT, Device> index,
+                                SparseArray<const T, Device> data,
+                                SparseArray<T, Device> sums_cells,
+                                SparseArray<T, Device> sums_genes,
+                                SparseArray<int, Device> cell_ex,
+                                SparseArray<int, Device> gene_ex, int major,
+                                std::uintptr_t stream) {
             const auto& sums_major = CSC ? sums_genes : sums_cells;
             const auto& ex_major = CSC ? gene_ex : cell_ex;
             const auto& sums_minor = CSC ? sums_cells : sums_genes;
@@ -75,6 +79,8 @@ void def_sparse_qc(nb::module_& m) {
                              data);
             require_separate(sums_major, ex_major, indptr, index, data);
             require_separate(ex_major, indptr, index, data);
+            if (owner && (stream == 0 || stream == uintptr_t(cudaStreamLegacy)))
+                owner->wait_for_producer();
             auto s = (cudaStream_t)stream;
             QcOp<T> op{data.data(), sums_minor.data(), ex_minor.data(), false};
             if (major && major <= 4096 && tiny_flat(minor, data.size())) {
@@ -91,8 +97,8 @@ void def_sparse_qc(nb::module_& m) {
             minor_reduce<IdxT>(indptr.data(), index.data(), op, major, minor,
                                data.size(), s);
         },
-        "indptr"_a, "index"_a, "data"_a, nb::kw_only(),
-        "sums_cells"_a.noconvert(), "sums_genes"_a.noconvert(),
+        "indptr"_a.noconvert(), "index"_a.noconvert(), "data"_a.noconvert(),
+        nb::kw_only(), "sums_cells"_a.noconvert(), "sums_genes"_a.noconvert(),
         "cell_ex"_a.noconvert(), "gene_ex"_a.noconvert(),
         CSC ? "n_genes"_a : "n_cells"_a, "stream"_a = 0);
 }
@@ -136,8 +142,9 @@ void def_sparse_qc_csc_sub(nb::module_& m) {
                                (int)sums_cells.shape(0), data.size(),
                                (cudaStream_t)stream, {nullptr, mask.data(), 1});
         },
-        "indptr"_a, "index"_a, "data"_a, nb::kw_only(),
-        "sums_cells"_a.noconvert(), "mask"_a, "n_genes"_a, "stream"_a = 0);
+        "indptr"_a.noconvert(), "index"_a.noconvert(), "data"_a.noconvert(),
+        nb::kw_only(), "sums_cells"_a.noconvert(), "mask"_a.noconvert(),
+        "n_genes"_a, "stream"_a = 0);
 }
 
 // Masked genes summed per cell (major axis of the CSR); no atomics.

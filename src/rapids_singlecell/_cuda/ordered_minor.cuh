@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <memory>
 
 #include "nb_types.h"
 #include "rmm_scratch.h"
@@ -136,6 +137,15 @@ __global__ void minor_runs_kernel(const Key* keys, const int* order, int n,
     }
 }
 
+// Only explicit and per-thread streams can be captured. Avoid a legacy
+// stream query while another stream on this device is being captured.
+inline bool minor_capturing(cudaStream_t stream) {
+    if (!stream || stream == cudaStreamLegacy) return false;
+    cudaStreamCaptureStatus state;
+    cuda_check(cudaStreamIsCapturing(stream, &state), "query sparse capture");
+    return state != cudaStreamCaptureStatusNone;
+}
+
 // Scratch must outlive the stream work even when a checked launch throws.
 struct MinorSync {
     cudaStream_t stream;
@@ -151,27 +161,42 @@ struct MinorSync {
 
 template <typename Key, typename IdxT, typename Op>
 void ordered_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
-                   long long nnz, cudaStream_t stream, MinorRows labels) {
+                   long long nnz, cudaStream_t stream, MinorRows labels,
+                   bool capture) {
     const Key invalid = Key(cols) * labels.count;
     int bits = 1;
     while (((unsigned long long)invalid >> bits) != 0) ++bits;
     // The chunk size is fixed independently of allocator state and GPU model.
     constexpr int chunk = 1 << 22;
     const int capacity = (int)std::min<long long>(chunk, nnz);
-    RmmScratchPool pool;
-    Key *in, *alt;
-    int *order, *temp;
-    pool.alloc_all(in, capacity, alt, capacity, order, capacity, temp,
-                   capacity);
     size_t bytes = 0;
-    Key* keys = in;
-    int* pos = order;
-    cuda_check(minor_sort(nullptr, bytes, keys, alt, pos, temp, capacity, bits,
-                          stream),
+    Key* keys = nullptr;
+    int* pos = nullptr;
+    cuda_check(minor_sort<Key>(nullptr, bytes, keys, nullptr, pos, nullptr,
+                               capacity, bits, stream),
                "size sparse radix sort");
-    void* scratch = pool.alloc<char>(bytes);
+
+    // Keep each of the four sort arrays 256-byte aligned. In a capture,
+    // the graph must own the workspace for every replay. Record matching
+    // allocation and free nodes, including a free if a later launch throws.
+    const size_t pitch = (capacity + 63) / 64 * 64;
+    const size_t total = bytes + 2 * pitch * (sizeof(Key) + sizeof(int));
+    RmmScratchPool pool;
+    const auto release_async = [stream](Key* p) { cudaFreeAsync(p, stream); };
+    std::unique_ptr<Key, decltype(release_async)> graph(nullptr, release_async);
+    Key* in;
+    if (capture) {
+        cuda_check(cudaMallocAsync(&in, total, stream), "allocate graph sort");
+        graph.reset(in);
+    } else {
+        in = reinterpret_cast<Key*>(pool.alloc<char>(total));
+    }
+    Key* alt = in + pitch;
+    auto* order = reinterpret_cast<int*>(alt + pitch);
+    int* temp = order + pitch;
+    void* scratch = temp + pitch;
     nb::gil_scoped_release release;
-    MinorSync guard{stream};
+    MinorSync guard{stream, !capture};
     for (long long base = 0; base < nnz; base += capacity) {
         const int n = (int)std::min<long long>(capacity, nnz - base);
         keys = in;
@@ -200,5 +225,8 @@ void ordered_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
                                                     cols, op);
         CUDA_CHECK_LAST_ERROR(minor_runs_kernel);
     }
-    guard.finish();
+    if (capture)
+        cuda_check(cudaFreeAsync(graph.release(), stream), "free graph sort");
+    else
+        guard.finish();
 }

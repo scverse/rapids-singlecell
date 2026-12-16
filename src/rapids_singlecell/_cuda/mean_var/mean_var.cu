@@ -5,6 +5,7 @@
 
 #include "../nb_types.h"
 #include "../rmm_scratch.h"
+#include "../sparse_array.h"
 
 #include "kernels_mv.cuh"
 
@@ -44,19 +45,24 @@ template <typename T, typename IdxT, typename Device>
 void def_mean_var_minor(nb::module_& m) {
     m.def(
         "mean_var_minor",
-        [](gpu_array_c<const IdxT, Device> indices,
-           gpu_array_c<const T, Device> data, gpu_array_c<double, Device> means,
-           gpu_array_c<double, Device> vars, long long nnz,
-           std::optional<gpu_array_c<const IdxT, Device>> indptr,
-           std::uintptr_t stream) {
+        [owner = cupy_fields()](
+            SparseArray<const IdxT, Device> indices,
+            SparseArray<const T, Device> data,
+            SparseArray<double, Device> means, SparseArray<double, Device> vars,
+            long long nnz,
+            std::optional<SparseArray<const IdxT, Device>> indptr,
+            std::uintptr_t stream) {
             const int rows =
                 minor_rows(indptr, indices, data, nnz, means, vars);
             nb_require(means.ndim() == 1 && vars.ndim() == 1 &&
                            means.size() == vars.size() &&
                            means.size() <= INT_MAX,
                        "mean_var: expected equal-length output vectors");
+            if (owner && (stream == 0 || stream == uintptr_t(cudaStreamLegacy)))
+                owner->wait_for_producer();
             MeanVarOp<T> op{data.data(), means.data(), vars.data()};
-            if (try_wide_moments(indices.data(), op, nnz,
+            if (!minor_capturing((cudaStream_t)stream) &&
+                try_wide_moments(indices.data(), op, nnz,
                                  static_cast<int>(means.size()),
                                  (cudaStream_t)stream))
                 return;

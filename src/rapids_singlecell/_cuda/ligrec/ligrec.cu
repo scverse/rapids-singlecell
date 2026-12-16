@@ -131,9 +131,9 @@ void def_sum_count_sparse(nb::module_& m) {
             reduce_clusters<true>(indptr, index, data, clusters, sum,
                                   count.data(), rows, ncls, stream);
         },
-        "indptr"_a, "index"_a, "data"_a, nb::kw_only(), "clusters"_a,
-        "sum"_a.noconvert(), "count"_a.noconvert(), "rows"_a, "ncls"_a,
-        "stream"_a = 0);
+        "indptr"_a.noconvert(), "index"_a.noconvert(), "data"_a.noconvert(),
+        nb::kw_only(), "clusters"_a.noconvert(), "sum"_a.noconvert(),
+        "count"_a.noconvert(), "rows"_a, "ncls"_a, "stream"_a = 0);
 }
 
 template <typename T, typename Device>
@@ -162,8 +162,9 @@ void def_mean_sparse(nb::module_& m) {
             reduce_clusters<false>(indptr, index, data, clusters, g, nullptr,
                                    rows, ncls, stream);
         },
-        "indptr"_a, "index"_a, "data"_a, nb::kw_only(), "clusters"_a,
-        "g"_a.noconvert(), "rows"_a, "ncls"_a, "stream"_a = 0);
+        "indptr"_a.noconvert(), "index"_a.noconvert(), "data"_a.noconvert(),
+        nb::kw_only(), "clusters"_a.noconvert(), "g"_a.noconvert(), "rows"_a,
+        "ncls"_a, "stream"_a = 0);
 }
 
 template <typename T, typename Device>

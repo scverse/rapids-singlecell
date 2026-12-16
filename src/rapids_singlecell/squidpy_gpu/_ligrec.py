@@ -419,7 +419,8 @@ def ligrec(
     interactions_ = np.vectorize(lambda g: gene_mapper[g])(interactions.values)
 
     if issparse(mat):
-        data_cp = sparse.csr_matrix(mat.tocsr())
+        # Sparse permutations reuse FP32 sums, so prepare that dtype once.
+        data_cp = sparse.csr_matrix(mat.tocsr(), dtype=cp.float32)
     else:
         data_cp = cp.array(mat)
 
