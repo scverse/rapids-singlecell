@@ -32,6 +32,134 @@ struct AggrOp {
     }
 };
 
+// Atomic double additions are order-independent if every partial sum is
+// exact. With <= 2^24 contributions, integers up to 2^14 and their squares
+// fit in 53 bits. Sums of multiples of 2^-25 with |x| <= 16 also fit.
+// Verify the segment bound and initial outputs (the binding is additive).
+enum class AggrMode { general, exact, fixed };
+template <typename T, typename IdxT, int MASK>
+__global__ void check_aggr_kernel(const IdxT* ptr, size_t rows,
+                                  AggrOp<T, MASK> op, size_t nnz, size_t size,
+                                  int* invalid) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    int bad = 0;
+    if (i < nnz) {
+        const T x = op.data[i];
+        if (!(x >= -16384 && x <= 16384 && x == int(x))) bad = 1;
+        const T scaled = x * 0x1p25f;
+        if (!(x >= -16 && x <= 16 && scaled == int(scaled))) bad |= 2;
+    }
+    if (i < rows && ptr[i] > ptr[i + 1]) bad = 3;
+    if (i < size) {
+        if constexpr (MASK & AGGR_SUM)
+            if (op.out_sum[i] != 0.) bad = 3;
+        if constexpr (MASK & AGGR_SQSUM) {
+            if (__double_as_longlong(op.out_sqsum[i]) != 0) bad = 3;
+            if constexpr (MASK & AGGR_COUNT)
+                if (op.out_count[i] != 0.) bad = 3;
+        }
+    }
+    const unsigned integer = __ballot_sync(0xffffffffu, bad & 1);
+    const unsigned fixed = __ballot_sync(0xffffffffu, bad & 2);
+    if (threadIdx.x % 32 == 0 && (integer || fixed))
+        atomicOr(invalid, int(integer != 0) | (int(fixed != 0) << 1));
+}
+
+template <typename T, typename IdxT, int MASK>
+AggrMode aggr_mode(const IdxT* ptr, size_t rows, AggrOp<T, MASK> op, size_t nnz,
+                   size_t size, size_t cols, cudaStream_t stream) {
+    // Count-only updates add the same unit, independent of input magnitude.
+    if constexpr (MASK == AGGR_COUNT) return AggrMode::exact;
+    // Bound the range scan. For multiple outputs, favor the tiled
+    // reduction when the matrix is dense or many bins are empty.
+    if (size > (1u << 23) || rows > nnz || nnz > INT_MAX)
+        return AggrMode::general;
+    if constexpr (MASK == AGGR_SUM) {
+        // Sums of up to INT_MAX integers of magnitude 2^14 are exact.
+        if (nnz > size * (cols >= 32768 ? 12 : 128)) return AggrMode::general;
+    } else if (sizeof(T) > sizeof(float) || nnz > (1u << 24) ||
+               nnz > size * 12 || nnz < size * 3) {
+        return AggrMode::general;
+    }
+    RmmScratchPool pool;
+    auto* invalid = pool.alloc<int>(1);
+    nb::gil_scoped_release release;
+    MinorSync guard{stream};
+    cuda_check(cudaMemsetAsync(invalid, 0, sizeof(int), stream),
+               "clear sparse range flag");
+    check_aggr_kernel<<<strided_grid(std::max(nnz, size), 256), 256, 0,
+                        stream>>>(ptr, rows, op, nnz, size, invalid);
+    CUDA_CHECK_LAST_ERROR(check_aggr_kernel);
+    int status;
+    cuda_check(cudaMemcpyAsync(&status, invalid, sizeof(int),
+                               cudaMemcpyDeviceToHost, stream),
+               "read sparse range flag");
+    guard.finish();
+    if (!(status & 1)) return AggrMode::exact;
+    if (!(status & 2) && nnz <= (1u << 24)) return AggrMode::fixed;
+    return AggrMode::general;
+}
+
+// An exact square has 50 fractional bits. Each wrap contributes 2^14.
+// A count occupies at most 25 bits. When requested we can store carries
+// above it and use the zeroed square output for the fixed-point low word.
+constexpr PackedSum AGGR_COUNT_BASE = 1ull << 25;
+template <bool Counts>
+__global__ void finish_squares(double* out, double* counts,
+                               const PackedSum* low, size_t size) {
+    const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k >= size) return;
+    const double fraction = double(low[k]) * 0x1p-50;
+    if constexpr (Counts) {
+        const PackedSum packed = counts[k];
+        counts[k] = packed % AGGR_COUNT_BASE;
+        out[k] = (packed / AGGR_COUNT_BASE) * 0x1p14 + fraction;
+    } else {
+        out[k] += fraction;
+    }
+}
+
+template <typename T, typename IdxT, int MASK>
+__global__ void sparse_exact_kernel(const IdxT* indptr, const IdxT* index,
+                                    AggrOp<T, MASK> op, const int* cats,
+                                    const bool* mask, size_t n_cells,
+                                    size_t n_genes, int n_groups, long long nnz,
+                                    bool is_csc, PackedSum* low) {
+    const size_t major = blockIdx.x;
+    const long long start = indptr[major], end = indptr[major + 1];
+    if (start < 0 || start >= end || end > nnz) return;
+    const int group = is_csc ? 0 : (mask[major] ? cats[major] : -1);
+    if (group < 0 || group >= n_groups) return;
+    for (long long p = start + threadIdx.x; p < end; p += blockDim.x) {
+        const size_t minor = index[p];
+        const size_t gene = is_csc ? major : minor;
+        const int g = is_csc
+                          ? (minor < n_cells && mask[minor] ? cats[minor] : -1)
+                          : group;
+        if (g < 0 || g >= n_groups || gene >= n_genes) continue;
+        const size_t k = g * n_genes + gene;
+        const double v = op.data[p];
+        if constexpr (MASK & AGGR_SUM) atomicAdd(op.out_sum + k, v);
+        if constexpr (MASK & AGGR_COUNT)
+            if (v != 0.) atomicAdd(op.out_count + k, 1.);
+        if constexpr (MASK & AGGR_SQSUM) {
+            if (low) {
+                const auto x = (long long)(v * 0x1p25);
+                const PackedSum sq = x * x;
+                const PackedSum prev = atomicAdd(low + k, sq);
+                if (prev + sq < prev) {
+                    if constexpr (MASK & AGGR_COUNT)
+                        atomicAdd(op.out_count + k, double(AGGR_COUNT_BASE));
+                    else
+                        atomicAdd(op.out_sqsum + k, 0x1p14);
+                }
+            } else {
+                atomicAdd(op.out_sqsum + k, v * v);
+            }
+        }
+    }
+}
+
 // sparse -> dense aggregate (CSR by cells), mask per cell, cats per cell.
 // Kept for the host-streaming path (rank_stream.cu): it stages row blocks and
 // overlaps copies with compute, so the per-block sync of the tile sweep would
@@ -179,9 +307,17 @@ __global__ void csc_aggr_warp_kernel(const IdxT* indptr, const IdxT* index,
             c += __shfl_down_sync(full, c, step);
             sq += __shfl_down_sync(full, sq, step);
         }
-        if (i < slots && shard == 0)
-            add_csc_totals<MASK>(out_sum, out_count, out_sqsum,
-                                 (i >> shift) * n_genes + gene, s, c, sq);
+        // Exactly one lane owns each (group, gene). A reduction store avoids
+        // waiting for a strided global load and skips empty bins entirely.
+        if (i < slots && shard == 0) {
+            const size_t k = (i >> shift) * n_genes + gene;
+            if constexpr (MASK & AGGR_SUM)
+                if (s) atomicAdd(out_sum + k, s);
+            if constexpr (MASK & AGGR_COUNT)
+                if (c) atomicAdd(out_count + k, c);
+            if constexpr (MASK & AGGR_SQSUM)
+                if (sq) atomicAdd(out_sqsum + k, sq);
+        }
     }
 }
 

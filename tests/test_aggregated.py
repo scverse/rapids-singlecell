@@ -90,6 +90,22 @@ def test_mask(axis):
     assert np.all(by_name["0"].layers["sum"] == 0)
 
 
+@pytest.mark.parametrize("preset", [rsc.Preset.ScanpyV1, rsc.Preset.ScanpyV2Preview])
+def test_single_key_group_metadata(preset):
+    adata = ad.AnnData(cp.arange(1, 6, dtype=cp.float32).reshape(-1, 1))
+    adata.obs["group"] = pd.Categorical([1, 3, None, 3, 1], categories=[3, 9, 1], ordered=True)
+    adata.obs["keep"] = [True, False, True, True, True]
+    with rsc.settings.override(preset=preset):
+        result = rsc.get.aggregate(adata, by="group", func=["sum", "mean"], mask="keep")
+
+    expected = pd.DataFrame({"group": pd.Categorical([3, 1], categories=[3, 1])}, index=["3", "1"])
+    if preset is rsc.Preset.ScanpyV2Preview:
+        expected["n_obs_aggregated"] = [1, 2]
+    pd.testing.assert_frame_equal(result.obs, expected)
+    cp.testing.assert_array_equal(result.layers["sum"], cp.array([[4], [6]]))
+    cp.testing.assert_array_equal(result.layers["mean"], cp.array([[4], [3]]))
+
+
 @pytest.mark.parametrize("array_type", ARRAY_TYPES_MEM)
 def test_masked_mean_var(array_type):
     X = np.array(

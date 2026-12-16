@@ -56,13 +56,42 @@ static inline void launch_sparse_aggr(bool is_csc, const IdxT* indptr,
                                       size_t n_genes, int n_groups,
                                       long long nnz, cudaStream_t stream) {
     if (!n_cells || !n_genes || !nnz || !n_groups) return;
-    if (is_csc) {
+    AggrOp<T, MASK> op{data, out_sum, out_count, out_sqsum};
+    const size_t size = n_genes * n_groups;
+    const AggrMode mode = is_csc && MASK != AGGR_SUM && MASK != AGGR_COUNT
+                              ? AggrMode::general
+                              : aggr_mode(indptr, is_csc ? n_genes : n_cells,
+                                          op, nnz, size, n_genes, stream);
+    if (mode != AggrMode::general) {
+        constexpr bool counts = MASK & AGGR_COUNT;
+        RmmScratchPool pool;
+        PackedSum* low = nullptr;
+        if ((MASK & AGGR_SQSUM) && mode == AggrMode::fixed) {
+            low = counts ? reinterpret_cast<PackedSum*>(out_sqsum)
+                         : pool.alloc<PackedSum>(size);
+        }
+        MinorSync guard{stream, low && !counts};
+        if (guard.pending)
+            cuda_check(
+                cudaMemsetAsync(low, 0, size * sizeof(PackedSum), stream),
+                "clear square remainders");
+        sparse_exact_kernel<<<is_csc ? n_genes : n_cells, BLOCK_SIZE_SPARSE, 0,
+                              stream>>>(indptr, index, op, cats, mask, n_cells,
+                                        n_genes, n_groups, nnz, is_csc, low);
+        CUDA_CHECK_LAST_ERROR(sparse_exact_kernel);
+        if (low) {
+            finish_squares<counts><<<strided_grid(size, 256), 256, 0, stream>>>(
+                out_sqsum, out_count, low, size);
+            CUDA_CHECK_LAST_ERROR(finish_squares);
+            if (guard.pending) guard.finish();
+        }
+    } else if (is_csc) {
         // Replicate small histograms across lanes to avoid contention. Four
         // warps with 512 bins and three doubles per bin fit in 48 KiB.
         constexpr int warps = 4;
         int slots = n_groups <= 512 ? n_groups : 0;
         int shift = 0;
-        while (slots && slots <= 64 && shift < 5) {
+        while (slots && slots < 32 && shift < 5) {
             slots *= 2;
             ++shift;
         }
@@ -72,11 +101,10 @@ static inline void launch_sparse_aggr(bool is_csc, const IdxT* indptr,
                 indptr, index, data, out_sum, out_count, out_sqsum, cats, mask,
                 n_cells, n_genes, n_groups, nnz, slots, shift);
         CUDA_CHECK_LAST_ERROR(csc_aggr_warp_kernel);
-        return;
+    } else {
+        minor_reduce<IdxT, true>(indptr, index, op, (int)n_cells, (int)n_genes,
+                                 nnz, stream, {cats, mask, n_groups});
     }
-    AggrOp<T, MASK> op{data, out_sum, out_count, out_sqsum};
-    minor_reduce<IdxT, true>(indptr, index, op, (int)n_cells, (int)n_genes, nnz,
-                             stream, {cats, mask, n_groups});
 }
 
 template <typename T, int MASK>
@@ -155,6 +183,18 @@ void def_sparse_aggr(nb::module_& m) {
                            "sparse_aggr: outputs must have the same shape");
                 n_groups = g;
             }
+            // The fixed-point kernel temporarily stores integer bits in
+            // the square plane. No other accumulator may write that storage.
+            const auto overlaps = [=](double* a, double* b) {
+                if (!a || !b) return false;
+                const auto x = reinterpret_cast<std::uintptr_t>(a);
+                const auto y = reinterpret_cast<std::uintptr_t>(b);
+                return (x < y ? y - x : x - y) <
+                       size_t(n_groups) * n_genes * sizeof(double);
+            };
+            nb_require(
+                !overlaps(ps, pc) && !overlaps(ps, pq) && !overlaps(pc, pq),
+                "sparse_aggr: output planes must not overlap");
             require_csr_arrays("sparse_aggr", indptr, index, data);
             nb_require(indptr.size() == (is_csc ? n_genes : n_cells) + 1,
                        "sparse_aggr: inconsistent indptr length");

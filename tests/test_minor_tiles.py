@@ -390,3 +390,66 @@ def test_ordered_grouped_masked_chunk_tail():
     np.testing.assert_array_equal(counts, expected)
     np.testing.assert_array_equal(sums, -expected / 2)
     np.testing.assert_array_equal(squares, expected / 4)
+
+
+def test_qc_short_rows_with_long_tail():
+    # Two long rows share the final partial warp with an empty and a short row.
+    n = 8192 + 4
+    widths = np.arange(n) % 7
+    widths[-4:] = [257, 0, 3, 513]
+    ptr = np.r_[0, widths.cumsum()].astype(np.int32)
+    rows = np.repeat(np.arange(n), widths)
+    idx = np.arange(rows.size, dtype=np.int32) - ptr[rows]
+    values = (np.arange(rows.size) % 9 - 4).astype(np.float32)
+    mask = np.arange(513) % 3 != 1
+    csr = tuple(map(cp.asarray, (ptr, idx, values)))
+
+    def run():
+        sums, masked = cp.full(n, cp.nan, cp.float32), cp.full(n, cp.nan, cp.float32)
+        counts = cp.full(n, -1, cp.int32)
+        _qc_dask_cuda.sparse_qc_csr_cells(*csr, sums_cells=sums, cell_ex=counts, n_cells=n)
+        _qc_cuda.sparse_qc_csr_sub(*csr, sums_cells=masked, mask=cp.asarray(mask), n_cells=n)
+        return sums, counts, masked
+
+    sums, counts, masked = _repeat(run)
+    np.testing.assert_array_equal(sums, np.bincount(rows, values))
+    np.testing.assert_array_equal(counts, np.bincount(rows, values != 0))
+    np.testing.assert_array_equal(masked, np.bincount(rows, values * mask[idx]))
+
+
+def test_signed_cancellation_preserves_low_bits():
+    residual = 2.0**-46
+    values = np.array([255.5, -256, 0.5 + residual])
+    sums, _ = _mean_var((np.arange(4, dtype=np.int32), np.zeros(3, np.int32), values), n_cols=1)
+    np.testing.assert_array_equal(sums, [residual])
+
+
+@pytest.mark.parametrize("with_count", [False, True])
+def test_grouped_fixed_point_square_carries(with_count):
+    # Duplicate columns force repeated 2**14 carries. An empty group
+    # and zeros exercise both the count and the square output layouts.
+    ptr = cp.arange(0, 4097, 256, dtype=cp.int32)
+    idx = cp.zeros(4096, cp.int32)
+    data = cp.tile(cp.array([16, -16, 0.25, 0, 0.5, 0, -0.75, 4], cp.float32), 512)
+    data[0] = 0.25 + 2.0**-25
+    kwargs = {"cats": cp.zeros(16, cp.int32), "mask": cp.ones(16, bool), "n_cells": 16, "n_genes": 256, "is_csc": False}
+
+    def run():
+        sums, squares = cp.zeros((2, 256)), cp.zeros((2, 256))
+        counts = cp.zeros_like(sums) if with_count else None
+        _aggr_cuda.sparse_aggr(ptr, idx, data, out_sum=sums, out_sqsum=squares, out_count=counts, **kwargs)
+        return (sums, squares, counts) if with_count else (sums, squares)
+
+    result = _repeat(run)
+    values = data.get().astype(np.float64)
+    for out, expected in zip(result, (values.sum(), values @ values, np.count_nonzero(values)), strict=False):
+        np.testing.assert_allclose(out[0, 0], expected, rtol=1e-14)
+        assert np.count_nonzero(out) == 1
+
+    # A caller with existing totals must keep them, including on retry.
+    sums, squares = cp.ones((2, 256)), cp.ones((2, 256))
+    _aggr_cuda.sparse_aggr(ptr, idx, data, out_sum=sums, out_sqsum=squares, **kwargs)
+    np.testing.assert_allclose(sums.get(), result[0] + 1, rtol=1e-14)
+    np.testing.assert_allclose(squares.get(), result[1] + 1, rtol=1e-14)
+    with pytest.raises(ValueError, match="overlap"):
+        _aggr_cuda.sparse_aggr(ptr, idx, data, out_count=sums, out_sqsum=sums, **kwargs)

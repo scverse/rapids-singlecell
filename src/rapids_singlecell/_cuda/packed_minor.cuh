@@ -3,16 +3,16 @@
 
 using PackedSum = unsigned long long;
 
-// Sum nonnegative inputs and their rounded squares as fixed-point numbers
-// with 32 whole and 64 fractional bits. The two whole parts share a single
-// global atomic. Raw counts never touch the fractional accumulators.
-// Integer additions commute, including carries. A failed conversion or
-// overflow discards all scratch before any output is updated.
+// Keep a pair of integer totals in one atomic word. Fractional entries
+// use separate fixed-point words. A carry transfers 512 units to the
+// integer totals. Track negative magnitudes separately so cancellation
+// cannot make overflow detection depend on the order of the updates.
 template <typename Op>
 struct PackedMinor {
     Op op;
     PackedSum* sums;
     unsigned* counts;
+    unsigned* negatives;
     PackedSum* remainder;
     size_t size;
     int* invalid;
@@ -28,7 +28,7 @@ struct PackedMinor {
     static constexpr bool extra = Op::squares && Op::counts;
     static constexpr size_t bytes_per_col = (extra ? 3 : 2) * sizeof(unsigned);
     __device__ void reject() const {
-        // Negative or nonfinite inputs can invalidate every lane. One
+        // Out-of-range inputs can invalidate every lane. One
         // signal per active warp avoids hammering the same global word.
         const unsigned lanes = __activemask();
         if (threadIdx.x % 32 == __ffs(lanes) - 1) atomicExch(invalid, 1);
@@ -38,34 +38,49 @@ struct PackedMinor {
         p[i] = p[tile_size + i] = 0;
         if constexpr (extra) p[2 * tile_size + i] = 0;
     }
-    // Accumulate the fractional part as a binary fraction in [0,2^64).
-    // An overflow contributes one to the whole part. Require a lossless
-    // conversion so very small values take the ordered FP64 path.
     __device__ bool fraction(double v, size_t key, unsigned& whole) const {
-        whole = static_cast<unsigned>(v);
-        const double scaled = (v - whole) * 0x1p64;
-        const PackedSum bits = __double2ull_rz(scaled);
-        if (double(bits) != scaled) return false;
+        // For [2^-3, 2^9), place the significand directly in the
+        // 55-bit fractional format. The exponent bias is 1023.
+        const PackedSum raw = __double_as_longlong(v);
+        const unsigned shift = unsigned(raw >> 52) - (1023 - 3);
+        PackedSum bits;
+        if (shift < 12) {
+            whole = 0;
+            bits = ((raw & ((1ull << 52) - 1)) | (1ull << 52)) << shift;
+        } else {
+            whole = unsigned(v) & ~511u;
+            const double scaled = (v - whole) * 0x1p55;
+            bits = __double2ull_rz(scaled);
+            if (double(bits) != scaled) return false;
+        }
         const PackedSum old = atomicAdd(remainder + key, bits);
-        whole += old + bits < old;
+        if (old + bits < old) whole += 512;
         return true;
     }
     __device__ bool convert(long long q, int col, size_t key, unsigned& value,
                             unsigned& high, bool& nonzero) const {
         const auto v = op.value(q, col);
-        if (!(v >= 0 && v <= 65535)) return false;
-        value = static_cast<unsigned>(v);
+        const auto x = static_cast<decltype(v)>(minor_summand(op, v));
+        if (!(x >= -65535 && x <= 65535)) return false;
+        const int integer = int(x);
         nonzero = v != 0;
+        value = integer;
         if constexpr (Op::squares)
             high = value * value;
         else if constexpr (Op::counts)
             high = op.count(v);
         else
             high = 0;
-        if (v == value) return true;
-        if (!fraction(v, key, value)) return false;
-        if constexpr (Op::squares)
-            return fraction(__dmul_rn(v, v), size + key, high);
+        if (x != integer) {
+            if (x < 0 || !fraction(x, key, value)) return false;
+            if constexpr (Op::squares)
+                return fraction(__dmul_rn(x, x), size + key, high);
+        } else if (integer < 0) {
+            const unsigned n = -integer;
+            const unsigned old = atomicAdd(negatives + key, n);
+            if (old + n < old) return false;
+            value = 0;
+        }
         return true;
     }
     __device__ void add(char* pad, long long q, int i) const {
@@ -76,6 +91,7 @@ struct PackedMinor {
             return;
         }
         auto* p = reinterpret_cast<unsigned*>(pad);
+        if (!v && !hi && !(extra && nz)) return;
         unsigned a = atomicAdd(p + i, v);
         unsigned b = atomicAdd(p + tile_size + i, hi);
         if (a + v < a || b + hi < b) atomicExch(invalid, 1);
@@ -103,10 +119,15 @@ struct PackedMinor {
     __device__ void add_global(long long q, int col, int group) const {
         unsigned v, hi;
         bool nz;
-        if (convert(q, col, size_t(group) * cols + col, v, hi, nz))
-            merge(size_t(group) * cols + col, v, hi, nz);
-        else
+        if (!convert(q, col, size_t(group) * cols + col, v, hi, nz)) {
             reject();
+            return;
+        }
+        if (v || hi)
+            merge(size_t(group) * cols + col, v, hi, nz);
+        else if constexpr (extra) {
+            if (nz) atomicAdd(counts + size_t(group) * cols + col, 1u);
+        }
     }
 };
 template <typename Op>
@@ -118,9 +139,15 @@ __global__ void finish_packed_kernel(PackedMinor<Op> op, size_t size) {
     const unsigned high = v >> 32;
     unsigned count = Op::counts ? high : 0;
     if constexpr (Op::counts && Op::squares) count = op.counts[i];
-    const double sum = unsigned(v) + double(op.remainder[i]) * 0x1p-64;
+    // Center the fractional part before rounding. Otherwise subtracting
+    // negative counts can erase a residual smaller than one ulp of the limb.
+    const auto low = op.remainder[i];
+    const long long tail = static_cast<long long>(low << 9) >> 9;
+    const double whole =
+        double(unsigned(v)) - op.negatives[i] + (low >> 55) + (tail < 0);
+    const double sum = whole + double(tail) * 0x1p-55;
     double sq = 0.;
     if constexpr (Op::squares)
-        sq = high + double(op.remainder[size + i]) * 0x1p-64;
+        sq = high + double(op.remainder[size + i]) * 0x1p-55;
     if (sum || sq || count) op.op.finish(i, sum, sq, count);
 }

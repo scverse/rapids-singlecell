@@ -364,10 +364,10 @@ bool packed_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
     // The auxiliary count cannot overflow with at most INT_MAX entries.
     if (size > (1u << 21) || nnz > INT_MAX) return false;
     RmmScratchPool pool;
-    // Two packed whole parts, one or two remainders and an optional
-    // detection count. The final word is the device status flag.
+    // Two packed whole parts, negative magnitudes, one or two remainders
+    // and an optional detection count. The last word is the status flag.
     constexpr int words_per_col =
-        2 + 2 * (1 + int(Op::squares)) + int(PackedMinor<Op>::extra);
+        3 + 2 * (1 + int(Op::squares)) + int(PackedMinor<Op>::extra);
     const size_t words = size * words_per_col;
     auto* buf = pool.alloc<PackedSum>((words + 2) / 2);
     auto* remainder = buf + size;
@@ -375,7 +375,9 @@ bool packed_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
         reinterpret_cast<unsigned*>(remainder + size * (Op::squares ? 2 : 1));
     auto* invalid =
         reinterpret_cast<int*>(reinterpret_cast<unsigned*>(buf) + words);
-    PackedMinor<Op> acc{op, buf, counters, remainder, size, invalid, cols};
+    auto* negatives = counters + int(PackedMinor<Op>::extra) * size;
+    PackedMinor<Op> acc{op,        buf,  counters, negatives,
+                        remainder, size, invalid,  cols};
     // Only a tiled group reduction needs rows permuted by label.
     TilePlan plan{};
     if (Grouped && labels.count <= 256 && nnz >= 262144 && rows <= (1 << 24))
@@ -430,23 +432,16 @@ void minor_reduce(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
 // ---- major-axis companion --------------------------------------------------
 
 /// Per compressed row: the sum (optionally over masked columns only) and the
-/// detection count. Warp per row, no atomics.
-template <typename T, typename IdxT>
-__global__ void row_reduce_kernel(
-    const IdxT* __restrict__ indptr, const IdxT* __restrict__ indices,
-    const T* __restrict__ data, const bool* __restrict__ col_mask,
-    T* __restrict__ sums, int* __restrict__ counts, int n_rows, long long nnz,
-    bool positive_only, int mask_size) {
-    const int lane = threadIdx.x % WARP;
-    const int row =
-        blockIdx.x * (ATOMIC_BLOCK_THREADS / WARP) + threadIdx.x / WARP;
-    if (row >= n_rows) return;
-    const long long start = indptr[row];
-    const long long end = indptr[row + 1];
-    if (start < 0 || start > end || end > nnz) return;
+/// detection count. A single thread or a warp owns the entire row.
+template <int Lanes, typename T, typename IdxT>
+__device__ void reduce_row(const IdxT* indices, const T* data,
+                           const bool* col_mask, T* sums, int* counts, int row,
+                           long long start, long long end, bool positive_only,
+                           int mask_size) {
+    const int lane = threadIdx.x % Lanes;
     double acc = 0.0;
     int cnt = 0;
-    for (long long q = start + lane; q < end; q += WARP) {
+    for (long long q = start + lane; q < end; q += Lanes) {
         if (col_mask && (indices[q] < 0 || indices[q] >= mask_size ||
                          !col_mask[indices[q]]))
             continue;
@@ -455,7 +450,7 @@ __global__ void row_reduce_kernel(
         if (counts) cnt += positive_only ? v > T(0) : v != T(0);
     }
 #pragma unroll
-    for (int o = WARP / 2; o > 0; o >>= 1) {
+    for (int o = Lanes / 2; o > 0; o >>= 1) {
         acc += __shfl_down_sync(0xffffffffu, acc, o);
         if (counts) cnt += __shfl_down_sync(0xffffffffu, cnt, o);
     }
@@ -465,17 +460,51 @@ __global__ void row_reduce_kernel(
     }
 }
 
+template <int Lanes, typename T, typename IdxT>
+__global__ void row_reduce_kernel(
+    const IdxT* __restrict__ indptr, const IdxT* __restrict__ indices,
+    const T* __restrict__ data, const bool* __restrict__ col_mask,
+    T* __restrict__ sums, int* __restrict__ counts, int n_rows, long long nnz,
+    bool positive_only, int mask_size) {
+    const int row =
+        blockIdx.x * (ATOMIC_BLOCK_THREADS / Lanes) + threadIdx.x / Lanes;
+    const long long start = row < n_rows ? indptr[row] : 0;
+    const long long end = row < n_rows ? indptr[row + 1] : 0;
+    const bool valid = row < n_rows && start >= 0 && start <= end && end <= nnz;
+    if constexpr (Lanes == 1) {
+        // A short average can hide a few very long rows. All lanes, including
+        // padding in the last warp, cooperate on each such row.
+        const bool heavy = valid && end - start > 256;
+        unsigned rows = __ballot_sync(0xffffffffu, heavy);
+        while (rows) {
+            const int r = row - int(threadIdx.x % WARP) + (__ffs(rows) - 1);
+            rows &= rows - 1;
+            reduce_row<WARP>(indices, data, col_mask, sums, counts, r,
+                             indptr[r], indptr[r + 1], positive_only,
+                             mask_size);
+        }
+        if (heavy) return;
+    }
+    if (valid)
+        reduce_row<Lanes>(indices, data, col_mask, sums, counts, row, start,
+                          end, positive_only, mask_size);
+}
+
 template <typename T, typename IdxT>
 inline void row_reduce(const IdxT* indptr, const IdxT* indices, const T* data,
                        const bool* col_mask, T* sums, int* counts, int n_rows,
                        long long nnz, cudaStream_t stream,
                        bool positive_only = false, int mask_size = 0) {
     if (n_rows <= 0) return;
-    row_reduce_kernel<T, IdxT>
-        <<<strided_grid((long long)n_rows * WARP, ATOMIC_BLOCK_THREADS),
-           ATOMIC_BLOCK_THREADS, 0, stream>>>(indptr, indices, data, col_mask,
-                                              sums, counts, n_rows, nnz,
-                                              positive_only, mask_size);
+    // On many short rows one thread suffices, avoiding shuffle overhead
+    // and letting consecutive threads read and write adjacent rows.
+    const bool serial = n_rows >= 8192 && nnz <= 64LL * n_rows;
+    const auto kernel = serial ? row_reduce_kernel<1, T, IdxT>
+                               : row_reduce_kernel<WARP, T, IdxT>;
+    const long long threads = (long long)n_rows * (serial ? 1 : WARP);
+    kernel<<<strided_grid(threads, ATOMIC_BLOCK_THREADS), ATOMIC_BLOCK_THREADS,
+             0, stream>>>(indptr, indices, data, col_mask, sums, counts, n_rows,
+                          nnz, positive_only, mask_size);
     CUDA_CHECK_LAST_ERROR(row_reduce_kernel);
 }
 

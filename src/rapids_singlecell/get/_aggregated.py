@@ -87,14 +87,10 @@ class Aggregate:
             selected &= np.asarray(mask)
         self.mask = None if selected.all() else selected
         self.groupby = cp.asarray(codes, dtype=cp.int32)
-        selected_gpu = cp.asarray(selected)
-        selected_codes = self.groupby[selected_gpu]
-        counts = (
-            cp.bincount(selected_codes, minlength=len(groupby.categories))
-            if selected_codes.size
-            else cp.zeros(len(groupby.categories), dtype=cp.int64)
-        )
-        self.n_cells = counts.astype(cp.float64, copy=False).reshape(-1, 1)
+        # Codes and masks are already on the host. GPU boolean indexing
+        # and bincount would both synchronize before the reduction.
+        counts = np.bincount(codes if self.mask is None else codes[selected], minlength=len(groupby.categories))
+        self.n_cells = cp.asarray(counts, dtype=cp.float64).reshape(-1, 1)
         if data.dtype == np.bool_:
             if not sp.issparse(data):
                 data = _as_float_counts(data, cp.float32)
@@ -678,7 +674,15 @@ def aggregate(
     mask = _check_mask(adata, mask, axis_name)
     if mask is not None:
         mask = np.asarray(_to_numpy_1d(mask))
-    if len(signature(_combine_categories).parameters) == 1:
+    if dim_df.shape[1] == 1:
+        # One key already defines the group codes. Keep Scanpy's string
+        # index and categorical labels without building a Cartesian product.
+        key = dim_df.columns[0]
+        labels = pd.Categorical(dim_df[key]).remove_unused_categories()
+        names = pd.Index([str(value) for value in labels.categories])
+        categorical = pd.Categorical.from_codes(labels.codes, categories=names)
+        new_label_df = pd.DataFrame({key: pd.Categorical(labels.categories, categories=labels.categories)}, index=names)
+    elif len(signature(_combine_categories).parameters) == 1:
         categorical, new_label_df = _combine_categories(dim_df)
     else:
         categorical, new_label_df = _combine_categories(dim_df, list(dim_df.columns))
