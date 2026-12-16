@@ -682,14 +682,7 @@ inline const DeviceInfo& device_info() {
         cuda_check(
             cudaDeviceGetAttribute(&v, cudaDevAttrPageableMemoryAccess, dev),
             "leiden: pageable memory access");
-        // Match _reads_host_memory(): HMM alone is not the direct host
-        // access path. Require host page tables before reading NumPy buffers.
-        int host_page_tables = 0;
-        cuda_check(cudaDeviceGetAttribute(
-                       &host_page_tables,
-                       cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev),
-                   "leiden: host page table access");
-        d.pageable_access = v != 0 && host_page_tables != 0;
+        d.pageable_access = v != 0;
         cached = d;
     }
     return cached;
