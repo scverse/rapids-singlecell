@@ -234,7 +234,9 @@ def _rank_columns(blocks, context, options, budget, *, recover_oom: bool = True)
     max_e, max_c = max(1, min(2**28, budget // 16)), max(1, min(4096, budget // (128 * len(context.group_sizes))))
     with _blocks_device(blocks):
         try:
-            ptr = sum(b[0].astype(np.int64) for b in blocks)
+            ptr = np.zeros(n_cols + 1, dtype=np.int64)
+            for block in blocks:
+                ptr += block[0]
             # Upload shared dictionaries once across panels, keeping the host
             # copy available for a lower-memory retry.
             cached = None
