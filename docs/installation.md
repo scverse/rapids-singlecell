@@ -12,17 +12,17 @@ Download the matching file or run the commands below from a repository checkout.
 `````{tab-set}
 ````{tab-item} CUDA 13
 ```bash
-conda env create -f conda/rsc_rapids_26.10_cuda13.yml
+conda env create -f conda/rsc_rapids_26.12_cuda13.yml
 # or
-mamba env create -f conda/rsc_rapids_26.10_cuda13.yml
+mamba env create -f conda/rsc_rapids_26.12_cuda13.yml
 ```
 *Python 3.14, CUDA 13.3*
 ````
 ````{tab-item} CUDA 12
 ```bash
-conda env create -f conda/rsc_rapids_26.10_cuda12.yml
+conda env create -f conda/rsc_rapids_26.12_cuda12.yml
 # or
-mamba env create -f conda/rsc_rapids_26.10_cuda12.yml
+mamba env create -f conda/rsc_rapids_26.12_cuda12.yml
 ```
 *Python 3.14, CUDA 12.9*
 ````
@@ -93,17 +93,17 @@ first used.
 ### Prebuilt wheels with CUDA-X Data Science dependencies
 
 To also install the CUDA-X Data Science stack via pip, use the `rapids` extra.
-This requires the `--extra-index-url` flag for the NVIDIA PyPI index:
+The RAPIDS 26.12 wheels for CUDA 12 and 13 are available directly from PyPI.
 
 `````{tab-set}
 ````{tab-item} CUDA 13
 ```bash
-[uv] pip install 'rapids-singlecell-cu13[rapids]' --extra-index-url=https://pypi.nvidia.com
+[uv] pip install 'rapids-singlecell-cu13[rapids]'
 ```
 ````
 ````{tab-item} CUDA 12
 ```bash
-[uv] pip install 'rapids-singlecell-cu12[rapids]' --extra-index-url=https://pypi.nvidia.com
+[uv] pip install 'rapids-singlecell-cu12[rapids]'
 ```
 ````
 `````
@@ -112,10 +112,28 @@ cuGraph is optional. To use ForceAtlas2 ({func}`~rapids_singlecell.tl.draw_graph
 `tl.louvain`, or `tl.leiden(flavor="cugraph")`, add the `cugraph` extra:
 
 ```bash
-[uv] pip install 'rapids-singlecell-cu13[rapids,cugraph]' --extra-index-url=https://pypi.nvidia.com
+[uv] pip install 'rapids-singlecell-cu13[rapids,cugraph]'
 ```
 
 For CUDA 12, use `rapids-singlecell-cu12[rapids,cugraph]`.
+
+#### Installing older cuGraph wheels
+
+If you pin a RAPIDS release, use the table below to check whether PyPI has all the cuGraph wheels for your Linux system.
+Without the `cugraph` extra, PyPI alone is sufficient for these releases.
+
+  | RAPIDS release  | CUDA 12                             | CUDA 13              |
+  | --------------- | ----------------------------------- | -------------------- |
+  | 26.12 and 26.10 | PyPI only                           | PyPI only            |
+  | 26.08           | Add the NVIDIA index on x86-64 only | PyPI only            |
+  | 26.06           | Add the NVIDIA index                | Add the NVIDIA index |
+
+For example, on Linux x86-64 with CUDA 12, use the NVIDIA index to get the missing `libcugraph-cu12` wheel for RAPIDS 26.08.
+
+```bash
+pip install --extra-index-url=https://pypi.nvidia.com \
+  'rapids-singlecell-cu12[rapids]' 'cugraph-cu12==26.8.*'
+```
 
 ### Source distribution (self-compile)
 
@@ -130,7 +148,7 @@ The CUDA kernels will be compiled during installation for your local GPU archite
 You can select CUDA-X Data Science dependencies with the `rapids-cu12` or `rapids-cu13` extras:
 
 ```bash
-[uv] pip install 'rapids-singlecell[rapids-cu12]' --extra-index-url=https://pypi.nvidia.com
+[uv] pip install 'rapids-singlecell[rapids-cu12]'
 ```
 
 For cuGraph, select both matching extras, for example `rapids-singlecell[rapids-cu12,cugraph-cu12]`.
@@ -153,7 +171,7 @@ or `rapids-singlecell[rapids-cu13]` / `rapids-singlecell[rapids-cu12]` for sourc
 already includes GPU I/O (`zarr-kvikio`, KvikIO, nvCOMP, and AnnData ≥ 0.13 for GPU-backed sparse reads):
 
 ```bash
-pip install --extra-index-url=https://pypi.nvidia.com 'rapids-singlecell-cu13[rapids]'
+pip install 'rapids-singlecell-cu13[rapids]'
 ```
 
 If you install without the `rapids` extra (e.g., into an existing environment), standalone `io` extras are available
@@ -165,7 +183,7 @@ To add GPU I/O to an existing pip environment, keep the native nvCOMP version re
 For CUDA 13 in Bash, run
 
 ```bash
-pip install -c <(pip freeze | grep '^nvidia-libnvcomp-') --extra-index-url=https://pypi.nvidia.com 'rapids-singlecell-cu13[io]'
+pip install -c <(pip freeze | grep '^nvidia-libnvcomp-') 'rapids-singlecell-cu13[io]'
 ```
 
 Use `'rapids-singlecell-cu12[io]'` for CUDA 12.
