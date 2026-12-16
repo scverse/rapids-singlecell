@@ -174,6 +174,15 @@ def test_qc_counts():
     np.testing.assert_array_equal(counts, np.bincount(idx, data > 0, minlength=N_COLS))
 
 
+def test_round_packed_square_once():
+    # 1264.25 + 2**-43 is halfway between doubles. The last square
+    # breaks the tie, but would disappear if the fraction rounded first.
+    values = np.array([32, 15.5, 2**-22, 2**-22, 2**-27], np.float32)
+    csr = np.array([0, 5], np.int32), np.zeros(5, np.int32), values
+    _, squares = _mean_var(csr, n_cols=1)
+    assert squares.item() == np.nextafter(1264.25, np.inf)
+
+
 def test_round_wide_square_once():
     # The low word alone rounds down at the halfway point. Its final bit
     # changes the correctly rounded total once the high word is included.

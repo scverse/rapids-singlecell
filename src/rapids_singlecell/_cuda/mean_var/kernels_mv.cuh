@@ -70,7 +70,14 @@ template <typename IdxT>
 __global__ void sum_moments(const IdxT* idx, const float* data, long long nnz,
                             int cols, PackedSum* sums, PackedSum* squares,
                             unsigned* carries, int* invalid) {
-    const float scale = moment_scale(data[0]);
+    // If the scale hint itself is invalid, go straight to the signed
+    // reduction without scanning the rest of the matrix twice.
+    const float first = data[0];
+    if (!(first >= 0.f && first <= 0x1p31f)) {
+        if (!blockIdx.x && !threadIdx.x) *invalid = 1;
+        return;
+    }
+    const float scale = moment_scale(first);
     // Save the scale before publishing to potentially aliased outputs.
     if (!blockIdx.x && !threadIdx.x) invalid[1] = scale != 1.f;
     bool bad = false;

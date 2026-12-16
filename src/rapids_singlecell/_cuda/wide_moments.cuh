@@ -1,7 +1,8 @@
 #pragma once
 
 #include <cuda_runtime.h>
-#include "packed_minor.cuh"
+
+using PackedSum = unsigned long long;
 
 // The first element is a hint only. Check every contribution before
 // publishing any results, including when the hint suggests integer data.

@@ -1,7 +1,7 @@
 #pragma once
 #include <cuda_runtime.h>
 
-using PackedSum = unsigned long long;
+#include "wide_moments.cuh"
 
 // Keep a pair of integer totals in one atomic word. Fractional entries
 // use separate fixed-point words. A carry transfers 512 units to the
@@ -152,7 +152,12 @@ __global__ void finish_packed_kernel(PackedMinor<Op> op, size_t size) {
         double(unsigned(v)) - op.negatives[i] + (low >> 55) + (tail < 0);
     const double sum = whole + double(tail) * 0x1p-55;
     double sq = 0.;
-    if constexpr (Op::squares)
-        sq = high + double(op.remainder[size + i]) * 0x1p-55;
+    if constexpr (Op::squares) {
+        // Combine the whole and fractional words before rounding. Rounding
+        // the fractional part first can erase a bit that breaks a tie.
+        const PackedSum frac = op.remainder[size + i];
+        const PackedSum bits = (PackedSum(high) << 55) + frac;
+        sq = wide_square(bits, (high >> 9) + (bits < frac)) * 0x1p-55;
+    }
     if (sum || sq || count) op.op.finish(i, sum, sq, count);
 }
