@@ -276,10 +276,6 @@ def rank_genes_groups(
     if method is None:
         method = settings.preset.rank_genes_groups.method
 
-    if method == "wilcoxon_binned":
-        message = "method='wilcoxon_binned' is deprecated. Use method='wilcoxon' for exact ranks."
-        warnings.warn(message, FutureWarning, skip_file_prefixes=(*rsc.__path__, *scverse_misc.__path__))
-
     if method not in {
         "logreg",
         "t-test",
@@ -336,6 +332,10 @@ def rank_genes_groups(
     n_genes_user = n_genes
     if n_genes_user is None or n_genes_user > test_obj.X.shape[1]:
         n_genes_user = test_obj.X.shape[1]
+
+    if method == "wilcoxon_binned":
+        message = "method='wilcoxon_binned' is deprecated. Use method='wilcoxon' for exact ranks."
+        warnings.warn(message, FutureWarning, skip_file_prefixes=(*rsc.__path__, *scverse_misc.__path__))
 
     test_obj.compute_statistics(
         method,

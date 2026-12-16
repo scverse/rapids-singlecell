@@ -441,9 +441,12 @@ def test_read_lazy_warns_unsupported_sparse_layer_with_gpu_reads(tmp_path):
     adata.obsp["connectivities"] = sparse.csr_matrix(np.eye(8, dtype=np.int32))
     src = write_blosc(adata, tmp_path / "src.zarr")
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", UserWarning)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", UserWarning)
+        # AnnData 0.13 reads a deprecated pandas option when opening string columns.
+        warnings.filterwarnings("ignore", message=r"The 'future\.infer_string' option is deprecated")
         rio.read_lazy(src, chunks=4)
+    assert not caught
 
     with zarr.config.set({"codec_pipeline.path": PIPELINE_PATH}):
         with pytest.warns(

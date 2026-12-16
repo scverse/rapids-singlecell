@@ -51,7 +51,7 @@ def csc_records(chunk, labels, dtype=np.float32):
     if not getattr(chunk, "has_canonical_format", True):
         chunk = chunk.copy()
         chunk.sum_duplicates()
-    arr = chunk.astype(dtype, copy=False)
+    arr = chunk if chunk.dtype == dtype else chunk.astype(dtype)
     p = csc_matrix(cp.asarray(arr) if isinstance(arr, np.ndarray) else arr)
     w, groups = p.data.astype(cp.float32, copy=False).view(cp.uint32), labels[p.indices]
     return p.indptr.get().astype(np.int32, copy=False), w, groups, 0
@@ -63,12 +63,11 @@ def pack_records(x, labels, bounds):
         return None
     shards, b0, b1 = list(zip(bounds[:-1], bounds[1:], strict=True)), int(bounds[0]), int(bounds[-1])
     with _data_device(x):
-        empty, no_c = cp.empty(0, cp.uint32), cp.empty(0, cp.uint16)
-        zeros = lambda: [(np.zeros(hi - lo + 1, np.int32), empty, no_c, 0) for lo, hi in shards]
         if isinstance(x, cp.ndarray):
             if any(rows * int(hi - lo) >= 2**31 for lo, hi in shards):
                 return None
-            return zeros() if not rows else [csc_records(x[:, lo:hi], cp.asarray(labels)) for lo, hi in shards]
+            ldev = cp.asarray(labels)
+            return [csc_records(x[:, lo:hi], ldev) for lo, hi in shards]
         fmt = getattr(x, "format", None)
         if not (cpsp.issparse(x) and fmt in ("csr", "csc")) or x.nnz >= 2**31 or (fmt == "csr" and cols > 128 * 65535):
             return None
@@ -76,7 +75,8 @@ def pack_records(x, labels, bounds):
             x = x.copy()
             x.sum_duplicates()
         if not x.nnz or b0 >= b1:
-            return zeros()
+            empty = cp.empty(0, cp.uint32)
+            return [(np.zeros(hi - lo + 1, np.int32), empty, empty.view(cp.uint16), 0) for lo, hi in shards]
         bits, vals = max(1, int(labels.max(initial=0)).bit_length()), cp.ascontiguousarray(x.data)
         ldev, st = cp.asarray(labels, order="C"), cp.cuda.get_current_stream()
         if fmt == "csc":
@@ -93,6 +93,9 @@ def pack_records(x, labels, bounds):
         tiles = (rows + 31) // 32
         t_per = (tiles + (bud := max(1, min(2**25, x.nnz) // cols)) - 1) // bud
         prefix, failed = cp.empty((cols, (tiles + t_per - 1) // t_per), cp.int32), cp.zeros(1, cp.int32)
+        # Standalone zero-length allocations report CUDA even under RMM managed
+        # memory. Views keep all nanobind arguments on the same DLPack device type.
+        empty, no_c = failed[:0].view(cp.uint32), failed[:0].view(cp.uint16)
         ip, ix = cp.ascontiguousarray(x.indptr, cp.int32), cp.ascontiguousarray(x.indices, cp.int32)
         tx = partial(_wc.transpose_csr, ip, ix, vals, ldev, t_per, prefix, failed)
         if b0:
@@ -108,7 +111,7 @@ def pack_records(x, labels, bounds):
             for lo, hi in shards:
                 ptr = off[lo - b0 : hi - b0 + 1] - off[lo - b0]
                 w, c = cp.empty(int(ptr[-1]), cp.uint32), no_c if mode else cp.empty(int(ptr[-1]), cp.uint16)
-                if lo < hi:
+                if w.size:
                     tx(lo, hi, off[lo - b0], w, c, tbl, mode, st.ptr)
                 pieces.append((ptr, w, tbl if mode else c, mode))
                 if tbl.size > 1 and failed.item():
@@ -167,7 +170,8 @@ def _host_part(part):
 
 def _gather_keys(blocks, lo, hi, group_count):
     with _blocks_device(blocks):
-        st, invalid, no_t = cp.cuda.get_current_stream(), cp.zeros(1, cp.int32), cp.empty(0, cp.uint32)
+        st, invalid = cp.cuda.get_current_stream(), cp.zeros(1, cp.int32)
+        no_t, no_c = invalid[:0].view(cp.uint32), invalid[:0].view(cp.uint16)
         src = np.stack([b[0][lo : hi + 1] for b in blocks])
         cnt = np.diff(src)
         cum = cnt.cumsum(axis=0, dtype=np.int64)
@@ -175,7 +179,8 @@ def _gather_keys(blocks, lo, hi, group_count):
         if (tot := int(ptr[-1])) > np.iinfo(np.int32).max:
             return None, None
         dest, off = cp.asarray(ptr[:-1] + cum - cnt, np.int32), cp.asarray(src - src[:, :1], np.int32)
-        indptr, no_c, keys = cp.asarray(ptr, np.int32), no_t.view(cp.uint16), cp.empty(tot, cp.uint64)
+        indptr = cp.asarray(ptr, np.int32)
+        keys = cp.empty(tot, cp.uint64) if tot else no_t.view(cp.uint64)
         for i, (_, data, aux, bits) in enumerate(blocks):
             if src[i, 0] == src[i, -1]:
                 continue
@@ -205,7 +210,7 @@ def rank_records(blocks, lo, hi, rg, options):
         ref, corr = rg.ireference, options["tie_correct"]
         sums, u2_raw = cp.zeros(sh, cp.float64), cp.zeros(sh, cp.uint64)
         ties = cp.zeros(sh[0] if ref is None else sh, cp.float64)
-        nz = cp.zeros(sh if rg.comp_pts or (ref is not None and corr) else 0, cp.int32)
+        nz = cp.zeros(sh, cp.int32) if rg.comp_pts or (ref is not None and corr) else indptr[:0]
         scale, pop = (0.0 if rg.mean_in_log_space else _log1p_scale(rg)), (rg.n_obs if ref is None else int(sizes[ref]))
         ref_i, st = (-1 if ref is None else int(ref)), cp.cuda.get_current_stream().ptr
         _wc.rank_panel(keys, indptr, cp.asarray(all_s, cp.int32), sums, u2_raw, ties, nz, pop, ref_i, corr, scale, st)

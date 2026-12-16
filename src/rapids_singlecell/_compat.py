@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import cupy as cp
+import cupyx.scipy.sparse as cpsp
 import numpy as np
 from cupyx.scipy.sparse import csc_matrix, csr_matrix, hstack, vstack
 from dask.array import Array as DaskArray  # noqa: F401
-from dask.array.backends import register_cupyx
+from dask.array.backends import register_cupyx, sparse_take
 from dask.array.dispatch import concatenate_lookup, take_lookup
 from scipy.sparse import csc_matrix as csc_matrix_cpu
 from scipy.sparse import csr_matrix as csr_matrix_cpu
@@ -13,14 +14,22 @@ from scipy.sparse import csr_matrix as csr_matrix_cpu
 take_lookup.register_lazy("cupyx", register_cupyx)
 
 
-@concatenate_lookup.register(csc_matrix)
-def _concatenate_csc(blocks, axis=0):
-    # CuPy's default vstack of CSC blocks yields COO, which cannot be sliced.
+@concatenate_lookup.register((csr_matrix, csc_matrix))
+def _concatenate_sparse(blocks, axis=0):
+    # Dask slices concatenated blocks when masking or rechunking. CuPy's
+    # default hstack of CSR and vstack of CSC yield non-sliceable COO.
     if axis == 0:
-        return vstack(blocks, format="csc")
+        return vstack(blocks, format=blocks[0].format)
     if axis == 1:
-        return hstack(blocks, format="csc")
+        return hstack(blocks, format=blocks[0].format)
     raise ValueError(f"Cannot concatenate sparse matrices along axis {axis}.")
+
+
+# Recent CuPy sparse arrays do not inherit from spmatrix.
+for _name in ("csr_array", "csc_array"):
+    if (_cls := getattr(cpsp, _name, None)) is not None:
+        concatenate_lookup.register(_cls, _concatenate_sparse)
+        take_lookup.register(_cls, sparse_take)
 
 
 def _meta_dense(dtype):

@@ -223,7 +223,7 @@ For packed records, Wilcoxon budgets up to 30% of the RMM pool and 25% of device
 
 - Set `rapids-singlecell.wilcoxon.batch-size` in Dask to override the GPU sorting budget, capped at the smaller of 25% of device memory and the RMM pool limit.
 - Set `rapids-singlecell.wilcoxon.host-batch-size` for host records (`0` keeps records on the GPU).
-- For host arrays, other dtypes, two-dimensional chunking or local schedulers, `array.chunk-size` controls the width of full-height gene batches. Inputs already split only along genes use their existing chunks.
+- For host arrays, other dtypes, two-dimensional chunking or local schedulers, `array.chunk-size` sets the target input size per worker for full-height gene batches. When sparse input would require many passes, Wilcoxon samples up to three blocks to estimate the space for stored values, indices and pointers. Uneven sparsity can make individual batches larger than the target. On a memory error, Wilcoxon retries with fewer genes. Inputs already split only along genes use their existing chunks.
 
 ## Troubleshooting
 

@@ -217,7 +217,12 @@ def _run_wilcoxon_shard(
         kw["csc"] = X.format == "csc"
         if sparse_row_spans is None:  # whole rows; only host CSR reads them
             sparse_row_spans = (X.indptr[:-1], X.indptr[1:])
-        args = (X.data, X.indices, X.indptr, *sparse_row_spans)
+        data, indices = X.data, X.indices
+        if isinstance(data, cp.ndarray) and data.size == indices.size == 0:
+            # Empty CuPy allocations lose the managed memory type of the CSR/CSC.
+            indices = X.indptr[:0]
+            data = indices.view(data.dtype)
+        args = (data, indices, X.indptr, *sparse_row_spans)
     codes = cp.asarray(rg.group_codes, dtype=cp.int32)
 
     if ovr:
@@ -276,7 +281,7 @@ def _run_wilcoxon_shard(
         _wc.ovo_dense(*args, *rows, codes, rank_sums, tie_corr, group_sums, group_nnz, rows=dense_rows, **kw)
     else:
         # CSC batches map rows to slab positions; CSR batches read the row lists.
-        empty = cp.empty(0, dtype=cp.int32)
+        empty = offsets[:0]  # Match managed memory for the unused maps or row lists.
         if kw["csc"]:
             ref_map = np.full(n_cells, -1, dtype=np.int32)
             ref_map[ctx.ref_row_ids] = np.arange(ctx.n_ref, dtype=np.int32)

@@ -421,7 +421,7 @@ class _RankGenes:
 
     @staticmethod
     def _fdr_bh_matrix(pvals: np.ndarray, *, gpu: bool = False) -> np.ndarray:
-        if gpu:
+        if gpu and pvals.dtype == np.float64:
             with suppress(MemoryError, cp.cuda.runtime.CUDARuntimeError):
                 if cp.cuda.runtime.memGetInfo()[0] >= 8 * pvals.nbytes:
                     return _RankGenes._fdr_bh_matrix_gpu(cp.asarray(pvals)).get()
