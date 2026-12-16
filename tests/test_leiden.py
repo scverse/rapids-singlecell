@@ -496,7 +496,7 @@ def test_host_zero_copy_misaligned_scipy_csr():
         shape=(2, 2),
     )
     if not _leiden._reads_host_memory(cp.cuda.Device().id):
-        with pytest.raises(ValueError, match="pageable host memory"):
+        with pytest.raises(ValueError, match="pageable host memory through host page tables"):
             _leiden._ingest(a, use_weights=True, host_input=True)
         return
     aligned_graph, aligned_info, *_ = _leiden._ingest(a, use_weights=True, host_input=True)
@@ -2225,7 +2225,7 @@ def test_symmetrize_directed_rejects_malformed_csr():
             np.testing.assert_array_equal(cp.asnumpy(g), cp.asnumpy(r))
         assert got[4:] == ref[4:]
     else:
-        with pytest.raises(ValueError, match="pageable host memory"):
+        with pytest.raises(ValueError, match="pageable host memory through host page tables"):
             _leiden._ld.symmetrize_directed(h_ip, indices=h_ix, data=h_w, use_weights=True, stream=stream)
 
 
