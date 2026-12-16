@@ -35,8 +35,8 @@ void def_mean_var_major(nb::module_& m) {
                 indptr.data(), indices.data(), data.data(), means.data(),
                 vars.data(), major, minor, (cudaStream_t)stream);
         },
-        "indptr"_a, "indices"_a, "data"_a, "means"_a, "vars"_a, nb::kw_only(),
-        "major"_a, "minor"_a, "stream"_a = 0);
+        "indptr"_a, "indices"_a.noconvert(), "data"_a.noconvert(), "means"_a,
+        "vars"_a, nb::kw_only(), "major"_a, "minor"_a, "stream"_a = 0);
 }
 
 template <typename T, typename IdxT, typename Device>
@@ -58,8 +58,9 @@ void def_mean_var_minor(nb::module_& m) {
                 indptr ? indptr->data() : nullptr, indices.data(), op, rows,
                 static_cast<int>(means.size()), nnz, (cudaStream_t)stream);
         },
-        "indices"_a, "data"_a, "means"_a.noconvert(), "vars"_a.noconvert(),
-        nb::kw_only(), "nnz"_a, "indptr"_a = nb::none(), "stream"_a = 0);
+        "indices"_a.noconvert(), "data"_a.noconvert(), "means"_a.noconvert(),
+        "vars"_a.noconvert(), nb::kw_only(), "nnz"_a, "indptr"_a = nb::none(),
+        "stream"_a = 0);
 }
 
 // Expose tile selection for the cross-tile regression tests.

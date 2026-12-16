@@ -17,7 +17,7 @@ from scverse_misc import deprecated_arg
 from rapids_singlecell._compat import DaskArray, _meta_dense
 from rapids_singlecell._cuda import _aggr_cuda
 from rapids_singlecell._settings import Preset, settings
-from rapids_singlecell.preprocessing._utils import _as_float_counts, _check_gpu_X
+from rapids_singlecell.preprocessing._utils import _as_float_counts, _check_gpu_X, _sparse_reduction_arrays
 
 from ._out import DEPR_USE
 from ._utils import (
@@ -87,10 +87,9 @@ class Aggregate:
             selected &= np.asarray(mask)
         self.mask = None if selected.all() else selected
         self.groupby = cp.asarray(codes, dtype=cp.int32)
-        # Codes and masks are already on the host. GPU boolean indexing
-        # and bincount would both synchronize before the reduction.
+        # Only mean and variance require group sizes on the GPU.
         counts = np.bincount(codes if self.mask is None else codes[selected], minlength=len(groupby.categories))
-        self.n_cells = cp.asarray(counts, dtype=cp.float64).reshape(-1, 1)
+        self.n_cells = counts.reshape(-1, 1)
         if data.dtype == np.bool_:
             if not sp.issparse(data):
                 data = _as_float_counts(data, cp.float32)
@@ -122,7 +121,8 @@ class Aggregate:
         if "count_nonzero" in funcs:
             results["count_nonzero"] = counts.astype(cp.int32)
         if "mean" in funcs or "var" in funcs:
-            n_cells = cp.asnumpy(self.n_cells) if isinstance(sums, np.ndarray) else self.n_cells
+            xp = np if isinstance(sums, np.ndarray) else cp
+            n_cells = xp.asarray(self.n_cells, dtype=np.float64)
             means = sums / n_cells
             if "mean" in funcs:
                 results["mean"] = means
@@ -227,9 +227,10 @@ class Aggregate:
         n_groups = self.n_cells.shape[0]
 
         def __aggregate_dask(X_part, mask_part, groupby_part):
-            out = cp.zeros((1, n_planes, n_groups, X_part.shape[1]), dtype=cp.float64)
+            shape = (1, n_planes, n_groups, X_part.shape[1])
             if 0 in X_part.shape:
-                return out
+                return cp.zeros(shape, dtype=cp.float64)
+            out = cp.empty(shape, dtype=cp.float64) if cp_sparse.issparse(X_part) else cp.zeros(shape, dtype=cp.float64)
             gb = groupby_part.ravel()
             mk = mask_part.ravel()
             out_sum = out[0, i_sum] if need_sum else None
@@ -238,9 +239,8 @@ class Aggregate:
 
             if cp_sparse.issparse(X_part):
                 _aggr_cuda.sparse_aggr(
-                    X_part.indptr,
-                    X_part.indices,
-                    X_part.data,
+                    *_sparse_reduction_arrays(X_part),
+                    reset=True,
                     out_sum=out_sum,
                     out_count=out_count,
                     out_sqsum=out_sqsum,
@@ -315,15 +315,14 @@ class Aggregate:
         need_sum, need_count, need_sqsum = _planes_for_funcs(funcs)
         n_groups, n_genes = self.n_cells.shape[0], self.data.shape[1]
 
-        sums = cp.zeros((n_groups, n_genes), dtype=cp.float64) if need_sum else None
-        counts = cp.zeros((n_groups, n_genes), dtype=cp.float64) if need_count else None
-        sq_sums = cp.zeros((n_groups, n_genes), dtype=cp.float64) if need_sqsum else None
-        mask = self._get_mask()
+        sums = cp.empty((n_groups, n_genes), dtype=cp.float64) if need_sum else None
+        counts = cp.empty((n_groups, n_genes), dtype=cp.float64) if need_count else None
+        sq_sums = cp.empty((n_groups, n_genes), dtype=cp.float64) if need_sqsum else None
+        mask = None if self.mask is None else cp.asarray(self.mask)
 
         _aggr_cuda.sparse_aggr(
-            self.data.indptr,
-            self.data.indices,
-            self.data.data,
+            *_sparse_reduction_arrays(self.data),
+            reset=True,
             out_sum=sums,
             out_count=counts,
             out_sqsum=sq_sums,
@@ -342,8 +341,8 @@ class Aggregate:
         It uses a custom cuda-kernel to perform the aggregation.
         """
         assert dof >= 0
-        undefined_mean = "mean" in funcs and bool(cp.any(self.n_cells == 0))
-        undefined_var = "var" in funcs and bool(cp.any(self.n_cells <= dof))
+        undefined_mean = "mean" in funcs and np.any(self.n_cells == 0)
+        undefined_var = "var" in funcs and np.any(self.n_cells <= dof)
         if undefined_mean or undefined_var:
             warnings.warn(
                 "Sparse output cannot represent undefined mean or variance values "
@@ -428,7 +427,8 @@ class Aggregate:
             means = cp.zeros(nnz + 1, dtype=cp.float64)
             var = cp.zeros(nnz + 1, dtype=cp.float64)
             _scatter_mean_var(src_data, index, means, var)
-            n_cells_sparse = self.n_cells[rows[: nnz + 1]].ravel()
+            n_cells = cp.asarray(self.n_cells, dtype=cp.float64)
+            n_cells_sparse = n_cells[rows[: nnz + 1]].ravel()
             means /= n_cells_sparse
             var /= n_cells_sparse
             if "mean" in funcs:
@@ -447,7 +447,7 @@ class Aggregate:
                     var.indices,
                     var.data,
                     means=means,
-                    n_cells=self.n_cells,
+                    n_cells=n_cells,
                     dof=int(dof),
                     n_groups=var.shape[0],
                     stream=cp.cuda.get_current_stream().ptr,
@@ -519,15 +519,6 @@ def _normalize_by(
     else:
         dim = "obs"
     return resolved, dim
-
-
-def _group_counts_host(categorical: pd.Categorical, mask: NDArray[np.bool_] | None) -> NDArray[np.int64]:
-    """Count selected observations in every categorical group."""
-    codes = np.asarray(categorical.codes)
-    selected = codes >= 0
-    if mask is not None:
-        selected &= mask
-    return np.bincount(codes[selected], minlength=len(categorical.categories))
 
 
 @deprecated_arg("acc", DEPR_USE)
@@ -665,34 +656,39 @@ def aggregate(
         _check_gpu_X(data, allow_dask=True)
 
     values = _get_vec(adata, by_refs, dim=axis_name)
-    dim_df = pd.DataFrame(
-        {
-            (ref if isinstance(ref, str) else ref.idx if isinstance(ref.idx, str) else str(ref)): _to_numpy_1d(value)
-            for ref, value in zip(by_refs, values, strict=True)
-        }
-    )
+    columns = {
+        (ref if isinstance(ref, str) else ref.idx if isinstance(ref.idx, str) else str(ref)): _to_numpy_1d(value)
+        for ref, value in zip(by_refs, values, strict=True)
+    }
     mask = _check_mask(adata, mask, axis_name)
     if mask is not None:
         mask = np.asarray(_to_numpy_1d(mask))
-    if dim_df.shape[1] == 1:
-        # One key already defines the group codes. Keep Scanpy's string
-        # index and categorical labels without building a Cartesian product.
-        key = dim_df.columns[0]
-        labels = pd.Categorical(dim_df[key]).remove_unused_categories()
+    if len(columns) == 1:
+        # Keep the original category order. Avoid sorting all codes to
+        # remove unused categories when all are present. Missing codes use -1.
+        key, value = next(iter(columns.items()))
+        labels = pd.Categorical(value)
+        seen = np.zeros(len(labels.categories) + 1, dtype=bool)
+        seen[labels.codes] = True
+        if not seen[:-1].all():
+            labels = labels.remove_unused_categories()
         names = pd.Index([str(value) for value in labels.categories])
         categorical = pd.Categorical.from_codes(labels.codes, categories=names)
-        new_label_df = pd.DataFrame({key: pd.Categorical(labels.categories, categories=labels.categories)}, index=names)
-    elif len(signature(_combine_categories).parameters) == 1:
-        categorical, new_label_df = _combine_categories(dim_df)
+        groups = pd.Categorical.from_codes(np.arange(len(names)), categories=labels.categories)
+        new_label_df = pd.DataFrame({key: groups}, index=names)
     else:
-        categorical, new_label_df = _combine_categories(dim_df, list(dim_df.columns))
+        dim_df = pd.DataFrame(columns)
+        if len(signature(_combine_categories).parameters) == 1:
+            categorical, new_label_df = _combine_categories(dim_df)
+        else:
+            categorical, new_label_df = _combine_categories(dim_df, list(columns))
+    groupby = Aggregate(groupby=categorical, data=data, mask=mask)
     # Scanpy 2 adds this metadata unconditionally. Keep the legacy preset's
     # result schema stable for existing rapids-singlecell callers.
     if settings.preset is Preset.ScanpyV2Preview:
-        new_label_df["n_obs_aggregated"] = pd.Series(
-            _group_counts_host(categorical, mask), index=categorical.categories
-        ).reindex(new_label_df.index)
-    groupby = Aggregate(groupby=categorical, data=data, mask=mask)
+        new_label_df["n_obs_aggregated"] = pd.Series(groupby.n_cells.ravel(), index=categorical.categories).reindex(
+            new_label_df.index
+        )
 
     funcs = set([func] if isinstance(func, str) else func)
     if unknown := funcs - set(get_args(AggType)):

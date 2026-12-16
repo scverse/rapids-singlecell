@@ -48,21 +48,36 @@ constexpr int BLOCK_SIZE_DENSE = 256;
 
 // CSC has one contiguous segment per gene. CSR uses the grouped minor axis.
 template <typename T, typename IdxT, int MASK>
-static inline void launch_sparse_aggr(bool is_csc, const IdxT* indptr,
-                                      const IdxT* index, const T* data,
-                                      double* out_sum, double* out_count,
-                                      double* out_sqsum, const int* cats,
-                                      const bool* mask, size_t n_cells,
-                                      size_t n_genes, int n_groups,
-                                      long long nnz, cudaStream_t stream) {
-    if (!n_cells || !n_genes || !nnz || !n_groups) return;
+static inline void launch_sparse_aggr(
+    bool is_csc, const IdxT* indptr, const IdxT* index, const T* data,
+    double* out_sum, double* out_count, double* out_sqsum, const int* cats,
+    const bool* mask, size_t n_cells, size_t n_genes, int n_groups,
+    long long nnz, bool reset, cudaStream_t stream) {
+    if (!n_genes || !n_groups) return;
     AggrOp<T, MASK> op{data, out_sum, out_count, out_sqsum};
     const size_t size = n_genes * n_groups;
-    const AggrMode mode = is_csc && MASK != AGGR_SUM && MASK != AGGR_COUNT
-                              ? AggrMode::general
-                              : aggr_mode(indptr, is_csc ? n_genes : n_cells,
-                                          op, nnz, size, n_genes, stream);
-    if (mode != AggrMode::general) {
+    const MinorRows labels{is_csc ? nullptr : cats, mask, n_groups};
+    const AggrMode mode =
+        !nnz || !n_cells || (is_csc && MASK != AGGR_SUM && MASK != AGGR_COUNT)
+            ? AggrMode::general
+            : aggr_mode(indptr, is_csc ? n_genes : n_cells, op, nnz, size,
+                        n_genes, reset, index, labels, stream);
+    // Initialize new planes after the range check, so the host need not
+    // wait for a potentially large output clear to read the status flag.
+    if (reset) {
+        for (auto* plane : {out_sum, out_count, out_sqsum}) {
+            if (plane)
+                cuda_check(
+                    cudaMemsetAsync(plane, 0, size * sizeof(double), stream),
+                    "clear sparse output");
+        }
+    }
+    if (!n_cells || !nnz) return;
+    if (mode == AggrMode::grouped) {
+        grouped_sum_kernel<<<n_groups, 1024, 0, stream>>>(
+            indptr, index, data, out_sum, n_cells, n_genes, nnz, labels);
+        CUDA_CHECK_LAST_ERROR(grouped_sum_kernel);
+    } else if (mode != AggrMode::general) {
         constexpr bool counts = MASK & AGGR_COUNT;
         RmmScratchPool pool;
         PackedSum* low = nullptr;
@@ -103,7 +118,7 @@ static inline void launch_sparse_aggr(bool is_csc, const IdxT* indptr,
         CUDA_CHECK_LAST_ERROR(csc_aggr_warp_kernel);
     } else {
         minor_reduce<IdxT, true>(indptr, index, op, (int)n_cells, (int)n_genes,
-                                 nnz, stream, {cats, mask, n_groups});
+                                 nnz, stream, labels);
     }
 }
 
@@ -162,8 +177,8 @@ void def_sparse_aggr(nb::module_& m) {
            std::optional<gpu_array_c<double, Device>> out_count,
            std::optional<gpu_array_c<double, Device>> out_sqsum,
            gpu_array_c<const int, Device> cats,
-           gpu_array_c<const bool, Device> mask, size_t n_cells, size_t n_genes,
-           bool is_csc, std::uintptr_t stream) {
+           std::optional<gpu_array_c<const bool, Device>> mask, size_t n_cells,
+           size_t n_genes, bool is_csc, bool reset, std::uintptr_t stream) {
             double* ps = out_sum ? out_sum->data() : nullptr;
             double* pc = out_count ? out_count->data() : nullptr;
             double* pq = out_sqsum ? out_sqsum->data() : nullptr;
@@ -183,38 +198,50 @@ void def_sparse_aggr(nb::module_& m) {
                            "sparse_aggr: outputs must have the same shape");
                 n_groups = g;
             }
-            // The fixed-point kernel temporarily stores integer bits in
-            // the square plane. No other accumulator may write that storage.
-            const auto overlaps = [=](double* a, double* b) {
-                if (!a || !b) return false;
-                const auto x = reinterpret_cast<std::uintptr_t>(a);
-                const auto y = reinterpret_cast<std::uintptr_t>(b);
-                return (x < y ? y - x : x - y) <
-                       size_t(n_groups) * n_genes * sizeof(double);
+            // Initialization clears the outputs, and the grouped kernel
+            // relies on row labels and indices remaining immutable.
+            const size_t bytes = size_t(n_groups) * n_genes * sizeof(double);
+            const auto overlaps = [bytes](double* out, const void* src,
+                                          size_t n) {
+                if (!out || !src || !n || !bytes) return false;
+                const auto x = reinterpret_cast<std::uintptr_t>(out);
+                const auto y = reinterpret_cast<std::uintptr_t>(src);
+                return x < y ? y - x < bytes : x - y < n;
             };
-            nb_require(
-                !overlaps(ps, pc) && !overlaps(ps, pq) && !overlaps(pc, pq),
-                "sparse_aggr: output planes must not overlap");
+            nb_require(!overlaps(ps, pc, bytes) && !overlaps(ps, pq, bytes) &&
+                           !overlaps(pc, pq, bytes),
+                       "sparse_aggr: output planes must not overlap");
+            for (double* out : {ps, pc, pq}) {
+                if (!out) continue;
+                const auto aliases = [&](const auto& a) {
+                    return overlaps(out, a.data(), a.nbytes());
+                };
+                nb_require(
+                    !aliases(indptr) && !aliases(index) && !aliases(data) &&
+                        !aliases(cats) && (!mask || !aliases(*mask)),
+                    "sparse_aggr: input and output buffers must not overlap");
+            }
             require_csr_arrays("sparse_aggr", indptr, index, data);
             nb_require(indptr.size() == (is_csc ? n_genes : n_cells) + 1,
                        "sparse_aggr: inconsistent indptr length");
-            nb_require(cats.ndim() == 1 && mask.ndim() == 1 &&
-                           cats.size() == n_cells && mask.size() == n_cells,
-                       "sparse_aggr: cats and mask must have n_cells entries");
+            nb_require(
+                cats.ndim() == 1 && cats.size() == n_cells &&
+                    (!mask || (mask->ndim() == 1 && mask->size() == n_cells)),
+                "sparse_aggr: cats and mask must have n_cells entries");
             if (n_groups == 0 || !n_genes) return;
 #define LAUNCH(M)                                                     \
     launch_sparse_aggr<T, IdxT, M>(                                   \
         is_csc, indptr.data(), index.data(), data.data(), ps, pc, pq, \
-        cats.data(), mask.data(), n_cells, n_genes, n_groups,         \
-        (long long)data.shape(0), (cudaStream_t)stream)
+        cats.data(), mask ? mask->data() : nullptr, n_cells, n_genes, \
+        n_groups, (long long)data.shape(0), reset, (cudaStream_t)stream)
             AGGR_DISPATCH_MASK(active, LAUNCH);
 #undef LAUNCH
         },
-        "indptr"_a, "index"_a, "data"_a, nb::kw_only(),
+        "indptr"_a, "index"_a.noconvert(), "data"_a.noconvert(), nb::kw_only(),
         "out_sum"_a.noconvert() = nb::none(),
         "out_count"_a.noconvert() = nb::none(),
         "out_sqsum"_a.noconvert() = nb::none(), "cats"_a, "mask"_a, "n_cells"_a,
-        "n_genes"_a, "is_csc"_a, "stream"_a = 0);
+        "n_genes"_a, "is_csc"_a, "reset"_a = false, "stream"_a = 0);
 }
 
 template <typename T, typename DataContig, typename Device>

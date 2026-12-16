@@ -45,9 +45,9 @@ void def_nan_mean_minor(nb::module_& m) {
                                op, rows, static_cast<int>(means.size()), nnz,
                                (cudaStream_t)stream);
         },
-        "index"_a, "data"_a, nb::kw_only(), "means"_a.noconvert(),
-        "nans"_a.noconvert(), "mask"_a, "nnz"_a, "indptr"_a = nb::none(),
-        "stream"_a = 0);
+        "index"_a.noconvert(), "data"_a.noconvert(), nb::kw_only(),
+        "means"_a.noconvert(), "nans"_a.noconvert(), "mask"_a, "nnz"_a,
+        "indptr"_a = nb::none(), "stream"_a = 0);
 }
 
 template <typename T, typename IdxT, typename Device>
@@ -63,8 +63,8 @@ void def_nan_mean_major(nb::module_& m) {
                 indptr.data(), index.data(), data.data(), means.data(),
                 nans.data(), mask.data(), major, minor, (cudaStream_t)stream);
         },
-        "indptr"_a, "index"_a, "data"_a, nb::kw_only(), "means"_a, "nans"_a,
-        "mask"_a, "major"_a, "minor"_a, "stream"_a = 0);
+        "indptr"_a, "index"_a.noconvert(), "data"_a.noconvert(), nb::kw_only(),
+        "means"_a, "nans"_a, "mask"_a, "major"_a, "minor"_a, "stream"_a = 0);
 }
 
 template <typename Device>

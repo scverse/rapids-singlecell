@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 import scanpy as sc
 from anndata.tests.helpers import assert_equal
+from cupyx.scipy import sparse as cp_sparse
 from packaging.version import Version
 from scanpy._utils import _resolve_axis
 from scanpy.datasets import pbmc3k_processed
@@ -104,6 +105,20 @@ def test_single_key_group_metadata(preset):
     pd.testing.assert_frame_equal(result.obs, expected)
     cp.testing.assert_array_equal(result.layers["sum"], cp.array([[4], [6]]))
     cp.testing.assert_array_equal(result.layers["mean"], cp.array([[4], [3]]))
+
+
+@pytest.mark.parametrize("storage", [cp_sparse.csr_matrix, cp_sparse.csc_matrix])
+def test_aggregate_strided_sparse_fp64(storage):
+    # The two values coincide if converting the offsets also downcasts the data.
+    x = storage(cp.array([[2**24], [2**24 + 1]], dtype=cp.float64))
+    x.indptr = cp.repeat(x.indptr, 2)[::2]
+    adata = ad.AnnData(x)
+    adata.obs["group"] = pd.Categorical(["a", "a"])
+
+    result = rsc.get.aggregate(adata, by="group", func=["sum", "mean", "var"])
+    assert result.layers["sum"].item() == 33554433
+    assert result.layers["mean"].item() == 16777216.5
+    assert result.layers["var"].item() == 0.5
 
 
 @pytest.mark.parametrize("array_type", ARRAY_TYPES_MEM)

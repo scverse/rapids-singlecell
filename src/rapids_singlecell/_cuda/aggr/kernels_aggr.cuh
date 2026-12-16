@@ -32,11 +32,60 @@ struct AggrOp {
     }
 };
 
+// When there are enough independent groups, each block can own its
+// entire output row. Require unique columns within a row, and keep very
+// unbalanced groups on the parallel reduction path.
+template <typename IdxT>
+__global__ void check_group_rows(const IdxT* ptr, const IdxT* idx, int rows,
+                                 long long nnz, MinorRows labels, int* status) {
+    const int row = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP;
+    if (row >= rows || (labels.mask && !labels.mask[row])) return;
+    const int group = labels.groups[row];
+    if (group < 0 || group >= labels.count) return;
+    const long long start = ptr[row], end = ptr[row + 1];
+    if (start < 0 || start >= end || end > nnz) return;
+    const int lane = threadIdx.x % WARP;
+    bool bad = lane == 0 && atomicAdd(status + 1 + group, 1) >= 512;
+    for (long long q = start + lane + 1; q < end; q += WARP)
+        bad |= idx[q - 1] >= idx[q];
+    if (__any_sync(0xffffffffu, bad) && !lane) atomicExch(status, 1);
+}
+
+// All warps enumerate the same group members in ascending row order.
+// Strictly increasing indices give each column a single writer per row.
+// A block barrier completes every update before the next row begins.
+template <typename T, typename IdxT>
+__global__ void __launch_bounds__(1024)
+    grouped_sum_kernel(const IdxT* ptr, const IdxT* idx, const T* data,
+                       double* out, int rows, int cols, long long nnz,
+                       MinorRows labels) {
+    const int group = blockIdx.x;
+    const int lane = threadIdx.x % WARP;
+    double* sums = out + size_t(group) * cols;
+    for (int base = 0; base < rows; base += WARP) {
+        const int r = base + lane;
+        unsigned active =
+            __ballot_sync(0xffffffffu, r < rows && labels.groups[r] == group &&
+                                           (!labels.mask || labels.mask[r]));
+        while (active) {
+            const int row = base + __ffs(active) - 1;
+            active &= active - 1;
+            const long long start = ptr[row], end = ptr[row + 1];
+            if (start < 0 || start >= end || end > nnz) continue;
+            for (long long q = start + threadIdx.x; q < end; q += blockDim.x) {
+                const IdxT col = idx[q];
+                if (col >= 0 && col < cols) sums[col] += double(data[q]);
+            }
+            __syncthreads();
+        }
+    }
+}
+
 // Atomic double additions are order-independent if every partial sum is
 // exact. With <= 2^24 contributions, integers up to 2^14 and their squares
 // fit in 53 bits. Sums of multiples of 2^-25 with |x| <= 16 also fit.
 // Verify the segment bound and initial outputs (the binding is additive).
-enum class AggrMode { general, exact, fixed };
+enum class AggrMode { general, exact, fixed, grouped };
 template <typename T, typename IdxT, int MASK>
 __global__ void check_aggr_kernel(const IdxT* ptr, size_t rows,
                                   AggrOp<T, MASK> op, size_t nnz, size_t size,
@@ -67,34 +116,55 @@ __global__ void check_aggr_kernel(const IdxT* ptr, size_t rows,
 
 template <typename T, typename IdxT, int MASK>
 AggrMode aggr_mode(const IdxT* ptr, size_t rows, AggrOp<T, MASK> op, size_t nnz,
-                   size_t size, size_t cols, cudaStream_t stream) {
+                   size_t size, size_t cols, bool reset, const IdxT* idx,
+                   MinorRows labels, cudaStream_t stream) {
     // Count-only updates add the same unit, independent of input magnitude.
     if constexpr (MASK == AGGR_COUNT) return AggrMode::exact;
-    // Bound the range scan. For multiple outputs, favor the tiled
-    // reduction when the matrix is dense or many bins are empty.
-    if (size > (1u << 23) || rows > nnz || nnz > INT_MAX)
-        return AggrMode::general;
-    if constexpr (MASK == AGGR_SUM) {
-        // Sums of up to INT_MAX integers of magnitude 2^14 are exact.
-        if (nnz > size * (cols >= 32768 ? 12 : 128)) return AggrMode::general;
-    } else if (sizeof(T) > sizeof(float) || nnz > (1u << 24) ||
-               nnz > size * 12 || nnz < size * 3) {
-        return AggrMode::general;
-    }
+    if (rows > nnz || nnz > INT_MAX) return AggrMode::general;
+    // Bound the row-label scan per group. With only a few groups or
+    // short rows the available block parallelism is too low.
+    const bool grouped =
+        MASK == AGGR_SUM && labels.groups &&
+        labels.count >= (sizeof(T) > sizeof(float) ? 16 : 64) &&
+        labels.count <= 1024 && rows <= size_t(labels.count) * 256 &&
+        nnz >= rows * 128;
+    const bool check_range =
+        sizeof(T) == sizeof(float) &&
+        (MASK == AGGR_SUM
+             ? (reset || size <= 32 * nnz) && (cols < 32768 || nnz <= size * 12)
+             : nnz <= (1u << 24) && nnz <= size * 12 && nnz >= size * 3);
+    if (!grouped && !check_range) return AggrMode::general;
+    const size_t words = grouped ? labels.count + 1 : 1;
     RmmScratchPool pool;
-    auto* invalid = pool.alloc<int>(1);
+    auto* invalid = pool.alloc<int>(words);
     nb::gil_scoped_release release;
     MinorSync guard{stream};
-    cuda_check(cudaMemsetAsync(invalid, 0, sizeof(int), stream),
+    cuda_check(cudaMemsetAsync(invalid, 0, words * sizeof(int), stream),
                "clear sparse range flag");
-    check_aggr_kernel<<<strided_grid(std::max(nnz, size), 256), 256, 0,
-                        stream>>>(ptr, rows, op, nnz, size, invalid);
+    const auto read_status = [&]() {
+        int status;
+        cuda_check(cudaMemcpyAsync(&status, invalid, sizeof(int),
+                                   cudaMemcpyDeviceToHost, stream),
+                   "read sparse range flag");
+        guard.finish();
+        return status;
+    };
+    if (grouped) {
+        check_group_rows<<<strided_grid(rows * WARP, 256), 256, 0, stream>>>(
+            ptr, idx, rows, nnz, labels, invalid);
+        CUDA_CHECK_LAST_ERROR(check_group_rows);
+        if (!read_status()) return AggrMode::grouped;
+        // An unsorted row need not force an integer sum through a sort.
+        if (!check_range) return AggrMode::general;
+        guard.pending = true;
+        cuda_check(cudaMemsetAsync(invalid, 0, sizeof(int), stream),
+                   "reset sparse range flag");
+    }
+    const size_t initial = reset ? 0 : size;
+    check_aggr_kernel<<<strided_grid(std::max(nnz, initial), 256), 256, 0,
+                        stream>>>(ptr, rows, op, nnz, initial, invalid);
     CUDA_CHECK_LAST_ERROR(check_aggr_kernel);
-    int status;
-    cuda_check(cudaMemcpyAsync(&status, invalid, sizeof(int),
-                               cudaMemcpyDeviceToHost, stream),
-               "read sparse range flag");
-    guard.finish();
+    const int status = read_status();
     if (!(status & 1)) return AggrMode::exact;
     if (!(status & 2) && nnz <= (1u << 24)) return AggrMode::fixed;
     return AggrMode::general;
@@ -128,14 +198,15 @@ __global__ void sparse_exact_kernel(const IdxT* indptr, const IdxT* index,
     const size_t major = blockIdx.x;
     const long long start = indptr[major], end = indptr[major + 1];
     if (start < 0 || start >= end || end > nnz) return;
-    const int group = is_csc ? 0 : (mask[major] ? cats[major] : -1);
+    const int group = is_csc ? 0 : (!mask || mask[major] ? cats[major] : -1);
     if (group < 0 || group >= n_groups) return;
     for (long long p = start + threadIdx.x; p < end; p += blockDim.x) {
         const size_t minor = index[p];
         const size_t gene = is_csc ? major : minor;
-        const int g = is_csc
-                          ? (minor < n_cells && mask[minor] ? cats[minor] : -1)
-                          : group;
+        const int g =
+            is_csc
+                ? (minor < n_cells && (!mask || mask[minor]) ? cats[minor] : -1)
+                : group;
         if (g < 0 || g >= n_groups || gene >= n_genes) continue;
         const size_t k = g * n_genes + gene;
         const double v = op.data[p];
@@ -261,7 +332,8 @@ __global__ void csc_aggr_warp_kernel(const IdxT* indptr, const IdxT* index,
     for (long long base = start; base < end; base += 32) {
         const long long p = base + lane;
         const size_t cell = p < end ? static_cast<size_t>(index[p]) : n_cells;
-        const int group = cell < n_cells && mask[cell] ? cats[cell] : -1;
+        const int group =
+            cell < n_cells && (!mask || mask[cell]) ? cats[cell] : -1;
         const double v = p < end ? static_cast<double>(data[p]) : 0.;
         const int key = group >= 0 && group < n_groups && v != 0.
                             ? (group << shift) + shard

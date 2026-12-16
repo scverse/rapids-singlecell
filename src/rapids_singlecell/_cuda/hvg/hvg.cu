@@ -135,9 +135,9 @@ void def_clip_square_sum(nb::module_& m) {
             minor_reduce<IdxT>(indptr.data(), indices.data(), op, major, genes,
                                data.size(), s);
         },
-        "indptr"_a, "indices"_a, "data"_a, nb::kw_only(), "clip_val"_a,
-        "sq_sum"_a.noconvert(), "sum"_a.noconvert(), "is_csc"_a = false,
-        "stream"_a = 0);
+        "indptr"_a, "indices"_a.noconvert(), "data"_a.noconvert(),
+        nb::kw_only(), "clip_val"_a, "sq_sum"_a.noconvert(),
+        "sum"_a.noconvert(), "is_csc"_a = false, "stream"_a = 0);
 }
 
 template <typename T, typename Device>

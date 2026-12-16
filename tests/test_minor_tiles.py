@@ -453,3 +453,113 @@ def test_grouped_fixed_point_square_carries(with_count):
     np.testing.assert_allclose(squares.get(), result[1] + 1, rtol=1e-14)
     with pytest.raises(ValueError, match="overlap"):
         _aggr_cuda.sparse_aggr(ptr, idx, data, out_count=sums, out_sqsum=sums, **kwargs)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("layout", ["canonical", "duplicates", "unsorted", "skewed"])
+@pytest.mark.parametrize("reset", [True, False])
+def test_grouped_sum(dtype, layout, reset):
+    # The last warp of rows is partial. A row is wider than a block, so
+    # a duplicate in its tail would race a writer in the first warp.
+    rows, cols, groups = 577, 1031, 64
+    ptr = np.arange(rows + 1, dtype=np.int64) * cols
+    idx = np.tile(np.arange(cols, dtype=np.int64), rows)
+    data = np.random.default_rng(42).standard_normal(idx.size).astype(dtype)
+    cats = np.arange(rows, dtype=np.int32) % groups
+    mask = np.arange(rows) % 17 != 0
+    if layout == "duplicates":
+        idx[2 * cols - 1] = 0
+    elif layout == "unsorted":
+        idx[cols : 2 * cols] = idx[cols : 2 * cols][::-1]
+    elif layout == "skewed":
+        cats.fill(0)
+    arrays = tuple(map(cp.asarray, (ptr, idx, data)))
+    codes, keep = cp.asarray(cats), cp.asarray(mask)
+
+    def run():
+        sums = cp.full((groups, cols), 3.0)
+        _aggr_cuda.sparse_aggr(
+            *arrays, out_sum=sums, cats=codes, mask=keep, n_cells=rows, n_genes=cols, is_csc=False, reset=reset
+        )
+        return (sums,)
+
+    (sums,) = _repeat(run)
+    keys = np.repeat(cats, cols) * cols + idx
+    expected = np.bincount(keys, data * np.repeat(mask, cols), minlength=sums.size)
+    np.testing.assert_allclose(sums.ravel(), expected + (0 if reset else 3), rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("is_csc", [False, True])
+def test_empty_sparse_reset(is_csc):
+    ptr = cp.zeros(4, cp.int32)
+    sums, counts, squares = (cp.full((2, 3), cp.nan) for _ in range(3))
+    _aggr_cuda.sparse_aggr(
+        ptr,
+        cp.empty(0, cp.int32),
+        cp.empty(0),
+        out_sum=sums,
+        out_count=counts,
+        out_sqsum=squares,
+        cats=cp.zeros(3, cp.int32),
+        mask=None,
+        n_cells=3,
+        n_genes=3,
+        is_csc=is_csc,
+        reset=True,
+    )
+    for out in (sums, counts, squares):
+        assert not cp.count_nonzero(out)
+
+
+@pytest.mark.parametrize("n_genes", [32768, 32769])
+def test_sparse_grouped_workspace(n_genes):
+    # A handful of entries should not need a scratch plane per output.
+    n = 64
+    ptr = cp.arange(n + 1, dtype=cp.int32)
+    idx = cp.zeros(n, cp.int32)
+    data = cp.ones(n, cp.float32)
+    cats = cp.arange(n, dtype=cp.int32)
+    sums, counts, squares = (cp.empty((n, n_genes)) for _ in range(3))
+    alloc = cp.cuda.get_allocator()
+
+    def limited(nbytes):
+        if nbytes > 4 * 2**20:
+            raise MemoryError("excessive scratch for 64 nonzeros")
+        return alloc(nbytes)
+
+    with cp.cuda.using_allocator(limited):
+        _aggr_cuda.sparse_aggr(
+            ptr,
+            idx,
+            data,
+            out_sum=sums,
+            out_count=counts,
+            out_sqsum=squares,
+            cats=cats,
+            mask=None,
+            n_cells=n,
+            n_genes=n_genes,
+            is_csc=False,
+            reset=True,
+        )
+    for out in (sums, counts, squares):
+        assert cp.count_nonzero(out) == n
+        cp.testing.assert_array_equal(out[:, 0], cp.ones(n))
+
+
+def test_sparse_reset_rejects_input_alias():
+    data = cp.array([1.0, 2.0])
+    with pytest.raises(ValueError, match="overlap"):
+        _aggr_cuda.sparse_aggr(
+            cp.array([0, 2], cp.int32),
+            cp.arange(2, dtype=cp.int32),
+            data,
+            out_sum=data.reshape(1, 2),
+            cats=cp.zeros(1, cp.int32),
+            mask=None,
+            n_cells=1,
+            n_genes=2,
+            is_csc=False,
+            reset=True,
+        )
+    cp.testing.assert_array_equal(data, cp.array([1.0, 2.0]))

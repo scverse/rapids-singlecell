@@ -73,6 +73,18 @@ def _as_float_counts(X, dtype=cp.float64):
     return X.astype(dtype)
 
 
+def _sparse_reduction_arrays(X):
+    """Return contiguous CSR or CSC buffers with a common index dtype."""
+    # If any input needs conversion, nanobind can select the first FP32
+    # overload even for FP64 data. Match the signature before dispatch.
+    index_dtype = X.indptr.dtype if X.indptr.dtype == X.indices.dtype else cp.int64
+    return (
+        cp.ascontiguousarray(X.indptr, dtype=index_dtype),
+        cp.ascontiguousarray(X.indices, dtype=index_dtype),
+        cp.ascontiguousarray(_as_float_counts(X.data)),
+    )
+
+
 def _sparse_sums(X, axis):
     """Sum values and squared values along one axis of a CSR or CSC matrix."""
     from rapids_singlecell._cuda import _mean_var_cuda as _mv
@@ -82,13 +94,13 @@ def _sparse_sums(X, axis):
     if X.nnz == 0 or 0 in X.shape:
         return sums
 
-    X = _as_float_counts(X)
+    indptr, indices, data = _sparse_reduction_arrays(X)
     compressed_axis = 0 if isspmatrix_csr(X) else 1
     if axis != compressed_axis:
         _mv.mean_var_major(
-            X.indptr,
-            X.indices,
-            X.data,
+            indptr,
+            indices,
+            data,
             sums[0],
             sums[1],
             major=length,
@@ -97,11 +109,11 @@ def _sparse_sums(X, axis):
         )
     else:
         _mv.mean_var_minor(
-            X.indices,
-            X.data,
+            indices,
+            data,
             sums[0],
             sums[1],
-            indptr=X.indptr,
+            indptr=indptr,
             nnz=X.nnz,
             stream=cp.cuda.get_current_stream().ptr,
         )

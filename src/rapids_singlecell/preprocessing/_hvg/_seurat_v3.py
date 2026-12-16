@@ -11,10 +11,10 @@ from cupyx.scipy.sparse import issparse, isspmatrix_csc
 from rapids_singlecell._compat import DaskArray
 from rapids_singlecell.get import _get_obs_rep
 from rapids_singlecell.preprocessing._utils import (
-    _as_float_counts,
     _check_gpu_X,
     _check_nonnegative_integers,
     _get_mean_var,
+    _sparse_reduction_arrays,
     _sum_dask_partials,
 )
 
@@ -28,13 +28,10 @@ def _clip_square_sum_sparse(X, clip_val):
 
     if X.shape[0] == 0:
         return cp.zeros(X.shape[1], dtype=cp.float64), cp.zeros(X.shape[1], dtype=cp.float64)
-    X = _as_float_counts(X)
     squared_batch_counts_sum = cp.empty(X.shape[1], dtype=cp.float64)
     batch_counts_sum = cp.empty(X.shape[1], dtype=cp.float64)
     _hvg_cuda.clip_square_sum(
-        X.indptr,
-        X.indices,
-        X.data,
+        *_sparse_reduction_arrays(X),
         clip_val=cp.ascontiguousarray(clip_val, dtype=cp.float64),
         sq_sum=squared_batch_counts_sum,
         sum=batch_counts_sum,

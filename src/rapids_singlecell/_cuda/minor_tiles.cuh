@@ -362,7 +362,8 @@ bool packed_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
     const size_t size = size_t(cols) * labels.count;
     // Bound workspace for large and mostly empty group-by-gene matrices.
     // The auxiliary count cannot overflow with at most INT_MAX entries.
-    if (size > (1u << 21) || nnz > INT_MAX) return false;
+    if (size > (1u << 21) || nnz > INT_MAX || size > 4 * size_t(nnz))
+        return false;
     RmmScratchPool pool;
     // Two packed whole parts, negative magnitudes, one or two remainders
     // and an optional detection count. The last word is the status flag.

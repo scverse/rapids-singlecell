@@ -9,6 +9,33 @@ from cupyx.scipy import sparse
 
 from rapids_singlecell._cuda import _hvg_cuda, _spca_cuda
 from rapids_singlecell.preprocessing._hvg._seurat_v3 import _clip_square_sum_dense, _clip_square_sum_sparse
+from rapids_singlecell.preprocessing._utils import _get_mean_var
+from rapids_singlecell.tools._utils import _nan_mean
+
+
+@pytest.mark.parametrize("storage", [sparse.csr_matrix, sparse.csc_matrix])
+@pytest.mark.parametrize("layout", ["indptr", "indices", "data", "mixed_indices"])
+def test_sparse_reductions_preserve_fp64(storage, layout):
+    # The two values become identical when rounded to FP32.
+    n = 2**24
+    dense = cp.array([[n, n + 1], [n + 1, n]], dtype=cp.float64)
+    x = storage(dense)
+    if layout == "mixed_indices":
+        x.indptr = x.indptr.astype(cp.int64)
+    else:
+        buf = getattr(x, layout)
+        strided = cp.empty(buf.size * 2, dtype=buf.dtype)[::2]
+        strided[:] = buf
+        setattr(x, layout, strided)
+
+    for axis in (0, 1):
+        mean, var = _get_mean_var(x, axis=axis)
+        cp.testing.assert_array_equal(mean, dense.mean(axis=axis))
+        cp.testing.assert_array_equal(var, dense.var(axis=axis, ddof=1))
+        cp.testing.assert_array_equal(_nan_mean(x, axis=axis), mean)
+    sq, total = _clip_square_sum_sparse(x, cp.full(2, cp.inf))
+    cp.testing.assert_array_equal(total, dense.sum(axis=0))
+    cp.testing.assert_array_equal(sq, (dense**2).sum(axis=0))
 
 
 @pytest.mark.parametrize("storage", [sparse.csr_matrix, sparse.csc_matrix])
