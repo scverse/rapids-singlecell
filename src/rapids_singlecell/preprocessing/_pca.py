@@ -8,7 +8,6 @@ import cupy as cp
 import numpy as np
 from anndata import AnnData
 from cupyx.scipy.sparse import issparse as cpissparse
-from cupyx.scipy.sparse import issparse as issparse_cupy
 from cupyx.scipy.sparse import isspmatrix_csc, isspmatrix_csr
 from scipy.sparse import issparse
 from scverse_misc import Deprecation, deprecated_arg
@@ -122,12 +121,13 @@ def pca(
         The (annotated) data matrix of shape `n_obs` × `n_vars`. Rows correspond
         to cells and columns to genes. If a matrix is passed instead of an
         :class:`~anndata.AnnData` object, the PCA representation is returned.
-        Sparse Lanczos and randomized SVD choose column indices independently
-        of the row offsets. They use up to 16 bits for at most 65,535 features,
-        32 bits for 65,536 through 2,147,483,647 features, and 64 bits beyond
-        that. SciPy CSR inputs transfer compact indices directly. For CuPy
-        inputs, the fit leaves the original matrix unchanged and reuses its
-        indices if they already fit or a temporary allocation fails.
+        Sparse Lanczos and randomized SVD leave the input unchanged. On large
+        CuPy CSR matrices with long rows, block products can reuse the original
+        column indices with a small table of row offsets. When compacting
+        indices, the solvers choose their width independently of row offsets.
+        They use up to 16 bits for at most 65,535 features, 32 bits for 65,536
+        through 2,147,483,647 features, and 64 bits beyond that. SciPy CSR
+        inputs transfer compact indices directly.
 
     n_comps
         Number of principal components to compute. Defaults to 50, or 1 - minimum
@@ -155,9 +155,11 @@ def pca(
             input. In-memory dense input requires `zero_center=True`. For uncentered
             dense input, use the default solver. In-memory covariance reductions are deterministic.
         `'lanczos'`
-            Lanczos bidiagonalization with implicit restarts. Memory efficient for
-            large sparse matrices (>8,000 features). Best singular value accuracy.
-            Does not support Dask arrays.
+            Lanczos bidiagonalization with implicit restarts. For 32 to 64
+            components on tall float32 matrices with long rows, the solver
+            can process 32 vectors at a time. If the block sweep runs out
+            of memory or fails to converge, the solver restarts with a single
+            vector from the same seed. Does not support Dask arrays.
         `'randomized'`
             Randomized SVD (Halko et al. 2009) with CholeskyQR2 orthogonalization
             (Tomás et al. 2024). Faster than Lanczos but approximate.
@@ -171,9 +173,8 @@ def pca(
         Random seed or :class:`~numpy.random.Generator` for initialization.
         For repeatable sparse Lanczos or randomized SVD, pass the same integer
         seed on each call (e.g. `rng=42`). Reusing a generator advances its state.
-        Both solvers read the original CSR values in a fixed order using an
-        index of stored entries or column ranges. For bitwise repeatability, use the
-        same input, GPU and software versions and run on a single stream.
+        For bitwise repeatability, use the same input, GPU and software versions,
+        run on a single stream, and keep enough memory for the same solver path.
         The superseded `random_state` argument is still accepted.
 
     mask

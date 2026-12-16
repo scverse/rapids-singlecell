@@ -17,6 +17,7 @@ from cupyx.scipy.sparse.linalg import LinearOperator
 
 from rapids_singlecell._utils._random import _seed_from_rng
 
+from ._block_lanczos import _cholesky_qr2
 from ._operators import _column_norm, _svd_flip, mean_centered_operator
 
 if TYPE_CHECKING:
@@ -37,36 +38,6 @@ def _projected_svd(alphas, betas, *, extra_right=False):
     return cp.linalg.svd(B, full_matrices=not extra_right)
 
 
-def _restart_converged(alphas, betas, remaining, *, tol=None):
-    # Inspect the projected problem in double precision; its trailing Ritz
-    # entries can be much smaller than the single-precision SVD can resolve.
-    left, values, _ = _projected_svd(alphas.astype(cp.float64, copy=False), betas.astype(cp.float64, copy=False))
-    residuals = abs(betas[-1] * left[-1, : remaining + 2])
-    gaps = values[:remaining] - values[1 : remaining + 1]
-    eps = cp.finfo(alphas.dtype).eps
-    # Apply the solver tolerance to the smallest requested singular value
-    # and bound the residual relative to the cutoff gap. The next two Ritz
-    # pairs must also pass the ordinary convergence check.
-    # A deflated sweep already has an approximate locked subspace. Require
-    # machine precision there to avoid compounding the previous sweep's error.
-    target = eps if tol is None else min(tol, 1e-4)
-    # Check that extending the Krylov basis did not uncover a previously
-    # missing member of a repeated singular subspace.
-    if tol is not None and alphas.size >= remaining + 8:
-        _, previous, _ = _projected_svd(alphas[:-8].astype(cp.float64), betas[:-8].astype(cp.float64))
-        if cp.any(abs(values[:remaining] - previous[:remaining]) > target * values[:remaining]):
-            return False
-    return (
-        # A repeated interior value can still be missing a member of its
-        # eigenspace even when the cutoff itself is well separated.
-        (gaps.min() > 8 * eps * values[0])
-        & (residuals[:remaining].max() < cp.minimum(target * values[remaining - 1], target**0.5 * gaps[-1]))
-        & (residuals[remaining:].max() < target * values[0])
-        & (alphas != 0).all()
-        & (betas[1:] != 0).all()
-    )
-
-
 def _lanczos_bidiag(
     A,
     *,
@@ -77,8 +48,6 @@ def _lanczos_bidiag(
     n_locked: int,
     rng: cp.random.Generator,
     ortho_buf: cp.ndarray,
-    remaining: int = 0,
-    tol: float = 1e-4,
 ) -> tuple[cp.ndarray, cp.ndarray]:
     """
     Lanczos bidiagonalization step.
@@ -101,11 +70,6 @@ def _lanczos_bidiag(
         Random number generator for restarting.
     ortho_buf
         Pre-allocated buffer for orthogonalization coefficients.
-    remaining
-        Number of leading Ritz pairs to check during the sweep. Zero uses the full sweep.
-
-    tol
-        Tolerance for convergence within a sweep.
 
     Returns
     -------
@@ -180,16 +144,9 @@ def _lanczos_bidiag(
 
     cp.divide(v, beta_val, out=V_full[:, n_locked])
 
-    # Check well-separated spectra before paying for the longer basis products.
-    # Give clustered pairs at least twice the requested rank to separate.
-    interval = max(8, (remaining + 3) // 4)
-    checkpoints = ()
-    if remaining:
-        checkpoints = range(max(40, 2 * remaining + 2), ncv, interval)
-        if n_locked:
-            checkpoints = (max(40, 2 * remaining + 16), max(48, 2 * remaining + 16))
-
-    # --- LANCZOS LOOP ---
+    # Finish each sweep before locking any Ritz pairs. In a single-vector
+    # Krylov space a second copy of a singular value can emerge late, even
+    # when the leading values and several guard pairs have tiny residuals.
     for i in range(ncv):
         idx_u = n_locked + i
         idx_v = n_locked + i
@@ -231,13 +188,72 @@ def _lanczos_bidiag(
                 scale = max(scale, beta_val)
             cp.divide(v, beta_val, out=V_full[:, idx_v + 1])
 
-        steps = i + 1
-        if steps in checkpoints:
-            a, b = cp.asarray(alphas[:steps].real), cp.asarray(betas[: steps + 1].real)
-            if _restart_converged(a, b, remaining, tol=tol if not n_locked else None):
-                return a, b
-
     return cp.asarray(alphas.real), cp.asarray(betas.real)
+
+
+def _orthogonalize_block(panel, basis):
+    """Apply two passes of classical Gram-Schmidt before the within-block QR."""
+    if basis.shape[1]:
+        for _ in range(2):
+            panel -= basis @ (basis.T @ panel)
+    block = _cholesky_qr2(panel)
+    # QR can complete a deficient panel with directions already in the
+    # basis. A small adjoint residual alone would not reveal this.
+    if basis.shape[1] and not cp.all(cp.abs(basis.T @ block) < 1e-4):
+        raise cp.linalg.LinAlgError("Block Lanczos lost orthogonality")
+    return block
+
+
+def _block_lanczos(A, k, seed, tol):
+    """Try a block Golub-Kahan sweep and return converged right Ritz vectors."""
+    # A full warp shares each CSR load. Nine blocks leave at least seven
+    # expansion steps beyond the requested rank, with eight tall blocks live.
+    width = 32
+    columns = 9 * width
+    rng = cp.random.default_rng(seed)
+    vectors, s, residual = _block_sweep(A, k, rng, width, columns)
+    # A single starting block can miss copies of a repeated singular
+    # value. If a full block is tied above the cutoff, retain the leading
+    # block and expand from an independent start in its complement.
+    if k > width:
+        last = s[width - 1 : k - 1]
+        gap = 32 * cp.finfo(A.dtype).eps * last
+        if cp.any((s[: k - width] - last <= gap) & (last - s[k - 1] > gap)):
+            vectors, s, residual = _block_sweep(A, k, rng, width, columns, locked=vectors[:, :width])
+    if not cp.all(residual < cp.minimum(tol * s[0], 1e-3 * s[:k])):
+        return None
+    return vectors
+
+
+def _block_sweep(A, k, rng, width, columns, *, locked=None):
+    m, n = A.shape
+    left = cp.empty((m, columns - width), dtype=A.dtype, order="F")
+    right = cp.empty((n, columns), dtype=A.dtype, order="F")
+    adjoints = cp.empty_like(right)
+    panel = locked
+    for start in range(0, columns, width):
+        if panel is None or (locked is not None and start == width):
+            panel = rng.standard_normal((n, width)).astype(A.dtype)
+        stop = start + width
+        right[:, start:stop] = _orthogonalize_block(panel, right[:, :start])
+        block = _orthogonalize_block(A.matmat(right[:, start:stop]), left[:, :start])
+        if stop < columns:
+            left[:, start:stop] = block
+        panel = A.rmatmat(block)
+        del block
+        # Keep the unmodified A.T @ U for projection and residuals. The next
+        # iteration overwrites the panel during reorthogonalization.
+        adjoints[:, start:stop] = panel
+    del left, panel
+
+    # Project A.T in double precision. Check the actual residual of every
+    # requested pair, including the part outside the right Krylov space.
+    right = right.astype(cp.float64)
+    adjoints = adjoints.astype(cp.float64)
+    q, s, pt = cp.linalg.svd(right.T @ adjoints, full_matrices=False)
+    vectors = right @ q[:, :k]
+    residual = cp.linalg.norm(adjoints @ pt[:k].T - vectors * s[:k], axis=0)
+    return vectors.astype(A.dtype), s, residual
 
 
 def lanczos_svd(
@@ -250,6 +266,7 @@ def lanczos_svd(
     rng: SeedLike | RNGLike | None = None,
     refine_results: bool = True,
     _return_scores: bool = False,
+    _block: bool = False,
 ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
     """
     Compute the largest k singular values and vectors for a sparse matrix.
@@ -277,6 +294,8 @@ def lanczos_svd(
         If True, refine the singular vectors after convergence.
     _return_scores
         Return the projected scores in place of normalized left singular vectors for PCA.
+    _block
+        Try a block sweep for PCA on tall, long-row float32 CSR inputs.
 
     Returns
     -------
@@ -296,26 +315,24 @@ def lanczos_svd(
     if max_iter < 1:
         raise ValueError("max_iter must be at least 1.")
 
-    automatic_sweep = ncv is None and m > _LARGE_MATRIX_ROWS and dtype.kind == "f" and tol >= cp.finfo(dtype).eps
+    defer_growth = ncv is None and m > _LARGE_MATRIX_ROWS
     if ncv is None:
-        # Balance between restart cost and per-iteration cost
-        # Larger ncv = fewer restarts but more orthogonalization work per iteration
-        if m > _LARGE_MATRIX_ROWS:
-            # For large matrices with mean-centering (PCA use case):
-            # - Small k (k<75): ~2.5*k works well
-            # - Larger k: need ~3.9*k to minimize restarts (empirically tuned)
-            if k < 75:
-                ncv = min(int(2.5 * k), min(m, n))
-            else:
-                ncv = min(int(3.9 * k), min(m, n))
-        else:
-            ncv = min(max(3 * k, 50), min(m, n))
-
+        # On tall inputs, increase the basis for larger k to avoid repeated sweeps.
+        ncv = int((2.5 if k < 75 else 3.9) * k) if defer_growth else max(3 * k, 50)
     ncv = min(max(ncv, k + 10), m, n)
 
     # CuPy generators are seeded, so this is where the host generator
     # collapses into an integer.
-    rng = cp.random.default_rng(_seed_from_rng(rng, allow_none=False))
+    seed = _seed_from_rng(rng, allow_none=False)
+    if _block:
+        try:
+            vectors = _block_lanczos(A, k, seed, tol)
+        except (cp.linalg.LinAlgError, MemoryError):
+            vectors = None
+        if vectors is not None:
+            return _refine(A, vectors, cp.empty(k, dtype=dtype), return_scores=_return_scores)
+    # An unconverged block sweep leaves the original starting seed intact.
+    rng = cp.random.default_rng(seed)
 
     def allocate_basis(columns):
         # Every column is written before use. Only the right basis needs
@@ -328,7 +345,7 @@ def lanczos_svd(
     # A restart can have at most k - 1 locked pairs. On large problems defer
     # reserving that space until the first sweep that actually locks a subset.
     capacity = min(m, n, ncv + k - 1)
-    U_full, V_full = allocate_basis(ncv if automatic_sweep or max_iter == 1 else capacity)
+    U_full, V_full = allocate_basis(ncv if defer_growth or max_iter == 1 else capacity)
     locked_S = cp.empty(k, dtype=U_full.real.dtype)
     ortho_buf = cp.empty(capacity, dtype=dtype)
 
@@ -345,8 +362,6 @@ def lanczos_svd(
             n_locked=n_locked,
             rng=rng,
             ortho_buf=ortho_buf,
-            tol=tol,
-            remaining=k - n_locked if automatic_sweep and ncv < min(m, n) - n_locked else 0,
         )
 
         # cuSOLVER returns the singular values in descending order.
@@ -404,17 +419,23 @@ def lanczos_svd(
     del V_full
     if refine_results:
         del U_full
-        final_U = A.dot(final_V)
-        final_S = _column_norm(final_U, out=locked_S)
-        if not _return_scores:
-            final_U /= final_S[None, :]
-    else:
-        final_U = U_full[:, :k].copy()
-        del U_full
-        final_S = locked_S
-        if _return_scores:
-            final_U *= final_S[None, :]
+        return _refine(A, final_V, locked_S, return_scores=_return_scores)
+    final_U = U_full[:, :k].copy()
+    del U_full
+    if _return_scores:
+        final_U *= locked_S[None, :]
+    return _sort_and_flip(final_U, locked_S, final_V)
 
+
+def _refine(A, final_V, out, *, return_scores):
+    final_U = A.dot(final_V)
+    final_S = _column_norm(final_U, out=out)
+    if not return_scores:
+        final_U /= final_S[None, :]
+    return _sort_and_flip(final_U, final_S, final_V)
+
+
+def _sort_and_flip(final_U, final_S, final_V):
     # Sort by singular value
     sort_idx = cp.argsort(final_S)[::-1]
     final_S = final_S[sort_idx]

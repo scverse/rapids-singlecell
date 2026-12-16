@@ -9,7 +9,7 @@ from cupyx.scipy.sparse import issparse
 from cupyx.scipy.sparse.linalg import LinearOperator
 
 from ._csr_adjoint import _centered_panel, _CSRAdjoint, _screen_centered, _select_center
-from ._csr_canonical import _CompactCSR, _long_rows, _prepare_csr
+from ._csr_canonical import _CompactCSR, _long_rows, _prepare_svd_csr
 
 _accumulator = """
 template <typename T> struct SvdAccumulator { using type = T; };
@@ -74,64 +74,33 @@ def _svd_flip(U, Vh):
     Vh *= phases[:, None]
 
 
-# A row spans at most 256 tiles. Look up four feature IDs concurrently,
-# then accumulate in exactly the same order as the regular long-row kernel.
-_tiled_matvec = cp.ElementwiseKernel(
-    "raw I rows, raw uint8 low, raw uint16 bounds, raw X data, raw V rhs, int64 nrows, int32 ntiles",
-    "raw T out",
-    """
-    const ptrdiff_t row = i / 256, start = rows[row];
-    const int length = rows[row + 1] - start, tid = threadIdx.x;
-    __shared__ int ends[256];
-    ends[tid] = tid < ntiles - 1 ? bounds[tid * nrows + row] : length;
-    __syncthreads();
-    double sum = 0;
-    for (int base = tid; base < length; base += 4 * 256) {
-        int tile[4] = {};
-        #pragma unroll
-        for (int step = 128; step; step /= 2) {
-            #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                const int t = tile[u] + step;
-                if (base + u * 256 >= ends[t - 1]) tile[u] = t;
-            }
-        }
-        #pragma unroll
-        for (int u = 0; u < 4; ++u) {
-            const int k = base + u * 256;
-            if (k < length) {
-                const ptrdiff_t j = start + k;
-                const int col = tile[u] * 256 + low[j];
-                sum += double(data[j]) * double(rhs[col]);
-            }
-        }
-    }
-    for (int delta = 16; delta; delta /= 2)
-        sum += __shfl_down_sync(0xffffffff, sum, delta);
-    __shared__ double partial[8];
-    if (!(tid % 32)) partial[tid / 32] = sum;
-    __syncthreads();
-    if (!tid) {
-        double total = 0;
-        for (int w = 0; w < 8; ++w) total += partial[w];
-        out[row] = total;
-    }
-    __syncthreads();
-    """,
-    "svd_tiled_matvec",
-)
-
-
-# Short rows share a warp. Long rows use a full block.
+# Short rows share a warp. Long rows use a full block. For byte IDs the
+# row offsets identify which 256-feature tile each entry belongs to.
 _csr_matvec = cp.ElementwiseKernel(
-    "raw I indptr, raw J indices, raw X data, raw V rhs, int32 threads",
+    "raw I rows, raw J cols, raw B bounds, raw X data, raw V rhs, int32 threads",
     "raw T out",
     """
-    const ptrdiff_t row = i / threads;
+    const ptrdiff_t row = i / threads, start = rows[row], stop = rows[row + 1];
     const int lane = threadIdx.x % 32;
     double sum = 0;
-    for (ptrdiff_t j = ptrdiff_t(indptr[row]) + (i % threads); j < indptr[row + 1]; j += threads)
-        sum += double(data[j]) * double(rhs[indices[j]]);
+    if (sizeof(J) == 1) {
+        const int tid = threadIdx.x;
+        __shared__ int ends[256];
+        ends[tid] = tid < bounds.shape()[0] ? bounds[tid * (rows.size()-1) + row] : stop - start;
+        __syncthreads();
+        // Look up four feature IDs concurrently and preserve accumulation order.
+        #pragma unroll 4
+        for (int k = tid; k < stop - start; k += 256) {
+            int tile = 0;
+            #pragma unroll
+            for (int step = 128; step; step /= 2)
+                if (k >= ends[tile + step - 1]) tile += step;
+            sum += double(data[start + k]) * double(rhs[256 * tile + cols[start + k]]);
+        }
+    } else {
+        for (ptrdiff_t j = start + i % threads; j < stop; j += threads)
+            sum += double(data[j]) * double(rhs[cols[j]]);
+    }
     const int width = min(threads, 32);
     const unsigned mask = width == 8 ? 0xffu << (lane / 8 * 8) : 0xffffffffu;
     for (int delta = width / 2; delta; delta /= 2)
@@ -168,19 +137,26 @@ def _csr_matmat(columns_per_lane, *, shuffle):
         const ptrdiff_t col = (tile % tiles) * (32 * COLS) + lane;
         const ptrdiff_t stop = indptr[row + 1];
         Acc sums[COLS] = {};
-        #if SHUFFLE
-        // Every warp reads a contiguous stretch of the CSR, then broadcasts
-        // its eight entries. Keep the four independent sums in the same order.
+        // Each of the four warps handles every fourth entry. Long real
+        // rows use coalesced reads and broadcast each pair within the warp.
         for (ptrdiff_t base = indptr[row]; base < stop; base += 32) {
+            #if SHUFFLE
             const ptrdiff_t pos = base + lane;
             const auto idx = pos < stop ? indices[pos] : J(0);
             const X val = pos < stop ? data[pos] : X(0);
+            #endif
             T group[COLS] = {};
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 const int src = k * 4 + warp;
+                #if SHUFFLE
                 const ptrdiff_t off = ptrdiff_t(__shfl_sync(0xffffffff, idx, src)) * width + col;
                 const T value = __shfl_sync(0xffffffff, val, src);
+                #else
+                if (base + src >= stop || col >= width) continue;
+                const ptrdiff_t off = ptrdiff_t(indices[base + src]) * width + col;
+                const T value = T(data[base + src]);
+                #endif
                 #pragma unroll
                 for (int c = 0; c < COLS; ++c)
                     if (col + 32 * c < width && base + src < stop)
@@ -189,26 +165,6 @@ def _csr_matmat(columns_per_lane, *, shuffle):
             #pragma unroll
             for (int c = 0; c < COLS; ++c) sums[c] += group[c];
         }
-        #else
-        if (col < width) {
-            for (ptrdiff_t base = ptrdiff_t(indptr[row]) + warp; base < stop; base += 8 * warps) {
-                T group[COLS] = {};
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    const ptrdiff_t j = base + k * warps;
-                    if (j < stop) {
-                        const ptrdiff_t off = ptrdiff_t(indices[j]) * width + col;
-                        const T value = T(data[j]);
-                        #pragma unroll
-                        for (int c = 0; c < COLS; ++c)
-                            if (col + 32 * c < width) group[c] += value * T(rhs[off + 32 * c]);
-                    }
-                }
-                #pragma unroll
-                for (int c = 0; c < COLS; ++c) sums[c] += group[c];
-            }
-        }
-        #endif
         __shared__ Acc partial[COLS][4][32];
         #pragma unroll
         for (int c = 0; c < COLS; ++c) partial[c][warp][lane] = sums[c];
@@ -250,22 +206,10 @@ def _csr_dot(X, V, *, reverse_output=False):
     V = cp.ascontiguousarray(V)
     long_rows = _long_rows(X)
     if width == 1 and dtype in (cp.float32, cp.float64):
-        if isinstance(X, _CompactCSR) and X.low is not None:
-            _tiled_matvec(
-                X.indptr,
-                X.low,
-                X.bounds,
-                X.data,
-                V,
-                X.shape[0],
-                X.bounds.shape[0] + 1,
-                out,
-                size=X.shape[0] * 256,
-                block_size=256,
-            )
-            return out
         threads = 256 if long_rows else (8 if X.nnz <= 16 * X.shape[0] else 32)
-        _csr_matvec(X.indptr, X.indices, X.data, V, threads, out, size=X.shape[0] * threads, block_size=256)
+        # Full-width IDs need no lookup. Pass an existing array for the unused argument.
+        cols, bounds = (X.low, X.bounds) if isinstance(X, _CompactCSR) and X.low is not None else (X.indices, X.indptr)
+        _csr_matvec(X.indptr, cols, bounds, X.data, V, threads, out, size=X.shape[0] * threads, block_size=256)
     else:
         columns_per_lane = 2 if width > 32 else 1
         tile_width = 32 * columns_per_lane
@@ -354,7 +298,7 @@ def mean_centered_operator(
 ) -> LinearOperator:
     """Apply X and its adjoint from the same CSR data, optionally subtracting the column means."""
     if adjoint is None:
-        X, rows_reversed = _prepare_csr(X)
+        X, rows_reversed = _prepare_svd_csr(X)
         adjoint = _CSRAdjoint(X)
     adjoint_mean = mean.conj() if mean is not None else None
     cached = None

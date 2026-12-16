@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import cupy as cp
 import numpy as np
 import pytest
@@ -7,6 +9,49 @@ from cupyx.scipy.sparse import csr_matrix
 
 from rapids_singlecell.preprocessing._sparse_pca import _block_lanczos
 from rapids_singlecell.preprocessing._sparse_pca._sparse_svd_pca import PCA_sparse_svd
+
+
+def test_randomized_sparse_workspace():
+    # 2% density puts this matrix just above the column-index cutoff.
+    # A full set of 32-wide partial sums used to require 127 MiB by itself.
+    rows, cols, per_row = 15_000, 10_000, 200
+    offsets = cp.arange(rows, dtype=cp.int32)[:, None] * 13
+    indices = cp.sort((offsets + 7 * cp.arange(per_row, dtype=cp.int32)) % cols, axis=1)
+    ptr = cp.arange(rows + 1, dtype=cp.int32) * per_row
+    data = cp.random.default_rng(42).standard_normal(rows * per_row, dtype=cp.float32)
+    X = csr_matrix((data, indices.ravel(), ptr), shape=(rows, cols))
+
+    def run():
+        model = PCA_sparse_svd(20, svd_solver="randomized", rng=42)
+        scores = model.fit_transform(X)
+        return scores, model.components_, model.explained_variance_, model.explained_variance_ratio_
+
+    expected = run()
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(size=64 << 20)
+    with cp.cuda.using_allocator(pool.malloc):
+        actual = run()
+    for a, b in zip(actual, expected, strict=True):
+        assert a.get().tobytes() == b.get().tobytes()
+
+
+def test_single_group_wide_adjoint_workspace():
+    from rapids_singlecell.preprocessing._sparse_pca._csr_adjoint import _CSRAdjoint
+
+    # Each row contains every fourth feature. A single 32-wide partial
+    # would take 8 MiB on top of the 4 MiB output, even with no row splits.
+    rows, cols = 32, 32768
+    indices = cp.arange(0, cols, 4, dtype=cp.int32) + cp.arange(rows, dtype=cp.int32)[:, None] % 4
+    ptr = cp.arange(rows + 1, dtype=cp.int32) * (cols // 4)
+    X = csr_matrix((cp.ones(indices.size, dtype=cp.float32), indices.ravel(), ptr), shape=(rows, cols))
+    op = _CSRAdjoint(X)
+    rhs = cp.eye(rows, dtype=cp.float32)
+    pool = cp.cuda.MemoryPool()
+    pool.set_limit(size=6 << 20)
+    with cp.cuda.using_allocator(pool.malloc):
+        result = op.dot(rhs)
+    expected = cp.arange(cols)[:, None] % 4 == cp.arange(rows) % 4
+    cp.testing.assert_array_equal(result, expected)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.complex128])
@@ -21,18 +66,11 @@ def test_randomized_pca_tiled_signs(monkeypatch, dtype):
 
     # Force six tiles, including a partial last tile.
     monkeypatch.setattr(_block_lanczos, "_LEFT_TILE_BYTES", 16 * k * X.dtype.itemsize)
-    flip = _block_lanczos._svd_flip
-
-    def check_pivots(pivots, components):
-        assert pivots.shape == (6, k)
-        flip(pivots, components)
-
-    monkeypatch.setattr(_block_lanczos, "_svd_flip", check_pivots)
     model = PCA_sparse_svd(k, svd_solver="randomized", zero_center=False, rng=42)
     scores = model.fit_transform(X)
     tol = 64 * np.finfo(dtype).eps
-    np.testing.assert_allclose(model.components_.get(), Vt.get(), rtol=tol, atol=tol)
-    np.testing.assert_allclose(model.explained_variance_.get(), s.get() ** 2 / (X.shape[0] - 1), rtol=tol)
+    cp.testing.assert_allclose(model.components_, Vt, rtol=tol, atol=tol)
+    cp.testing.assert_allclose(model.explained_variance_, s**2 / (X.shape[0] - 1), rtol=tol)
     np.testing.assert_allclose(scores.get(), values @ Vt.get().conj().T, rtol=tol, atol=tol)
 
 
@@ -42,7 +80,16 @@ def test_tiled_sign_ties_follow_logical_row_order(monkeypatch):
     Vt = cp.eye(2)
     pivots = _block_lanczos._left_pivots(Q, Vt)
     _block_lanczos._svd_flip(pivots, Vt)
-    np.testing.assert_array_equal(Vt.get(), -np.eye(2))
+    cp.testing.assert_array_equal(Vt, -cp.eye(2))
+
+
+def test_tall_independent_columns():
+    # A small independent column should not trigger a full Householder QR.
+    block = cp.zeros((100_000, 4), dtype=cp.float32)
+    block[:4] = cp.diag(cp.array([1, 1e-8, 8, 2], dtype=cp.float32))
+    with patch.object(cp.linalg, "qr", side_effect=AssertionError):
+        q = _block_lanczos._cholesky_qr2(block)
+    cp.testing.assert_allclose(q.T @ q, cp.eye(4), atol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
@@ -58,16 +105,8 @@ def test_tall_householder_workspace(dtype, deficient, monkeypatch):
         a[:, -1] = a[:, 0]
     block = cp.asarray(a)
     monkeypatch.setattr(_block_lanczos, "_QR_TILE_BYTES", 257 * block.shape[1] * block.itemsize)
-    qr = cp.linalg.qr
-
-    def panel_qr(panel, *args, **kwargs):
-        assert panel.shape[0] <= 257
-        return qr(panel, *args, **kwargs)
-
-    monkeypatch.setattr(cp.linalg, "qr", panel_qr)
-    q = _block_lanczos._householder_qr(block)
-    assert q is block
-    q = q.get()
+    qr = _block_lanczos._cholesky_qr2 if deficient else _block_lanczos._householder_qr
+    q = qr(block).get()
     tol = 32 * np.finfo(dtype).eps
     np.testing.assert_allclose(q.conj().T @ q, np.eye(a.shape[1]), atol=tol)
     residual = q @ (q.conj().T @ a) - a

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import weakref
+from unittest.mock import patch
+
 import cupy as cp
 import numpy as np
 import pytest
@@ -7,44 +10,48 @@ from cupyx.scipy import sparse
 from scipy import sparse as scipy_sparse
 
 import rapids_singlecell as rsc
-from rapids_singlecell.preprocessing._sparse_pca import _csr_canonical, _sparse_svd_pca
+from rapids_singlecell.preprocessing._sparse_pca import _csr_canonical, _helper, _sparse_svd_pca
 from rapids_singlecell.preprocessing._sparse_pca._csr_adjoint import _CSRAdjoint
-from rapids_singlecell.preprocessing._sparse_pca._csr_canonical import _canonical_csr, _prepare_csr
+from rapids_singlecell.preprocessing._sparse_pca._csr_canonical import _prepare_svd_csr
 from rapids_singlecell.preprocessing._sparse_pca._operators import mean_centered_operator
 from rapids_singlecell.preprocessing._sparse_pca._sparse_svd_pca import PCA_sparse_svd
 
 
 @pytest.mark.parametrize(
-    ("factory", "ncols", "index_dtype"),
+    ("ncols", "source", "target"),
     [
-        (scipy_sparse.csr_matrix, 65535, cp.uint16),
-        (scipy_sparse.csr_array, 65536, cp.int32),
-        (scipy_sparse.csr_matrix, 2**31 - 1, cp.int32),
-        (scipy_sparse.csr_matrix, 2**31, cp.int64),
+        (65535, np.int32, cp.uint16),
+        (65535, np.int64, cp.uint16),
+        (65536, np.int64, cp.int32),
+        (65537, np.int32, cp.int32),
+        (2**31 - 1, np.int64, cp.int32),
+        (2**31, np.int64, cp.int64),
     ],
 )
-def test_compact_csr_upload(factory, ncols, index_dtype):
-    host = factory(([1.0, 2.0, 3.0], [ncols - 1, 0, 1], [0, 2, 2, 3]), shape=(3, ncols))
-    # SciPy can downcast small CSR matrices even with int64 input arrays.
-    host.indices = host.indices.astype(np.int64)
-    host.indptr = host.indptr.astype(np.int64)
-    uploaded = _csr_canonical._upload_csr(host)
-    assert uploaded.shape == host.shape
-    assert uploaded.indices.dtype == index_dtype
-    assert uploaded.indptr.dtype == cp.int64
-    np.testing.assert_array_equal(uploaded.indices.get(), [ncols - 1, 0, 1])
-    np.testing.assert_array_equal(uploaded.indptr.get(), [0, 2, 2, 3])
-    np.testing.assert_array_equal(uploaded.data.get(), [1.0, 2.0, 3.0])
-    assert host.indices.dtype == host.indptr.dtype == np.int64
+def test_compact_indices(ncols, source, target):
+    host = scipy_sparse.csr_matrix(([1.0, 2.0, 3.0], [0, ncols - 1, 1], [0, 2, 2, 3]), shape=(3, ncols))
+    # Both libraries can downcast small CSR matrices at construction.
+    host.indices = host.indices.astype(source)
+    host.indptr = host.indptr.astype(source)
+    x = sparse.csr_matrix(host)
+    x.indices, x.indptr = cp.asarray(host.indices), cp.asarray(host.indptr)
+    compact = _csr_canonical._compact_csr(x)
+    assert compact.data is x.data and compact.indptr is x.indptr
+    assert (compact is x) == (source == target)
+    for result in (compact, _csr_canonical._upload_csr(host)):
+        assert result.indices.dtype == target and result.indptr.dtype == source
+        np.testing.assert_array_equal(result.indices.get(), [0, ncols - 1, 1])
+        np.testing.assert_array_equal(result.indptr.get(), [0, 2, 2, 3])
+        np.testing.assert_array_equal(result.data.get(), [1.0, 2.0, 3.0])
+    assert x.indices.dtype == host.indices.dtype == source
 
 
 def test_compact_csr_sort_at_uint16_limit():
-    # Keep the largest valid ID distinct from padding and preserve the order
-    # of duplicate values whose sum depends on floating-point cancellation.
+    # Duplicate sums at the largest valid ID depend on input order.
     data = np.array([2**60, 3, -(2**60), 1], dtype=np.float64)
     cols = np.array([65534, 0, 65534, 65534], dtype=np.int32)
     host = scipy_sparse.csr_matrix((data, cols, [0, 4]), shape=(1, 65535))
-    view, reversed_rows = _prepare_csr(_csr_canonical._upload_csr(host))
+    view, reversed_rows = _prepare_svd_csr(_csr_canonical._upload_csr(host))
     assert not reversed_rows and view.indices.dtype == cp.uint16
     np.testing.assert_array_equal(view.indices.get(), [0, 65534])
     np.testing.assert_array_equal(view.data.get(), [3, 1])
@@ -88,57 +95,19 @@ def test_compact_host_pca_missing_gene():
         rsc.pp.pca(host, n_comps=2, svd_solver="lanczos")
 
 
-@pytest.mark.parametrize(
-    ("ncols", "source", "target"),
-    [
-        (65535, cp.int32, cp.uint16),
-        (65535, cp.int64, cp.uint16),
-        (65536, cp.int64, cp.int32),
-        (65537, cp.int32, cp.int32),
-        (2**31 - 1, cp.int64, cp.int32),
-        (2**31, cp.int64, cp.int64),
-        (2**31 + 1, cp.int64, cp.int64),
-    ],
-)
-def test_compact_device_csr(ncols, source, target):
-    indices = cp.asarray([0, ncols - 1, 1], dtype=source)
-    ptr = cp.asarray([0, 2, 2, 3], dtype=source)
-    x = sparse.csr_matrix((cp.ones(3), indices, ptr), shape=(3, ncols))
-    x.indices, x.indptr = indices, ptr  # CuPy can downcast small matrices.
-    prepared, _ = _prepare_csr(x)
-    result = _csr_canonical._compact_csr(prepared)
-    if source == target:
-        assert result is prepared
-    else:
-        assert isinstance(result, _csr_canonical._CompactCSR)
-        assert result.data is prepared.data and result.indptr is prepared.indptr
-    assert result.indices.dtype == target
-    np.testing.assert_array_equal(result.indices.get(), [0, ncols - 1, 1])
-    assert x.indices is indices and x.indptr is ptr
-
-
-@pytest.mark.parametrize("ptr_dtype", [cp.int32, cp.int64])
-def test_uint16_csr_products(ptr_dtype, monkeypatch):
-    from rapids_singlecell.preprocessing._sparse_pca import _csr_column_index
-
-    # Read the CSR IDs directly in both directions, including above the signed 16-bit limit.
-    monkeypatch.setattr(_csr_column_index, "_INDEX_BYTES", 0)
-    cols = np.array([0, 32767, 32768, 65534, 32768, 65533, 0, 65534], dtype=np.int32)
-    host = scipy_sparse.csr_matrix((np.arange(1, 9, dtype=np.float32), cols, [0, 4, 4, 6, 8]), shape=(4, 65535))
-    x = sparse.csr_matrix(host)
-    x.indptr = x.indptr.astype(ptr_dtype, copy=False)
-    compact = _csr_canonical._compact_csr(x)
-    assert x.indices.dtype == cp.int32 and compact.indices.dtype == cp.uint16
-    assert compact.low is None and compact.indptr is x.indptr
-    full, narrow = (mean_centered_operator(a, adjoint=_CSRAdjoint(a)) for a in (x, compact))
+def _check_products(op, matrix, widths):
+    """Check both directions against logical row order, including strided operands."""
     rng = np.random.default_rng(42)
-    for matrix, original, reduced in ((host, full, narrow), (host.T, full.H, narrow.H)):
-        for tail in ((), (33,)):
-            rhs = rng.integers(-8, 9, size=(matrix.shape[1], *tail), dtype=np.int16).astype(np.float32)
-            expected = matrix @ rhs
-            operand = cp.asarray(rhs)
-            for op in (original, reduced):
-                np.testing.assert_array_equal((op @ operand).get(), expected)
+    tol = max(1e-12, 64 * np.finfo(op.dtype).eps)
+    for product, expected in ((op, matrix), (op.H, matrix.T)):
+        for width in widths:
+            shape = (product.shape[1],) if width == 1 else (product.shape[1], width)
+            rhs = cp.asarray(rng.standard_normal(shape, dtype=op.dtype))
+            if product is op:
+                rhs = rhs[::-1]
+            result = (product @ rhs).get()
+            np.testing.assert_allclose(result, expected @ rhs.get(), rtol=tol, atol=tol)
+            assert result.tobytes() == (product @ rhs).get().tobytes()
 
 
 def test_compact_device_allocation_failure():
@@ -151,125 +120,103 @@ def test_compact_device_allocation_failure():
         assert _csr_canonical._compact_csr(x) is x
 
 
-@pytest.mark.parametrize("zero_center", [False, True])
-@pytest.mark.parametrize(
-    ("solver", "descending", "index_dtype"), [("lanczos", True, cp.int64), ("randomized", False, cp.int32)]
-)
-def test_compact_device_pca(solver, descending, index_dtype, zero_center, monkeypatch):
-    # Exercise small inputs and verify that the solver uses 16-bit columns.
-    seen = []
-    init = _CSRAdjoint.__init__
+@pytest.mark.parametrize(("solver", "zero_center"), [("lanczos", False), ("randomized", True)])
+@pytest.mark.parametrize("keyword", ["rng", "random_state"])
+def test_compact_retry_after_solver_allocation_failure(solver, zero_center, keyword, monkeypatch):
+    # Fail after the solver has consumed its seed, independently of GPU workspace sizes.
+    x = sparse.csr_matrix(cp.random.default_rng(42).standard_normal((73, 769), dtype=cp.float32))
+    make_rng = np.random.RandomState if keyword == "random_state" else np.random.default_rng
+    rng, reference_rng = make_rng(42), make_rng(42)
+    kwargs = {"n_comps": 4, "svd_solver": solver, "zero_center": zero_center, "return_info": True}
+    variance = _sparse_svd_pca._explained_variance
+    buffers = []
 
-    def observe(self, x):
-        seen.append(x.indices.dtype)
-        init(self, x)
+    def fail_once(*args):
+        if not buffers:
+            buffers.append(weakref.ref(args[-1]))
+            raise MemoryError("solver workspace exhausted")
+        # Neither the traceback nor a partially fitted model may retain the failed attempt.
+        assert buffers[0]() is None
+        return variance(*args)
 
-    monkeypatch.setattr(_CSRAdjoint, "__init__", observe)
-    rng = np.random.default_rng(42)
-    data = cp.asarray(rng.standard_normal(37 * 16, dtype=np.float32))
-    cols = cp.arange(16, dtype=index_dtype)
-    indices = cp.tile(cols[::-1] if descending else cols, 37)
-    ptr = cp.arange(38, dtype=index_dtype) * 16
-    x = sparse.csr_matrix((data, indices, ptr), shape=(37, 16))
-    x.indices, x.indptr = indices, ptr
-    original = x.data, x.indices, x.indptr
-    before = tuple(a.get() for a in original)
-    kwargs = {"n_comps": 4, "svd_solver": solver, "rng": 42, "return_info": True}
-    actual = rsc.pp.pca(x, zero_center=zero_center, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(_sparse_svd_pca, "_explained_variance", fail_once)
+        actual = rsc.pp.pca(x, **kwargs, **{keyword: rng})
     monkeypatch.setattr(_sparse_svd_pca, "_compact_csr", lambda x: x)
-    expected = rsc.pp.pca(x, zero_center=zero_center, **kwargs)
-    assert seen == [cp.uint16, index_dtype]
+    expected = rsc.pp.pca(x, **kwargs, **{keyword: reference_rng})
     for result, reference in zip(actual, expected, strict=True):
         cp.testing.assert_array_equal(result, reference)
-    for current, source, values in zip((x.data, x.indices, x.indptr), original, before, strict=True):
-        assert current is source
-        np.testing.assert_array_equal(current.get(), values, strict=True)
+    np.testing.assert_array_equal(rng.random(8), reference_rng.random(8))
 
 
 @pytest.mark.parametrize("solver", ["lanczos", "randomized"])
-def test_long_row_auto_compaction(solver, monkeypatch):
-    seen = []
-    init = _CSRAdjoint.__init__
-
-    def observe(self, x):
-        init(self, x)
-        seen.append(self.columns.dtype)
-
-    monkeypatch.setattr(_CSRAdjoint, "__init__", observe)
-    x = sparse.csr_matrix(cp.random.default_rng(42).standard_normal((73, 769), dtype=cp.float32))
-    kwargs = {"n_comps": 17, "svd_solver": solver, "rng": 42, "return_info": True}
+@pytest.mark.parametrize("width", [16, 769, 8192])
+def test_compact_device_pca(solver, width, monkeypatch):
+    # Include a long sparse row that also qualifies for the column index.
+    density = 0.08 if width == 8192 else 1.0
+    x = sparse.csr_matrix(scipy_sparse.random(257, width, density=density, format="csr", random_state=42))
+    if width == 16:
+        x.indices = width - 1 - x.indices
+        x.has_sorted_indices = False
+    original = x.data, x.indices, x.indptr
+    before = [a.get() for a in original]
+    kwargs = {"n_comps": 8, "svd_solver": solver, "rng": 42, "return_info": True}
     compact = rsc.pp.pca(x, **kwargs)
     monkeypatch.setattr(_sparse_svd_pca, "_compact_csr", lambda x: x)
-    original = rsc.pp.pca(x, **kwargs)
-    assert seen == [cp.uint8, x.indices.dtype]
-    for result, reference in zip(compact, original, strict=True):
-        cp.testing.assert_array_equal(result, reference)
+    expected = rsc.pp.pca(x, **kwargs)
+    for result, reference in zip(compact, expected, strict=True):
+        assert result.get().tobytes() == reference.get().tobytes()
+    for current, source, values in zip((x.data, x.indices, x.indptr), original, before, strict=True):
+        assert current is source
+        cp.testing.assert_array_equal(current, values)
 
 
-@pytest.mark.parametrize(("width", "descending"), [(2048, False), (65535, True)])
-def test_tiled_column_boundaries(width, descending):
-    # Include an empty row, gaps spanning several tiles, full tiles, and
-    # every possible high byte including the maximum 16-bit row length.
-    rng = np.random.default_rng(42)
-    rows = [np.arange(width), np.array([], dtype=int), np.array([0, 255, 256, 511, width - 1]), np.array([513])]
-    columns = np.concatenate([r[::-1] if descending else r for r in rows])
-    ptr = cp.asarray(np.cumsum([0, *map(len, rows)]), dtype=cp.int64)
-    data = cp.asarray(rng.standard_normal(len(columns)))
-    ids = cp.asarray(columns, dtype=cp.int64)
-    x = sparse.csr_matrix((data, ids, ptr), shape=(len(rows), width))
-    x.indices, x.indptr = ids, ptr
-    prepared, reverse = _prepare_csr(x)
-    assert reverse == descending
-    n_bounds = (width - 1) // 256
-    required = x.nnz + 2 * len(rows) * n_bounds
-    view = _csr_canonical._compact_csr(prepared)
-    assert view.indices is prepared.indices and view.data is prepared.data
-    assert view.low.nbytes + view.bounds.nbytes == required
-    np.testing.assert_array_equal(view.low.get(), prepared.indices.get() % 256)
-    targets = np.arange(1, n_bounds + 1) * 256
-    expected = np.stack([np.searchsorted(r, targets) for r in rows], axis=1)
-    np.testing.assert_array_equal(view.bounds.get(), expected[:, ::-1] if reverse else expected)
+@pytest.mark.parametrize(("width", "long_rows"), [(65535, False), (2048, True), (65535, True)])
+@pytest.mark.parametrize("ptr_dtype", [cp.int32, cp.int64])
+def test_compact_column_boundaries(width, long_rows, ptr_dtype, monkeypatch):
+    from rapids_singlecell.preprocessing._sparse_pca import _csr_column_index
 
-    actual = mean_centered_operator(view, adjoint=_CSRAdjoint(view), rows_reversed=reverse)
-    original = mean_centered_operator(x)
-    for op, ref in ((actual, original), (actual.H, original.H)):
-        for shape in [(), (3,), (33,)]:
-            v = cp.asarray(rng.standard_normal((op.shape[1], *shape)))
-            cp.testing.assert_array_equal(op @ v, ref @ v)
-    np.testing.assert_array_equal(x.indices.get(), columns)
+    # Exercise high unsigned IDs, full tiles, skipped tiles and an empty row.
+    monkeypatch.setattr(_csr_column_index, "_INDEX_BYTES", 0)
+    first = np.arange(width) if long_rows else np.array([0, 32767, 32768, 65534])
+    rows = [first, np.array([], dtype=int), np.array([0, 255, 256, 511, width - 1]), np.array([513])]
+    columns = np.concatenate(rows)
+    data = np.random.default_rng(42).standard_normal(len(columns))
+    host = scipy_sparse.csr_matrix((data, columns, np.cumsum([0, *map(len, rows)])), shape=(len(rows), width))
+    x = sparse.csr_matrix(host)
+    x.indptr = x.indptr.astype(ptr_dtype)
+    view = _csr_canonical._compact_csr(x)
+    assert view.indptr is x.indptr and view.data is x.data
+    if long_rows:
+        targets = np.arange(256, width, 256)
+        assert view.low.nbytes + view.bounds.nbytes == x.nnz + 2 * len(rows) * targets.size
+        np.testing.assert_array_equal(view.bounds.get(), np.stack([np.searchsorted(r, targets) for r in rows], axis=1))
+    else:
+        assert view.indices.dtype == cp.uint16
+    _check_products(mean_centered_operator(view, adjoint=_CSRAdjoint(view)), host, (1, 3, 33))
 
 
 @pytest.mark.parametrize("index_dtype", [cp.int32, cp.int64])
 @pytest.mark.parametrize("width", [8, 2050])
-def test_descending_csr_views(index_dtype, width, monkeypatch):
-    def reject(*args, **kwargs):
-        pytest.fail("Strictly descending rows should not need a sort")
-
-    monkeypatch.setattr(_csr_canonical, "_sorted_csr", reject)
+def test_descending_csr_views(index_dtype, width):
     ptr = cp.asarray([0, 0, width, width + 1, width + 3], dtype=cp.int64)
     cols = cp.concatenate((cp.arange(width - 1, -1, -1), cp.asarray([0, 2, 1]))).astype(index_dtype)
     data = cp.arange(width + 3, dtype=cp.float64)
     x = sparse.csr_matrix((data, cols, ptr), shape=(4, width))
     x.indptr, x.indices = ptr, cols
-    view, reversed_rows = _prepare_csr(x)
+    # CuPy can retain a cached canonical flag until the public getter runs.
+    x.has_canonical_format = True
+    x.has_sorted_indices = False
+    view, reversed_rows = _prepare_svd_csr(x)
     assert reversed_rows and view.has_canonical_format
     assert view.data[::-1].data.ptr == x.data.data.ptr
     assert view.indices[::-1].data.ptr == x.indices.data.ptr
     np.testing.assert_array_equal(view.indptr.get(), [0, 2, 3, width + 3, width + 3])
     assert x.indices.dtype == index_dtype
     np.testing.assert_array_equal(x.indices[:width].get(), np.arange(width)[::-1])
-    # Compare both products against the logical rows, including an empty row.
-    dense = np.zeros(x.shape)
-    dense[1] = np.arange(width)[::-1]
-    dense[2, 0] = width
-    dense[3, [2, 1]] = [width + 1, width + 2]
-    op = mean_centered_operator(x, cp.asarray(dense.mean(axis=0)))
-    centered = dense - dense.mean(axis=0)
-    for k in (1, 24):
-        right = cp.arange(width * k, dtype=cp.float64).reshape(width, k)
-        left = cp.arange(4 * k, dtype=cp.float64).reshape(4, k)
-        np.testing.assert_allclose((op @ right).get(), centered @ right.get())
-        np.testing.assert_allclose((op.H @ left).get(), centered.T @ left.get())
+    dense = scipy_sparse.csr_matrix((data.get(), cols.get(), ptr.get()), shape=x.shape).toarray()
+    mean = dense.mean(axis=0)
+    _check_products(mean_centered_operator(x, cp.asarray(mean)), dense - mean, (1, 24))
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -281,25 +228,13 @@ def test_descending_long_csr_products(dtype, compact):
     cols = cp.asarray(host.shape[1] - 1 - host.indices)
     x = sparse.csr_matrix((cp.asarray(host.data), cols, cp.asarray(host.indptr)), shape=host.shape)
     reference = host.astype(np.float64)[:, ::-1]
-    view, reversed_rows = _prepare_csr(x)
+    view, reversed_rows = _prepare_svd_csr(x)
     assert reversed_rows
-    adjoint = _CSRAdjoint(view)
     if compact:
         view = _csr_canonical._compact_csr(view)
-        adjoint = _CSRAdjoint(view)
-        assert adjoint.bounds is view.bounds
-    assert adjoint.index is None and adjoint.interval == (256 if compact else 1024)
+    adjoint = _CSRAdjoint(view)
     op = mean_centered_operator(view, adjoint=adjoint, rows_reversed=reversed_rows)
-    tol = max(1e-12, 64 * np.finfo(dtype).eps)
-    for product, expected in ((op, reference), (op.H, reference.T)):
-        for tail in ((), (60,)):
-            rhs = cp.asarray(rng.standard_normal((product.shape[1], *tail), dtype=dtype))
-            # The adjoint reverses its input internally to match the physical rows.
-            if product is op:
-                rhs = rhs[::-1]
-            result = (product @ rhs).get()
-            np.testing.assert_allclose(result, expected @ rhs.get(), rtol=tol, atol=tol)
-            assert result.tobytes() == (product @ rhs).get().tobytes()
+    _check_products(op, reference, (1, 60))
 
     mean, energy = adjoint.centered_stats(reference_row=view.shape[0] - 1)
     expected_mean = np.asarray(reference.mean(axis=0)).ravel()
@@ -318,10 +253,9 @@ def test_descending_pca_projections(solver, zero_center):
     dense = rng.normal(size=(27, 8))
     if zero_center:
         dense[:, 0] = 1e16 + 2 * (np.arange(len(dense)) % 2)
-    cols = cp.tile(cp.arange(7, -1, -1, dtype=cp.int32), len(dense))
-    ptr = cp.arange(len(dense) + 1, dtype=cp.int32) * 8
-    values = cp.asarray(dense[:, ::-1].copy().ravel())
-    x = sparse.csr_matrix((values, cols, ptr), shape=dense.shape)
+    x = sparse.csr_matrix(cp.asarray(dense[:, ::-1]))
+    x.indices = 7 - x.indices
+    x.has_sorted_indices = False
     model = PCA_sparse_svd(4, svd_solver=solver, zero_center=zero_center, rng=42)
     scores = model.fit_transform(x)
     centered = dense - dense[0] if zero_center else dense
@@ -333,39 +267,23 @@ def test_descending_pca_projections(solver, zero_center):
     np.testing.assert_array_equal(x.indices.get(), np.tile(np.arange(7, -1, -1), len(dense)))
 
 
-@pytest.mark.parametrize("width", [1, 128, 513, 2048])
-def test_unsorted_csr_workspace(width, monkeypatch, cupy_pool):
-    def reject(*args, **kwargs):
-        pytest.fail("Short CSR rows should sort on chip")
-
-    monkeypatch.setattr(cp, "lexsort", reject)
-    monkeypatch.setattr(sparse.csr_matrix, "tocoo", reject)
-    rows = 256
-    data = cp.arange(rows * width, dtype=cp.float32)
-    cols = cp.tile(cp.arange(width, 0, -1, dtype=cp.int32), rows)
+def test_unsorted_row_workspace(cupy_pool):
+    # No room for a global permutation in addition to the sorted data and IDs.
+    rows, width = 512, 2048
+    cols = cp.tile(cp.roll(cp.arange(width, dtype=cp.int32), 1), rows)
     ptr = cp.arange(rows + 1, dtype=cp.int32) * width
-    x = sparse.csr_matrix((data, cols, ptr), shape=(rows, width + 1))
+    x = sparse.csr_matrix((cols.astype(cp.float32), cols, ptr), shape=(rows, width))
     before = cupy_pool.total_bytes()
-    result = _canonical_csr(x)
-    # Allow output buffers and small row metadata, but no global COO or permutation arrays.
-    assert cupy_pool.total_bytes() - before <= data.nbytes + cols.nbytes + (1 << 20)
-    if width == 1:
-        assert result is x
-    assert result.has_canonical_format
-    np.testing.assert_array_equal(
-        result.indices.get().reshape(rows, width), np.tile(np.arange(1, width + 1), (rows, 1))
-    )
-    np.testing.assert_array_equal(
-        result.data.get().reshape(rows, width), np.arange(rows * width).reshape(rows, width)[:, ::-1]
-    )
-    np.testing.assert_array_equal(x.data.get(), np.arange(rows * width))
-    np.testing.assert_array_equal(x.indices.get().reshape(rows, width), np.tile(np.arange(width, 0, -1), (rows, 1)))
+    result, _ = _prepare_svd_csr(x)
+    assert cupy_pool.total_bytes() - before <= x.data.nbytes + cols.nbytes + (1 << 20)
+    cp.testing.assert_array_equal(result.indices, cp.tile(cp.arange(width), rows))
+    cp.testing.assert_array_equal(result.data, result.indices)
 
 
 @pytest.mark.parametrize("offset", [0, 2**31])
 @pytest.mark.parametrize("width", [64, 2048, 2050])
 def test_stable_csr_duplicates(width, offset, monkeypatch):
-    monkeypatch.setattr(_csr_canonical, "_BATCH_NNZ", 256)
+    monkeypatch.setattr(_helper, "_CSR_SORT_BATCH_NNZ", 256)
     # Empty rows, a duplicate run spanning warps and two rows spanning several batch targets.
     cols = cp.asarray([2] * (width - 4) + [1, 2, 1, 2], dtype=cp.int64) + offset
     values = cp.zeros(width, dtype=cp.complex64)
@@ -374,9 +292,12 @@ def test_stable_csr_duplicates(width, offset, monkeypatch):
     ptr = cp.asarray([0, 0, width, width, 2 * width, 2 * width], dtype=cp.int64)
     x = sparse.csr_matrix((cp.tile(values, 2), cp.tile(cols, 2), ptr), shape=(5, offset + 3))
     x.indptr = ptr  # Cover mixed index widths when CuPy downcasts small columns.
-    result = _canonical_csr(x)
+    with patch.object(cp, "lexsort", wraps=cp.lexsort) as sort:
+        result, _ = _prepare_svd_csr(x)
+    # The two oversized rows must not need one global permutation.
+    assert max(call.args[0].shape[1] for call in sort.call_args_list) <= max(width, 256)
     assert result.has_canonical_format
-    assert result.indices.dtype == result.indptr.dtype == cp.int64
+    assert result.indices.dtype == x.indices.dtype and result.indptr.dtype == cp.int64
     np.testing.assert_array_equal(result.indptr.get(), [0, 0, 2, 2, 4, 4])
     np.testing.assert_array_equal(result.indices.get(), np.array([1, 2, 1, 2]) + offset)
     np.testing.assert_array_equal(result.data.get(), [0, 1, 0, 1])
@@ -384,12 +305,74 @@ def test_stable_csr_duplicates(width, offset, monkeypatch):
     np.testing.assert_array_equal(x.data.get(), np.tile(values.get(), 2))
 
 
+@pytest.mark.parametrize("fmt", ["coo", "csc"])
+def test_uncentered_non_csr(fmt):
+    dense = cp.arange(1, 21, dtype=cp.float64).reshape(5, 4)
+    if fmt == "coo":
+        rows, cols = cp.indices(dense.shape).reshape(2, -1)
+        x = sparse.coo_matrix((dense[:, ::-1].ravel(), (rows, 3 - cols)), shape=dense.shape)
+    else:
+        x = sparse.csc_matrix(dense)
+        x.indptr = x.indptr.astype(cp.int64)
+    model = PCA_sparse_svd(2, zero_center=False, rng=42)
+    scores = model.fit_transform(x)
+    cp.testing.assert_allclose(scores, dense @ model.components_.T, atol=1e-12)
+
+
 def test_stable_coo_duplicates():
     rows = cp.array([2, 0, 2, 2])
     cols = cp.array([1, 0, 1, 1])
     data = cp.array([2**60, 3, -(2**60), 1], dtype=cp.float64)
     x = sparse.coo_matrix((data, (rows, cols)), shape=(4, 3))
-    result = _canonical_csr(x)
+    result, _ = _prepare_svd_csr(x)
     np.testing.assert_array_equal(result.indptr.get(), [0, 1, 1, 2, 2])
     np.testing.assert_array_equal(result.indices.get(), [0, 1])
     np.testing.assert_array_equal(result.data.get(), [3, 1])
+
+
+@pytest.mark.parametrize("solver", ["lanczos", "randomized"])
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("index_dtype", [cp.int32, cp.int64])
+def test_large_block_pca_reuses_csr(monkeypatch, solver, descending, index_dtype):
+    from rapids_singlecell.preprocessing._sparse_pca import _svd_lanczos
+
+    def reject(*args, **kwargs):
+        pytest.fail("Wide PCA should use the existing CSR buffers throughout the sweep")
+
+    # Separate the leading singular values from a full-rank tail so the
+    # block method converges without a scalar restart.
+    dense = np.random.default_rng(42).standard_normal((768, 1024)).astype(np.float32)
+    dense[:, :40] *= np.linspace(80, 8, 40)
+    x = sparse.csr_matrix(cp.asarray(dense))
+    if descending:
+        x.indices = x.indices.reshape(dense.shape)[:, ::-1].copy().ravel()
+        x.data = x.data.reshape(dense.shape)[:, ::-1].copy().ravel()
+        x.has_sorted_indices = False
+        x.has_canonical_format = False
+    x.indices = x.indices.astype(index_dtype)
+    x.indptr = x.indptr.astype(index_dtype)
+    buffers = x.data, x.indices, x.indptr
+    before = [a.get() for a in buffers]
+    kwargs = {"n_comps": 32, "svd_solver": solver, "rng": 42, "return_info": True}
+    with monkeypatch.context() as patch:
+        patch.setattr(_sparse_svd_pca, "_LARGE_MATRIX_ROWS", 512)
+        patch.setattr(_sparse_svd_pca, "_compact_csr", reject)
+        patch.setattr(_svd_lanczos, "_lanczos_bidiag", reject)
+        actual = rsc.pp.pca(x, **kwargs)
+        repeated = rsc.pp.pca(x, **kwargs)
+
+    for current, original, values in zip((x.data, x.indices, x.indptr), buffers, before, strict=True):
+        assert current is original
+        cp.testing.assert_array_equal(current, values)
+    for a, b in zip(actual, repeated, strict=True):
+        assert a.get().tobytes() == b.get().tobytes()
+    if solver == "randomized":
+        for a, b in zip(actual, rsc.pp.pca(x, **kwargs), strict=True):
+            assert a.get().tobytes() == b.get().tobytes()
+    else:
+        scores, components, _, variance = (a.get() for a in actual)
+        centered = dense.astype(np.float64) - dense.mean(axis=0, dtype=np.float64)
+        reference = np.linalg.svd(centered, compute_uv=False)[:32]
+        np.testing.assert_allclose(variance, reference**2 / (len(dense) - 1), rtol=2e-5)
+        np.testing.assert_allclose(components @ components.T, np.eye(32), atol=2e-5)
+        np.testing.assert_allclose(scores, centered @ components.T, rtol=1e-5, atol=1e-4)
