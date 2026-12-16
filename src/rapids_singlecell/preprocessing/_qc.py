@@ -115,8 +115,10 @@ def calculate_qc_metrics(
     _check_gpu_X(X, allow_dask=True)
 
     sums_cells, sums_genes, genes_per_cell, cells_per_gene = _basic_qc(X)
-    var = pd.DataFrame(index=adata.var_names)
-    obs = pd.DataFrame(index=adata.obs_names)
+    # Build each frame once. The arrays returned by asnumpy already
+    # own their host storage, so pandas can use them without copying.
+    var = {}
+    obs = {}
     var[f"n_cells_by_{expr_type}"] = cp.asnumpy(cells_per_gene)
     var[f"total_{expr_type}"] = cp.asnumpy(sums_genes)
     mean_array = sums_genes / adata.n_obs
@@ -143,13 +145,16 @@ def calculate_qc_metrics(
             if log1p:
                 obs[f"log1p_total_{expr_type}_{qc_var}"] = cp.asnumpy(cp.log1p(sums_cells_sub))
 
-    vals = QcMetricsResult(obs, var)
+    vals = QcMetricsResult(
+        pd.DataFrame(obs, index=adata.obs_names, copy=False),
+        pd.DataFrame(var, index=adata.var_names, copy=False),
+    )
     out = resolve_default(out)
     if out is True:
         return vals
     if out is False:
-        adata.obs[obs.columns] = obs
-        adata.var[var.columns] = var
+        adata.obs[vals.obs.columns] = vals.obs
+        adata.var[vals.var.columns] = vals.var
         return None
     _, dests = _out_dests(
         out,
