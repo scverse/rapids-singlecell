@@ -46,6 +46,52 @@ constexpr int BLOCK_SIZE_DENSE = 256;
                 "provided");                                                 \
     }
 
+// Only borrow empty planes for exact accumulation. An additive caller may
+// supply existing values, in which case we leave them untouched.
+template <typename IdxT, int MASK>
+bool try_wide_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<float, MASK> op,
+                   int rows, int cols, long long nnz, MinorRows labels,
+                   bool& reset, cudaStream_t stream) {
+    RmmScratchPool pool;
+    int *cursor, *offsets, *order, *invalid;
+    pool.alloc_all(cursor, labels.count, offsets, labels.count + 1, order, rows,
+                   invalid, 1);
+    nb::gil_scoped_release release;
+    MinorSync guard{stream};
+    const size_t size = size_t(cols) * labels.count;
+    cuda_check(cudaMemsetAsync(invalid, 0, sizeof(int), stream),
+               "clear group status");
+    const auto failed = [&]() {
+        int status;
+        cuda_check(cudaMemcpyAsync(&status, invalid, sizeof(int),
+                                   cudaMemcpyDeviceToHost, stream),
+                   "read group status");
+        guard.finish();
+        return status != 0;
+    };
+    if (!reset) {
+        check_aggr_kernel<<<strided_grid(size, 256), 256, 0, stream>>>(
+            ptr, 0, op, 0, size, invalid);
+        CUDA_CHECK_LAST_ERROR(check_aggr_kernel);
+        if (failed()) return false;
+        // A retry can safely discard every speculative update.
+        reset = true;
+        guard.pending = true;
+    }
+    const auto groups =
+        group_rows(labels.groups, labels.mask, rows, labels.count, cursor,
+                   offsets, order, stream);
+    wide_aggr_kernel<<<rows, BLOCK_SIZE_SPARSE, 0, stream>>>(
+        ptr, idx, op, labels.groups, groups, cols, nnz, invalid);
+    CUDA_CHECK_LAST_ERROR(wide_aggr_kernel);
+    if constexpr (MASK & AGGR_SQSUM) {
+        finish_wide_squares<<<strided_grid(size, 256), 256, 0, stream>>>(
+            op.data, op.out_sum, op.out_sqsum, size);
+        CUDA_CHECK_LAST_ERROR(finish_wide_squares);
+    }
+    return !failed();
+}
+
 // CSC has one contiguous segment per gene. CSR uses the grouped minor axis.
 template <typename T, typename IdxT, int MASK>
 static inline void launch_sparse_aggr(
@@ -57,21 +103,36 @@ static inline void launch_sparse_aggr(
     AggrOp<T, MASK> op{data, out_sum, out_count, out_sqsum};
     const size_t size = n_genes * n_groups;
     const MinorRows labels{is_csc ? nullptr : cats, mask, n_groups};
-    const AggrMode mode =
-        !nnz || !n_cells || (is_csc && MASK != AGGR_SUM && MASK != AGGR_COUNT)
-            ? AggrMode::general
-            : aggr_mode(indptr, is_csc ? n_genes : n_cells, op, nnz, size,
-                        n_genes, reset, index, labels, stream);
-    // Initialize new planes after the range check, so the host need not
-    // wait for a potentially large output clear to read the status flag.
-    if (reset) {
+    const auto clear = [&]() {
         for (auto* plane : {out_sum, out_count, out_sqsum}) {
             if (plane)
                 cuda_check(
                     cudaMemsetAsync(plane, 0, size * sizeof(double), stream),
                     "clear sparse output");
         }
+    };
+    // Bound the row permutation to 8 MiB and the serial prefix to 8192
+    // groups. Skip mostly empty outputs. A failed attempt uses the same
+    // dispatch and output reset as any other sparse reduction.
+    if constexpr (std::is_same_v<T, float> && (MASK & AGGR_SUM)) {
+        const bool wide = size > (1u << 21);
+        const bool high_occupancy =
+            MASK == AGGR_SUM && nnz >= (1 << 20) && size <= size_t(nnz) / 32;
+        if (!is_csc && n_cells && n_cells <= (1u << 21) && n_groups <= 8192 &&
+            (wide || high_occupancy) && size <= INT_MAX &&
+            size <= size_t(nnz)) {
+            if (reset) clear();
+            if (try_wide_aggr(indptr, index, op, (int)n_cells, (int)n_genes,
+                              nnz, labels, reset, stream))
+                return;
+        }
     }
+    const AggrMode mode =
+        !nnz || !n_cells || (is_csc && MASK != AGGR_SUM && MASK != AGGR_COUNT)
+            ? AggrMode::general
+            : aggr_mode(indptr, is_csc ? n_genes : n_cells, op, nnz, size,
+                        n_genes, reset, index, labels, stream);
+    if (reset) clear();
     if (!n_cells || !nnz) return;
     if (mode == AggrMode::grouped) {
         grouped_sum_kernel<<<n_groups, 1024, 0, stream>>>(

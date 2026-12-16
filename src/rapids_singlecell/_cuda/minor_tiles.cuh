@@ -361,8 +361,10 @@ bool packed_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
                   long long nnz, cudaStream_t stream, MinorRows labels) {
     const size_t size = size_t(cols) * labels.count;
     // Bound workspace for large and mostly empty group-by-gene matrices.
-    // The auxiliary count cannot overflow with at most INT_MAX entries.
-    if (size > (1u << 21) || nnz > INT_MAX || size > 4 * size_t(nnz))
+    // Non-grouped totals use checked unsigned lanes. A 64-bit CSR offset
+    // does not imply a large count in any one column.
+    constexpr long long max_entries = Grouped ? INT_MAX : UINT_MAX;
+    if (size > (1u << 21) || nnz > max_entries || size > 4 * size_t(nnz))
         return false;
     RmmScratchPool pool;
     // Two packed whole parts, negative magnitudes, one or two remainders

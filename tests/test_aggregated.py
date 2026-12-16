@@ -107,6 +107,40 @@ def test_single_key_group_metadata(preset):
     cp.testing.assert_array_equal(result.layers["mean"], cp.array([[4], [3]]))
 
 
+@pytest.mark.parametrize("preset", [rsc.Preset.ScanpyV1, rsc.Preset.ScanpyV2Preview])
+def test_multi_key_group_metadata(preset):
+    adata = ad.AnnData(cp.arange(1, 8, dtype=cp.float32).reshape(-1, 1))
+    adata.obs["a"] = pd.Categorical(["x", "y", "x", "y", None, "y", "x"], categories=["y", "z", "x"], ordered=True)
+    adata.obs["b"] = [2, 1, 2, 2, 2, 1, 1]
+    adata.obs["c"] = pd.Categorical(["u", "v", "u", "v", "v", "v", None])
+    adata.obs["keep"] = [True, False, True, False, True, True, True]
+    with rsc.settings.override(preset=preset):
+        result = rsc.get.aggregate(adata, by=["a", "b", "c"], func="sum", mask="keep")
+    expected = pd.DataFrame(
+        {
+            "a": pd.Categorical(["y", "y", "x"], categories=["y", "x"]),
+            "b": pd.Categorical([1, 2, 2]),
+            "c": pd.Categorical(["v", "v", "u"]),
+        },
+        index=["y_1_v", "y_2_v", "x_2_u"],
+    )
+    if preset is rsc.Preset.ScanpyV2Preview:
+        expected["n_obs_aggregated"] = [1, 0, 2]
+    pd.testing.assert_frame_equal(result.obs, expected)
+    cp.testing.assert_array_equal(result.layers["sum"], cp.array([[6], [0], [4]]))
+
+
+def test_observed_labels_only():
+    # The Cartesian product of these labels would exceed even a 64-bit index.
+    keys = [f"key{i}" for i in range(10)]
+    adata = ad.AnnData(cp.arange(100, dtype=cp.float32).reshape(-1, 1))
+    for key in keys:
+        adata.obs[key] = pd.Categorical(range(100))
+    result = rsc.get.aggregate(adata, by=keys, func="sum")
+    assert result.obs_names.tolist() == ["_".join([str(i)] * len(keys)) for i in range(100)]
+    cp.testing.assert_array_equal(result.layers["sum"], adata.X)
+
+
 @pytest.mark.parametrize("storage", [cp_sparse.csr_matrix, cp_sparse.csc_matrix])
 def test_aggregate_strided_sparse_fp64(storage):
     # The two values coincide if converting the offsets also downcasts the data.

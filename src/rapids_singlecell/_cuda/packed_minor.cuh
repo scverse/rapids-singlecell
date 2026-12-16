@@ -61,7 +61,10 @@ struct PackedMinor {
                             unsigned& high, bool& nonzero) const {
         const auto v = op.value(q, col);
         const auto x = static_cast<decltype(v)>(minor_summand(op, v));
-        if (!(x >= -65535 && x <= 65535)) return false;
+        // Only a square needs to fit the 32-bit upper lane. QC can accept
+        // larger counts directly, subject to the same checked additions.
+        constexpr int limit = Op::squares ? 65535 : (1 << 24);
+        if (!(x >= -65535 && x <= limit)) return false;
         const int integer = int(x);
         nonzero = v != 0;
         value = integer;
@@ -105,7 +108,9 @@ struct PackedMinor {
         if constexpr (extra)
             if (count) atomicAdd(counts + key, count);
         const PackedSum next = prev + addend;
-        if (next < prev || unsigned(next) < unsigned(prev))
+        // Count outputs are signed even when the CSR has 64-bit offsets.
+        const bool count_overflow = Op::counts && !Op::squares && (next >> 63);
+        if (count_overflow || next < prev || unsigned(next) < unsigned(prev))
             atomicExch(invalid, 1);
     }
     __device__ void flush_col(const char* pad, int group, int col,

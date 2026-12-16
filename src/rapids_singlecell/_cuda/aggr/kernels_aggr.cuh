@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 #include "../minor_tiles.cuh"
+#include "../wide_moments.cuh"
 
 // Compile-time selector for which raw accumulators a kernel writes. Combined as
 // a bitmask so each kernel instantiation emits only the atomicAdds (and only
@@ -81,6 +82,72 @@ __global__ void __launch_bounds__(1024)
     }
 }
 
+// A strictly ordered row contributes at most once to each column. With
+// fewer than 2^16 rows per group and scaled values in [0, 2^31], each sum
+// is below 2^47 and the sum of squares is below 2^78. Use the high 16 bits
+// of the sum for carries from the low 64 bits of the sum of squares.
+template <typename IdxT, int MASK>
+__global__ void wide_aggr_kernel(const IdxT* ptr, const IdxT* idx,
+                                 AggrOp<float, MASK> op, const int* cats,
+                                 RowGroups groups, int cols, long long nnz,
+                                 int* invalid) {
+    if (blockIdx.x >= groups.offsets[groups.count]) return;
+    const int row = groups.order[blockIdx.x];
+    const int g = cats[row];
+    const long long start = ptr[row], end = ptr[row + 1];
+    if (start < 0 || start >= end || end > nnz) return;
+    if constexpr (MASK & AGGR_SQSUM) {
+        if (groups.offsets[g + 1] - groups.offsets[g] >= (1 << 16)) {
+            if (!threadIdx.x) atomicExch(invalid, 1);
+            return;
+        }
+    }
+    const size_t base = size_t(g) * cols;
+    const bool asc = idx[start] < idx[end - 1];
+    const float scale = moment_scale(op.data[0]);
+    bool bad = false;
+    for (long long p = start + threadIdx.x; p < end; p += blockDim.x) {
+        const IdxT col = idx[p];
+        const float v = op.data[p];
+        const float x = v * scale;
+        if (col < 0 || col >= cols ||
+            !(x >= 0 && x <= 0x1p31f && x == truncf(x))) {
+            bad = true;
+            continue;
+        }
+        if (p > start && (asc ? idx[p - 1] >= col : idx[p - 1] <= col))
+            bad = true;
+        const size_t k = base + col;
+        if constexpr (MASK & AGGR_SQSUM) {
+            auto* sums = reinterpret_cast<PackedSum*>(op.out_sum);
+            auto* squares = reinterpret_cast<PackedSum*>(op.out_sqsum);
+            const PackedSum j = __float2uint_rz(x);
+            const PackedSum sq = j * j;
+            atomicAdd(sums + k, j);
+            const PackedSum prev = atomicAdd(squares + k, sq);
+            if (prev + sq < prev) atomicAdd(sums + k, 1ull << 48);
+        } else {
+            // Even 2^21 rows in one group need at most 53 bits.
+            atomicAdd(op.out_sum + k, double(v));
+        }
+        if constexpr (MASK & AGGR_COUNT)
+            if (v != 0.f) atomicAdd(op.out_count + k, 1.);
+    }
+    if (__any_sync(0xffffffffu, bad) && threadIdx.x % 32 == 0)
+        atomicExch(invalid, 1);
+}
+
+static __global__ void finish_wide_squares(const float* data, double* sums,
+                                           double* squares, size_t size) {
+    const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k >= size) return;
+    const double unit = moment_scale(data[0]) == 1.f ? 1. : 0x1p-27;
+    const PackedSum packed = __double_as_longlong(sums[k]);
+    const PackedSum low = __double_as_longlong(squares[k]);
+    sums[k] = double(packed & ((1ull << 48) - 1)) * unit;
+    squares[k] = wide_square(low, packed >> 48) * (unit * unit);
+}
+
 // Atomic double additions are order-independent if every partial sum is
 // exact. With <= 2^24 contributions, integers up to 2^14 and their squares
 // fit in 53 bits. Sums of multiples of 2^-25 with |x| <= 16 also fit.
@@ -101,12 +168,11 @@ __global__ void check_aggr_kernel(const IdxT* ptr, size_t rows,
     if (i < rows && ptr[i] > ptr[i + 1]) bad = 3;
     if (i < size) {
         if constexpr (MASK & AGGR_SUM)
-            if (op.out_sum[i] != 0.) bad = 3;
-        if constexpr (MASK & AGGR_SQSUM) {
+            if (__double_as_longlong(op.out_sum[i]) != 0) bad = 3;
+        if constexpr (MASK & AGGR_SQSUM)
             if (__double_as_longlong(op.out_sqsum[i]) != 0) bad = 3;
-            if constexpr (MASK & AGGR_COUNT)
-                if (op.out_count[i] != 0.) bad = 3;
-        }
+        if constexpr (MASK & AGGR_COUNT)
+            if (__double_as_longlong(op.out_count[i]) != 0) bad = 3;
     }
     const unsigned integer = __ballot_sync(0xffffffffu, bad & 1);
     const unsigned fixed = __ballot_sync(0xffffffffu, bad & 2);

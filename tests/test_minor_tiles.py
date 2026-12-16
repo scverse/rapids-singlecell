@@ -174,6 +174,111 @@ def test_qc_counts():
     np.testing.assert_array_equal(counts, np.bincount(idx, data > 0, minlength=N_COLS))
 
 
+def test_round_wide_square_once():
+    # The low word alone rounds down at the halfway point. Its final bit
+    # changes the correctly rounded total once the high word is included.
+    n = 1 << 20
+    values = cp.zeros(n, cp.float32)
+    values[:9] = cp.array([2**31] * 6 + [32, 32, 1], cp.float32)
+    csr = cp.array([0, n], cp.int32), cp.zeros(n, cp.int32), values
+    _, squares = _mean_var(csr, n_cols=1)
+    assert squares.item() == float(6 * 2**62 + 2049)
+
+
+@pytest.mark.parametrize(("width", "outlier"), [(64, 400_001), (4, 2**23)])
+def test_large_integer_minor_totals(width, outlier):
+    # The first column exceeds 32 bits for both sums and squares. In the
+    # second case its squared sum is exactly 2**64 and must survive overflow of the low word.
+    rows = (1 << 20) // width
+    ptr = cp.arange(rows + 1, dtype=cp.int32) * width
+    idx = cp.arange(rows * width, dtype=cp.int32) % width
+    row = np.ones(width, np.float32)
+    row[:2] = outlier, 0
+    csr = ptr, idx, cp.tile(cp.asarray(row), rows)
+    sums, squares = _mean_var(csr, n_cols=width)
+    values = row.astype(np.float64)
+    np.testing.assert_array_equal(sums, rows * values)
+    np.testing.assert_array_equal(squares, rows * values**2)
+
+    def run():
+        totals, detected = cp.zeros(width, cp.float32), cp.zeros(width, cp.int32)
+        _qc_cuda.sparse_qc_csr(
+            *csr,
+            sums_cells=cp.empty(rows, cp.float32),
+            cell_ex=cp.empty(rows, cp.int32),
+            sums_genes=totals,
+            gene_ex=detected,
+            n_cells=rows,
+        )
+        return totals, detected
+
+    totals, detected = _repeat(run)
+    np.testing.assert_array_equal(totals, (rows * values).astype(np.float32))
+    np.testing.assert_array_equal(detected, rows * (values != 0))
+
+
+@pytest.mark.parametrize(
+    ("case", "mode"),
+    [
+        ("integer", "sum"),
+        ("integer", "all"),
+        ("fixed", "var"),
+        ("fixed", "all"),
+        ("integer_first", "var"),
+        ("duplicate", "var"),
+        ("negative", "var"),
+        ("nan", "all"),
+        ("add", "all"),
+        ("retry", "var"),
+    ],
+)
+def test_wide_grouped_reset(case, mode):
+    # More than 2**21 output bins, with enough entries for the wide CSR path.
+    # Group 64 stays empty. The others have enough terms for square carries.
+    rows, cols, groups, width = 4096, 32769, 65, 576
+    cats = np.arange(rows, dtype=np.int32) % (groups - 1)
+    idx = np.tile(np.arange(width, dtype=np.int32), rows)
+    values = np.random.default_rng(792).integers(128, size=idx.size).astype(np.float32)
+    if case == "integer":
+        values[-1] = 400_001
+    else:
+        values /= 8
+        values[0] = 1 if case == "integer_first" else 0.0625 + 2**-27
+        if case == "duplicate":
+            idx[-1] = idx[-2]
+        elif case in {"negative", "retry"}:
+            values[-1] = -0.5
+        elif case == "nan":
+            values[-1] = np.nan
+
+    ptr = cp.arange(rows + 1, dtype=cp.int32) * width
+    indices, data, codes = map(cp.asarray, (idx, values, cats))
+
+    weights = {"out_sum": values}
+    if mode != "sum":
+        weights["out_sqsum"] = values.astype(np.float64) ** 2
+    if mode == "all":
+        weights["out_count"] = values != 0
+
+    reset = case not in {"add", "retry"}
+
+    def run():
+        outputs = {key: cp.full((groups, cols), 3.0 if reset else 0.0) for key in weights}
+        if case == "add":
+            outputs["out_count"][0, 0] = 7
+        _aggr_cuda.sparse_aggr(
+            ptr, indices, data, cats=codes, mask=None, n_cells=rows, n_genes=cols, is_csc=False, reset=reset, **outputs
+        )
+        return outputs.values()
+
+    keys = np.repeat(cats, width) * cols + idx
+    for out, (key, weight) in zip(_repeat(run), weights.items(), strict=True):
+        expected = np.bincount(keys, weight, minlength=out.size)
+        if case == "add" and key == "out_count":
+            expected[0] += 7
+        np.testing.assert_array_equal(out.ravel(), expected)
+
+
 @pytest.mark.parametrize("unsorted", [False, True])
 def test_sparse_aggr_masked_rows(unsorted):
     ptr, idx, data = _csr(unsorted=unsorted)

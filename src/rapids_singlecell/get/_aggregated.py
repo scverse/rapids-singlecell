@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import warnings
-from inspect import signature
 from typing import TYPE_CHECKING, Literal, Union, get_args
 
 import cupy as cp
@@ -11,7 +10,6 @@ import scipy.sparse as sp
 from anndata import AnnData
 from cupyx.scipy import sparse as cp_sparse
 from scanpy._utils import _resolve_axis
-from scanpy.get._aggregated import _combine_categories
 from scverse_misc import deprecated_arg
 
 from rapids_singlecell._compat import DaskArray, _meta_dense
@@ -57,6 +55,47 @@ def _planes_for_funcs(funcs):
     need_count = "count_nonzero" in funcs
     need_sqsum = not funcs.isdisjoint(("var", "sq_sum"))
     return need_sum, need_count, need_sqsum
+
+
+def _group_labels(columns):
+    """Combine categorical codes in category order, keeping only observed combinations."""
+    labels = {}
+    codes = None
+    for key, value in columns.items():
+        label = pd.Categorical(value)
+        seen = np.zeros(len(label.categories) + 1, dtype=bool)
+        seen[label.codes] = True  # -1 indexes the extra slot for missing values.
+        if not seen[:-1].all():
+            label = label.remove_unused_categories()
+        if len(columns) == 1:
+            names = pd.Index([str(value) for value in label.categories])
+            groups = pd.Categorical.from_codes(np.arange(len(names)), categories=label.categories)
+            return pd.Categorical.from_codes(label.codes, categories=names), pd.DataFrame({key: groups}, index=names)
+        labels[key] = label
+        if codes is None:
+            codes = label.codes
+            continue
+
+        # Each pair fits in int64 because both sets of codes index input rows.
+        # Compress before adding the next key to avoid a full Cartesian product.
+        pair = codes.astype(np.int64) * len(label.categories) + label.codes
+        pair[(codes < 0) | (label.codes < 0)] = -1
+        codes, observed = pd.factorize(pair, sort=True)
+        if len(observed) and observed[0] == -1:
+            codes -= 1
+
+    # Any member gives the same labels. Discard the extra slot for code -1.
+    rows = np.empty(int(codes.max(initial=-1)) + 2, dtype=np.intp)
+    rows[codes] = np.arange(len(codes))
+    groups = {
+        key: pd.Categorical.from_codes(label.codes[rows[:-1]], categories=label.categories)
+        for key, label in labels.items()
+    }
+    names = pd.Index(
+        ["_".join(map(str, group)) for group in zip(*groups.values(), strict=True)],
+        dtype=str if all(len(group.categories) for group in groups.values()) else None,
+    )
+    return pd.Categorical.from_codes(codes, categories=names), pd.DataFrame(groups, index=names)
 
 
 class Aggregate:
@@ -663,25 +702,7 @@ def aggregate(
     mask = _check_mask(adata, mask, axis_name)
     if mask is not None:
         mask = np.asarray(_to_numpy_1d(mask))
-    if len(columns) == 1:
-        # Keep the original category order. Avoid sorting all codes to
-        # remove unused categories when all are present. Missing codes use -1.
-        key, value = next(iter(columns.items()))
-        labels = pd.Categorical(value)
-        seen = np.zeros(len(labels.categories) + 1, dtype=bool)
-        seen[labels.codes] = True
-        if not seen[:-1].all():
-            labels = labels.remove_unused_categories()
-        names = pd.Index([str(value) for value in labels.categories])
-        categorical = pd.Categorical.from_codes(labels.codes, categories=names)
-        groups = pd.Categorical.from_codes(np.arange(len(names)), categories=labels.categories)
-        new_label_df = pd.DataFrame({key: groups}, index=names)
-    else:
-        dim_df = pd.DataFrame(columns)
-        if len(signature(_combine_categories).parameters) == 1:
-            categorical, new_label_df = _combine_categories(dim_df)
-        else:
-            categorical, new_label_df = _combine_categories(dim_df, list(columns))
+    categorical, new_label_df = _group_labels(columns)
     groupby = Aggregate(groupby=categorical, data=data, mask=mask)
     # Scanpy 2 adds this metadata unconditionally. Keep the legacy preset's
     # result schema stable for existing rapids-singlecell callers.

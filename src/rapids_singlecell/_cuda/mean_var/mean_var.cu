@@ -54,6 +54,12 @@ void def_mean_var_minor(nb::module_& m) {
                            means.size() <= INT_MAX,
                        "mean_var: expected equal-length output vectors");
             MeanVarOp<T> op{data.data(), means.data(), vars.data()};
+            if constexpr (std::is_same_v<T, float>) {
+                if (try_wide_moments(indices.data(), op, nnz,
+                                     static_cast<int>(means.size()),
+                                     (cudaStream_t)stream))
+                    return;
+            }
             minor_reduce<IdxT>(
                 indptr ? indptr->data() : nullptr, indices.data(), op, rows,
                 static_cast<int>(means.size()), nnz, (cudaStream_t)stream);
