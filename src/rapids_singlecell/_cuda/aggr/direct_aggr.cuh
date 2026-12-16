@@ -234,6 +234,20 @@ static __global__ void finish_direct_sum(double* sums, int size,
     if (high || low) sums[k] = wide_square(low, high) * 0x1p-54;
 }
 
+// A nonempty destination must stay untouched (flag 0). A failed
+// speculative update (flag 1) can be discarded before retrying.
+static inline bool check_group_status(MinorSync& guard, bool& reset,
+                                      int (&status)[2], const int* invalid) {
+    if (invalid)
+        cuda_check(cudaMemcpyAsync(status, invalid, sizeof(status),
+                                   cudaMemcpyDeviceToHost, guard.stream),
+                   "read group status");
+    guard.finish();
+    if (status[0]) return false;
+    reset = true;
+    return !status[1];
+}
+
 template <typename IdxT, typename T, int MASK>
 bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
                      int rows, int cols, long long nnz, MinorRows labels,
@@ -313,12 +327,5 @@ bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
             op, size, invalid);
         CUDA_CHECK_LAST_ERROR(finish_triple_kernel);
     }
-    if (!direct)
-        cuda_check(cudaMemcpyAsync(status, invalid, sizeof(status),
-                                   cudaMemcpyDeviceToHost, stream),
-                   "read direct status");
-    guard.finish();
-    if (status[0]) return false;
-    reset = true;
-    return !status[1];
+    return check_group_status(guard, reset, status, direct ? nullptr : invalid);
 }

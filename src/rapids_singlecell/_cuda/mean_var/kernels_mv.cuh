@@ -73,21 +73,24 @@ __global__ void sum_moments(const IdxT* idx, const T* data, long long nnz,
                             int cols, PackedSum* sums, PackedSum* squares,
                             PackedSum* carries, int* invalid) {
     const T first = data[0];
-    if (!(first >= 0 && first <= 0x1p31)) {
+    const bool integral = first == trunc(double(first));
+    if (!(first >= (integral ? -0x1p31 : 0.) && first <= 0x1p31)) {
         if (!blockIdx.x && !threadIdx.x) *invalid = 1;
         return;
     }
-    const bool integral = first == trunc(double(first));
     if (!blockIdx.x && !threadIdx.x) invalid[1] = !integral;
     __shared__ MinorCache<2> cache;
     cache.clear();
-    const auto add = [&](int col, int slot, PackedSum a, PackedSum b) {
+    const auto add = [&](int col, int slot, PackedSum a, PackedSum b,
+                         bool negative) {
         const auto prev = cache.add(slot, 0, sums + col, a);
         const auto next = prev + a;
         if (integral) {
             // Keep the low 32 bits of each total together, and count
             // overflows of each lane separately, including on flush.
-            if (unsigned(next) < unsigned(prev)) atomicAdd(carries + col, 1ull);
+            const PackedSum delta =
+                (unsigned(next) < unsigned(prev)) | (PackedSum(negative) << 32);
+            if (delta) atomicAdd(carries + col, delta);
             const auto upper = b + (next < prev);
             if (upper) atomicAdd(squares + col, upper);
         } else {
@@ -105,11 +108,15 @@ __global__ void sum_moments(const IdxT* idx, const T* data, long long nnz,
         const T x = data[p];
         PackedSum a, b;
         if (integral) {
-            if (!(x >= 0 && x <= 0x1p31 && x == trunc(double(x)))) {
+            if (!(x >= -0x1p31 && x <= 0x1p31 && x == trunc(double(x)))) {
                 bad = true;
                 continue;
             }
-            const PackedSum j = unsigned(x), sq = j * j;
+            // The low lane holds unsigned residues. Each negative term
+            // contributes an extra 2^32, counted in the unused high lane
+            // of carries. Both counts are bounded by nnz.
+            const PackedSum mag = unsigned(fabs(x)), sq = mag * mag;
+            const unsigned j = x < 0 ? 0u - unsigned(mag) : unsigned(mag);
             a = (sq << 32) | j;
             b = sq >> 32;
         } else if constexpr (sizeof(T) == sizeof(float)) {
@@ -131,10 +138,10 @@ __global__ void sum_moments(const IdxT* idx, const T* data, long long nnz,
             a = __double2ull_rz(x * 0x1p55);
             b = __double2ull_rz(sq * 0x1p55);
         }
-        add(int(col), cache.claim(int(col)), a, b);
+        add(int(col), cache.claim(int(col)), a, b, x < 0);
     }
     cache.flush([&](int col, int slot) {
-        add(col, -1, cache.values[0][slot], cache.values[1][slot]);
+        add(col, -1, cache.values[0][slot], cache.values[1][slot], false);
     });
     if (__any_sync(0xffffffffu, bad) && threadIdx.x % 32 == 0)
         atomicExch(invalid, 1);
@@ -154,10 +161,14 @@ __global__ void finish_moments(MeanVarOp<T> op, int cols, const PackedSum* sums,
                   wide_square(sq, counts >> 32) * (single ? 0x1p-54 : 0x1p-55),
                   0);
     } else {
-        const PackedSum total = (PackedSum(carry) << 32) | unsigned(sum);
         const PackedSum low = (sq << 32) | (sum >> 32);
         const unsigned high = (sq >> 32) - (low < carry);
-        op.finish(col, double(total), wide_square(low - carry, high), 0);
+        // With at most UINT_MAX terms of magnitude <= 2^31, the
+        // corrected sum fits in a signed 64-bit integer.
+        const long long negatives = counts >> 32;
+        const long long value =
+            (carry - negatives) * (1LL << 32) + unsigned(sum);
+        op.finish(col, double(value), wide_square(low - carry, high), 0);
     }
 }
 

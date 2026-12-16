@@ -53,31 +53,21 @@ template <typename IdxT, int MASK>
 bool try_wide_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<float, MASK> op,
                    int rows, int cols, long long nnz, MinorRows labels,
                    bool& reset, cudaStream_t stream) {
-    RmmScratchPool pool;
-    int *cursor, *offsets, *order, *invalid;
-    pool.alloc_all(cursor, labels.count, offsets, labels.count + 1, order, rows,
-                   invalid, 1);
+    MinorWorkspace<int> workspace(group_workspace, rows + 2 * labels.count + 3);
+    int* invalid = workspace.data;
+    int* cursor = invalid + 2;
+    int* offsets = cursor + labels.count;
+    int* order = offsets + labels.count + 1;
+    int status[2];
     nb::gil_scoped_release release;
     MinorSync guard{stream};
     const size_t size = size_t(cols) * labels.count;
-    cuda_check(cudaMemsetAsync(invalid, 0, sizeof(int), stream),
+    cuda_check(cudaMemsetAsync(invalid, 0, 2 * sizeof(int), stream),
                "clear group status");
-    const auto failed = [&]() {
-        int status;
-        cuda_check(cudaMemcpyAsync(&status, invalid, sizeof(int),
-                                   cudaMemcpyDeviceToHost, stream),
-                   "read group status");
-        guard.finish();
-        return status != 0;
-    };
     if (!reset) {
         check_aggr_kernel<<<strided_grid(size, 256), 256, 0, stream>>>(
             ptr, 0, op, 0, size, invalid);
         CUDA_CHECK_LAST_ERROR(check_aggr_kernel);
-        if (failed()) return false;
-        // A retry can safely discard every speculative update.
-        reset = true;
-        guard.pending = true;
     }
     const auto groups =
         group_rows(labels.groups, labels.mask, rows, labels.count, cursor,
@@ -87,10 +77,10 @@ bool try_wide_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<float, MASK> op,
     CUDA_CHECK_LAST_ERROR(wide_aggr_kernel);
     if constexpr (MASK & AGGR_SQSUM) {
         finish_wide_squares<<<strided_grid(size, 256), 256, 0, stream>>>(
-            op.data, op.out_sum, op.out_sqsum, size);
+            op.data, op.out_sum, op.out_sqsum, size, invalid);
         CUDA_CHECK_LAST_ERROR(finish_wide_squares);
     }
-    return !failed();
+    return check_group_status(guard, reset, status, invalid);
 }
 
 // CSC has one contiguous segment per gene. CSR uses the grouped minor axis.
@@ -123,6 +113,17 @@ static inline void launch_sparse_aggr(
             return;
         }
     }
+    const auto prepare = [&]() {
+        // Both fast paths must inspect their status before returning.
+        // Reject capture before recording a clear or a stack pointer.
+        cudaStreamCaptureStatus capture;
+        cuda_check(cudaStreamIsCapturing(stream, &capture),
+                   "query sparse capture");
+        nb_require(capture == cudaStreamCaptureStatusNone,
+                   "sparse_aggr: direct reductions cannot run during "
+                   "stream capture");
+        if (reset) clear();
+    };
     if constexpr (MASK == AGGR_SUM ||
                   MASK == (AGGR_SUM | AGGR_SQSUM | AGGR_COUNT)) {
         const bool fit = MASK == AGGR_SUM
@@ -134,15 +135,7 @@ static inline void launch_sparse_aggr(
             !(MASK == AGGR_SUM && n_cells > 65536 &&
               size <= size_t(nnz) / 32) &&
             nnz >= 65536 && size <= (1u << 21) && size <= size_t(nnz) * 2) {
-            // The direct path must inspect its status before returning.
-            // Reject capture before recording a clear or a stack pointer.
-            cudaStreamCaptureStatus capture;
-            cuda_check(cudaStreamIsCapturing(stream, &capture),
-                       "query sparse capture");
-            nb_require(capture == cudaStreamCaptureStatusNone,
-                       "sparse_aggr: direct reductions cannot run during "
-                       "stream capture");
-            if (reset) clear();
+            prepare();
             if (try_direct_aggr(indptr, index, op, int(n_cells), int(n_genes),
                                 nnz, labels, reset, stream))
                 return;
@@ -158,7 +151,7 @@ static inline void launch_sparse_aggr(
         if (!is_csc && n_cells && n_cells <= (1u << 21) && n_groups <= 8192 &&
             (wide || high_occupancy) && size <= INT_MAX &&
             size <= size_t(nnz)) {
-            if (reset) clear();
+            prepare();
             if (try_wide_aggr(indptr, index, op, (int)n_cells, (int)n_genes,
                               nnz, labels, reset, stream))
                 return;

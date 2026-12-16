@@ -92,14 +92,14 @@ __global__ void wide_aggr_kernel(const IdxT* ptr, const IdxT* idx,
                                  AggrOp<float, MASK> op, const int* cats,
                                  RowGroups groups, int cols, long long nnz,
                                  int* invalid) {
-    if (blockIdx.x >= groups.offsets[groups.count]) return;
+    if (invalid[0] || blockIdx.x >= groups.offsets[groups.count]) return;
     const int row = groups.order[blockIdx.x];
     const int g = cats[row];
     const long long start = ptr[row], end = ptr[row + 1];
     if (start < 0 || start >= end || end > nnz) return;
     if constexpr (MASK & AGGR_SQSUM) {
         if (groups.offsets[g + 1] - groups.offsets[g] >= (1 << 16)) {
-            if (!threadIdx.x) atomicExch(invalid, 1);
+            if (!threadIdx.x) atomicExch(invalid + 1, 1);
             return;
         }
     }
@@ -135,13 +135,14 @@ __global__ void wide_aggr_kernel(const IdxT* ptr, const IdxT* idx,
             if (v != 0.f) atomicAdd(op.out_count + k, 1.);
     }
     if (__any_sync(0xffffffffu, bad) && threadIdx.x % 32 == 0)
-        atomicExch(invalid, 1);
+        atomicExch(invalid + 1, 1);
 }
 
 static __global__ void finish_wide_squares(const float* data, double* sums,
-                                           double* squares, size_t size) {
+                                           double* squares, size_t size,
+                                           const int* invalid) {
     const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (k >= size) return;
+    if (k >= size || invalid[0] || invalid[1]) return;
     const double unit = moment_scale(data[0]) == 1.f ? 1. : 0x1p-27;
     const PackedSum packed = __double_as_longlong(sums[k]);
     const PackedSum low = __double_as_longlong(squares[k]);

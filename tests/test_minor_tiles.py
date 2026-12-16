@@ -238,15 +238,25 @@ def test_round_packed_square_once(cols):
     assert squares[0] == np.nextafter(1264.25, np.inf)
 
 
-def test_round_wide_square_once():
-    # The low word alone rounds down at the halfway point. Its final bit
-    # changes the correctly rounded total once the high word is included.
+@pytest.mark.parametrize(
+    "terms",
+    [
+        # The low word alone rounds down at the halfway point. Its
+        # final bit changes rounding once the high word is included.
+        [2**31] * 6 + [32, 32, 1],
+        # The squares sum to 2**64 - 1. Subtracting the carries from
+        # the signed sum must borrow from the square's high word.
+        [-(2**31)] * 3 + [-(2**31) + 128, -741455, -529, -25, -3, -1, -1, -1],
+    ],
+)
+def test_round_wide_square_once(terms):
     n = 1 << 20
     values = cp.zeros(n, cp.float32)
-    values[:9] = cp.array([2**31] * 6 + [32, 32, 1], cp.float32)
+    values[: len(terms)] = cp.array(terms, cp.float32)
     csr = cp.array([0, n], cp.int32), cp.zeros(n, cp.int32), values
-    _, squares = _mean_var(csr, n_cols=1)
-    assert squares.item() == float(6 * 2**62 + 2049)
+    sums, squares = _mean_var(csr, n_cols=1)
+    assert sums.item() == float(sum(terms))
+    assert squares.item() == float(sum(x * x for x in terms))
 
 
 @pytest.mark.parametrize(("width", "outlier"), [(64, 400_001), (4, 2**23)])
@@ -293,6 +303,8 @@ def test_large_integer_minor_totals(width, outlier):
         ("negative", "var"),
         ("nan", "all"),
         ("add", "all"),
+        ("add", "var"),
+        ("add", "sum"),
         ("retry", "var"),
     ],
 )
@@ -325,11 +337,13 @@ def test_wide_grouped_reset(case, mode):
         weights["out_count"] = values != 0
 
     reset = case not in {"add", "retry"}
+    # A nonempty plane must protect all the others through finalization.
+    prefill = {"all": "out_count", "var": "out_sqsum", "sum": "out_sum"}[mode]
 
     def run():
         outputs = {key: cp.full((groups, cols), 3.0 if reset else 0.0) for key in weights}
         if case == "add":
-            outputs["out_count"][0, 0] = 7
+            outputs[prefill][-1, -1] = 7
         _aggr_cuda.sparse_aggr(
             ptr, indices, data, cats=codes, mask=None, n_cells=rows, n_genes=cols, is_csc=False, reset=reset, **outputs
         )
@@ -338,8 +352,8 @@ def test_wide_grouped_reset(case, mode):
     keys = np.repeat(cats, width) * cols + idx
     for out, (key, weight) in zip(_repeat(run), weights.items(), strict=True):
         expected = np.bincount(keys, weight, minlength=out.size)
-        if case == "add" and key == "out_count":
-            expected[0] += 7
+        if case == "add" and key == prefill:
+            expected[-1] += 7
         np.testing.assert_array_equal(out.ravel(), expected)
 
 
@@ -910,6 +924,24 @@ def test_cached_moment_carries(dtype, fractional):
         np.testing.assert_array_equal(result, expected)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_cached_signed_moments(dtype):
+    # Repeated keys collide in the cache. Cover simultaneous wraps of
+    # both lanes, cancellation, and both endpoints of the signed range.
+    count = 1 << 17
+    keys = [0, 2048, 4096, 6144] * 2
+    values = [-(2**31), -1, 2**31, -400_001, 2**31, -2, -1, 400_000]
+    ptr = cp.array([0, count * len(keys)], cp.int32)
+    idx = cp.tile(cp.array(keys, cp.int32), count)
+    data = cp.tile(cp.array(values, dtype), count)
+    sums, squares = _mean_var((ptr, idx, data), n_cols=8192)
+    for result, power in [(sums, 1), (squares, 2)]:
+        expected = np.zeros(8192)
+        for i, key in enumerate(keys[:4]):
+            expected[key] = (values[i] ** power + values[i + 4] ** power) * count
+        np.testing.assert_array_equal(result, expected)
+
+
 @pytest.mark.parametrize("dtype", [cp.int32, cp.int64])
 @pytest.mark.parametrize("index_offset", [0, 1])
 @pytest.mark.parametrize("data_offset", [0, 1])
@@ -938,14 +970,14 @@ def test_direct_sum_odd_rows(dtype, index_offset, data_offset):
     np.testing.assert_array_equal(sums, [values[i::3].sum(axis=0) for i in range(3)])
 
 
-def test_direct_sum_rejects_capture_before_launch():
-    rows, cols = 256, 256
+@pytest.mark.parametrize(("rows", "cols", "dtype"), [(256, 256, cp.float64), (4096, 513, cp.float32)])
+def test_direct_sum_rejects_capture_before_launch(rows, cols, dtype):
     with cp.cuda.Stream(non_blocking=True) as stream:
         ptr = cp.arange(rows + 1, dtype=cp.int32) * cols
         idx = cp.arange(rows * cols, dtype=cp.int32) % cols
-        data = cp.ones(idx.size, cp.float64)
-        cats = cp.zeros(rows, cp.int32)
-        sums = cp.ones((1, cols))
+        data = cp.ones(idx.size, dtype)
+        cats = cp.arange(rows, dtype=cp.int32)
+        sums = cp.full((rows, cols), 3.0)
 
         def run():
             _aggr_cuda.sparse_aggr(
@@ -969,7 +1001,7 @@ def test_direct_sum_rejects_capture_before_launch():
         finally:
             stream.end_capture()
         run()
-        np.testing.assert_array_equal(sums.get(), rows)
+        np.testing.assert_array_equal(sums.get(), 1)
 
 
 @pytest.mark.parametrize("second", [-1, 1])
