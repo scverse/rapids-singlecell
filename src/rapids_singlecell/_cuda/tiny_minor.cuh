@@ -51,119 +51,202 @@ __device__ void replay_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows,
     if (first + lane < cols) op.finish(group * cols + first + lane, sum, sq, n);
 }
 
+template <int N>
+struct TinyBatch {
+    static constexpr int value = N;
+};
+
 // Each block owns a small slice of a single group. On small inputs it is
 // cheaper to reread the indices than to allocate and synchronize scratch.
-template <bool Grouped, int width, typename IdxT, typename Op>
-__device__ __forceinline__ void tiny_minor(const IdxT* ptr, const IdxT* idx,
-                                           Op op, int rows, int cols, int nnz,
-                                           MinorRows labels) {
+template <bool Grouped, int width, bool Fast, typename IdxT, typename Op>
+__device__ __forceinline__ bool tiny_pass(const IdxT* ptr, const IdxT* idx,
+                                          Op op, int rows, int cols, int nnz,
+                                          MinorRows labels, int2* segments) {
     const int group = blockIdx.y;
     const int lo = blockIdx.x * width;
     const int hi = min(lo + width, cols);
     const int tid = threadIdx.x;
+    __shared__ unsigned digits[Op::squares ? 6 : 2][width];
     __shared__ int sums[width], squares[width], counts[width];
     __shared__ PackedSum frac[width * (Op::squares ? 2 : 1)];
     if (tid < width) {
-        sums[tid] = 0;
-        frac[tid] = 0;
-        if constexpr (Op::squares) {
-            squares[tid] = 0;
-            frac[width + tid] = 0;
+        if constexpr (Fast) {
+#pragma unroll
+            for (int j = 0; j < (Op::squares ? 6 : 2); j++) digits[j][tid] = 0;
+        } else {
+            sums[tid] = 0;
+            frac[tid] = 0;
+            if constexpr (Op::squares) {
+                squares[tid] = 0;
+                frac[width + tid] = 0;
+            }
         }
         if constexpr (Op::counts) counts[tid] = 0;
     }
-    if constexpr (!Grouped) __syncthreads();
     bool retry = false;
     using Value = decltype(op.value(0, 0));
     // With at most 2^17 values per key, even the sum of squares is
     // below INT_MAX. Fractional wraps contribute units of 512.
     const auto add = [&](int i, Value v) {
-        if (!(v >= -127 && v <= 127)) {
-            retry = true;
-            return;
-        }
-        const int x = int(v);
-        if (x == v) {
-            atomicAdd(sums + i, x);
-            if constexpr (Op::squares) atomicAdd(squares + i, x * x);
-        } else {
-            unsigned whole;
-            if (v < 0 || !minor_fraction(v, frac + i, whole)) {
+        if constexpr (Fast) {
+            // Exact Q25 values below 16 use a signed 30-bit integer.
+            // Each of its two digits and all four square digits can
+            // accumulate 2^17 times in a 32-bit shared atomic.
+            const float q = v * 0x1p25f;
+            if (!(fabsf(q) < 0x1p29f && q == truncf(q))) {
                 retry = true;
                 return;
             }
-            if (whole) atomicAdd(sums + i, int(whole));
+            const int x = __float2int_rz(q);
+            atomicAdd(digits[0] + i, unsigned(x) & 32767u);
+            atomicAdd(digits[1] + i, unsigned(x >> 15));
             if constexpr (Op::squares) {
-                if (!minor_fraction(__dmul_rn(v, v), frac + width + i, whole)) {
+                const PackedSum sq = PackedSum(x) * PackedSum(x);
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                    atomicAdd(digits[2 + j] + i,
+                              unsigned(sq >> (15 * j)) & 32767u);
+            }
+        } else {
+            if (!(v >= -127 && v <= 127)) {
+                retry = true;
+                return;
+            }
+            const int x = int(v);
+            if (x == v) {
+                atomicAdd(sums + i, x);
+                if constexpr (Op::squares) atomicAdd(squares + i, x * x);
+            } else {
+                unsigned whole;
+                if (v < 0 || !minor_fraction(v, frac + i, whole)) {
                     retry = true;
                     return;
                 }
-                if (whole) atomicAdd(squares + i, int(whole));
+                if (whole) atomicAdd(sums + i, int(whole));
+                if constexpr (Op::squares) {
+                    if (!minor_fraction(__dmul_rn(v, v), frac + width + i,
+                                        whole)) {
+                        retry = true;
+                        return;
+                    }
+                    if (whole) atomicAdd(squares + i, int(whole));
+                }
             }
         }
         if constexpr (Op::counts)
             if (op.count(v)) atomicAdd(counts + i, 1);
     };
+    // Load consecutive stripes before issuing atomics. Each lane
+    // consumes at most eight entries per batch.
+    const auto visit = [&](auto batch, int start, int end, int stride) {
+        constexpr int B = decltype(batch)::value;
+        for (int base = start; base < end; base += B * stride) {
+            int columns[B];
+            Value values[B];
+#pragma unroll
+            for (int i = 0; i < B; i++) {
+                const int p = base + i * stride;
+                const IdxT col = p < end ? idx[p] : -1;
+                columns[i] = col >= lo && col < hi ? int(col) - lo : -1;
+                values[i] = p < end ? op.value(p, max(0, columns[i] + lo)) : 0;
+            }
+#pragma unroll
+            for (int i = 0; i < B; i++)
+                if (columns[i] >= 0) add(columns[i], values[i]);
+        }
+    };
+    bool flat = !Grouped;
     if constexpr (Grouped) {
-        // A warp can consume any member of the group because the shared
-        // totals are exact. The fallback always visits the original CSR.
-        __shared__ int2 segments[2048];
+        // Check each row once. A single fully selected group can use
+        // the same coalesced scan as the ungrouped reduction.
+        int2 pairs[2];
+        bool all = true;
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            const int row = tid + 1024 * j;
+            const IdxT start = row < rows ? ptr[row] : 0,
+                       end = row < rows ? ptr[row + 1] : 0;
+            const bool member = row < rows && labels.groups[row] == group &&
+                                (!labels.mask || labels.mask[row]);
+            if (start > end) retry = true;
+            if (row < rows && !member) all = false;
+            pairs[j] = member && start >= 0 && start < end && end <= nnz
+                           ? make_int2(int(start), int(end))
+                           : make_int2(-1, -1);
+        }
         __shared__ int size;
         if (tid == 0) size = 0;
-        __syncthreads();
-        for (int row = tid; row < rows; row += blockDim.x) {
-            const IdxT start = ptr[row], end = ptr[row + 1];
-            // Non-monotone pointers can violate the bound on terms per bin.
-            if (start > end) retry = true;
-            if (start >= 0 && start < end && end <= nnz &&
-                labels.groups[row] == group &&
-                (!labels.mask || labels.mask[row])) {
-                const int slot = atomicAdd(&size, 1);
-                segments[slot] = make_int2(int(start), int(end));
+        if constexpr (width == 64) {
+            if (tid == 0) all = all && ptr[0] == 0 && ptr[rows] == nnz;
+            flat = __syncthreads_and(all && !retry);
+        } else
+            __syncthreads();
+        if (!flat) {
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                if (pairs[j].x >= 0) {
+                    const int slot = atomicAdd(&size, 1);
+                    segments[slot] = pairs[j];
+                }
+            }
+            __syncthreads();
+            for (int i = tid / 32; i < size; i += 32) {
+                const int2 seg = segments[i];
+                visit(TinyBatch<2>{}, seg.x + tid % 32, seg.y, 32);
             }
         }
+    } else
         __syncthreads();
-        for (int i = tid / 32; i < size; i += blockDim.x / 32) {
-            const int2 seg = segments[i];
-            for (int p = seg.x + tid % 32; p < seg.y; p += 32) {
-                const IdxT col = idx[p];
-                if (col >= lo && col < hi)
-                    add(int(col) - lo, op.value(p, int(col)));
-            }
-        }
-    } else {
-        // Prefetch up to eight entries per lane so the loads can overlap.
-        int columns[8];
-        Value values[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int p = tid + i * 1024;
-            const IdxT col = p < nnz ? idx[p] : -1;
-            columns[i] = col >= 0 && col < cols ? int(col) : -1;
-            values[i] = p < nnz ? op.value(p, max(0, columns[i])) : 0;
-        }
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            if (columns[i] >= lo && columns[i] < hi)
-                add(columns[i] - lo, values[i]);
-        }
-    }
+    if (flat) visit(TinyBatch<8>{}, tid, nnz, 1024);
 
     if (__syncthreads_or(retry)) {
+        if constexpr (Fast) return false;
         if (tid < width)
             replay_minor<Grouped>(ptr, idx, op, rows, cols, nnz, labels, lo);
     } else if (lo + tid < hi) {
-        const int whole = sums[tid];
-        const PackedSum low = frac[tid],
-                        sq = Op::squares ? frac[width + tid] : 0;
-        const int high = Op::squares ? squares[tid] : 0,
-                  n = Op::counts ? counts[tid] : 0;
-        if (!low && !sq)
-            op.finish(group * cols + lo + tid, whole, high, n);
-        else
-            finish_minor(op, group * cols + lo + tid, max(whole, 0), high, n,
-                         max(-whole, 0), low, sq);
+        if constexpr (Fast) {
+            const auto v =
+                (long long)int(digits[1][tid]) * 32768 + digits[0][tid];
+            double sq = 0;
+            if constexpr (Op::squares) {
+                // Only the last digit can carry past bit 63.
+                const PackedSum low = digits[2][tid] +
+                                      (PackedSum(digits[3][tid]) << 15) +
+                                      (PackedSum(digits[4][tid]) << 30);
+                const PackedSum top = digits[5][tid];
+                const PackedSum bits = low + (top << 45);
+                sq = wide_square(bits, unsigned(top >> 19) + (bits < low)) *
+                     0x1p-50;
+            }
+            op.finish(group * cols + lo + tid, double(v) * 0x1p-25, sq,
+                      Op::counts ? counts[tid] : 0);
+        } else {
+            const int whole = sums[tid];
+            const PackedSum low = frac[tid],
+                            sq = Op::squares ? frac[width + tid] : 0;
+            const int high = Op::squares ? squares[tid] : 0,
+                      n = Op::counts ? counts[tid] : 0;
+            if (!low && !sq)
+                op.finish(group * cols + lo + tid, whole, high, n);
+            else
+                finish_minor(op, group * cols + lo + tid, max(whole, 0), high,
+                             n, max(-whole, 0), low, sq);
+        }
     }
+    return true;
+}
+
+template <bool Grouped, int width, typename IdxT, typename Op>
+__device__ __forceinline__ void tiny_minor(const IdxT* ptr, const IdxT* idx,
+                                           Op op, int rows, int cols, int nnz,
+                                           MinorRows labels) {
+    __shared__ int2 segments[Grouped ? 2048 : 1];
+    if constexpr (sizeof(decltype(op.value(0, 0))) == sizeof(float))
+        if (tiny_pass<Grouped, width, true>(ptr, idx, op, rows, cols, nnz,
+                                            labels, segments))
+            return;
+    tiny_pass<Grouped, width, false>(ptr, idx, op, rows, cols, nnz, labels,
+                                     segments);
 }
 
 template <bool Grouped, int width, typename IdxT, typename Op>

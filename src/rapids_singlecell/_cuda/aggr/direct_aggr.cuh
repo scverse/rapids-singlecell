@@ -6,16 +6,16 @@
 
 static __device__ int group_workspace[2 + (1 << 17)];
 
-// A strictly ordered row contributes at most once to each output. With
-// at most 4095 rows, even overlapping CSR segments cannot overflow a lane.
-// For nonzero integers in [-511, 511] one word holds a 12-bit count,
-// a 22-bit sum biased by 511 per value, and a 30-bit sum of squares.
-template <typename T, typename IdxT>
+// Strict ordering limits each bin to one contribution per row. Pack
+// integers in [-511, 511] into a 12-bit count, a 22-bit biased sum and
+// a 30-bit sum of squares. A count wrap forces a retry before publication.
+template <int Lanes, typename T, typename IdxT>
 __global__ void compact_triple_kernel(const IdxT* ptr, const IdxT* idx,
                                       AggrOp<T, 7> op, MinorRows labels,
-                                      int cols, int nnz, int* invalid) {
-    const int row = blockIdx.x;
-    if (invalid[0] || (labels.mask && !labels.mask[row])) return;
+                                      int cols, int nnz, int rows,
+                                      int* invalid) {
+    const int row = blockIdx.x * (blockDim.x / Lanes) + threadIdx.x / Lanes;
+    if (row >= rows || invalid[0] || (labels.mask && !labels.mask[row])) return;
     const int g = labels.groups[row];
     if (g < 0 || g >= labels.count) return;
     const IdxT start = ptr[row], end = ptr[row + 1];
@@ -26,15 +26,15 @@ __global__ void compact_triple_kernel(const IdxT* ptr, const IdxT* idx,
     auto* squares = reinterpret_cast<PackedSum*>(op.out_sqsum);
     auto* carries = reinterpret_cast<PackedSum*>(op.out_count);
     bool bad = false;
-    for (int p = int(start) + threadIdx.x; p < end; p += blockDim.x) {
-        const IdxT col = idx[p];
+    for (int p = int(start) + threadIdx.x % Lanes; p < end; p += Lanes) {
+        const IdxT col = __ldcs(idx + p);
         if (col < 0 || col >= cols ||
             (p > start && (asc ? idx[p - 1] >= col : idx[p - 1] <= col))) {
             bad = true;
             continue;
         }
         const int k = g * cols + int(col);
-        const double x = op.data[p];
+        const double x = __ldcs(op.data + p);
         if (x == 0.) continue;
         if (integral) {
             if (!(x >= -511 && x <= 511 && x == int(x))) {
@@ -42,12 +42,15 @@ __global__ void compact_triple_kernel(const IdxT* ptr, const IdxT* idx,
                 continue;
             }
             const int v = int(x);
-            atomicAdd(sums + k, 1ull | (PackedSum(v + 511) << 12) |
-                                    (PackedSum(v * v) << 34));
+            const auto prior =
+                atomicAdd(sums + k, 1ull | (PackedSum(v + 511) << 12) |
+                                        (PackedSum(v * v) << 34));
+            if ((prior & 4095) == 4095) bad = true;
         } else {
             // Both FP64 values are exact multiples of 2^-55 in [1/8, 256).
             // Reserve four low sum bits for the count. Only wraps need
-            // a third atomic. Each of the three wrap counts is below 2048.
+            // a third atomic. With at most 65536 rows the sum and square
+            // wrap at most 32767 times and the count at most 4096.
             const double sq = __dmul_rn(x, x);
             if (!(x > 0. && x < 16. && sq >= 0.125)) {
                 bad = true;
@@ -107,24 +110,31 @@ __global__ void __launch_bounds__(1024)
     if constexpr (Cached) cache.clear();
     const float scale = single ? moment_scale(op.data[0]) : 1.f;
     bool bad = false;
-    const int n = groups.order ? groups.offsets[groups.count] : rows;
+    const int n = Cached ? groups.offsets[groups.count] : rows;
     const int lo = Cached ? int((long long)n * blockIdx.x / gridDim.x)
                           : int(blockIdx.x) * (blockDim.x / Lanes);
     const int hi = Cached ? int((long long)n * (blockIdx.x + 1) / gridDim.x)
                           : min(n, lo + int(blockDim.x / Lanes));
     for (int r = lo + threadIdx.x / Lanes; r < hi; r += blockDim.x / Lanes) {
-        const int row = groups.order ? groups.order[r] : r;
-        if (!groups.order && labels.mask && !labels.mask[row]) continue;
+        const int row = Cached ? groups.order[r] : r;
+        if (!Cached && labels.mask && !labels.mask[row]) continue;
         const int g = labels.groups[row];
         if (g < 0 || g >= labels.count) continue;
-        const long long start = ptr[row], end = ptr[row + 1];
+        const IdxT start = ptr[row], end = ptr[row + 1];
         if (start < 0 || start >= end || end > nnz) continue;
         const bool asc = single && idx[start] < idx[end - 1];
         using Position = std::make_unsigned_t<IdxT>;
-#pragma unroll 2
-        for (Position p = Position(start) + threadIdx.x % Lanes;
-             p < Position(end); p += Lanes) {
-            const IdxT col = idx[p];
+        // Align long scans to a warp. Evict streamed inputs before
+        // the scattered totals that other rows will update.
+        const Position begin = Cached || nnz < rows * 64LL
+                                   ? Position(start)
+                                   : Position(start) & ~Position(31);
+#pragma unroll 1
+        for (Position p = begin + threadIdx.x % Lanes; p < Position(end);
+             p += Lanes) {
+            const IdxT col = __ldcs(idx + p);
+            const T v = __ldcs(op.data + p);
+            if (p < Position(start)) continue;
             if (col < 0 || col >= cols) {
                 bad = true;
                 continue;
@@ -133,8 +143,6 @@ __global__ void __launch_bounds__(1024)
                 (asc ? idx[p - 1] >= col : idx[p - 1] <= col))
                 bad = true;
             const int k = g * cols + int(col);
-            const T v = op.data[p];
-
             if constexpr (single) {
                 const float y = v * scale;
                 if (!(y >= -0x1p31f && y <= 0x1p31f && y == truncf(y))) {
@@ -244,14 +252,11 @@ bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
                            cursor, offsets, offsets + labels.count + 1, stream);
             direct_sum_kernel<128, true><<<blocks, 1024, 0, stream>>>(
                 ptr, idx, op, labels, cols, nnz, rows, groups, invalid);
-        } else if (nnz < rows * 64LL) {
+        } else if (nnz < rows * 192LL) {
             direct_sum_kernel<32, false><<<(rows + 3) / 4, 128, 0, stream>>>(
                 ptr, idx, op, labels, cols, nnz, rows, groups, invalid);
-        } else if (nnz < rows * 192LL) {
-            direct_sum_kernel<64, false><<<(rows + 1) / 2, 128, 0, stream>>>(
-                ptr, idx, op, labels, cols, nnz, rows, groups, invalid);
         } else {
-            direct_sum_kernel<128, false><<<rows, 128, 0, stream>>>(
+            direct_sum_kernel<256, false><<<rows, 256, 0, stream>>>(
                 ptr, idx, op, labels, cols, nnz, rows, groups, invalid);
         }
         CUDA_CHECK_LAST_ERROR(direct_sum_kernel);
@@ -261,8 +266,13 @@ bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
             CUDA_CHECK_LAST_ERROR(finish_direct_sum);
         }
     } else {
-        compact_triple_kernel<<<rows, 256, 0, stream>>>(
-            ptr, idx, op, labels, cols, int(nnz), invalid);
+        if (nnz < rows * 64LL) {
+            compact_triple_kernel<32><<<(rows + 7) / 8, 256, 0, stream>>>(
+                ptr, idx, op, labels, cols, int(nnz), rows, invalid);
+        } else {
+            compact_triple_kernel<256><<<rows, 256, 0, stream>>>(
+                ptr, idx, op, labels, cols, int(nnz), rows, invalid);
+        }
         CUDA_CHECK_LAST_ERROR(compact_triple_kernel);
         finish_triple_kernel<<<strided_grid(size, 256), 256, 0, stream>>>(
             op, size, invalid);

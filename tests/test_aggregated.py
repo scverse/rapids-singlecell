@@ -130,6 +130,15 @@ def test_multi_key_group_metadata(preset):
     cp.testing.assert_array_equal(result.layers["sum"], cp.array([[6], [0], [4]]))
 
 
+def test_nullable_float_group_names():
+    from rapids_singlecell.get._aggregated import _group_labels
+
+    values = pd.array([0.11, 0.22, 0.11], dtype="Float32")
+    _, groups = _group_labels({"value": values, "label": ["a", "b", "a"]})
+    # Scanpy stringifies the category index directly, preserving Float32 precision.
+    assert groups.index.tolist() == [f"{v!s}_{key}" for v, key in zip(pd.Index(values[:2]), "ab", strict=True)]
+
+
 def test_observed_labels_only():
     # The Cartesian product of these labels would exceed even a 64-bit index.
     keys = [f"key{i}" for i in range(10)]

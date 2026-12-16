@@ -91,8 +91,10 @@ def _group_labels(columns):
         key: pd.Categorical.from_codes(label.codes[rows[:-1]], categories=label.categories)
         for key, label in labels.items()
     }
+    # Iterating a Categorical can widen nullable Float32 labels to Python floats.
+    values = (group.categories.take(group.codes) for group in groups.values())
     names = pd.Index(
-        ["_".join(map(str, group)) for group in zip(*groups.values(), strict=True)],
+        ["_".join(map(str, group)) for group in zip(*values, strict=True)],
         dtype=str if all(len(group.categories) for group in groups.values()) else None,
     )
     return pd.Categorical.from_codes(codes, categories=names), pd.DataFrame(groups, index=names)

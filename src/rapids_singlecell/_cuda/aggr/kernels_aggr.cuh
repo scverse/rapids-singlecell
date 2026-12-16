@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <type_traits>
 #include "../minor_tiles.cuh"
 #include "../wide_moments.cuh"
 
@@ -245,14 +246,15 @@ __global__ void finish_squares(double* out, double* counts,
                                const PackedSum* low, size_t size) {
     const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= size) return;
-    const double fraction = double(low[k]) * 0x1p-50;
+    unsigned wraps;
     if constexpr (Counts) {
         const PackedSum packed = counts[k];
         counts[k] = packed % AGGR_COUNT_BASE;
-        out[k] = (packed / AGGR_COUNT_BASE) * 0x1p14 + fraction;
+        wraps = packed / AGGR_COUNT_BASE;
     } else {
-        out[k] += fraction;
+        wraps = unsigned(out[k] * 0x1p-14);
     }
+    out[k] = wide_square(low[k], wraps) * 0x1p-50;
 }
 
 template <typename T, typename IdxT, int MASK>
@@ -365,6 +367,87 @@ __device__ inline void add_csc_totals(double* sums, double* counts,
     if constexpr (MASK & AGGR_SQSUM) squares[i] += sq;
 }
 
+// Pool adjacent genes to balance uneven column lengths. Each warp
+// keeps the end offsets of its 16 genes in its first 16 lanes.
+constexpr int CSC_SUM_TILE = 16;
+
+template <typename T, typename IdxT>
+__device__ __forceinline__ bool csc_sum_tile(const IdxT* ptr, const IdxT* index,
+                                             const T* data, const int* cats,
+                                             const bool* mask, int cells,
+                                             int genes, int groups,
+                                             long long nnz, double* out,
+                                             double* storage) {
+    constexpr int width = CSC_SUM_TILE;
+    const int tid = threadIdx.x, lane = tid % 32;
+    const int first = blockIdx.x * width;
+    const int n = min(genes - first, width);
+    const IdxT begin = ptr[first], end = ptr[first + n];
+    const int j = min(lane, n);
+    const IdxT start = ptr[first + j], stop = ptr[first + min(j + 1, n)];
+
+    // A group holds a signed fixed-point sum in two or three words.
+    constexpr bool wide = std::is_same_v<T, double>;
+    constexpr T scale = wide ? 0x1p54 : 0x1p27;
+    constexpr T bound = wide ? 0x1p63 : 0x1p44;
+    // Rotate rows to spread the transposed reads across shared banks.
+    const auto bin = [](int c, int g) { return c * 32 + ((c + g) & 31); };
+    auto* low = reinterpret_cast<unsigned*>(storage);
+    auto* high = low + 32 * width;
+    auto* extra = high + 32 * width;
+    low[tid] = high[tid] = 0;
+    if constexpr (wide) extra[tid] = 0;
+    bool bad = start < 0 || stop < start || stop > nnz || stop - start > 65535;
+    if (__syncthreads_or(bad)) return false;
+
+    using Pos = std::make_unsigned_t<IdxT>;
+    for (Pos base = Pos(begin) + (tid - lane); base < Pos(end);
+         base += blockDim.x) {
+        const Pos p = base + lane;
+        const IdxT cell = p < Pos(end) ? index[p] : IdxT(-1);
+        const T x = p < Pos(end) ? data[p] * scale : 0;
+        int col = 0;
+#pragma unroll
+        for (int step = width / 2; step; step >>= 1)
+            if (p >= Pos(__shfl_sync(0xffffffffu, stop, col + step - 1)))
+                col += step;
+        if (cell < 0 || cell >= cells) continue;
+        const int group = cats[cell];
+        if ((mask && !mask[cell]) || group < 0 || group >= groups) continue;
+
+        if (!(x > -bound && x < bound && x == (long long)x)) {
+            bad = true;
+            continue;
+        }
+        const unsigned long long value = (long long)x;
+        const int k = bin(col, group);
+        const unsigned lo = unsigned(value);
+        const unsigned old = atomicAdd(low + k, lo);
+        const unsigned hi = unsigned(value >> 32) + (old > ~lo);
+        const unsigned prev = atomicAdd(high + k, hi);
+        if constexpr (wide) {
+            // The carry into the middle word may already have canceled
+            // the sign extension when a negative term has hi == 0.
+            const int carry = int(prev > ~hi) - int(x < 0 && hi);
+            if (carry) atomicAdd(extra + k, unsigned(carry));
+        }
+    }
+
+    // Only publish after validating the whole tile. On failure each
+    // warp recomputes its gene in the usual fixed order.
+    if (__syncthreads_or(bad)) return false;
+    const int group = tid / width, col = tid % width;
+    const int k = bin(col, group);
+    // At most 65,535 terms below 2^63 keep the upper words below
+    // 2^47. Only the final addition can round.
+    double upper = int(high[k]);
+    if constexpr (wide) upper = int(extra[k]) * 0x1p32 + high[k];
+    const double total = upper * 0x1p32 + low[k];
+    if (total && col < n && group < groups)
+        atomicAdd(out + size_t(group) * genes + first + col, total / scale);
+    return true;
+}
+
 // One warp owns a gene. Each group has 2^shift adjacent bins, so lanes
 // processing a common group can accumulate independently. Large histograms
 // (slots == 0) use the output directly, with no scratch or extra passes.
@@ -378,45 +461,19 @@ __global__ void csc_aggr_warp_kernel(const IdxT* indptr, const IdxT* index,
                                      int shift) {
     constexpr unsigned full = 0xffffffffu;
     const int lane = threadIdx.x % 32;
-    const bool histogram = MASK == AGGR_SUM && n_groups <= 32;
-    const int lanes = histogram ? 128 : 32;
-    const int part = threadIdx.x / lanes;
-    const size_t gene = blockIdx.x * (blockDim.x / lanes) + part;
-    const long long start = gene < n_genes ? indptr[gene] : 0;
-    const long long end = gene < n_genes ? indptr[gene + 1] : 0;
-    const bool valid = start >= 0 && start < end && end <= nnz;
     extern __shared__ double csc_bins[];
-    double* sums = csc_bins + part * csc_planes<MASK> * slots;
-    // Four warps share a short integer histogram. Each bin fits in
-    // 32 bits. If either column needs the general path, hand each
-    // column back to its first warp before publishing any results.
-    if (histogram) {
-        const int j = threadIdx.x % 128;
-        auto* bins = reinterpret_cast<unsigned*>(sums);
-        if (j < n_groups) bins[j] = 0;
-        __syncthreads();
-        bool bad = valid && end - start >= 65536;
-        if (valid && !bad) {
-            for (long long p = start + j; p < end; p += 128) {
-                const size_t cell = index[p];
-                if (cell >= n_cells || (mask && !mask[cell])) continue;
-                const int g = cats[cell];
-                if (g < 0 || g >= n_groups) continue;
-                const T v = data[p];
-                if (!(v >= 0 && v <= 65535 && v == int(v)))
-                    bad = true;
-                else
-                    atomicAdd(bins + g, unsigned(v));
-            }
-        }
-        if (!__syncthreads_or(bad)) {
-            if (valid && j < n_groups && bins[j])
-                atomicAdd(out_sum + j * n_genes + gene, double(bins[j]));
+    if constexpr (MASK == AGGR_SUM) {
+        if (n_groups <= 32 &&
+            csc_sum_tile(indptr, index, data, cats, mask, int(n_cells),
+                         int(n_genes), n_groups, nnz, out_sum, csc_bins))
             return;
-        }
-        if (j >= 32) return;
     }
-    if (!valid) return;
+    const int part = threadIdx.x / 32;
+    const size_t gene = blockIdx.x * (blockDim.x / 32) + part;
+    if (gene >= n_genes) return;
+    const long long start = indptr[gene], end = indptr[gene + 1];
+    if (start < 0 || start >= end || end > nnz) return;
+    double* sums = csc_bins + part * csc_planes<MASK> * slots;
     double* counts = sums + ((MASK & AGGR_SUM) ? slots : 0);
     double* squares = counts + ((MASK & AGGR_COUNT) ? slots : 0);
     for (int i = lane; i < slots; i += 32) {

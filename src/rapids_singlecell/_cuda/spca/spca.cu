@@ -111,6 +111,8 @@ void def_check_zero_genes(nb::module_& m) {
             nb_require(out.ndim() == 1 && num_genes >= 0 &&
                            out.size() == static_cast<size_t>(num_genes),
                        "check_zero_genes: out must have num_genes entries");
+            require_separate(out, indices);
+            if (indptr) require_separate(out, *indptr);
             auto s = reinterpret_cast<cudaStream_t>(stream);
             MinorCountOp op{out.data(), 0};
             const int rows = indptr ? validate_offsets(*indptr, nnz, s) : 0;
@@ -118,7 +120,7 @@ void def_check_zero_genes(nb::module_& m) {
                                indices.data(), op, rows, num_genes, nnz, s);
         },
         "indices"_a, nb::kw_only(), "out"_a.noconvert(), "nnz"_a, "num_genes"_a,
-        "indptr"_a = nb::none(), "stream"_a = 0);
+        "indptr"_a.noconvert() = nb::none(), "stream"_a = 0);
 }
 
 template <typename Device>

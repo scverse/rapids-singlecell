@@ -52,6 +52,8 @@ void def_sparse_qc_csr_cells(nb::module_& m) {
             nb_require(qc_length(sums_cells, cell_ex) == n_cells &&
                            indptr.shape(0) == (size_t)n_cells + 1,
                        "sparse_qc_csr_cells: inconsistent n_cells");
+            require_separate(sums_cells, cell_ex, indptr, index, data);
+            require_separate(cell_ex, indptr, index, data);
             row_reduce<T, IdxT>(indptr.data(), index.data(), data.data(),
                                 nullptr, sums_cells.data(), cell_ex.data(),
                                 n_cells, data.size(), (cudaStream_t)stream,
@@ -83,7 +85,7 @@ void def_sparse_qc_csr_genes(nb::module_& m) {
         },
         "index"_a, "data"_a, nb::kw_only(), "sums_genes"_a.noconvert(),
         "gene_ex"_a.noconvert(), "nnz"_a, "positive_only"_a = false,
-        "indptr"_a = nb::none(), "stream"_a = 0);
+        "indptr"_a.noconvert() = nb::none(), "stream"_a = 0);
 }
 
 template <typename T, typename Device>

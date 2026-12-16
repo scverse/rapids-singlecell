@@ -176,6 +176,8 @@ void def_sparse_sum_csc(nb::module_& m) {
                            sums_cells.ndim() == 1 &&
                            sums_cells.size() <= INT_MAX,
                        "sparse_sum_csc: inconsistent dimensions");
+            require_separate(sums_genes, sums_cells, indptr, index, data);
+            require_separate(sums_cells, indptr, index, data);
             launch_sparse_sum_csc<T, IdxT>(
                 indptr.data(), index.data(), data.data(), sums_genes.data(),
                 sums_cells.data(), n_genes, (int)sums_cells.shape(0),

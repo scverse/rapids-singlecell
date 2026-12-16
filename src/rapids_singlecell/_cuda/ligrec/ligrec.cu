@@ -33,6 +33,7 @@ static void reduce_clusters(const gpu_array_c<const IdxT, Device>& indptr,
                    clusters.ndim() == 1 && clusters.size() == (size_t)rows &&
                    sum.size() % ncls == 0 && sum.size() / ncls <= INT_MAX,
                "ligrec: inconsistent sparse dimensions");
+    require_separate(sum, indptr, index, data, clusters);
     const int genes = int(sum.size() / ncls);
     LigrecOp<T, Count> op{data.data(), sum.data(), count, ncls, genes};
     minor_reduce<IdxT, true>(indptr.data(), index.data(), op, rows, genes,
@@ -126,6 +127,7 @@ void def_sum_count_sparse(nb::module_& m) {
            std::uintptr_t stream) {
             nb_require(sum.size() == count.size(),
                        "sum_count_sparse: inconsistent output lengths");
+            require_separate(count, sum, indptr, index, data, clusters);
             reduce_clusters<true>(indptr, index, data, clusters, sum,
                                   count.data(), rows, ncls, stream);
         },

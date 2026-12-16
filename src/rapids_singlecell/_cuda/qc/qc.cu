@@ -130,6 +130,7 @@ void def_sparse_qc_csc_sub(nb::module_& m) {
                     mask.ndim() == 1 && mask.shape(0) == (size_t)n_genes &&
                     sums_cells.ndim() == 1 && sums_cells.shape(0) <= INT_MAX,
                 "sparse_qc_csc_sub: invalid sums or gene mask length");
+            require_separate(sums_cells, indptr, index, data, mask);
             MinorSumOp<T> op{data.data(), sums_cells.data()};
             minor_reduce<IdxT>(indptr.data(), index.data(), op, n_genes,
                                (int)sums_cells.shape(0), data.size(),
@@ -156,6 +157,7 @@ void def_sparse_qc_csr_sub(nb::module_& m) {
                            mask.ndim() == 1 && mask.shape(0) <= INT_MAX &&
                            (data.shape(0) == 0 || mask.shape(0) > 0),
                        "sparse_qc_csr_sub: invalid sums or gene mask length");
+            require_separate(sums_cells, indptr, index, data, mask);
             row_reduce<T, IdxT>(indptr.data(), index.data(), data.data(),
                                 mask.data(), sums_cells.data(), nullptr,
                                 n_cells, data.size(), (cudaStream_t)stream,

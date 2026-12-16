@@ -247,7 +247,7 @@ def _qc_block(X, axis, *, positive_only=False):
                 sums_genes=sums,
                 gene_ex=detected,
                 nnz=X.nnz,
-                indptr=X.indptr,
+                indptr=X.indptr if X.indptr.dtype == X.indices.dtype and X.indptr.flags.c_contiguous else None,
                 positive_only=positive_only,
                 stream=stream,
             )

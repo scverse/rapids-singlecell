@@ -593,6 +593,99 @@ def test_signed_cancellation_preserves_low_bits():
     np.testing.assert_array_equal(sums, [residual])
 
 
+def test_grouped_default_stream_waits_for_cupy():
+    # Deliberately queue a fill on an independent stream before a native
+    # call that uses the legacy default stream.
+    rows = 256
+    ptr = cp.arange(rows + 1, dtype=cp.int32)
+    idx = cp.zeros(rows, cp.int32)
+    data = cp.ones(rows, cp.float32)
+    out = cp.zeros((1, 64))
+    cp.cuda.get_current_stream().synchronize()
+    stream = cp.cuda.Stream(non_blocking=True)
+    with stream:
+        data.fill(2)
+        _aggr_cuda.sparse_aggr(ptr, idx, data, cats=idx, mask=None, n_cells=rows, n_genes=64, is_csc=False, out_sum=out)
+    cp.cuda.Stream.null.synchronize()
+    assert float(out[0, 0]) == 2 * rows
+
+
+def test_grouped_array_protocols():
+    # A non-CuPy producer follows nanobind's DLPack conversion path.
+    class Producer:
+        def __init__(self, array):
+            self.array = array
+
+        def __dlpack__(self, *args, **kwargs):
+            return self.array.__dlpack__(*args, **kwargs)
+
+        def __dlpack_device__(self):
+            return self.array.__dlpack_device__()
+
+    ptr = cp.arange(3, dtype=cp.int32)
+    idx = cp.arange(2, dtype=cp.int32)
+    data = cp.array([1.5, 2.5], cp.float32)
+    out = cp.zeros((1, 2))
+    kwargs = {"cats": cp.zeros(2, cp.int32), "mask": None, "n_cells": 2, "n_genes": 2, "is_csc": False}
+    _aggr_cuda.sparse_aggr(Producer(ptr), idx, Producer(data), out_sum=Producer(out), **kwargs)
+    np.testing.assert_array_equal(out.get(), [[1.5, 2.5]])
+    with pytest.raises(TypeError):
+        _aggr_cuda.sparse_aggr(ptr.astype(cp.int64), idx, data, out_sum=out, **kwargs)
+    with pytest.raises(TypeError):
+        _aggr_cuda.sparse_aggr(ptr, idx, data, out_sum=cp.zeros((1, 4))[:, ::2], **kwargs)
+
+
+@pytest.mark.parametrize("with_count", [False, True])
+def test_grouped_round_square_once(with_count):
+    # The low word alone rounds down. Adding its carry after rounding
+    # would give a negative variance for this constant column.
+    rows, cols = 2049, 256
+    value = 3 + 6 * 2.0**-22
+    ptr = cp.arange(rows + 1, dtype=cp.int32)
+    idx = cp.zeros(rows, cp.int32)
+    data = cp.full(rows, value, cp.float32)
+    sq = cp.zeros((1, cols))
+    count = cp.zeros_like(sq) if with_count else None
+    _aggr_cuda.sparse_aggr(
+        ptr, idx, data, cats=idx, mask=None, n_cells=rows, n_genes=cols, is_csc=False, out_sqsum=sq, out_count=count
+    )
+    expected = float(rows * int(value * 2**25) ** 2) * 2.0**-50
+    assert float(sq[0, 0]) == expected
+    if with_count:
+        assert int(count[0, 0]) == rows
+
+
+@pytest.mark.parametrize(("rows", "width", "value"), [(4096, 16, 511), (65536, 1, 15.875), (2048, 64, -15.875)])
+def test_grouped_packed_limits(rows, width, value):
+    # Overflow of the 12-bit count must force a full retry. Fractional
+    # inputs exercise carries in the direct kernel and the tiny flat scan.
+    ptr = cp.arange(rows + 1, dtype=cp.int32) * width
+    idx = cp.arange(rows * width, dtype=cp.int32) % width if rows > 2048 else cp.zeros(rows * width, cp.int32)
+    data = cp.full(idx.size, value, cp.float32)
+    cats = cp.zeros(rows, cp.int32)
+
+    def run():
+        sums, counts, squares = (cp.zeros((1, width)) for _ in range(3))
+        _aggr_cuda.sparse_aggr(
+            ptr,
+            idx,
+            data,
+            cats=cats,
+            mask=None,
+            n_cells=rows,
+            n_genes=width,
+            is_csc=False,
+            out_sum=sums,
+            out_count=counts,
+            out_sqsum=squares,
+        )
+        return sums, counts, squares
+
+    expected = np.bincount(idx.get(), minlength=width)
+    for result, factor in zip(_repeat(run), (value, 1, value**2), strict=True):
+        np.testing.assert_array_equal(result[0], expected * factor)
+
+
 @pytest.mark.parametrize("with_count", [False, True])
 def test_grouped_fixed_point_square_carries(with_count):
     # Duplicate columns force repeated 2**14 carries. An empty group
@@ -856,26 +949,34 @@ def test_minor_overlapping_views():
         )
 
 
-def test_csc_sum_histogram_limits():
-    # A partial last block, one retry for a long gene and another for
-    # a fractional value. The first pair fits the uint32 histogram.
-    lengths = np.array([65535, 7, 65536, 1, 3], np.int32)
-    ptr = cp.asarray(np.insert(np.cumsum(lengths, dtype=np.int32), 0, 0))
-    data = cp.full(int(lengths.sum()), 65535.0)
-    data[-1] = -0.5
-    idx = cp.zeros(data.size, cp.int32)
+@pytest.mark.parametrize(("dtype", "index_dtype"), [(np.float32, np.int32), (np.float64, np.int64)])
+def test_csc_sum_histogram_limits(dtype, index_dtype):
+    # A full and a partial 16-gene tile fit the histogram. The two
+    # tiles in between retry on a long gene and a tiny fraction.
+    lengths = np.zeros(49, index_dtype)
+    lengths[[0, 5, 15, 16, 30, 31, 32, 47, 48]] = [65535, 7, 67, 65536, 1, 3, 513, 1, 257]
+    offsets = np.insert(np.cumsum(lengths, dtype=index_dtype), 0, 0)
+    ptr = cp.asarray(offsets)
+    data = cp.full(int(offsets[-1]), 511.75, dtype)
+    data[int(offsets[5]) : int(offsets[6])] = -7.125
+    data[int(offsets[15]) : int(offsets[16])] = -(2.0**-24)
+    data[int(offsets[47])] = -(2.0**-55)
+    idx = cp.zeros(data.size, index_dtype)
     codes = cp.zeros(1, cp.int32)
 
     def run():
         sums = cp.ones((3, len(lengths)))
+        sums[0, 47] = 0
         _aggr_cuda.sparse_aggr(
             ptr, idx, data, cats=codes, mask=None, out_sum=sums, n_cells=1, n_genes=len(lengths), is_csc=True
         )
         return (sums,)
 
     (sums,) = _repeat(run)
-    expected = lengths * 65535.0 + 1
-    expected[-1] -= 65535.5
+    expected = lengths * 511.75 + 1
+    expected[5] = 1 - 7.125 * lengths[5]
+    expected[15] = 1 - lengths[15] * 2.0**-24
+    expected[47] = -(2.0**-55)
     np.testing.assert_array_equal(sums[0], expected)
     np.testing.assert_array_equal(sums[1:], 1)
 

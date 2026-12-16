@@ -7,6 +7,7 @@
 #include "../minor_tiles.cuh"
 
 #include "direct_aggr.cuh"
+#include "sparse_array.h"
 
 using namespace nb::literals;
 
@@ -113,8 +114,9 @@ static inline void launch_sparse_aggr(
     };
     if constexpr (MASK & AGGR_SUM) {
         if (!is_csc && n_cells && n_cells <= 2048 && n_genes <= 1024 &&
-            nnz <= 8192LL * std::max(n_groups, 2) && n_groups <= 32 && nnz &&
-            nnz <= (1 << 17)) {
+            (nnz <= 8192LL * std::max(n_groups, 2) ||
+             (n_groups == 1 && sizeof(T) == sizeof(float))) &&
+            n_groups <= 32 && nnz && nnz <= (1 << 17)) {
             if (reset) clear();
             launch_tiny_minor<true>(indptr, index, op, int(n_cells),
                                     int(n_genes), int(nnz), labels, stream);
@@ -127,7 +129,7 @@ static inline void launch_sparse_aggr(
                              ? (sizeof(T) == sizeof(float)
                                     ? n_cells <= (1u << 21)
                                     : n_cells < 4096 && size <= (1u << 19))
-                             : (n_cells < 4096 && nnz < (1 << 22));
+                             : (n_cells <= 65536 && nnz < (1 << 22));
         if (!is_csc && n_cells && fit &&
             !(MASK == AGGR_SUM && n_cells > 65536 &&
               size <= size_t(nnz) / 32) &&
@@ -191,20 +193,23 @@ static inline void launch_sparse_aggr(
     } else if (is_csc) {
         // Replicate small histograms across lanes to avoid contention. Four
         // warps with 512 bins and three doubles per bin fit in 48 KiB.
-        const bool histogram = MASK == AGGR_SUM && n_groups <= 32;
-        const int parts = histogram ? 2 : 4;
+        const int parts = MASK == AGGR_SUM && n_groups <= 32 ? CSC_SUM_TILE : 4;
         int slots = n_groups <= 512 ? n_groups : 0;
         int shift = 0;
         while (slots && slots < 32 && shift < 5) {
             slots *= 2;
             ++shift;
         }
-        const size_t bytes = parts * csc_planes<MASK> * slots * sizeof(double);
+        // FP64 sum tiles use three 32-bit words per group.
+        const int scratch = parts == CSC_SUM_TILE && std::is_same_v<T, double>
+                                ? std::max(slots, 48)
+                                : slots;
+        const size_t bytes =
+            parts * csc_planes<MASK> * scratch * sizeof(double);
         csc_aggr_warp_kernel<T, IdxT, MASK>
-            <<<strided_grid(n_genes, parts), parts*(histogram ? 128 : 32),
-               bytes, stream>>>(indptr, index, data, out_sum, out_count,
-                                out_sqsum, cats, mask, n_cells, n_genes,
-                                n_groups, nnz, slots, shift);
+            <<<strided_grid(n_genes, parts), parts * 32, bytes, stream>>>(
+                indptr, index, data, out_sum, out_count, out_sqsum, cats, mask,
+                n_cells, n_genes, n_groups, nnz, slots, shift);
         CUDA_CHECK_LAST_ERROR(csc_aggr_warp_kernel);
     } else {
         minor_reduce<IdxT, true>(indptr, index, op, (int)n_cells, (int)n_genes,
@@ -260,15 +265,16 @@ template <typename T, typename IdxT, typename Device>
 void def_sparse_aggr(nb::module_& m) {
     m.def(
         "sparse_aggr",
-        [](gpu_array_c<const IdxT, Device> indptr,
-           gpu_array_c<const IdxT, Device> index,
-           gpu_array_c<const T, Device> data,
-           std::optional<gpu_array_c<double, Device>> out_sum,
-           std::optional<gpu_array_c<double, Device>> out_count,
-           std::optional<gpu_array_c<double, Device>> out_sqsum,
-           gpu_array_c<const int, Device> cats,
-           std::optional<gpu_array_c<const bool, Device>> mask, size_t n_cells,
-           size_t n_genes, bool is_csc, bool reset, std::uintptr_t stream) {
+        [owner = cupy_fields()](
+            SparseArray<const IdxT, Device> indptr,
+            SparseArray<const IdxT, Device> index,
+            SparseArray<const T, Device> data,
+            std::optional<SparseArray<double, Device>> out_sum,
+            std::optional<SparseArray<double, Device>> out_count,
+            std::optional<SparseArray<double, Device>> out_sqsum,
+            SparseArray<const int, Device> cats,
+            std::optional<SparseArray<const bool, Device>> mask, size_t n_cells,
+            size_t n_genes, bool is_csc, bool reset, std::uintptr_t stream) {
             double* ps = out_sum ? out_sum->data() : nullptr;
             double* pc = out_count ? out_count->data() : nullptr;
             double* pq = out_sqsum ? out_sqsum->data() : nullptr;
@@ -313,6 +319,8 @@ void def_sparse_aggr(nb::module_& m) {
                     (!mask || (mask->ndim() == 1 && mask->size() == n_cells)),
                 "sparse_aggr: cats and mask must have n_cells entries");
             if (n_groups == 0 || !n_genes) return;
+            if (owner && (stream == 0 || stream == uintptr_t(cudaStreamLegacy)))
+                owner->wait_for_producer();
 #define LAUNCH(M)                                                     \
     launch_sparse_aggr<T, IdxT, M>(                                   \
         is_csc, indptr.data(), index.data(), data.data(), ps, pc, pq, \
@@ -321,8 +329,8 @@ void def_sparse_aggr(nb::module_& m) {
             AGGR_DISPATCH_MASK(active, LAUNCH);
 #undef LAUNCH
         },
-        "indptr"_a, "index"_a.noconvert(), "data"_a.noconvert(), nb::kw_only(),
-        "out_sum"_a.noconvert() = nb::none(),
+        "indptr"_a.noconvert(), "index"_a.noconvert(), "data"_a.noconvert(),
+        nb::kw_only(), "out_sum"_a.noconvert() = nb::none(),
         "out_count"_a.noconvert() = nb::none(),
         "out_sqsum"_a.noconvert() = nb::none(), "cats"_a, "mask"_a, "n_cells"_a,
         "n_genes"_a, "is_csc"_a, "reset"_a = false, "stream"_a = 0);
