@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import os
-import queue
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, suppress
+from contextlib import nullcontext
 from copy import copy
 from functools import lru_cache, partial
 from typing import Any
@@ -22,69 +21,19 @@ from ._utils import _data_device
 from ._wilcoxon import _log1p_scale, _logfoldchanges_from_means, _wilcoxon_z_p
 from ._wilcoxon_host import _kernel_dtype
 
-_STAGE_BYTES, _COPY_MIN, _HOST_STAGE_MIN_BYTES = 32 << 20, 1 << 18, 256 << 10
-_COPY_WORKERS, _HOST_STAGE_LOCK = min(8, os.cpu_count() or 1), threading.Lock()
-_HOST_STAGE_POOLS: dict[int, queue.SimpleQueue[Any]] = {}
-_copy_pool = lru_cache(maxsize=1)(lambda: ThreadPoolExecutor(max_workers=_COPY_WORKERS))
+# Bound pinned staging to two double-buffered copies per worker process.
+_STAGE_BYTES = 32 << 20
+_STAGE_SLOTS = threading.BoundedSemaphore(2)
+_COPY_WORKERS = min(8, os.cpu_count() or 1)
+
+
+@lru_cache(maxsize=1)
+def _copy_pool():
+    return ThreadPoolExecutor(max_workers=_COPY_WORKERS)
 
 
 def _blocks_device(bs):
     return next((cp.cuda.Device(a.device.id) for b in bs for a in b[1:3] if isinstance(a, cp.ndarray)), nullcontext())
-
-
-def _copy_parallel(tasks) -> None:
-    if (tot := sum(s.size for s, _ in tasks)) <= _COPY_MIN or _COPY_WORKERS <= 1:
-        for s, d in tasks:
-            np.copyto(d, s)
-        return
-    st, pl = max(_COPY_MIN, (tot + _COPY_WORKERS - 1) // _COPY_WORKERS), _copy_pool()
-    for f in [pl.submit(np.copyto, d[k : k + st], s[k : k + st]) for s, d in tasks for k in range(0, s.size, st)]:
-        f.result()
-
-
-def _acquire_stage(dev: int):
-    with _HOST_STAGE_LOCK:
-        if (q := _HOST_STAGE_POOLS.get(dev)) is None:
-            q = _HOST_STAGE_POOLS[dev] = queue.SimpleQueue()
-            q.put(None)
-            q.put(None)
-        # A concurrent cleanup can retire this queue. When both slots are
-        # busy, use a regular copy instead of blocking another ranking task.
-        try:
-            slot = q.get_nowait()
-        except queue.Empty:
-            return None, None
-    try:
-        if slot is None or slot[3] < _STAGE_BYTES:
-            if slot is not None:
-                slot[0].synchronize()
-                slot = None
-            with suppress(cp.cuda.runtime.CUDARuntimeError):  # type: ignore[attr-defined]
-                raw = [cp.cuda.alloc_pinned_memory(_STAGE_BYTES) for _ in range(2)]  # type: ignore[attr-defined]
-                slot = (
-                    cp.cuda.Stream(non_blocking=True),
-                    [cp.cuda.Event(), cp.cuda.Event()],  # type: ignore[attr-defined]
-                    raw,
-                    _STAGE_BYTES,
-                )
-    except BaseException:
-        q.put(None)
-        raise
-    if slot is None:
-        q.put(None)
-        return None, None
-    return q, slot
-
-
-def _clear_host_stage_pool() -> None:
-    with _HOST_STAGE_LOCK:
-        pools = list(_HOST_STAGE_POOLS.items())
-        _HOST_STAGE_POOLS.clear()
-    for dev, q in pools:
-        with cp.cuda.Device(dev), suppress(queue.Empty):  # type: ignore[attr-defined]
-            while True:
-                if (slot := q.get_nowait()) is not None:
-                    slot[0].synchronize()
 
 
 def range_base(data, bits):
@@ -172,73 +121,51 @@ def pack_records(x, labels, bounds):
                 return pieces
 
 
+def _copy_to_host(a: cp.ndarray) -> np.ndarray:
+    if a.nbytes <= 256 << 10 or not _STAGE_SLOTS.acquire(blocking=False):
+        return a.get()
+    try:
+        # Only the two scratch buffers are pinned. The retained records can
+        # span many gigabytes and must stay in ordinary host memory.
+        width = min(a.size, _STAGE_BYTES // a.dtype.itemsize)
+        try:
+            raw = cp.cuda.alloc_pinned_memory(2 * _STAGE_BYTES)  # type: ignore[attr-defined]
+        except (MemoryError, cp.cuda.runtime.CUDARuntimeError):  # type: ignore[attr-defined]
+            return a.get()
+        buffers = np.frombuffer(raw, a.dtype, count=2 * width).reshape(2, width)
+        out = np.empty(a.shape, a.dtype)
+        pool = _copy_pool()
+        pending: list[list[Any]] = [[], []]
+        for i, start in enumerate(range(0, a.size, width)):
+            # Finish CPU copies from this buffer before refilling it. The
+            # other buffer drains while the GPU transfers this slice.
+            slot = i % 2
+            for job in pending[slot]:
+                job.result()
+            target = out[start : start + width]
+            buf = buffers[slot, : target.size]
+            a[start : start + width].get(out=buf)
+            step = max(1 << 18, (target.size + _COPY_WORKERS - 1) // _COPY_WORKERS)
+            pending[slot] = [
+                pool.submit(np.copyto, target[j : j + step], buf[j : j + step]) for j in range(0, target.size, step)
+            ]
+        for jobs in pending:
+            for job in jobs:
+                job.result()
+        return out
+    finally:
+        _STAGE_SLOTS.release()
+
+
 def _host_part(part):
     if part is None:
         return None
-    res = [np.empty(a.shape, a.dtype) for a in part[1:3]]
-    for a, out in zip(part[1:3], res, strict=True):
-        with a.device:
-            q, slot = _acquire_stage(a.device.id) if a.nbytes > _HOST_STAGE_MIN_BYTES else (None, None)
-            if slot is None:
-                if a.size:
-                    a.get(out=out)
-                continue
-            st, ev, raw, _ = slot
-            try:
-                w, prev = min(a.size, _STAGE_BYTES // a.itemsize), None
-                bufs = [np.frombuffer(raw[i], a.dtype, w) for i in range(2)]
-                st.wait_event(cp.cuda.get_current_stream().record())
-                for i, s in enumerate(range(0, a.size + w, w)):
-                    if s < a.size:
-                        b, e = i & 1, min(a.size, s + w)
-                        a[s:e].get(stream=st, out=bufs[b][: e - s], blocking=False)
-                        ev[b].record(st)
-                    if prev is not None:
-                        ev[prev[0]].synchronize()
-                        _copy_parallel([(bufs[prev[0]][: prev[2] - prev[1]], out[prev[1] : prev[2]])])
-                    prev = (b, s, e) if s < a.size else None
-            except BaseException:
-                st.synchronize()
-                raise
-            finally:
-                q.put(slot)
-    return part[0], res[0], res[1], part[3]
+    ptr, words, aux, bits = part
+    with words.device:
+        return ptr, _copy_to_host(words), _copy_to_host(aux), bits
 
 
-def _stage_host_panel(blocks, lo: int, hi: int, *, staging, w_buf, l_buf, dev_id: int | None = None):
-    spans, ws, ls, wo, lo_ = [], [], [], 0, 0
-    for i, (ptr, w, aux, bits) in enumerate(blocks):
-        if (c := int(ptr[hi]) - (s := int(ptr[lo]))) > 0:
-            spans.append((i, wo, -1 if bits else lo_, c))
-            ws.append(w[s : s + c])
-            wo += c
-            if not bits:
-                ls.append(aux[s : s + c])
-                lo_ += c
-    if wo > min(np.iinfo(np.int32).max, w_buf.size) or lo_ > (0 if l_buf is None else l_buf.size):
-        return None
-    h2d, ev, raw, _ = staging
-    with nullcontext() if dev_id is None else cp.cuda.Device(dev_id), h2d:  # type: ignore[union-attr]
-        b = 0
-        for dst, srcs in ((w_buf, ws), *([(l_buf, ls)] if ls else [])):
-            cap, out, pos = max(1, _STAGE_BYTES // dst.itemsize), 0, 0
-            cps: list[Any] = []
-            bufs = [np.frombuffer(raw[i], dst.dtype, cap) for i in range(2)]
-            chunks = [(a[k : k + cap], min(cap, a.size - k)) for a in srcs for k in range(0, a.size, cap)]
-            for sl, n in (*chunks, (None, cap + 1)):
-                if cps and pos + n > cap:
-                    ev[b].synchronize()
-                    _copy_parallel(cps)
-                    dst[out : out + pos].set(bufs[b][:pos], stream=h2d)
-                    ev[b].record(h2d)
-                    out, pos, b, cps = out + pos, 0, b ^ 1, []
-                if sl is not None:
-                    cps.append((sl, bufs[b][pos : pos + n]))
-                    pos += n
-        return spans, h2d.record()
-
-
-def _gather_keys(blocks, lo, hi, group_count, *, prefetched=None, w_buf=None, l_buf=None):
+def _gather_keys(blocks, lo, hi, group_count):
     with _blocks_device(blocks):
         st, invalid, no_t = cp.cuda.get_current_stream(), cp.zeros(1, cp.int32), cp.empty(0, cp.uint32)
         src = np.stack([b[0][lo : hi + 1] for b in blocks])
@@ -248,26 +175,23 @@ def _gather_keys(blocks, lo, hi, group_count, *, prefetched=None, w_buf=None, l_
         if (tot := int(ptr[-1])) > np.iinfo(np.int32).max:
             return None, None
         dest, off = cp.asarray(ptr[:-1] + cum - cnt, np.int32), cp.asarray(src - src[:, :1], np.int32)
-        indptr, no_c, keep, keys = cp.asarray(ptr, np.int32), no_t.view(cp.uint16), [], cp.empty(tot, cp.uint64)
-        if prefetched is not None:
-            st.wait_event(prefetched[1])
-            items = ((i, w_buf[w : w + c], no_c if blocks[i][3] else l_buf[l : l + c]) for i, w, l, c in prefetched[0])
-        else:
-            sl = lambda a, i: cp.asarray(a[src[i, 0] : src[i, -1]])
-            items = ((i, sl(b[1], i), no_c if b[3] else sl(b[2], i)) for i, b in enumerate(blocks))
-        for i, words, labels in items:
-            _, _, aux, bits = blocks[i]
+        indptr, no_c, keys = cp.asarray(ptr, np.int32), no_t.view(cp.uint16), cp.empty(tot, cp.uint64)
+        for i, (_, data, aux, bits) in enumerate(blocks):
+            if src[i, 0] == src[i, -1]:
+                continue
+            rows = slice(src[i, 0], src[i, -1])
+            words = cp.asarray(data[rows])
+            labels = no_c if bits else cp.asarray(aux[rows])
             tbl = cp.asarray(aux) if bits else no_t
-            if bits and isinstance(aux, np.ndarray):
-                keep.append(tbl)
             _wc.gather_rank_keys(words, tbl, labels, bits, off[i], dest[i], keys, invalid, group_count, st.ptr)
-            words = labels = None
+            # All work is on this stream. Release temporary dictionary uploads
+            # between blocks so cache eviction also reduces peak memory.
+            del words, labels, tbl
         bad = bool(invalid.get(stream=st).item())
-        del keep
         return (None, None) if bad else (indptr, keys)
 
 
-def rank_records(blocks, lo, hi, rg, options, *, prefetched=None, w_buf=None, l_buf=None, on_gathered=None):
+def rank_records(blocks, lo, hi, rg, options):
     sizes = np.asarray(rg.group_sizes)
     out = rg.n_obs - int(sizes.sum(dtype=np.int64))
     all_s, sh = (np.append(sizes, out) if out else sizes), (hi - lo, len(sizes) + bool(out))
@@ -275,11 +199,9 @@ def rank_records(blocks, lo, hi, rg, options, *, prefetched=None, w_buf=None, l_
     if _wc is None or out < 0 or not 1 <= sh[0] <= 65535 or kb > 32:
         return None
     with _blocks_device(blocks):
-        indptr, keys = _gather_keys(blocks, lo, hi, sh[1], prefetched=prefetched, w_buf=w_buf, l_buf=l_buf)
+        indptr, keys = _gather_keys(blocks, lo, hi, sh[1])
         if keys is None:
             return None
-        if on_gathered is not None:
-            on_gathered()
         ref, corr = rg.ireference, options["tie_correct"]
         sums, u2_raw = cp.zeros(sh, cp.float64), cp.zeros(sh, cp.uint64)
         ties = cp.zeros(sh[0] if ref is None else sh, cp.float64)
@@ -305,118 +227,51 @@ def _rank_columns(blocks, context, options, budget, *, recover_oom: bool = True)
     pending: list[int] = []
     failed, rec = np.zeros(n_cols, bool), ((MemoryError,) if recover_oom else ())
     max_e, max_c = max(1, min(2**28, budget // 16)), max(1, min(4096, budget // (128 * len(context.group_sizes))))
-    p_max, host_blocks = max(1, min(max_e, budget // 20)), None
-    pipe = fut = wb = lb = pkw = sf = go = kick = kw = pref = ex = None
-
-    def close():
-        nonlocal pipe, fut, wb, lb, pkw, sf, go, kick, kw, pref, ex
-        if pipe is not None:
-            q, stg, cs, pool, _ = pipe
-            with suppress(Exception):
-                if fut is not None:
-                    fut.result()
-            stg[0].synchronize()
-            cs.synchronize()
-            pool.shutdown(wait=True)
-            q.put(stg)
-        pipe = fut = wb = lb = pkw = sf = go = kick = kw = pref = ex = None
-
     with _blocks_device(blocks):
         try:
             ptr = sum(b[0].astype(np.int64) for b in blocks)
-            end_of = lambda s, m: min(s + max_c, max(s + 1, int(np.searchsorted(ptr, ptr[s] + m, side="right") - 1)))
-            is_host, multi = isinstance(blocks[0][1], np.ndarray), ptr[-1] > max_e or n_cols > max_c
-            if is_host and multi:
-                pinned, rem = list(blocks), budget
-                for i, (off, w, aux, bits) in enumerate(pinned):
-                    if bits and aux.nbytes <= rem:
+            # Upload shared dictionaries once across panels, keeping the host
+            # copy available for a lower-memory retry.
+            cached = None
+            if isinstance(blocks[0][1], np.ndarray) and (ptr[-1] > max_e or n_cols > max_c):
+                cached = list(blocks)
+                remaining = budget
+                for i, (off, words, aux, bits) in enumerate(blocks):
+                    if bits and aux.nbytes <= remaining:
                         try:
-                            pinned[i], rem = (off, w, cp.asarray(aux), bits), rem - aux.nbytes
+                            cached[i] = off, words, cp.asarray(aux), bits
                         except rec:
                             break
-                if rem < budget:
-                    blocks, host_blocks = pinned, blocks
-                del pinned
-            if is_host and len(blocks) >= 2 and max_e >= 4096 and multi:
-                with suppress(cp.cuda.runtime.CUDARuntimeError, *rec):  # type: ignore[attr-defined]
-                    dev_id = cp.cuda.runtime.getDevice()  # type: ignore[attr-defined]
-                    wb = cp.empty(p_max, cp.uint32)
-                    lb = cp.empty(p_max, cp.uint16) if any(b[3] == 0 for b in blocks) else None
-                    pkw = {"w_buf": wb, "l_buf": lb}
-                    cs = cp.cuda.Stream(non_blocking=True)
-                    q, stg = _acquire_stage(dev_id)
-                    if stg is not None:
-                        try:
-                            # Wait for dictionary uploads and stream-ordered buffer
-                            # allocations before either nonblocking stream uses them.
-                            ready = cp.cuda.get_current_stream().record()  # type: ignore[attr-defined]
-                            cs.wait_event(ready)  # type: ignore[attr-defined]
-                            stg[0].wait_event(ready)
-                            ex = ThreadPoolExecutor(max_workers=1)
-                            sf = partial(_stage_host_panel, blocks, staging=stg, w_buf=wb, l_buf=lb, dev_id=dev_id)
-                            go = lambda s: (e := end_of(s, p_max), sf(s, e))
-                            fut = ex.submit(go, 0)
-                            pipe = (q, stg, cs, ex, pkw)
-                        except BaseException:
-                            if ex is not None:
-                                ex.shutdown(wait=True)
-                            q.put(stg)
-                            raise
-
-                        def kick():
-                            nonlocal fut
-                            fut = ex.submit(go, end) if end < n_cols else None
-
-                if pipe is None:
-                    close()
+                        remaining -= aux.nbytes
+                if remaining == budget:
+                    cached = None
 
             while start < n_cols:
-                pref = ranked = kw = None
-                if pipe is not None:
-                    if fut is not None:
-                        with suppress(*rec):
-                            end, pref = fut.result()
-                    fut = None
-                else:
-                    if not pending:
-                        pending.append(end_of(start, max_e))
-                    end = pending[-1]
-                st = pipe[2] if pipe is not None and pref is not None else None
+                if not pending:
+                    stop = int(np.searchsorted(ptr, ptr[start] + max_e, side="right") - 1)
+                    pending.append(min(start + max_c, max(start + 1, stop)))
+                end = pending[-1]
                 try:
-                    if pref is not None or pipe is None:
-                        kw = (
-                            {"prefetched": pref, "on_gathered": kick, **pipe[4]}
-                            if pipe is not None and st is not None
-                            else {}
-                        )
-                        with nullcontext() if st is None else st:
-                            ranked = rank_records(blocks, start, end, context, options, **kw)
-                        if ranked is not None and st is not None:
-                            st.synchronize()
+                    ranked = rank_records(cached or blocks, start, end, context, options)
                 except rec:
-                    if host_blocks is not None:
-                        blocks, host_blocks = host_blocks, None
-                        if pipe is None:
-                            continue
+                    if cached is not None:
+                        cached = None
+                        continue
+                    ranked = None
                 if ranked is None:
-                    if pipe is not None:
-                        close()
-                    elif end - start > 1:
+                    if end - start > 1:
                         pending.append((start + end) // 2)
                     else:
                         failed[start], start = True, pending.pop()
                     continue
-                results = results or [np.zeros((a.shape[0], n_cols), dtype=a.dtype, order="F") for a in ranked]
+                if not results:
+                    results = [np.zeros((a.shape[0], n_cols), dtype=a.dtype, order="F") for a in ranked]
                 for out, vals in zip(results, ranked, strict=True):
-                    out[:, start:end] = vals.get(stream=st)
-                if pipe is None:
-                    pending.pop()
-                ranked = pref = kw = None
-                start = end
+                    out[:, start:end] = vals.get()
+                del ranked, vals
+                start = pending.pop()
         except rec:
             failed[start:] = True
-        finally:
-            close()
     return results, failed
 
 

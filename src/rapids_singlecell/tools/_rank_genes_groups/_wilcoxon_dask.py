@@ -48,24 +48,21 @@ def _worker_rank_memory(dask_worker):
     return cp.cuda.runtime.memGetInfo()[1], pool, host, min(lim // 4, rem), avail, cp.cuda.Device().pci_bus_id
 
 
-def _worker_pool_bytes(memory) -> int:
-    es = [(*m, None) if len(m) == 5 else m for m in memory]
-    gpus = Counter((h, g) for _, _, h, _, _, g in es if g is not None)
-    return min(p if p is not None else d // (gpus[(h, g)] if g is not None else 1) for d, p, h, _, _, g in es)
-
-
 def _rank_budgets(memory, input_bytes):
     from dask.utils import parse_bytes
 
-    es = [(*m, None) if len(m) == 5 else m for m in memory]
-    hosts, gpus = Counter(h for _, _, h, _, _, _ in es), Counter((h, g) for _, _, h, _, _, g in es if g is not None)
-    lim = min(d // (4 * (gpus[(h, g)] if g is not None else 1)) for d, _, h, _, _, g in es)
-    pool, cfg = _worker_pool_bytes(es), dask.config.get("rapids-singlecell.wilcoxon.batch-size", default=None)
+    hosts = Counter(h for _, _, h, _, _, _ in memory)
+    gpus = Counter((h, gpu) for _, _, h, _, _, gpu in memory)
+    shares = [(total // gpus[h, gpu], cap) for total, cap, h, _, _, gpu in memory]
+    lim = min(total for total, _ in shares) // 4
+    pool = min(total if cap is None else cap for total, cap in shares)
+    cfg = dask.config.get("rapids-singlecell.wilcoxon.batch-size", default=None)
     default = min(lim, 3 * pool // 10)
     if (bs := default if cfg is None else parse_bytes(cfg)) <= 0:
         raise ValueError("Wilcoxon batch-size must be positive.")
-    tgt, host = min(lim, pool, bs), min(min(w, a // (4 * hosts[h])) for _, _, h, w, a, _ in es)
-    return tgt, host if host >= (2 if default < lim else 4) * tgt and input_bytes > tgt * len(es) else 0
+    tgt, host = min(lim, pool, bs), min(min(w, a // (4 * hosts[h])) for _, _, h, w, a, _ in memory)
+    stage = host >= (2 if default < lim else 4) * tgt and input_bytes > tgt * len(memory)
+    return tgt, host if stage else 0, pool
 
 
 def _rank_dask_batch(rows, template, fmt, options, *, rejected: bool = False):
@@ -399,23 +396,22 @@ def _project_window(
     return ([], min(max(1, w - 1), est)) if (ovf or retained.max() > budget) else (cols, max(w, min(2 * w, est)))
 
 
-def rank_record_windows(rg, options, client, workers, budget, *, host_budget, pool_bytes=None, fallback):
+def rank_record_windows(rg, options, client, workers, budget, *, host_budget, pool_bytes, fallback):
     """Rank row-chunked GPU Dask inputs in memory-bounded gene windows."""
     X, shard_lim = rg.X, rg.X.shape[1]
     no_cfg = dask.config.get("rapids-singlecell.wilcoxon.batch-size", default=None) is None
-    eff_pool = pool_bytes if pool_bytes is not None else budget * 10 // 3
-    win_bud = host_budget or (min(int(0.55 * eff_pool), 2 * budget) if no_cfg and budget >= 16 * 2**30 else budget)
+    win_bud = host_budget or (min(int(0.55 * pool_bytes), 2 * budget) if no_cfg and budget >= 16 * 2**30 else budget)
     per_w = 4 if host_budget else (7 if budget >= 16 * 2**30 and no_cfg else 3)
     if isinstance(X._meta, cp.ndarray):
         max_r = max(1, max(X.chunks[0]))
         shard_lim = _DENSE_CSC_MAX_ENTRIES // max_r
-        avail = max(1, int(0.85 * eff_pool) - min(2_000_000_000, eff_pool // 5)) if host_budget else budget
+        avail = max(1, int(0.85 * pool_bytes) - min(2_000_000_000, pool_bytes // 5)) if host_budget else budget
         per_w = min(per_w, max(1, avail // max(1, 3 * max_r * X.shape[1] * X.itemsize)))
     conc = min(sum(min(n, per_w) for n in workers.values()), (X.numblocks[0] + 1) // 2)
     wlist, wave = list(workers), False
     can_wave = bool(host_budget) and getattr(X._meta, "format", None) in ("csr", "csc")
     codes = da.from_array(rg.group_codes.astype(np.uint16)[:, None], chunks=(X.chunks[0], 1))
-    proj = partial(_project_window, X, codes, client=client, pool_bytes=eff_pool, on_host=bool(host_budget))
+    proj = partial(_project_window, X, codes, client=client, pool_bytes=pool_bytes, on_host=bool(host_budget))
     flds = ("group_sizes", "ireference", "mean_in_log_space", "_log1p_base", "comp_pts")
     ctx = SimpleNamespace(n_obs=X.shape[0], **{k: getattr(rg, k) for k in flds})
     start, prefix, cap, saved = 0, None, 0.93 * win_bud, None
@@ -513,9 +509,6 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
             start = stop
     finally:
         _release(client, saved, sync=False)
-        if host_budget:
-            with suppress(Exception):
-                client.run(_records._clear_host_stage_pool, workers=wlist)
 
 
 def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
@@ -574,8 +567,7 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
 
     if client is not None and use_rec:
         mem = client.run(_worker_rank_memory, workers=list(workers))
-        tgt_b, host_b = _rank_budgets(mem.values(), X.nbytes)
-        pool_b = _worker_pool_bytes(mem.values())
+        tgt_b, host_b, pool_b = _rank_budgets(mem.values(), X.nbytes)
         cfg = dask.config.get("rapids-singlecell.wilcoxon.host-batch-size", default=None)
         if (host_b := host_b if cfg is None else parse_bytes(cfg)) < 0:
             raise ValueError("Wilcoxon host-batch-size must be nonnegative.")

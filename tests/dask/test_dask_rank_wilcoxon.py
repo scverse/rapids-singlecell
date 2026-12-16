@@ -4,7 +4,6 @@ from contextlib import nullcontext
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
-from weakref import ref as weakref
 
 import cupy as cp
 import cupyx.scipy.sparse as cpsp
@@ -49,19 +48,23 @@ def _rg_ctx(n, gs, *, iref=None, pts=False):
 
 
 def test_rank_budgets_and_worker_memory(monkeypatch):
-    rb, ws = _wd._rank_budgets, [(96 * GIB, 10**10, "node", 24 * GIB, 256 * GIB)] * 2
-    assert rb(ws, 10**13) == (3 * 10**9, 24 * GIB) and rb(ws, 10**6) == (3 * 10**9, 0)
+    rb = _wd._rank_budgets
+    ws = [(96 * GIB, 10**10, "node", 24 * GIB, 256 * GIB, gpu) for gpu in ("a", "b")]
+    assert rb(ws, 10**13) == (3 * 10**9, 24 * GIB, 10**10)
+    assert rb(ws, 10**6) == (3 * 10**9, 0, 10**10)
     for h, g in [("node", 8), ("other", 16)]:
-        assert rb([ws[0], (96 * GIB, 10**10, h, 24 * GIB, 64 * GIB)], 10**13)[1] == g * GIB
+        assert rb([ws[0], (96 * GIB, 10**10, h, 24 * GIB, 64 * GIB, "b")], 10**13)[1] == g * GIB
     assert rb([(96 * GIB, None, "node", 24 * GIB, 256 * GIB, "0000:00:01.0")] * 2, 10**13)[0] == 12 * GIB
     with dask.config.set({"rapids-singlecell.wilcoxon.batch-size": "2 GB"}):
         assert rb(ws, 10**13)[0] == 2 * 10**9
     for bad in (0, "-1 GB"):
         with dask.config.set({"rapids-singlecell.wilcoxon.batch-size": bad}), pytest.raises(ValueError, match="pos"):
             rb(ws, 10**13)
-    assert all(rb([(96 * GIB, p, "node", 32 * GIB, 256 * GIB)], 10**13) == (24 * GIB, 0) for p in (82 * GIB, None))
+    assert all(
+        rb([(96 * GIB, p, "node", 32 * GIB, 256 * GIB, "a")], 10**13)[:2] == (24 * GIB, 0) for p in (82 * GIB, None)
+    )
     for h, e in [(24, 24), (3, 0)]:
-        assert rb([(8 * GIB, None, "node", h * GIB, 128 * GIB)], 10**13) == (2 * GIB, e * GIB)
+        assert rb([(8 * GIB, None, "node", h * GIB, 128 * GIB, "a")], 10**13) == (2 * GIB, e * GIB, 8 * GIB)
     monkeypatch.setattr(cp.cuda.runtime, "memGetInfo", lambda: (4 * GIB, 8 * GIB))
     monkeypatch.setattr("distributed.system.MEMORY_LIMIT", 64 * GIB)
     monkeypatch.setattr("psutil.virtual_memory", lambda: SimpleNamespace(available=40 * GIB))
@@ -166,7 +169,9 @@ def test_dask_wilcoxon_zarr(request, monkeypatch, tmp_path, *, kind, mode, ref):
         if not hreuse:
             cfg["rapids-singlecell.wilcoxon.host-batch-size"] = 4096 if lognorm else 0
         monkeypatch.setattr(_wd, "_DENSE_CSC_MAX_ENTRIES", 5 * max(lazy.X.chunks[0]))
-        monkeypatch.setattr(_wd, "_rank_budgets", lambda *_: (512, 12 * GIB) if hreuse else (16 * GIB, 4096))
+        monkeypatch.setattr(
+            _wd, "_rank_budgets", lambda *_: (512, 12 * GIB, 10 * GIB) if hreuse else (16 * GIB, 4096, 96 * GIB)
+        )
         proj = _wd._project_window
 
         def check_proj(m, c, e, **o):
@@ -288,16 +293,19 @@ def test_split_host_window_gather_oom(dist_client, monkeypatch):
     _assert_eq(actual, rsc.tl.rank_genes_groups(eager, "group", **kwargs))
 
 
-def _set_stage(stage_bytes: int, min_bytes: int):
-    old = _wr._STAGE_BYTES, _wr._HOST_STAGE_MIN_BYTES
-    _wr._STAGE_BYTES, _wr._HOST_STAGE_MIN_BYTES = stage_bytes, min_bytes
-    _wr._clear_host_stage_pool()
-    return old
+def test_host_record_budget_before_copy():
+    part = np.arange(2, dtype=np.int32), np.zeros(2, np.uint32), np.ones(2, np.uint16), 0
+    size = sum(a.nbytes for a in part[:3])
+    exact = _wd._reserve([part], (None, np.array([size])))
+    assert _wd._piece([part], 0, exact) is part
+    # Reject the entire row when even one shard would exceed its budget.
+    over = _wd._reserve([part, part], (None, np.array([size, size - 1])))
+    assert all(_wd._piece([part, part], i, over) is None for i in range(2))
 
 
 @pytest.mark.parametrize("on_host", [False, True])
 @pytest.mark.parametrize("kind", ["dense", "csr", "csc"])
-def test_project_window_retries_wave_and_pool_cleanup(dist_client, monkeypatch, *, on_host, kind):
+def test_project_window_retries_and_wave(dist_client, *, on_host, kind):
     rs, w, bud, m = (64, 65, 66, 67), 64, 32 * 1024, np.ones((262, 64), np.float32)
     m[:64], m[[63, 129]], m[::2, -2], m[:, -1] = np.arange(1, 4097).reshape(64, 64), -1, 0, 0
     src = csr_matrix(m) if kind == "csr" else csc_matrix(m) if kind == "csc" else m
@@ -310,27 +318,18 @@ def test_project_window_retries_wave_and_pool_cleanup(dist_client, monkeypatch, 
     ws = list(dist_client.nthreads())[:1]
     kw = {"client": dist_client, "workers": ws, "concurrency": 2, "budget": bud, "on_host": on_host}
     proj = partial(_wd._project_window, X, codes, **kw)
-    orig = dist_client.run(_set_stage, 1024, 0, workers=ws)[ws[0]] if on_host else None
-    try:
-        cols, rw = proj([0, w])
-        assert cols == [] and 1 <= rw < w - 2
-        st = {"peak": 0, "wave": False}
-        (parts,) = dist_client.gather(proj([0, rw], pool_bytes=1024 if on_host and kind != "dense" else 0, state=st)[0])
-        assert sum(p.nbytes + wd.nbytes + a.nbytes for p, wd, a, _ in parts) <= bud
-        assert sorted(int(p[-1]) for p, *_ in parts) == [n * rw for n in rs]
-        if kind in ("csr", "csc"):
-            cnd = (lambda a: a.size > 1) if kind == "csr" else (lambda a: a.size == 1)
-            assert any(b and cnd(a) for _, _, a, b in parts) and any(not b for *_, b in parts)
-        if on_host:
-            assert all(isinstance(a, np.ndarray) for p in parts for a in p[:3]) and (kind == "dense" or st["wave"])
-            assert all(dist_client.run(lambda: len(_wr._HOST_STAGE_POOLS), workers=ws).values())
-            monkeypatch.setattr(_wr, "_host_part", lambda part: np.testing.assert_(part is None))
-            assert proj([0, w // 2, w], workers=ws * 2, budget=56 * w * eb)[0] == []
-            dist_client.run(_wr._clear_host_stage_pool, workers=ws)
-            assert not any(dist_client.run(lambda: len(_wr._HOST_STAGE_POOLS), workers=ws).values())
-    finally:
-        if orig is not None:
-            dist_client.run(_set_stage, *orig, workers=ws)
+    cols, rw = proj([0, w])
+    assert cols == [] and 1 <= rw < w - 2
+    st = {"peak": 0, "wave": False}
+    (parts,) = dist_client.gather(proj([0, rw], pool_bytes=1024 if on_host and kind != "dense" else 0, state=st)[0])
+    assert sum(p.nbytes + wd.nbytes + a.nbytes for p, wd, a, _ in parts) <= bud
+    assert sorted(int(p[-1]) for p, *_ in parts) == [n * rw for n in rs]
+    if kind in ("csr", "csc"):
+        cnd = (lambda a: a.size > 1) if kind == "csr" else (lambda a: a.size == 1)
+        assert any(b and cnd(a) for _, _, a, b in parts) and any(not b for *_, b in parts)
+    if on_host:
+        assert all(isinstance(a, np.ndarray) for p in parts for a in p[:3]) and (kind == "dense" or st["wave"])
+        assert proj([0, w // 2, w], workers=ws * 2, budget=56 * w * eb)[0] == []
 
 
 @pytest.mark.parametrize("ref", ["rest", "b"])
@@ -376,7 +375,7 @@ def test_dask_wilcoxon_defaults_empty_chunks_and_validation(dist_client, *, kind
             _wd._run_dask_wilcoxon(SimpleNamespace(X=unk_x, groups_order=["a", "b", "c"], ireference=None), **U_OPTS)
 
 
-def test_rank_columns_oom_eviction_h2d_pipeline_and_window_cancel(monkeypatch):
+def test_rank_columns_oom_eviction(monkeypatch):
     tbl, real_rank, seen = np.array([0, np.float32(1.0).view(np.uint32)], np.uint32), _wr.rank_records, []
     blk = (np.array([0, 2, 4], np.int32), np.array([2, 3, 2, 3], np.uint32), tbl, 1)
 
@@ -389,7 +388,20 @@ def test_rank_columns_oom_eviction_h2d_pipeline_and_window_cancel(monkeypatch):
     monkeypatch.setattr(_wr, "rank_records", fail_1)
     arr, fail = _wr._rank_columns([blk], _rg_ctx(4, [2, 2]), U_OPTS, budget=32)
     assert not fail.any() and arr and seen == [cp.ndarray, np.ndarray, np.ndarray]
-    monkeypatch.setattr(_wr, "rank_records", real_rank)
+
+
+def test_host_record_staging(monkeypatch):
+    # Exercise multiple buffer reuses and a final partial transfer.
+    monkeypatch.setattr(_wr, "_STAGE_BYTES", 128 << 10)
+    words = cp.arange(200_015, dtype=cp.uint32)
+    expected = words.get()
+    np.testing.assert_array_equal(_wr._copy_to_host(words), expected)
+    # A busy worker must fall back to a normal copy without blocking.
+    with _wr._STAGE_SLOTS, _wr._STAGE_SLOTS:
+        np.testing.assert_array_equal(_wr._copy_to_host(words), expected)
+
+
+def test_rank_columns_mixed_host_records():
     rng, nr, nc = np.random.default_rng(19), 200, 16
     lbl, bnd = rng.integers(0, 3, size=nr * 3, dtype=np.uint16), np.array([0, nc], np.int64)
     sp_of = lambda v: cpsp.csr_matrix(cp.asarray(rng.choice(v, (nr, nc)), cp.float32))
@@ -397,39 +409,16 @@ def test_rank_columns_oom_eviction_h2d_pipeline_and_window_cancel(monkeypatch):
     p1 = _wr.pack_records(sp_of([0.0, -1.0, 0.25, 2.0, 16.0]), lbl[nr : 2 * nr], bnd)[0]
     p2 = _wr.csc_records(cp.asarray(rng.uniform(0.1, 10.0, (nr, nc)), cp.float32), cp.asarray(lbl[2 * nr :]))
     assert p0[3] > 0 and p0[2].size == 1 and p1[3] > 0 and p1[2].size > 1 and p2[3] == 0
-    blks = [(p, w.get(), a.get(), b) for p, w, a, b in (p0, p1, p2)]
+    blks = [_wr._host_part(p) for p in (p0, p1, p2)]
     rg2 = _rg_ctx(len(lbl), np.bincount(lbl, minlength=3), pts=True)
-    exp, real_stg, calls = [a.get() for a in real_rank(blks, 0, nc, rg2, U_OPTS)], _wr._stage_host_panel, [0]
-    with monkeypatch.context() as mp:
-        mp.setattr(_wr, "_STAGE_BYTES", 1024)
-        _wr._clear_host_stage_pool()
-        try:
-            wrap = lambda *a, **k: (calls.__setitem__(0, calls[0] + 1), real_stg(*a, **k))[1]
-            mp.setattr(_wr, "_stage_host_panel", wrap)
-            arr, fail = _wr._rank_columns(blks, rg2, U_OPTS, budget=80_000)
-            assert not fail.any() and calls[0] >= 2 and all(np.array_equal(a, r) for a, r in zip(arr, exp, strict=True))
-            pipe_oom, staging_buffers = [], []
+    expected = _wr.rank_records([p0, p1, p2], 0, nc, rg2, U_OPTS)
+    actual, failed = _wr._rank_columns(blks, rg2, U_OPTS, budget=80_000)
+    assert not failed.any()
+    for got, want in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(got, want.get())
 
-            def fail_pipe(*a, **k):
-                pipe_oom.append(k.get("prefetched") is not None)
-                if len(pipe_oom) == 1:
-                    staging_buffers.extend(weakref(k[key]) for key in ("w_buf", "l_buf"))
-                    raise MemoryError
-                assert all(buf() is None for buf in staging_buffers)
-                return real_rank(*a, **k)
 
-            mp.setattr(_wr, "rank_records", fail_pipe)
-            arr, fail = _wr._rank_columns(blks, rg2, U_OPTS, budget=80_000)
-            assert not fail.any() and pipe_oom[0] and not pipe_oom[1]
-            assert all(np.array_equal(a, r) for a, r in zip(arr, exp, strict=True))
-            device = cp.cuda.runtime.getDevice()
-            assert _wr._HOST_STAGE_POOLS[device].qsize() == 2
-            slots = [_wr._acquire_stage(device) for _ in range(2)]
-            assert _wr._acquire_stage(device) == (None, None)
-            for pool, slot in slots:
-                pool.put(slot)
-        finally:
-            _wr._clear_host_stage_pool()
+def test_rank_window_cancel(monkeypatch):
     pf, rf, canc = [], [], []
     cli = SimpleNamespace(
         compute=lambda ts: [pf.append(f := Mock(status="finished")) or f for _ in ts],
