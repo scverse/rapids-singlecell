@@ -1,53 +1,85 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask.array as da
 import numpy as np
 import pytest
+from cupyx.scipy.sparse import csc_matrix as gpu_csc_matrix
 from scanpy.datasets import pbmc3k_processed
 from scipy import sparse
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
+    as_csc_cupy_dask_array,
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
 
 
-@pytest.mark.parametrize("data_kind", ["sparse", "dense"])
+@pytest.mark.parametrize("csc_type", [sparse.csc_matrix, sparse.csc_array])
+def test_csc_transfer(client, csc_type):
+    values = np.array([[0, 2, 0, 0, 3], [1, 0, 0, 0, 0]], dtype=np.float32)
+    x = da.from_array(csc_type(values), chunks=(-1, 2))
+
+    gpu = rsc.get.X_to_GPU(x)
+    assert gpu.chunks == x.chunks
+    assert isinstance(gpu._meta, gpu_csc_matrix)
+    assert isinstance(gpu.compute(), gpu_csc_matrix)
+
+    cpu = rsc.get.X_to_CPU(gpu)
+    assert cpu.chunks == x.chunks
+    assert isinstance(cpu._meta, sparse.csc_matrix)
+    result = cpu.compute()
+    assert isinstance(result, sparse.csc_matrix)
+    np.testing.assert_array_equal(result.toarray(), values, strict=True)
+
+
+def test_csc_mask_and_concatenate(client):
+    values = np.arange(63, dtype=np.float64).reshape(9, 7)
+    x = as_csc_cupy_dask_array(values, chunks=(-1, 2))
+    mask = np.arange(9) % 2 == 0
+    result = x[mask].compute()
+    assert isinstance(result, gpu_csc_matrix)
+    np.testing.assert_array_equal(result.get().toarray(), values[mask])
+
+
+@pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense"])
 def test_get_anndata(client, data_kind):
     adata = pbmc3k_processed()
     dask_adata = adata.copy()
     if data_kind == "sparse":
         adata.X = rsc.get.X_to_GPU(sparse.csr_matrix(adata.X.astype(np.float64)))
         dask_adata.X = as_sparse_cupy_dask_array(dask_adata.X.astype(np.float64))
+    elif data_kind == "csc":
+        adata.X = rsc.get.X_to_GPU(sparse.csc_matrix(adata.X.astype(np.float64)))
+        dask_adata.X = as_csc_cupy_dask_array(dask_adata.X.astype(np.float64))
     elif data_kind == "dense":
         adata.X = cp.array(adata.X.astype(np.float64))
         dask_adata.X = as_dense_cupy_dask_array(dask_adata.X.astype(np.float64))
     else:
         raise ValueError(f"Unknown data_kind {data_kind}")
 
+    is_sparse = data_kind in ("sparse", "csc")
     assert type(adata.X) is type(dask_adata.X._meta)
-
-    if data_kind == "sparse":
-        cp.testing.assert_array_equal(adata.X.toarray(), dask_adata.X.compute().toarray())
-    else:
-        cp.testing.assert_array_equal(adata.X, dask_adata.X.compute())
+    cp.testing.assert_array_equal(
+        adata.X.toarray() if is_sparse else adata.X,
+        dask_adata.X.compute().toarray() if is_sparse else dask_adata.X.compute(),
+    )
 
     rsc.get.anndata_to_CPU(dask_adata)
     rsc.get.anndata_to_CPU(adata)
 
     assert type(adata.X) is type(dask_adata.X._meta)
+    cp.testing.assert_array_equal(
+        adata.X.toarray() if is_sparse else adata.X,
+        dask_adata.X.compute().toarray() if is_sparse else dask_adata.X.compute(),
+    )
 
-    if data_kind == "sparse":
-        cp.testing.assert_array_equal(adata.X.toarray(), dask_adata.X.compute().toarray())
-    else:
-        cp.testing.assert_array_equal(adata.X, dask_adata.X.compute())
     rsc.get.anndata_to_GPU(dask_adata)
     rsc.get.anndata_to_GPU(adata)
 
     assert type(adata.X) is type(dask_adata.X._meta)
-
-    if data_kind == "sparse":
-        cp.testing.assert_array_equal(adata.X.toarray(), dask_adata.X.compute().toarray())
-    else:
-        cp.testing.assert_array_equal(adata.X, dask_adata.X.compute())
+    cp.testing.assert_array_equal(
+        adata.X.toarray() if is_sparse else adata.X,
+        dask_adata.X.compute().toarray() if is_sparse else dask_adata.X.compute(),
+    )

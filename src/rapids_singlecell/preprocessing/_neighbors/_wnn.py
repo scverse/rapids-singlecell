@@ -448,10 +448,15 @@ def wnn(
         If `True`, they are returned as a :class:`~rapids_singlecell.pp.WnnResult` and nothing is written.
         If `False`, they are written to `.obsp['connectivities']`, `.obsp['distances']`, `.obsp['snn']`
         and `.uns['neighbors']`.
+    key_added
+        Key for the graph metadata in `.uns` and prefix for the connectivity, distance and SNN keys in `.obsp`.
+    copy
+        Whether to return a copy of `adata` with the multimodal neighbor graphs.
 
     Returns
     -------
-    A :class:`~rapids_singlecell.pp.WnnResult` if `out=True`, else `None`. See `out` for where these are written:
+    A :class:`~rapids_singlecell.pp.WnnResult` with `out=True`, a modified copy with `copy=True`, or `None`.
+    See `out` for where these are written:
 
     **distances** : sparse matrix of dtype `float32`.
         The `n_neighbors` multimodal neighbors of every cell, excluding itself, with Seurat's WNN distance
@@ -463,8 +468,8 @@ def wnn(
         :func:`~rapids_singlecell.tl.leiden`.
     **snn** : sparse matrix of dtype `float32`.
         Seurat's ``wsnn`` graph, the Jaccard index of the multimodal neighbor sets, with unit diagonal. Seurat
-        clusters on it, e.g. ``rsc.tl.leiden(adata, obsp='snn')``; Leiden counts the diagonal as self-loops,
-        Seurat's default Louvain ignores it.
+        clusters on it, e.g. ``rsc.tl.leiden(adata, use=A.obsp['snn'])``; Leiden (``flavor='rsc'``) and Seurat's
+        default Louvain ignore the diagonal.
     **weights** : `.obs[weight_key.format(name)]`
         The weight of each modality per cell.
 

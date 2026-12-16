@@ -89,13 +89,19 @@ def harmony_integrate(
         categorical level per variable and cell.
         To retain the joint-combination behavior of earlier releases, combine
         the desired columns into one categorical column and pass that.
+    key
+        Name or list of names of batch columns in `.obs`, e.g. `key='donor'` is `batch=A.obs['donor']`.
     use
         Which embedding to adjust, e.g. `A.obsm['X_pca']` (or `'obsm.X_pca'`).
         By default, the one :func:`~rapids_singlecell.pp.pca` wrote under either preset's name.
+    basis
+        Key for the input embedding in `.obsm`, e.g. `basis='X_pca'` selects the PCA embedding.
     out
         Where to write the adjusted embedding, e.g. `A.obsm['pca_harmony']`.
         If `True`, it is returned instead.
         If `False`, it is written to `.obsm[k + '_harmony']` for `use=A.obsm[k]`.
+    adjusted_basis
+        Key for the corrected embedding, e.g. `adjusted_basis='corrected'` is `out=A.obsm['corrected']`.
     dtype
         The data type used for initialization and Harmony computation.
         Defaults to ``numpy.float32``. Use ``numpy.float64`` when additional

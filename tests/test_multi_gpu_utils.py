@@ -303,7 +303,8 @@ class TestDeviceCopy:
         assert not _multi_gpu._peer_copy_works(1, 0)
 
     @pytest.mark.two_gpus
-    def test_silent_copy_failure_is_detected(self, monkeypatch):
+    @pytest.mark.parametrize("replay", [False, True], ids=["no-write", "stale"])
+    def test_silent_copy_failure_is_detected(self, monkeypatch, replay):
         # The access enabled for the canary is disabled again, with a warning.
         toggled = []
         monkeypatch.setattr(cp.cuda.runtime, "deviceCanAccessPeer", lambda *_: True)
@@ -313,11 +314,46 @@ class TestDeviceCopy:
         monkeypatch.setattr(
             cp.cuda.runtime, "deviceDisablePeerAccess", lambda peer: toggled.append(("off", cp.cuda.Device().id, peer))
         )
-        monkeypatch.setattr(cp.cuda.runtime, "memcpyPeerAsync", lambda *_: None)
+        if replay:
+            previous = None
+
+            def replay_first_copy(array, destination, *, out):
+                nonlocal previous
+                if previous is None:
+                    previous = array.get()
+                out.set(previous)
+
+            monkeypatch.setattr(_multi_gpu, "_copy_to_device_p2p", replay_first_copy)
+            assert _multi_gpu._peer_copy_works(0, 1)
+            toggled.clear()
+        else:
+            monkeypatch.setattr(cp.cuda.runtime, "memcpyPeerAsync", lambda *_: None)
 
         with pytest.warns(UserWarning, match="GPU 0 to GPU 1 do not work .the copies arrive corrupted"):
             assert not _multi_gpu._peer_copy_works(1, 0)
         assert toggled == [("on", 1, 0), ("on", 0, 1), ("off", 1, 0), ("off", 0, 1)]
+
+    @pytest.mark.two_gpus
+    def test_check_out_of_memory_copies_through_host(self, monkeypatch):
+        # The enabled access is disabled again and nothing is cached, so a later copy checks again.
+        toggled = []
+        monkeypatch.setattr(cp.cuda.runtime, "deviceCanAccessPeer", lambda *_: True)
+        monkeypatch.setattr(cp.cuda.runtime, "deviceEnablePeerAccess", lambda peer: toggled.append("on"))
+        monkeypatch.setattr(cp.cuda.runtime, "deviceDisablePeerAccess", lambda peer: toggled.append("off"))
+
+        def out_of_memory(*_, **__):
+            raise MemoryError
+
+        monkeypatch.setattr(_multi_gpu, "_copy_to_device_p2p", out_of_memory)
+        with cp.cuda.Device(0):
+            source = cp.arange(5.0)
+        with cp.cuda.Device(1):
+            out = cp.empty(5)
+
+        assert _multi_gpu._copy_to_device(source, 1, out=out) is out
+        assert out.get().tolist() == list(range(5))
+        assert toggled == ["on", "on", "off", "off"]
+        assert _multi_gpu._peer_copy_works.cache_info().currsize == 0
 
     @pytest.mark.two_gpus
     def test_rejected_peer_access_is_reported(self, monkeypatch):

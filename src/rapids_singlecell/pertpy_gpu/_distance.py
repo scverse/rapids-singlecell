@@ -73,7 +73,7 @@ class Distance:
     - ``"wasserstein"``: Entropy-regularized 2-Wasserstein via Sinkhorn.
         Squared-Euclidean ground cost; per-pair auto-epsilon defaulting to
         ``0.05 * std(C)`` to match OTT-JAX. Returns OTT's
-        ``reg_ot_cost`` value.
+        ``reg_ot_cost`` in squared-distance units.
 
     Parameters
     ----------
@@ -87,6 +87,28 @@ class Distance:
         If neither key is specified, the PCA key of the active
         ``rapids_singlecell.settings.preset`` is used. Either spelling
         resolves to whichever one the data actually uses.
+    **kwargs
+        Options of the metric. ``metric="edistance"`` takes ``precision``, the
+        arithmetic of the cell-to-cell distances in :meth:`pairwise`,
+        :meth:`onesided_distances` and :meth:`contrast_distances` (not in
+        ``distance(X, Y)`` and ``bootstrap(X, Y)``): ``"auto"`` (default;
+        ``"float64"`` for float64 data, else ``"float32"``), ``"float32"``
+        (uses coordinate differences for cell pairs at risk of cancellation),
+        ``"float64"`` or ``"float16"`` (tensor cores: the fastest on
+        large inputs, with larger errors, and ``ValueError`` for data beyond the
+        float16 range after centering and scaling). Data other than float64 is
+        cast to float32, so results are float32 unless the data is float64.
+
+        With ``metric="wasserstein"``, ``precision`` selects the arithmetic for
+        cell-to-cell costs in :meth:`pairwise`, :meth:`onesided_distances`
+        and :meth:`contrast_distances`, including grouped bootstrap.
+        ``"auto"`` (default) uses float64 for float64 data and float32 otherwise.
+        Set ``"float32"`` or ``"float64"`` explicitly, or use ``"float16"`` for
+        Tensor Cores with float32 accumulation on compute capability 7.5 or
+        newer. Float16 can lose accuracy and raises ``ValueError`` if centered,
+        scaled coordinates exceed its range. The Sinkhorn solver and grouped
+        results use the auto dtype in every mode. The two-array calls
+        ``distance(X, Y)`` and ``distance.bootstrap(X, Y)`` always use auto.
 
     Notes
     -----
@@ -647,7 +669,9 @@ class Distance:
             Annotated data matrix
         contrasts
             DataFrame with a groupby column, a ``reference`` column,
-            and optional split columns.
+            and optional split columns. With ``metric="edistance"`` the
+            cells of each combination of the split columns are centered
+            on their own.
         multi_gpu
             GPU selection:
             - None: Use all GPUs if metric supports it, else GPU 0 (default)
@@ -660,6 +684,9 @@ class Distance:
         -------
         pd.DataFrame
             Copy of the input DataFrame with an added distance column.
+            The ``wasserstein`` column uses float64 for float64 input and
+            float32 for other supported input dtypes, including when the
+            ground costs are computed with ``precision="float64"``.
 
         Examples
         --------

@@ -175,10 +175,12 @@ def scrublet(
         (without the `.uns` entry). If `False`, they are written to their default places below.
     batch_key
         The name of a `.obs` column, i.e. `batch_key='b'` is `batch=A.obs['b']`.
+    copy
+        Whether to return a copy of `adata` with the doublet predictions.
 
     Returns
     -------
-    A :class:`~rapids_singlecell.pp.ScrubletResult` if `out=True`, else `None`.
+    A :class:`~rapids_singlecell.pp.ScrubletResult` with `out=True`, a modified copy with `copy=True`, or `None`.
     By default sets the following fields (see `out` for others):
 
     ``.obs['doublet_score']``
@@ -565,7 +567,7 @@ def scrublet_simulate_doublets(
         Which matrix holds the raw counts, e.g. `A.X` or `A.layers['counts']`.
         Strings are resolved by :meth:`anndata.acc.AdAcc.resolve`, e.g. `'layers.counts'`.
     layer
-        Deprecated, `layer='k'` is `use=A.layers['k']`.
+        Name of the layer containing raw counts, e.g. `layer='counts'` is `use=A.layers['counts']`.
     sim_doublet_ratio
         Number of doublets to simulate relative to the number of observed
         transcriptomes. If `None`, self.sim_doublet_ratio is used.

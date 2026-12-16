@@ -83,6 +83,15 @@ def _get_accessor_array(adata: AnnData, acc: ArrAcc) -> Any:
     return getattr(adata, f"{acc.dim}m")[acc.k]
 
 
+def _transpose(data):
+    if isinstance(data, DaskArray) and cp_sparse.issparse(data._meta):
+        import dask.array as da
+
+        # Dask's transpose passes an axes tuple, which CuPy sparse matrices reject.
+        return da.blockwise(_transpose, "ji", data, "ij", meta=data._meta.T)
+    return data.T
+
+
 @overload
 def _get_arr(
     adata: AnnData,
@@ -164,17 +173,17 @@ def _get_arr(
         if isinstance(acc, MultiAcc | GraphAcc) and dim is not None and acc.dim != dim:
             raise ValueError(f"`dim` ({dim!r}) does not match `acc`'s ({acc.dim!r}).")
         data = _get_accessor_array(adata, acc)
-        return data.T if isinstance(acc, LayerAcc) and dim == "var" else data
+        return _transpose(data) if isinstance(acc, LayerAcc) and dim == "var" else data
 
     if dim is None:
         dim = "var" if varm is not None or varp is not None else "obs"
 
     match selected:
         case []:
-            return adata.X.T if dim == "var" else adata.X
+            return _transpose(adata.X) if dim == "var" else adata.X
         case [("layer", key)]:
             data = adata.layers[key]
-            return data.T if dim == "var" else data
+            return _transpose(data) if dim == "var" else data
         case [("use_raw", True)]:
             return adata.raw.X
         case [("obsm", key)]:

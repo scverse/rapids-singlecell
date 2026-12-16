@@ -7,11 +7,25 @@ from anndata import AnnData
 import rapids_singlecell as rsc
 from rapids_singlecell._compat import DaskArray
 from testing.rapids_singlecell._helper import (
+    as_csc_cupy_dask_array,
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
 
 from ..test_shifted_clr import _counts, _scanpy_shifted_clr, needs_scanpy_shifted_clr  # noqa: TID252
+
+
+@pytest.mark.parametrize("alpha", [None, 0.3], ids=["estimated", "explicit"])
+def test_shifted_clr_csc(client, alpha):
+    x = cp.array(_counts())
+    source = as_csc_cupy_dask_array(x, chunks=(-1, 11)).persist()
+    with pytest.warns(UserWarning, match="zero counts"):
+        expected = rsc.pp.normalize_shifted_clr(AnnData(x), alpha=alpha, out=True)
+    result = rsc.pp.normalize_shifted_clr(AnnData(source), alpha=alpha, out=True)
+    assert result.chunks == source.chunks
+    assert isinstance(result._meta, cp.ndarray)
+    cp.testing.assert_allclose(result.compute(), expected, rtol=1e-12, atol=1e-12)
+    cp.testing.assert_array_equal(source.compute().toarray(), x)
 
 
 @needs_scanpy_shifted_clr

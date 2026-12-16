@@ -136,10 +136,17 @@ def dsb(
     rng
         Random number generator for the mixture fits of vectors longer than
         2000 values, which start from a random subset.
+    layer
+        Input layer in both `adata` and `adata_empty`, e.g. `layer='counts'` selects `use=A.layers['counts']`.
+    key_added
+        Layer for the normalized values, e.g. `key_added='dsb'` selects `out=A.layers['dsb']`.
+    copy
+        If `True`, return a modified copy of the input :class:`~anndata.AnnData`.
 
     Returns
     -------
-    The normalized values if `out=True`, else `None`. Otherwise sets the following.
+    With `out=True`, returns the normalized values. Otherwise writes the following fields
+    to `adata` or, with `copy=True`, to the returned copy.
 
     `.X`, the place `use` reads from, or `out`
         dsb normalized values (dense, `dtype`, on the device of the input).

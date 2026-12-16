@@ -7,12 +7,32 @@ import pytest
 from anndata import AnnData
 from cupyx.scipy import sparse as cusparse
 from scanpy.datasets import pbmc3k_processed
+from scipy import sparse
 
 import rapids_singlecell as rsc
 from testing.rapids_singlecell._helper import (
+    as_csc_cupy_dask_array,
     as_dense_cupy_dask_array,
     as_sparse_cupy_dask_array,
 )
+
+
+@pytest.mark.parametrize("axis", ["obs", "var"])
+def test_dask_csc_aggregate(client, axis):
+    values = np.arange(56, dtype=np.float32).reshape(8, 7) % 5
+    X = sparse.csc_matrix(values)
+    X.data[0] = 0.0  # explicit stored zero must not count toward count_nonzero
+    adata = AnnData(as_csc_cupy_dask_array(X, chunks=(-1, 2)))
+    dense_ref = AnnData(cp.asarray(X.toarray()))
+    for data in (adata, dense_ref):
+        frame = getattr(data, axis)
+        frame["group"] = pd.Categorical(np.arange(len(frame)) % 2)
+        frame["selected"] = np.arange(len(frame)) % 3 != 0
+    opts = {"by": "group", "axis": axis, "func": ["sum", "sq_sum", "count_nonzero", "mean", "var"], "mask": "selected"}
+    result = rsc.get.aggregate(adata, **opts, dof=0, split_every=3)
+    expected = rsc.get.aggregate(dense_ref, **opts, dof=0)
+    for name in opts["func"]:
+        cp.testing.assert_allclose(result.layers[name], expected.layers[name])
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])
@@ -55,7 +75,7 @@ def test_dask_aggr(client, data_kind, use_mask):
         cp.testing.assert_allclose(a, b)
 
 
-@pytest.mark.parametrize("as_dask_array", [as_dense_cupy_dask_array, as_sparse_cupy_dask_array])
+@pytest.mark.parametrize("as_dask_array", [as_dense_cupy_dask_array, as_sparse_cupy_dask_array, as_csc_cupy_dask_array])
 def test_dask_aggr_masked_mean_var(client, as_dask_array):
     X = np.array(
         [

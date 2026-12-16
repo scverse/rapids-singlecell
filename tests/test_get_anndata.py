@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import cupy as cp
 import numpy as np
 import pytest
 from anndata import AnnData
+from cupyx.scipy import sparse as sparse_gpu
 from scipy.sparse import csc_array, csc_matrix, csr_array, csr_matrix
 
 import rapids_singlecell as rsc
@@ -99,3 +101,23 @@ def test_utils(mtype):
     _check_gpu_X(adata.layers["test"])
     rsc.get.anndata_to_CPU(adata, convert_all=True)
     assert isinstance(adata.layers["test"], np.ndarray | csr_matrix | csc_matrix)
+
+
+@pytest.mark.two_gpus
+@pytest.mark.parametrize("matrix_type", [sparse_gpu.csr_matrix, sparse_gpu.csc_matrix])
+def test_x_to_gpu_device_and_dtype(matrix_type):
+    expected = np.arange(12, dtype=np.float64).reshape(3, 4)
+    with cp.cuda.Device(1), cp.cuda.Stream(non_blocking=True):
+        source = matrix_type(rsc.get.X_to_GPU(expected))
+        with cp.cuda.Device(0):
+            assert rsc.get.X_to_GPU(source) is source
+            assert rsc.get.X_to_GPU(source.data) is source.data
+        result = rsc.get.X_to_GPU(source, device=0, dtype=np.float32)
+        assert cp.cuda.Device().id == 1
+        assert source.data.device.id == 1
+        np.testing.assert_array_equal(source.get().toarray(), expected, strict=True)
+
+    with cp.cuda.Device(0):
+        assert type(result) is matrix_type
+        assert all(array.device.id == 0 for array in (result.data, result.indices, result.indptr))
+        np.testing.assert_array_equal(result.get().toarray(), expected.astype(np.float32), strict=True)

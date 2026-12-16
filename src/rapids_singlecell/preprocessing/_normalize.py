@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import math
 import warnings
-from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, Union
 
 import cupy as cp
 from anndata import AnnData
 from cupyx.scipy import sparse
-from cupyx.scipy.sparse import csr_matrix
 from scanpy._utils import view_to_actual
 from scverse_misc import deprecated_arg
 
@@ -32,7 +30,14 @@ from rapids_singlecell.get._out import (
     deprecated_copy,
 )
 
-from ._utils import _check_gpu_X, _check_nonnegative_integers, _get_mean_var
+from ._utils import (
+    _as_float_counts,
+    _check_gpu_X,
+    _check_nonnegative_integers,
+    _get_mean_var,
+    _sparse_to_dense,
+    _sum_dask_partials,
+)
 
 if TYPE_CHECKING:
     from cupyx.scipy.sparse import spmatrix
@@ -108,10 +113,19 @@ def normalize_total(
             e.g. `{'normalized': A.layers['norm'], 'norm_factor': A.obs['nf']}`.
             If `True`, they are returned as a :class:`~rapids_singlecell.pp.NormalizeTotalResult`.
             If `False`, `normalized` is written to the place `use` reads from and `norm_factor` isn't written.
+        key_added
+            Column of `.obs` in which to store the per-cell normalization factors.
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
+        inplace
+            If `False`, return a dictionary with `'X'` (the normalized matrix) and `'norm_factor'` (the per-cell factors).
+        copy
+            If `True`, return a modified copy of the input :class:`~anndata.AnnData`.
 
     Returns
     -------
-        `None`, or a :class:`~rapids_singlecell.pp.NormalizeTotalResult` if `out=True`.
+        A :class:`~rapids_singlecell.pp.NormalizeTotalResult` for `out=True`, a dictionary for `inplace=False`,
+        a modified copy for `copy=True`, or `None` when writing in place.
     """
     out = _legacy_out(out, "inplace", None if inplace else True)
     src = _use_args(use, layer=layer)
@@ -128,12 +142,12 @@ def normalize_total(
     _check_gpu_X(X, allow_dask=True)
 
     detached = dests is True or dests[1].normalized != src  # the result isn't written back to its source
-    if X.dtype.kind in "iu":
-        X = X.astype(cp.float32)
+    if X.dtype.kind in "biu":
+        X = _as_float_counts(X, cp.float32)
     elif detached:
         X = X.copy()
     need_factor = dests is True or dests[1].norm_factor is not None
-    if need_factor:
+    if need_factor and not isinstance(X, DaskArray):
         before = _row_sums(X)
 
     if sparse.isspmatrix_csc(X):
@@ -145,8 +159,9 @@ def normalize_total(
         if not 0 < max_fraction < 1:
             raise ValueError(f"`max_fraction` must be between 0 and 1, got {max_fraction}.")
 
+    norm_factor = None
     if isinstance(X, DaskArray):
-        X = _normalize_total_dask(X, target_sum, copy=detached or need_factor)
+        X, norm_factor = _normalize_total_dask(X, target_sum, return_factor=need_factor)
     elif isinstance(X, sparse.csr_matrix):
         X = _normalize_total_csr(
             X,
@@ -164,8 +179,7 @@ def normalize_total(
     else:
         raise ValueError(f"Cannot normalize {type(X)}")
 
-    norm_factor = None
-    if need_factor:  # each row was scaled uniformly, so the ratio of row sums is the factor
+    if need_factor and norm_factor is None:  # each row was scaled uniformly, so the ratio of row sums is the factor
         after = _row_sums(X)
         norm_factor = before / (after + (after == 0)) * (after != 0)
     vals = NormalizeTotalResult(X, norm_factor)
@@ -183,6 +197,15 @@ def _counts_to_scales(counts_per_cell: cp.ndarray, target_sum: float | None = No
     scales = cp.zeros_like(counts_per_cell)
     scales[nonzero] = cp.array(target_sum, dtype=counts_per_cell.dtype) / counts_per_cell[nonzero]
     return scales
+
+
+def _counts_to_norm_factor(counts_per_cell: cp.ndarray, target_sum: float) -> cp.ndarray:
+    """Compute per-cell normalization factors matching `before / after` (0 for zero-count rows)."""
+    dtype = counts_per_cell.dtype
+    if target_sum > 0:
+        target = cp.array(target_sum, dtype=dtype)
+        return cp.where(counts_per_cell < 0, dtype.type(1), counts_per_cell / target)
+    return cp.where(cp.isnan(counts_per_cell), counts_per_cell, (counts_per_cell != 0).astype(dtype))
 
 
 def _normalize_total_csr(
@@ -315,51 +338,130 @@ def _normalize_total_dense(
     return X
 
 
-def _normalize_total_dask(X: DaskArray, target_sum: float | None, *, copy: bool) -> DaskArray:
-    if target_sum is None:
-        target_sum = _get_target_sum_dask(X)
+def _sum_csc_block(X_part) -> cp.ndarray:
+    from rapids_singlecell._cuda import _norm_cuda as _nc
 
-    if isinstance(X._meta, sparse.csr_matrix):
+    with X_part.data.device:
+        counts = cp.zeros(X_part.shape[0], dtype=cp.float64)
+        if X_part.nnz:
+            _nc.sum_minor(
+                cp.ascontiguousarray(X_part.indices),
+                cp.ascontiguousarray(X_part.data),
+                sums=counts,
+                nnz=int(X_part.nnz),
+                stream=cp.cuda.get_current_stream().ptr,
+            )
+        return counts
+
+
+def _normalize_total_dask(
+    X: DaskArray, target_sum: float | None, *, return_factor: bool = False
+) -> tuple[DaskArray, DaskArray | None]:
+    is_csc = isinstance(X._meta, sparse.csc_matrix)
+    two_step = is_csc or target_sum is None
+    counts = _row_sums(X) if (two_step or return_factor) else None
+    totals: cp.ndarray | None = None
+    if two_step:
+        # First pass: compute row sums once (as in `_scale_dask`) so lazy scaling does not
+        # keep every chunk pinned in memory across a two-pass graph.
+        import dask.array as da
+
+        assert counts is not None
+        totals = counts.compute()
+        if target_sum is None:
+            target_sum = float(cp.median(totals[totals > 0]))
+        counts = da.from_array(totals, chunks=counts.chunks)
+
+    norm_factor = (
+        counts.map_blocks(_counts_to_norm_factor, target_sum, meta=counts._meta)
+        if return_factor and counts is not None
+        else None
+    )
+
+    if is_csc:
+        import dask.array as da
+
+        from rapids_singlecell._cuda import _norm_cuda as _nc
+
+        assert totals is not None
+        assert counts is not None
+        scales = _counts_to_scales(totals, target_sum)
+        # Match the fused CSR and dense kernels, which skip nonpositive scales.
+        scales = cp.where(scales > 0, scales, scales.dtype.type(1))
+
+        def scale_csc(X_part, scales_part):
+            with X_part.data.device:
+                data = cp.array(X_part.data, copy=True, order="C")
+                if X_part.nnz:
+                    scales_1d = cp.ascontiguousarray(cp.asarray(scales_part, dtype=data.dtype))
+                    _nc.prescaled_mul_csc(
+                        cp.ascontiguousarray(X_part.indices),
+                        data,
+                        scales=scales_1d,
+                        nnz=int(X_part.nnz),
+                        stream=cp.cuda.get_current_stream().ptr,
+                    )
+                return X_part._with_data(data, copy=False)
+
+        X = da.blockwise(
+            scale_csc,
+            "ij",
+            X,
+            "ij",
+            da.from_array(scales, chunks=counts.chunks),
+            "i",
+            meta=X._meta,
+            dtype=X.dtype,
+        )
+    elif isinstance(X._meta, sparse.csr_matrix):
         from rapids_singlecell._cuda import _norm_cuda as _nc
 
         def __mul(X_part):
-            if copy:  # scaled in place: keep the input blocks for other results and the row sums taken before
-                X_part = X_part.copy()
-            _nc.mul_csr(
-                X_part.indptr,
-                X_part.data,
-                nrows=X_part.shape[0],
-                target_sum=float(target_sum),
-                stream=cp.cuda.get_current_stream().ptr,
-            )
-            return X_part
+            with X_part.data.device:
+                data = cp.array(X_part.data, copy=True, order="C")
+                if X_part.nnz:
+                    _nc.mul_csr(
+                        cp.ascontiguousarray(X_part.indptr),
+                        data,
+                        nrows=X_part.shape[0],
+                        target_sum=float(target_sum),
+                        stream=cp.cuda.get_current_stream().ptr,
+                    )
+                return X_part._with_data(data, copy=False)
 
         X = X.map_blocks(__mul, meta=_meta_sparse(X.dtype))
     elif isinstance(X._meta, cp.ndarray):
         from rapids_singlecell._cuda import _norm_cuda as _nc
 
         def __mul(X_part):
-            if copy:
-                X_part = X_part.copy()
-            _nc.mul_dense(
-                X_part,
-                nrows=X_part.shape[0],
-                ncols=X_part.shape[1],
-                target_sum=float(target_sum),
-                stream=cp.cuda.get_current_stream().ptr,
-            )
-            return X_part
+            with X_part.device:
+                X_part = cp.array(X_part, copy=True, order="C")
+                if X_part.size:
+                    _nc.mul_dense(
+                        X_part,
+                        nrows=X_part.shape[0],
+                        ncols=X_part.shape[1],
+                        target_sum=float(target_sum),
+                        stream=cp.cuda.get_current_stream().ptr,
+                    )
+                return X_part
 
         X = X.map_blocks(__mul, meta=_meta_dense(X.dtype))
     else:
         raise ValueError(f"Cannot normalize {type(X)}")
-    return X
+    return X, norm_factor
 
 
 def _row_sums(X: ArrayTypesDask) -> cp.ndarray | DaskArray:
     """Row sums, lazy for Dask arrays (whose sparse blocks `X.sum` can't reduce)."""
     if not isinstance(X, DaskArray):
         return X.sum(axis=1).ravel()
+    if isinstance(X._meta, sparse.csc_matrix):
+
+        def sum_csc(X_part):
+            return _sum_csc_block(X_part)[None, :]
+
+        return _sum_dask_partials(X, 1, sum_csc, n_sums=1, dtype=cp.float64)[0].astype(X.dtype)
     if isinstance(X._meta, sparse.csr_matrix):
         from rapids_singlecell._cuda import _norm_cuda as _nc
 
@@ -389,27 +491,35 @@ def _row_sums(X: ArrayTypesDask) -> cp.ndarray | DaskArray:
     )
 
 
-def _get_target_sum_dask(X: DaskArray) -> int:
-    counts_per_cell = _row_sums(X).compute()
-    counts_per_cell = counts_per_cell[counts_per_cell > 0]
-    target_sum = cp.median(counts_per_cell)
-    return target_sum
+def _calc_log1p_dask_block(X_part, base: float | None = None):
+    if sparse.issparse(X_part):
+        with X_part.data.device:
+            data = cp.log1p(X_part.data)
+            if base is not None:
+                data /= cp.log(base)
+            return X_part._with_data(data, copy=False)
+    with X_part.device:
+        X_part = cp.log1p(X_part)
+        if base is not None:
+            X_part /= cp.log(base)
+        return X_part
 
 
 def _calc_log1p(X: ArrayTypesDask, base: float | None = None) -> ArrayTypesDask:
     if isinstance(X, DaskArray):
-        meta = _meta_sparse if isinstance(X._meta, csr_matrix) else _meta_dense
-        X = X.map_blocks(partial(_calc_log1p, base=base), meta=meta(X.dtype))
+        X = X.map_blocks(
+            _calc_log1p_dask_block,
+            base=base,
+            meta=_calc_log1p_dask_block(X._meta, base=base),
+        )
+    elif sparse.issparse(X):
+        X = X.log1p()
+        if base is not None:
+            X.data /= cp.log(base)
     else:
-        X = X.copy()
-        if sparse.issparse(X):
-            X = X.log1p()
-            if base is not None:
-                X.data /= cp.log(base)
-        else:
-            X = cp.log1p(X)
-            if base is not None:
-                X /= cp.log(base)
+        X = cp.log1p(X)
+        if base is not None:
+            X /= cp.log(base)
     return X
 
 
@@ -449,10 +559,19 @@ def log1p(
             Where to write the result, e.g. `A.layers['k']` (or `'layers.k'`).
             If `True`, the result is returned instead of written.
             If `False`, it is written to the place `use` reads from.
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
+        obsm
+            Key of a matrix in `.obsm`, e.g. `obsm='pca'` is equivalent to `use=A.obsm['pca']`.
+        inplace
+            If `False`, return the transformed matrix.
+        copy
+            If `True`, return a modified copy of the input :class:`~anndata.AnnData`.
 
     Returns
     -------
-    The transformed matrix if a matrix is passed or `out=True`, else `None`.
+    The transformed matrix for array input, `out=True`, or `inplace=False`. When writing to AnnData,
+    returns the modified copy for `copy=True` or `None` when writing in place.
 
     """
     if not isinstance(data, AnnData):
@@ -480,14 +599,11 @@ def log1p(
 
 def _calc_sqrt(X: ArrayTypesDask) -> ArrayTypesDask:
     if isinstance(X, DaskArray):
-        meta = _meta_sparse if isinstance(X._meta, csr_matrix) else _meta_dense
-        X = X.map_blocks(_calc_sqrt, meta=meta(X.dtype))
+        X = X.map_blocks(_calc_sqrt, meta=_calc_sqrt(X._meta))
+    elif sparse.issparse(X):
+        X = X.sqrt()
     else:
-        X = X.copy()
-        if sparse.issparse(X):
-            X = X.sqrt()
-        else:
-            X = cp.sqrt(X)
+        X = cp.sqrt(X)
     return X
 
 
@@ -523,10 +639,19 @@ def sqrt(
             Where to write the result, e.g. `A.layers['k']` (or `'layers.k'`).
             If `True`, the result is returned instead of written.
             If `False`, it is written to the place `use` reads from.
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
+        obsm
+            Key of a matrix in `.obsm`, e.g. `obsm='pca'` is equivalent to `use=A.obsm['pca']`.
+        inplace
+            If `False`, return the transformed matrix.
+        copy
+            If `True`, return a modified copy of the input :class:`~anndata.AnnData`.
 
     Returns
     -------
-    The transformed matrix if a matrix is passed or `out=True`, else `None`.
+    The transformed matrix for array input, `out=True`, or `inplace=False`. When writing to AnnData,
+    returns the modified copy for `copy=True` or `None` when writing in place.
 
     """
     if not isinstance(data, AnnData):
@@ -589,11 +714,18 @@ def normalize_pearson_residuals(
             Where to write the result, e.g. `A.layers['k']` (or `'layers.k'`).
             If `True`, the result is returned instead of written.
             If `False`, it is written to the place `use` reads from.
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
+        inplace
+            If `False`, return the matrix of Pearson residuals.
+        copy
+            If `True`, return a modified copy of the input :class:`~anndata.AnnData`.
 
     Returns
     -------
-        The normalized matrix if `out=True`. Otherwise writes it to `out` and the settings to
-        `.uns['pearson_residuals_normalization']` (or `.uns[k]` for `out=A.layers[k]`).
+        The normalized matrix for `out=True` or `inplace=False`. Otherwise writes the matrix and stores the settings
+        in `.uns['pearson_residuals_normalization']` (or `.uns[k]` for `out=A.layers[k]`).
+        Returns the modified copy for `copy=True` or `None` when writing in place.
 
     """
     out = _legacy_out(out, "inplace", None if inplace else True)
@@ -795,10 +927,17 @@ def normalize_shifted_clr(
             Where to write the result, e.g. `A.layers['k']` (or `'layers.k'`).
             If `True`, the result is returned instead of written.
             If `False`, it is written to the place `use` reads from.
+        layer
+            Input layer name, e.g. `layer='counts'` is equivalent to `use=A.layers['counts']`.
+        inplace
+            If `False`, return a dictionary with the normalized matrix under `'X'`.
+        copy
+            If `True`, return a modified copy of the input :class:`~anndata.AnnData`.
 
     Returns
     -------
-    The normalized matrix if `out=True`, else `None`.
+    The normalized matrix for `out=True`, a dictionary for `inplace=False`, a modified copy for `copy=True`,
+    or `None` when writing in place.
     """
     out = _legacy_out(out, "inplace", None if inplace else True)
     src = _use_args(use, layer=layer)
@@ -806,10 +945,9 @@ def normalize_shifted_clr(
 
     X = _get_arr(adata, dim="obs", **src)
     _check_gpu_X(X, allow_dask=True)
+    X = _as_float_counts(X)
     if sparse.isspmatrix_csc(X):
         X = X.tocsr()
-    if X.dtype.kind in "iub":
-        X = X.astype(cp.float64)
 
     if alpha is None:
         alpha = _estimate_nb_overdispersion(X)
@@ -819,9 +957,29 @@ def normalize_shifted_clr(
     scale = 4.0 * float(alpha)
 
     if isinstance(X, DaskArray):
-        if len(X.chunks[1]) > 1:
-            raise ValueError("Dask arrays must be chunked along the first axis only.")
-        X = X.map_blocks(_shifted_clr, scale, meta=_meta_dense(X.dtype), dtype=X.dtype)
+        if sparse.isspmatrix_csc(X._meta) and 0 not in X.shape:
+
+            def log_counts(block):
+                block = block.copy()
+                block.data *= scale
+                cp.log1p(block.data, out=block.data)
+                return block
+
+            logged = X.map_blocks(log_counts, meta=X._meta)
+            offsets = (_row_sums(logged.astype(cp.float64)) / X.shape[1]).astype(X.dtype)
+            if X.numblocks[1] > 1:  # first pass, as in normalize_total
+                import dask.array as da
+
+                offsets = da.from_array(offsets.compute(), chunks=offsets.chunks)
+
+            def center_block(block, offset):
+                dense = _sparse_to_dense(block, order="C")
+                dense -= offset
+                return dense
+
+            X = logged.map_blocks(center_block, offsets[:, None], meta=_meta_dense(X.dtype))
+        else:
+            X = X.map_blocks(_shifted_clr, scale, meta=_meta_dense(X.dtype), dtype=X.dtype)
     else:
         cell_depths = X.sum(axis=1)
         if not bool((cell_depths > 0).all()):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import partial, singledispatch
 from importlib.metadata import version
 from inspect import signature
@@ -139,11 +140,46 @@ def as_sparse_cupy_dask_array(X):
     return da
 
 
+def as_csc_cupy_dask_array(X, *, chunks=None):
+    import dask.array as da
+
+    if cusparse.isspmatrix_csc(X):
+        mat = X
+    elif sparse.issparse(X) or cusparse.issparse(X):
+        mat = cusparse.csc_matrix(X.tocsc())
+    else:
+        mat = cusparse.csc_matrix(cp.asarray(X))
+    if chunks is None:
+        chunks = (-1, max(1, (mat.shape[1] + 1) // 2))
+    return da.from_array(mat, chunks=chunks, asarray=False)
+
+
 def as_dense_cupy_dask_array(X):
     X = as_dense_dask_array(X)
     X = X.map_blocks(cp.array)
     X = X.rechunk((X.shape[0] // 2, X.shape[1]))
     return X
+
+
+@contextmanager
+def forbid_dask_compute(msg: str = "Unexpected Dask computation"):
+    import dask
+
+    def _fail(*args, **kwargs):
+        pytest.fail(msg)
+
+    with dask.config.set(scheduler=_fail):
+        yield
+
+
+def count_block_reads(arr: DaskArray) -> tuple[DaskArray, list[tuple[int, ...]]]:
+    reads: list[tuple[int, ...]] = []
+
+    def _record(block, block_info=None):
+        reads.append(block_info[0]["chunk-location"])
+        return block
+
+    return arr.map_blocks(_record, meta=arr._meta), reads
 
 
 # --- Internal helpers and feature flags ---

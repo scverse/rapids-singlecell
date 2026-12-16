@@ -187,7 +187,7 @@ def _run(
         verbose=verbose,
         bsize=bsize,
         pre_load=pre_load,
-        materialize=batch_on == "backed",
+        allow_dask=batch_on == "rows",
     )
     issparse = sps.issparse(mat) or csps.issparse(mat)
     isbacked = isinstance(mat, tuple)

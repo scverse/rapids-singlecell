@@ -6,7 +6,7 @@
 ## Conda
 
 The easiest way to install *rapids-singlecell* is to use one of the *yaml* files provided in the [conda](https://github.com/scverse/rapids-singlecell/tree/main/conda) folder.
-These *yaml* files install everything needed to run the example notebooks and get you started.
+These *yaml* files install the full RAPIDS stack, including cuGraph, to run the example notebooks.
 Download the matching file or run the commands below from a repository checkout.
 
 `````{tab-set}
@@ -108,6 +108,15 @@ This requires the `--extra-index-url` flag for the NVIDIA PyPI index:
 ````
 `````
 
+cuGraph is optional. To use ForceAtlas2 ({func}`~rapids_singlecell.tl.draw_graph`),
+`tl.louvain`, or `tl.leiden(flavor="cugraph")`, add the `cugraph` extra:
+
+```bash
+[uv] pip install 'rapids-singlecell-cu13[rapids,cugraph]' --extra-index-url=https://pypi.nvidia.com
+```
+
+For CUDA 12, use `rapids-singlecell-cu12[rapids,cugraph]`.
+
 ### Source distribution (self-compile)
 
 The `rapids-singlecell` package on PyPI contains the source distribution.
@@ -124,6 +133,8 @@ You can select CUDA-X Data Science dependencies with the `rapids-cu12` or `rapid
 [uv] pip install 'rapids-singlecell[rapids-cu12]' --extra-index-url=https://pypi.nvidia.com
 ```
 
+For cuGraph, select both matching extras, for example `rapids-singlecell[rapids-cu12,cugraph-cu12]`.
+
 ```{note}
 Building from source requires the CUDA toolkit (nvcc) and CMake >= 3.24 to be available in your environment.
 The nvcc/CUDAToolkit found during the build should match the CUDA major runtime version used by CUDA-X Data Science and CuPy in or linked to the environment.
@@ -131,6 +142,33 @@ The nvcc/CUDAToolkit found during the build should match the CUDA major runtime 
 No CUDA-X Data Science C++ package is needed at build time, so the default isolated build works
 on both CUDA 12 and CUDA 13 without `--no-build-isolation`.
 ```
+
+(gpu-io-install)=
+### Reading data straight into GPU memory (optional)
+
+For out-of-core analysis, {mod}`rapids_singlecell.io` can read zarr data straight into GPU memory and decompress it there,
+with [zarr-kvikio](https://pypi.org/project/zarr-kvikio/), KvikIO and nvCOMP (see {doc}`out_of_core`).
+Installing with the `rapids` extra (`rapids-singlecell-cu13[rapids]` / `rapids-singlecell-cu12[rapids]`,
+or `rapids-singlecell[rapids-cu13]` / `rapids-singlecell[rapids-cu12]` for source installs)
+already includes GPU I/O (`zarr-kvikio`, KvikIO, nvCOMP, and AnnData ≥ 0.13 for GPU-backed sparse reads):
+
+```bash
+pip install --extra-index-url=https://pypi.nvidia.com 'rapids-singlecell-cu13[rapids]'
+```
+
+If you install without the `rapids` extra (e.g., into an existing environment), standalone `io` extras are available
+(`rapids-singlecell-cu13[io]` / `rapids-singlecell-cu12[io]`, or `rapids-singlecell[io-cu13]` / `rapids-singlecell[io-cu12]`
+for source installs).
+With pip-installed CUDA-X Data Science, GPU I/O needs version 26.06 or newer (for nvCOMP ≥ 5.2).
+
+To add GPU I/O to an existing pip environment, keep the native nvCOMP version required by libcudf.
+For CUDA 13 in Bash, run
+
+```bash
+pip install -c <(pip freeze | grep '^nvidia-libnvcomp-') --extra-index-url=https://pypi.nvidia.com 'rapids-singlecell-cu13[io]'
+```
+
+Use `'rapids-singlecell-cu12[io]'` for CUDA 12.
 
 ### Install from GitHub
 
@@ -191,87 +229,60 @@ See the {ref}`agent skill guide <agent-skill>` for installation, kernel checks, 
 (container-deprecation)=
 ## Docker
 
+NVIDIA publishes [rapids-singlecell Lite on NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/teams/clara/containers/rapids-singlecell)
+with rapids-singlecell, GPU dependencies and JupyterLab.
+
 ```{note}
-The project-provided CUDA 12 and CUDA 13 Docker images and their dependency images
-will be deprecated in a future release. Container builds and publication continue
-for now; no deprecation date has been set.
-
-Please plan to migrate to the {ref}`Conda environments <conda-installation>`
-or the {ref}`prebuilt wheels with CUDA-X Data Science dependencies <prebuilt-wheels-with-rapids-dependencies>`.
-The `rapids-singlecell-cu12` and `rapids-singlecell-cu13` Python packages remain supported;
-the planned deprecation only applies to the project-provided container images.
+We no longer publish the CUDA 12 and 13 images or their dependency images on GitHub Container Registry (GHCR).
+If you use `ghcr.io/scverse/rapids-singlecell-cu12:latest` or `ghcr.io/scverse/rapids-singlecell-cu13:latest`,
+switch to the NGC image below.
+The `rapids-singlecell-cu12` and `rapids-singlecell-cu13` Python packages remain supported.
 ```
 
-### Docker and Apptainer usage
+In the NGC catalog, choose a tag that matches your CPU architecture (`x86_64` or `aarch64`)
+and a CUDA version supported by your NVIDIA driver (`cu12` or `cu13`).
+Blackwell GPUs require `cu13`.
 
-Ensure that Docker supports the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/index.html).
-Then, pull the Docker image matching your CUDA version:
-
-`````{tab-set}
-````{tab-item} CUDA 13
-```bash
-docker pull ghcr.io/scverse/rapids-singlecell-cu13:latest
-```
-````
-````{tab-item} CUDA 12
-```bash
-docker pull ghcr.io/scverse/rapids-singlecell-cu12:latest
-```
-````
-`````
-
-To open an interactive shell in the Docker container, use the following command:
-
-`````{tab-set}
-````{tab-item} CUDA 13
-```bash
-docker run --rm -it --gpus all ghcr.io/scverse/rapids-singlecell-cu13:latest bash
-```
-````
-````{tab-item} CUDA 12
-```bash
-docker run --rm -it --gpus all ghcr.io/scverse/rapids-singlecell-cu12:latest bash
-```
-````
-`````
-
-The Docker containers can also be used with Apptainer (or Singularity) on an HPC system.
-
-First pull the container and wrap it in a `.sif` file:
-`````{tab-set}
-````{tab-item} CUDA 13
-```bash
-apptainer pull rsc.sif docker://ghcr.io/scverse/rapids-singlecell-cu13:latest
-```
-````
-````{tab-item} CUDA 12
-```bash
-apptainer pull rsc.sif docker://ghcr.io/scverse/rapids-singlecell-cu12:latest
-```
-````
-`````
-
-Then run the following command to execute the container:
+Replace `<tag>` with the full tag from NGC, then use the same image for Docker or Apptainer.
 
 ```bash
-apptainer run --nv rsc.sif
+image="nvcr.io/nvidia/clara/rapids-singlecell:<tag>"
 ```
 
-### Running on HPC systems with SLURM
+### Run with Docker
 
-When running on HPC systems via SLURM, conda must be explicitly activated before running Python scripts. Use `apptainer exec` instead of `apptainer run`:
+Configure Docker with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/index.html).
+After setting `image` above, pull the image and start JupyterLab with the current directory mounted at `/workspace`:
 
 ```bash
-apptainer exec --nv \
-    --bind /path/to/your/data:/path/to/your/data \
-    rsc.sif \
-    bash -c "source /opt/conda/etc/profile.d/conda.sh && conda activate base && python"
+docker pull "$image"
+docker run --rm --gpus all -p 127.0.0.1:8888:8888 -v "$PWD:/workspace" "$image"
 ```
-Without sourcing conda first, `CONDA_PREFIX` will be unset and CuPy will fail to locate the CUDA libraries inside the container, resulting in a `TypeError: expected str, bytes or os.PathLike object, not NoneType` error.
+
+Open the URL printed in the container log. To start an interactive shell instead, run:
+
+```bash
+docker run --rm -it --gpus all -v "$PWD:/workspace" "$image" bash
+```
+
+### Run with Apptainer on HPC systems
+
+Set `image` above and convert the NGC image to a local SIF file:
+
+```bash
+apptainer pull rsc.sif "docker://$image"
+```
+
+On a GPU node or in a Slurm GPU job, run a script from the current directory.
+The NGC image includes Python in `/opt/venv`, so remove any commands that activate the old Conda environment.
+
+```bash
+apptainer exec --nv --bind "$PWD:/workspace" rsc.sif /opt/venv/bin/python /workspace/my_analysis.py
+```
 
 # System requirements
 
 Most computations run on the GPU.
-See the Memory Management page for hardware guidance, managed memory, and known limits:
+See the Memory Management page for hardware guidance and managed memory:
 
 - {doc}`memory_management`
