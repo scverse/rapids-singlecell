@@ -134,6 +134,14 @@ static inline void launch_sparse_aggr(
             !(MASK == AGGR_SUM && n_cells > 65536 &&
               size <= size_t(nnz) / 32) &&
             nnz >= 65536 && size <= (1u << 21) && size <= size_t(nnz) * 2) {
+            // The direct path must inspect its status before returning.
+            // Reject capture before recording a clear or a stack pointer.
+            cudaStreamCaptureStatus capture;
+            cuda_check(cudaStreamIsCapturing(stream, &capture),
+                       "query sparse capture");
+            nb_require(capture == cudaStreamCaptureStatusNone,
+                       "sparse_aggr: direct reductions cannot run during "
+                       "stream capture");
             if (reset) clear();
             if (try_direct_aggr(indptr, index, op, int(n_cells), int(n_genes),
                                 nnz, labels, reset, stream))

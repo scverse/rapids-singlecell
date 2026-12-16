@@ -910,6 +910,68 @@ def test_cached_moment_carries(dtype, fractional):
         np.testing.assert_array_equal(result, expected)
 
 
+@pytest.mark.parametrize("dtype", [cp.int32, cp.int64])
+@pytest.mark.parametrize("index_offset", [0, 1])
+@pytest.mark.parametrize("data_offset", [0, 1])
+def test_direct_sum_odd_rows(dtype, index_offset, data_offset):
+    # Every second row starts at an odd position. Slices can also leave
+    # either array unaligned for a paired load. The last row has no padding.
+    rows, cols = 257, 257
+    n = rows * cols
+    ptr = cp.arange(rows + 1, dtype=dtype) * cols
+    idx = cp.arange(n + index_offset, dtype=dtype)[index_offset:]
+    idx -= index_offset
+    idx %= cols
+    data = cp.empty(n + data_offset, dtype=cp.float64)[data_offset:]
+    data[::2], data[1::2] = 0.25, 1.5
+    cats = cp.arange(rows, dtype=cp.int32) % 3
+
+    def run():
+        sums = cp.zeros((3, cols))
+        _aggr_cuda.sparse_aggr(
+            ptr, idx, data, cats=cats, mask=None, n_cells=rows, n_genes=cols, is_csc=False, out_sum=sums
+        )
+        return (sums,)
+
+    (sums,) = _repeat(run)
+    values = data.get().reshape(rows, cols)
+    np.testing.assert_array_equal(sums, [values[i::3].sum(axis=0) for i in range(3)])
+
+
+def test_direct_sum_rejects_capture_before_launch():
+    rows, cols = 256, 256
+    with cp.cuda.Stream(non_blocking=True) as stream:
+        ptr = cp.arange(rows + 1, dtype=cp.int32) * cols
+        idx = cp.arange(rows * cols, dtype=cp.int32) % cols
+        data = cp.ones(idx.size, cp.float64)
+        cats = cp.zeros(rows, cp.int32)
+        sums = cp.ones((1, cols))
+
+        def run():
+            _aggr_cuda.sparse_aggr(
+                ptr,
+                idx,
+                data,
+                cats=cats,
+                mask=None,
+                n_cells=rows,
+                n_genes=cols,
+                is_csc=False,
+                out_sum=sums,
+                stream=stream.ptr,
+                reset=True,
+            )
+
+        stream.begin_capture()
+        try:
+            with pytest.raises(ValueError, match="stream capture"):
+                run()
+        finally:
+            stream.end_capture()
+        run()
+        np.testing.assert_array_equal(sums.get(), rows)
+
+
 @pytest.mark.parametrize("second", [-1, 1])
 def test_direct_sum_byte_overflow(second):
     # The repeated key wraps the byte-sized FP64 overflow counter exactly.

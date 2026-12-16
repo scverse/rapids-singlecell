@@ -83,10 +83,17 @@ struct type_caster<SparseArray<T, Device>> {
         const auto f = fields.lock();
         if (f && src.type().is(f->type)) {
             try {
-                auto dims = nb::getattr(src, f->shape);
+                // A failed overload must not export a DLPack capsule.
+                // That handoff can invalidate the caller's stream capture.
+                auto dtype = getattr(src, f->dtype);
+                const int match = PyObject_RichCompareBool(
+                    dtype.ptr(), f->expected<T>().ptr(), Py_EQ);
+                if (match < 0) throw nb::python_error();
+                if (!match && !(flags & uint8_t(cast_flags::convert)))
+                    return false;
+                auto dims = getattr(src, f->shape);
                 auto n = nb::len(dims);
-                if ((n == 1 || n == 2) &&
-                    getattr(src, f->dtype).is(f->expected<T>()) &&
+                if (match && (n == 1 || n == 2) &&
                     getattr(getattr(src, f->flags), f->contig)
                         .is(nb::bool_(true))) {
                     value.pointer = reinterpret_cast<T*>(nb::cast<uintptr_t>(

@@ -1,8 +1,8 @@
 #pragma once
 
-#include "kernels_aggr.cuh"
 #include "../minor_cache.cuh"
 #include "../minor_workspace.cuh"
+#include "kernels_aggr.cuh"
 
 static __device__ int group_workspace[2 + (1 << 17)];
 
@@ -129,15 +129,11 @@ __global__ void __launch_bounds__(1024)
         const Position begin = Cached || nnz < rows * 64LL
                                    ? Position(start)
                                    : Position(start) & ~Position(31);
-#pragma unroll 1
-        for (Position p = begin + threadIdx.x % Lanes; p < Position(end);
-             p += Lanes) {
-            const IdxT col = __ldcs(idx + p);
-            const T v = __ldcs(op.data + p);
-            if (p < Position(start)) continue;
+        const auto add = [&](Position p, IdxT col, T v) {
+            if (p < Position(start)) return;
             if (col < 0 || col >= cols) {
                 bad = true;
-                continue;
+                return;
             }
             if (single && p > Position(start) &&
                 (asc ? idx[p - 1] >= col : idx[p - 1] <= col))
@@ -147,14 +143,14 @@ __global__ void __launch_bounds__(1024)
                 const float y = v * scale;
                 if (!(y >= -0x1p31f && y <= 0x1p31f && y == truncf(y))) {
                     bad = true;
-                    continue;
+                    return;
                 }
                 if constexpr (Cached) {
                     const int slot = cache.claim(k);
                     if (slot >= 0) {
                         atomicAdd(cache.values[0] + slot,
                                   PackedSum(__float2ll_rz(y)));
-                        continue;
+                        return;
                     }
                 }
                 atomicAdd(op.out_sum + k, double(v));
@@ -164,7 +160,7 @@ __global__ void __launch_bounds__(1024)
                 // The significand represents an exact multiple of 2^-54.
                 if (shift >= 12) {
                     if (v != 0.) bad = true;
-                    continue;
+                    return;
                 }
                 const auto delta = ((raw & ((1ull << 52) - 1)) | (1ull << 52))
                                    << shift;
@@ -177,6 +173,32 @@ __global__ void __launch_bounds__(1024)
                     if (((old >> bit) & 255) == 255) bad = true;
                 }
             }
+        };
+        // Pair adjacent reads on long FP64 rows. Sliced arrays and
+        // incomplete pairs use scalar loads.
+        constexpr int width = !single && Lanes >= 128 ? 2 : 1;
+#pragma unroll 1
+        for (Position p = begin + width * (threadIdx.x % Lanes);
+             p < Position(end); p += Lanes * width) {
+            if constexpr (width == 2) {
+                using Pair =
+                    std::conditional_t<sizeof(IdxT) == 4, int2, longlong2>;
+                if (p + 1 < Position(end) &&
+                    uintptr_t(idx + p) % alignof(Pair) == 0 &&
+                    uintptr_t(op.data + p) % alignof(double2) == 0) {
+                    const Pair c =
+                        __ldcs(reinterpret_cast<const Pair*>(idx + p));
+                    const double2 x =
+                        __ldcs(reinterpret_cast<const double2*>(op.data + p));
+                    add(p, c.x, x.x);
+                    add(p + 1, c.y, x.y);
+                    continue;
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < width; ++j)
+                if (p + j < Position(end))
+                    add(p + j, __ldcs(idx + p + j), __ldcs(op.data + p + j));
         }
     }
     if constexpr (Cached && single)
@@ -200,8 +222,12 @@ static __global__ void check_direct_sum(const double* sums, int size,
 }
 
 static __global__ void finish_direct_sum(double* sums, int size,
-                                         const int* invalid) {
+                                         const int* invalid, int* status) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k == 0 && status) {
+        status[0] = invalid[0];
+        status[1] = invalid[1];
+    }
     if (k >= size || invalid[0] || invalid[1]) return;
     const auto high = reinterpret_cast<const unsigned char*>(invalid + 2)[k];
     const PackedSum low = __double_as_longlong(sums[k]);
@@ -225,6 +251,15 @@ bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
     MinorWorkspace<int> flags(group_workspace, 2 + aux);
     int* invalid = flags.data;
     const int blocks = device_smem_limits().n_sms * 2;
+    // Hardware-coherent systems can publish both flags in the final
+    // kernel. Keep the stack storage alive through the stream guard,
+    // including the exceptional path. Other GPUs copy the two words.
+    alignas(8) int status[2]{};
+    const bool direct =
+        fixed &&
+        device_attribute(cudaDevAttrPageableMemoryAccessUsesHostPageTables) &&
+        device_attribute(cudaDevAttrPageableMemoryAccess) &&
+        device_attribute(cudaDevAttrConcurrentManagedAccess);
     nb::gil_scoped_release release;
     MinorSync guard{stream};
     cuda_check(
@@ -262,7 +297,7 @@ bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
         CUDA_CHECK_LAST_ERROR(direct_sum_kernel);
         if constexpr (sizeof(T) == sizeof(double)) {
             finish_direct_sum<<<strided_grid(size, 256), 256, 0, stream>>>(
-                op.out_sum, size, invalid);
+                op.out_sum, size, invalid, direct ? status : nullptr);
             CUDA_CHECK_LAST_ERROR(finish_direct_sum);
         }
     } else {
@@ -278,10 +313,10 @@ bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
             op, size, invalid);
         CUDA_CHECK_LAST_ERROR(finish_triple_kernel);
     }
-    int status[2];
-    cuda_check(cudaMemcpyAsync(status, invalid, sizeof(status),
-                               cudaMemcpyDeviceToHost, stream),
-               "read direct status");
+    if (!direct)
+        cuda_check(cudaMemcpyAsync(status, invalid, sizeof(status),
+                                   cudaMemcpyDeviceToHost, stream),
+                   "read direct status");
     guard.finish();
     if (status[0]) return false;
     reset = true;
