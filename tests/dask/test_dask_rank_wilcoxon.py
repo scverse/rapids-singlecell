@@ -253,7 +253,9 @@ def test_wilcoxon_kvikio_gpu_reads(tmp_path, monkeypatch, kind):
     # In-process workers let us observe actual KvikIO calls without replacing the reader.
     monkeypatch.setattr(kvikio.CuFile, "pread", track_read)
     with (
-        Client(n_workers=2, threads_per_worker=1, processes=False, dashboard_address=None) as client,
+        # Both workers see pytest's full RSS. Dask's default per-worker limit
+        # splits RAM in half and can pause both workers before any reads run.
+        Client(n_workers=2, threads_per_worker=1, processes=False, memory_limit=None, dashboard_address=None) as client,
         # Leave the small sparse indptr on the CPU so a pointer read alone
         # cannot satisfy the payload check.
         zarr.config.set({"kvikio.fetch": "kvikio", "kvikio.min_bytes": 2048}),
