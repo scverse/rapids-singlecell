@@ -9,7 +9,6 @@ import pandas as pd
 from cupyx.scipy.sparse import issparse, isspmatrix_csc
 
 from rapids_singlecell._compat import DaskArray
-from rapids_singlecell._utils._sparse_rows import _known_unsorted
 from rapids_singlecell.get import _get_obs_rep
 from rapids_singlecell.preprocessing._utils import (
     _as_float_counts,
@@ -40,7 +39,6 @@ def _clip_square_sum_sparse(X, clip_val):
         sq_sum=squared_batch_counts_sum,
         sum=batch_counts_sum,
         is_csc=isspmatrix_csc(X),
-        assume_unsorted=_known_unsorted(X),
         stream=cp.cuda.get_current_stream().ptr,
     )
     return squared_batch_counts_sum, batch_counts_sum

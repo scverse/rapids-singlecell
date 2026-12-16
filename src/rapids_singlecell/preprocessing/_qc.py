@@ -9,7 +9,6 @@ from scverse_misc import deprecated_arg
 
 from rapids_singlecell._compat import DaskArray
 from rapids_singlecell._settings import Default, resolve_default
-from rapids_singlecell._utils._sparse_rows import _known_unsorted
 from rapids_singlecell.get import _get_arr
 from rapids_singlecell.get._out import DEPR_USE, _out_dests, _use_args, _write_dests
 from rapids_singlecell.get._utils import LayerAcc
@@ -195,7 +194,6 @@ def _basic_qc(
             sums_genes=sums_genes,
             cell_ex=genes_per_cell,
             gene_ex=cells_per_gene,
-            assume_unsorted=_known_unsorted(X),
             **({"n_cells": X.shape[0]} if is_csr else {"n_genes": X.shape[1]}),
             stream=cp.cuda.get_current_stream().ptr,
         )
@@ -243,15 +241,13 @@ def _qc_block(X, axis, *, positive_only=False):
                 stream=stream,
             )
         else:
-            from rapids_singlecell._cuda import _qc_cuda as _qc
-
-            _qc.sparse_qc_genes(
-                X.indptr,
+            _qcd.sparse_qc_csr_genes(
                 X.indices,
                 X.data,
                 sums_genes=sums,
                 gene_ex=detected,
-                assume_unsorted=_known_unsorted(X),
+                nnz=X.nnz,
+                indptr=X.indptr,
                 positive_only=positive_only,
                 stream=stream,
             )
@@ -339,7 +335,6 @@ def _geneset_qc(X: ArrayTypesDask, mask: cp.ndarray) -> cp.ndarray:
                 sums_cells=sums_cells_sub,
                 mask=mask,
                 n_genes=X.shape[1],
-                assume_unsorted=_known_unsorted(X),
                 stream=cp.cuda.get_current_stream().ptr,
             )
         else:

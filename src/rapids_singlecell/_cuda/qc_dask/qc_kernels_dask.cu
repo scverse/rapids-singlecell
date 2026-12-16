@@ -1,4 +1,8 @@
 #include <cuda_runtime.h>
+#include <nanobind/stl/optional.h>
+
+#include <optional>
+
 #include "../nb_types.h"
 #include "../rmm_scratch.h"
 
@@ -65,20 +69,20 @@ void def_sparse_qc_csr_genes(nb::module_& m) {
         [](gpu_array_c<const IdxT, Device> index,
            gpu_array_c<const T, Device> data, gpu_array_c<T, Device> sums_genes,
            gpu_array_c<int, Device> gene_ex, long long nnz, bool positive_only,
+           std::optional<gpu_array_c<const IdxT, Device>> indptr,
            std::uintptr_t stream) {
-            nb_require(index.ndim() == 1 && data.ndim() == 1 && nnz >= 0 &&
-                           (size_t)nnz <= index.shape(0) &&
-                           index.shape(0) == data.shape(0),
+            const int rows = minor_rows(indptr, index, data, nnz);
+            nb_require(index.size() == data.size(),
                        "sparse_qc_csr_genes: invalid index or data length");
             const int minor = qc_length(sums_genes, gene_ex);
             QcOp<T> op{data.data(), sums_genes.data(), gene_ex.data(),
                        positive_only};
-            minor_reduce_flat<IdxT>(index.data(), op, nnz, (cudaStream_t)stream,
-                                    minor);
+            minor_reduce<IdxT>(indptr ? indptr->data() : nullptr, index.data(),
+                               op, rows, minor, nnz, (cudaStream_t)stream);
         },
         "index"_a, "data"_a, nb::kw_only(), "sums_genes"_a.noconvert(),
         "gene_ex"_a.noconvert(), "nnz"_a, "positive_only"_a = false,
-        "stream"_a = 0);
+        "indptr"_a = nb::none(), "stream"_a = 0);
 }
 
 template <typename T, typename Device>

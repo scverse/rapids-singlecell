@@ -8,7 +8,6 @@ import cupy as cp
 if TYPE_CHECKING:
     from cupyx.scipy.sparse import spmatrix
 from rapids_singlecell._cuda import _spca_cuda as _spca
-from rapids_singlecell._utils._sparse_rows import _known_unsorted
 
 
 def _copy_gram(gram_matrix: cp.ndarray, n_cols: int) -> cp.ndarray:
@@ -41,7 +40,6 @@ def _check_matrix_for_zero_genes(X: spmatrix) -> None:
             nnz=X.nnz,
             num_genes=X.shape[1],
             indptr=X.indptr,
-            assume_unsorted=_known_unsorted(X),
             stream=cp.cuda.get_current_stream().ptr,
         )
     if cp.any(gene_ex == 0):

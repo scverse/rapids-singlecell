@@ -6,7 +6,7 @@ import cupy as cp
 import numpy as np
 import pytest
 
-from rapids_singlecell._cuda import _aggr_cuda, _ligrec_cuda, _mean_var_cuda, _nanmean_cuda, _qc_cuda
+from rapids_singlecell._cuda import _aggr_cuda, _ligrec_cuda, _mean_var_cuda, _nanmean_cuda, _qc_cuda, _qc_dask_cuda
 
 # Two uint32 planes need more than 228 KiB, even on large shared-memory devices.
 N_ROWS, N_COLS = 1025, 31_997
@@ -30,28 +30,109 @@ def _csr(index_dtype=np.int32, *, unsorted=True):
     return indptr, indices.ravel(), data.ravel()
 
 
-@pytest.mark.parametrize(
-    ("index_dtype", "unsorted", "assume_unsorted"),
-    [(np.int32, False, False), (np.int64, True, False), (np.int32, True, True)],
-)
-def test_mean_var_minor(index_dtype, unsorted, assume_unsorted):
+def _repeat(run):
+    """Check all output bits on repeated calls and return the first result for the reference check."""
+    first = tuple(out.get() for out in run())
+    for _ in range(2):
+        for expected, out in zip(first, run(), strict=True):
+            np.testing.assert_array_equal(out.get().view(np.uint8), expected.view(np.uint8))
+    return first
+
+
+def _mean_var(csr, *, n_cols=N_COLS):
+    ptr, idx, data = map(cp.asarray, csr)
+
+    def run():
+        sums, squares = cp.zeros(n_cols), cp.zeros(n_cols)
+        _mean_var_cuda.mean_var_minor(idx, data, sums, squares, indptr=ptr, nnz=data.size)
+        return sums, squares
+
+    return _repeat(run)
+
+
+def _check_nanmean(csr, mask, *, tol=0):
+    ptr, idx, values = csr
+    data = values.copy()
+    data[::11] = np.nan
+    offsets, indices, gpu_data, gpu_mask = map(cp.asarray, (ptr, idx, data, mask))
+
+    def run():
+        sums, nans = cp.zeros(N_COLS), cp.zeros(N_COLS, cp.int32)
+        _nanmean_cuda.nan_mean_minor(
+            indices, gpu_data, indptr=offsets, means=sums, nans=nans, mask=gpu_mask, nnz=data.size
+        )
+        return sums, nans
+
+    sums, nans = _repeat(run)
+    expected = np.bincount(idx, np.nan_to_num(data), minlength=N_COLS)
+    np.testing.assert_allclose(sums, expected * mask, rtol=tol, atol=tol)
+    np.testing.assert_array_equal(nans, np.bincount(idx[np.isnan(data)], minlength=N_COLS) * mask)
+
+
+def _qc_genes(csr, *, positive_only=False):
+    ptr, idx, data = map(cp.asarray, csr)
+
+    def run():
+        sums, counts = cp.zeros(N_COLS, cp.float32), cp.zeros(N_COLS, cp.int32)
+        _qc_dask_cuda.sparse_qc_csr_genes(
+            idx, data, indptr=ptr, nnz=data.size, sums_genes=sums, gene_ex=counts, positive_only=positive_only
+        )
+        return sums, counts
+
+    return _repeat(run)
+
+
+def _aggregate(compressed, cats, mask, *, n_groups, n_genes=N_COLS, is_csc=False):
+    arrays = tuple(map(cp.asarray, compressed))
+    cats, mask = cp.asarray(cats), cp.asarray(mask)
+
+    def run():
+        sums, counts, squares = (cp.zeros((n_groups, n_genes)) for _ in range(3))
+        _aggr_cuda.sparse_aggr(
+            *arrays,
+            out_sum=sums,
+            out_count=counts,
+            out_sqsum=squares,
+            cats=cats,
+            mask=mask,
+            n_cells=cats.size,
+            n_genes=n_genes,
+            is_csc=is_csc,
+        )
+        return sums, counts, squares
+
+    return _repeat(run)
+
+
+def _check_ligrec(csr, clusters, *, ncls, stream=0, rtol=0):
+    ptr, idx, data = csr
+    arrays = tuple(map(cp.asarray, csr))
+    args = {"clusters": cp.asarray(clusters), "rows": clusters.size, "ncls": ncls, "stream": stream}
+
+    def run():
+        sums, counts = cp.zeros((N_COLS, ncls), cp.float32), cp.zeros((N_COLS, ncls), cp.int32)
+        g = cp.zeros_like(sums)
+        _ligrec_cuda.sum_count_sparse(*arrays, sum=sums, count=counts, **args)
+        _ligrec_cuda.mean_sparse(*arrays, g=g, **args)
+        return sums, counts, g
+
+    sums, counts, g = _repeat(run)
+    labels = np.repeat(clusters, np.diff(ptr))
+    active = (labels >= 0) & (data > 0)
+    keys = idx[active] * ncls + labels[active]
+    np.testing.assert_array_equal(g, sums)
+    np.testing.assert_allclose(sums.ravel(), np.bincount(keys, data[active], minlength=sums.size), rtol=rtol)
+    np.testing.assert_array_equal(counts.ravel(), np.bincount(keys, minlength=counts.size))
+
+
+@pytest.mark.parametrize(("index_dtype", "unsorted"), [(np.int32, False), (np.int64, True), (np.int32, True)])
+def test_mean_var_minor(index_dtype, unsorted):
     ptr, idx, data = _csr(index_dtype, unsorted=unsorted)
     plan = _mean_var_cuda.tile_plan(data.size, N_ROWS, N_COLS)
     assert plan["use_tiled"] and plan["n_tiles"] > 1
-    sums, squares = cp.zeros(N_COLS), cp.zeros(N_COLS)
-    _mean_var_cuda.mean_var_minor_tiled(
-        cp.asarray(ptr),
-        cp.asarray(idx),
-        cp.asarray(data),
-        sums,
-        squares,
-        major=N_ROWS,
-        minor=N_COLS,
-        nnz=data.size,
-        assume_unsorted=assume_unsorted,
-    )
-    np.testing.assert_array_equal(sums.get(), np.bincount(idx, data, minlength=N_COLS))
-    np.testing.assert_array_equal(squares.get(), np.bincount(idx, data**2, minlength=N_COLS))
+    sums, squares = _mean_var((ptr, idx, data))
+    np.testing.assert_array_equal(sums, np.bincount(idx, data, minlength=N_COLS))
+    np.testing.assert_array_equal(squares, np.bincount(idx, data**2, minlength=N_COLS))
 
 
 def test_packed_tiled_mean_var_skips_only_invalid_column():
@@ -62,49 +143,23 @@ def test_packed_tiled_mean_var_skips_only_invalid_column():
     idx[2] = np.iinfo(np.int64).max
     plan = _mean_var_cuda.tile_plan(data.size, N_ROWS, N_COLS)
     assert plan["use_tiled"] and plan["n_tiles"] > 1
-    sums, squares = cp.zeros(N_COLS), cp.zeros(N_COLS)
-    _mean_var_cuda.mean_var_minor_tiled(
-        cp.asarray(ptr), cp.asarray(idx), cp.asarray(data), sums, squares, major=N_ROWS, minor=N_COLS, nnz=data.size
-    )
+    sums, squares = _mean_var((ptr, idx, data))
     valid = idx < N_COLS
     for out, weights in ((sums, data), (squares, data**2)):
-        np.testing.assert_array_equal(out.get(), np.bincount(idx[valid], weights[valid], minlength=N_COLS))
+        np.testing.assert_array_equal(out, np.bincount(idx[valid], weights[valid], minlength=N_COLS))
 
 
 def test_nanmean_minor_mask():
-    ptr, idx, data = _csr(np.int64)
-    data[::11] = np.nan
-    mask = np.arange(N_COLS) % 3 != 0
-    sums, nans = cp.zeros(N_COLS), cp.zeros(N_COLS, cp.int32)
-    _nanmean_cuda.nan_mean_minor_tiled(
-        cp.asarray(ptr),
-        cp.asarray(idx),
-        cp.asarray(data),
-        means=sums,
-        nans=nans,
-        mask=cp.asarray(mask),
-        major=N_ROWS,
-        minor=N_COLS,
-        nnz=data.size,
-    )
-    expected = np.bincount(idx, np.nan_to_num(data), minlength=N_COLS)
-    expected_nans = np.bincount(idx[np.isnan(data)], minlength=N_COLS)
-    np.testing.assert_array_equal(sums.get(), expected * mask)
-    np.testing.assert_array_equal(nans.get(), expected_nans * mask)
+    _check_nanmean(_csr(np.int64), np.arange(N_COLS) % 3 != 0)
 
 
 def test_qc_counts():
     ptr, idx, data = _csr()
-    csr = cp.asarray(ptr), cp.asarray(idx), cp.asarray(data)
+    csr = tuple(map(cp.asarray, (ptr, idx, data)))
     sums, counts = cp.zeros(N_COLS, cp.float32), cp.zeros(N_COLS, cp.int32)
     cell_sums, cell_counts = cp.zeros(N_ROWS, cp.float32), cp.zeros(N_ROWS, cp.int32)
     _qc_cuda.sparse_qc_csr(
-        *csr,
-        sums_cells=cell_sums,
-        cell_ex=cell_counts,
-        sums_genes=sums,
-        gene_ex=counts,
-        n_cells=N_ROWS,
+        *csr, sums_cells=cell_sums, cell_ex=cell_counts, sums_genes=sums, gene_ex=counts, n_cells=N_ROWS
     )
     rows = np.repeat(np.arange(N_ROWS), np.diff(ptr))
     expected = np.bincount(idx, data, minlength=N_COLS)
@@ -114,40 +169,23 @@ def test_qc_counts():
     np.testing.assert_array_equal(counts.get(), np.bincount(idx, data != 0, minlength=N_COLS))
 
     # Column 1 is entirely negative. Filtering counts must preserve its sum.
-    sums.fill(0)
-    counts.fill(0)
-    _qc_cuda.sparse_qc_genes(*csr, sums_genes=sums, gene_ex=counts, positive_only=True)
-    np.testing.assert_array_equal(sums.get(), expected)
-    np.testing.assert_array_equal(counts.get(), np.bincount(idx, data > 0, minlength=N_COLS))
+    sums, counts = _qc_genes(csr, positive_only=True)
+    np.testing.assert_array_equal(sums, expected)
+    np.testing.assert_array_equal(counts, np.bincount(idx, data > 0, minlength=N_COLS))
 
 
-@pytest.mark.parametrize("assume_unsorted", [False, True])
-def test_sparse_aggr_masked_rows(assume_unsorted):
-    ptr, idx, data = _csr()
+@pytest.mark.parametrize("unsorted", [False, True])
+def test_sparse_aggr_masked_rows(unsorted):
+    ptr, idx, data = _csr(unsorted=unsorted)
     cats = np.arange(N_ROWS, dtype=np.int32) % 3
     mask = np.arange(N_ROWS) % 5 != 0
-    shape = (4, N_COLS)  # Include an empty group.
-    sums, counts, squares = (cp.zeros(shape) for _ in range(3))
-    _aggr_cuda.sparse_aggr(
-        cp.asarray(ptr),
-        cp.asarray(idx),
-        cp.asarray(data),
-        out_sum=sums,
-        out_count=counts,
-        out_sqsum=squares,
-        cats=cp.asarray(cats),
-        mask=cp.asarray(mask),
-        n_cells=N_ROWS,
-        n_genes=N_COLS,
-        is_csc=False,
-        assume_unsorted=assume_unsorted,
-    )
+    # Include an empty group.
+    results = _aggregate((ptr, idx, data), cats, mask, n_groups=4)
     rows = np.repeat(np.arange(N_ROWS), np.diff(ptr))
     active = mask[rows]
     keys = cats[rows[active]] * N_COLS + idx[active]
-    for out, weights in ((sums, data), (counts, data != 0), (squares, data**2)):
-        expected = np.bincount(keys, weights[active], minlength=out.size).reshape(shape)
-        np.testing.assert_array_equal(out.get(), expected)
+    for out, weights in zip(results, (data, data != 0, data**2), strict=True):
+        np.testing.assert_array_equal(out.ravel(), np.bincount(keys, weights[active], minlength=out.size))
 
 
 @pytest.mark.parametrize("args", [(-1, 1, 1, 16), (0, 0, 1, 16), (0, 1, 0, 16), (0, 1, 1, 0)])
@@ -174,40 +212,35 @@ def test_aggr_rejects_mismatched_outputs(shape):
 
 
 def test_grouped_positive_sums_on_nondefault_stream():
-    ptr, idx, data = _csr()
     clusters = np.arange(N_ROWS, dtype=np.int32) % 4
     clusters[::3] = -1
     clusters[clusters == 2] = 0  # empty group between two nonempty ones
     with cp.cuda.Stream(non_blocking=True) as stream:
-        csr = cp.asarray(ptr), cp.asarray(idx), cp.asarray(data)
-        args = {"clusters": cp.asarray(clusters), "rows": N_ROWS, "ncls": 4, "stream": stream.ptr}
-        sums = cp.zeros((N_COLS, 4), cp.float32)
-        counts = cp.zeros((N_COLS, 4), cp.int32)
-        g = cp.zeros_like(sums)
-        _ligrec_cuda.sum_count_sparse(*csr, sum=sums, count=counts, **args)
-        _ligrec_cuda.mean_sparse(*csr, g=g, **args)
-        np.testing.assert_array_equal(g.get(), sums.get())
-        labels = np.repeat(clusters, np.diff(ptr))
-        active = (labels >= 0) & (data > 0)
-        keys = idx[active] * 4 + labels[active]
-        for out, weights in ((sums, data[active]), (counts, None)):
-            expected = np.bincount(keys, weights, minlength=out.size)
-            np.testing.assert_array_equal(out.get().ravel(), expected)
+        _check_ligrec(_csr(), clusters, ncls=4, stream=stream.ptr)
 
 
 def test_minor_vectors_must_match():
     ptr = cp.array([0, 1], cp.int32)
     idx = cp.zeros(1, cp.int32)
     data = cp.ones(1)
-    dims = {"major": 1, "minor": 2, "nnz": 1}
     with pytest.raises(ValueError, match="mean_var"):
-        _mean_var_cuda.mean_var_minor_tiled(ptr, idx, data, cp.zeros(1), cp.zeros(1), **dims)
+        _mean_var_cuda.mean_var_minor(idx, data, cp.zeros(1), cp.zeros(2), indptr=ptr, nnz=1)
     with pytest.raises(ValueError, match="nanmean"):
-        _nanmean_cuda.nan_mean_minor_tiled(
-            ptr, idx, data, means=cp.zeros(2), nans=cp.zeros(2, cp.int32), mask=cp.ones(1, cp.bool_), **dims
+        _nanmean_cuda.nan_mean_minor(
+            idx, data, means=cp.zeros(2), nans=cp.zeros(2, cp.int32), mask=cp.ones(1, cp.bool_), indptr=ptr, nnz=1
         )
     with pytest.raises(TypeError):
-        _mean_var_cuda.mean_var_minor_tiled(ptr, idx, data, cp.zeros(4)[::2], cp.zeros(2), **dims)
+        _mean_var_cuda.mean_var_minor(idx, data, cp.zeros(4)[::2], cp.zeros(2), indptr=ptr, nnz=1)
+
+
+def test_minor_prefix_requires_flat_inputs():
+    idx = cp.zeros(2, cp.int32)
+    data = cp.array([3.0, 7.0])
+    sums, squares = cp.zeros(1), cp.zeros(1)
+    _mean_var_cuda.mean_var_minor(idx, data, sums, squares, nnz=1)
+    with pytest.raises(ValueError, match="nnz"):
+        _mean_var_cuda.mean_var_minor(idx, data, sums, squares, indptr=cp.array([0, 2], cp.int32), nnz=1)
+    assert sums.item() == 3 and squares.item() == 9
 
 
 @pytest.mark.parametrize("is_csc", [False, True])
@@ -240,61 +273,21 @@ def fractional_csr(request):
     return ptr, idx, data
 
 
-def _repeat(run):
-    """Check all output bits on repeated calls and return the first result for the reference check."""
-    first = tuple(out.get() for out in run())
-    for _ in range(2):
-        for expected, out in zip(first, run(), strict=True):
-            np.testing.assert_array_equal(out.get().view(np.uint8), expected.view(np.uint8))
-    return first
-
-
 def test_mean_var_repeatable(fractional_csr):
     _, idx, data = fractional_csr
-    csr = tuple(map(cp.asarray, fractional_csr))
-
-    def run():
-        sums, squares = cp.zeros(N_COLS), cp.zeros(N_COLS)
-        _mean_var_cuda.mean_var_minor_tiled(*csr, sums, squares, major=N_ROWS, minor=N_COLS, nnz=data.size)
-        return sums, squares
-
-    sums, squares = _repeat(run)
+    sums, squares = _mean_var(fractional_csr)
     np.testing.assert_allclose(sums, np.bincount(idx, data, minlength=N_COLS), rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(squares, np.bincount(idx, data**2, minlength=N_COLS), rtol=1e-12)
 
 
 def test_nanmean_repeatable(fractional_csr):
-    ptr, idx, values = fractional_csr
-    data = values.copy()
-    data[::11] = np.nan
-    csr = cp.asarray(ptr), cp.asarray(idx), cp.asarray(data)
-    mask = np.arange(N_COLS) % 3 != 1
-    gpu_mask = cp.asarray(mask)
-
-    def run():
-        sums, nans = cp.zeros(N_COLS), cp.zeros(N_COLS, cp.int32)
-        _nanmean_cuda.nan_mean_minor_tiled(
-            *csr, means=sums, nans=nans, mask=gpu_mask, major=N_ROWS, minor=N_COLS, nnz=data.size
-        )
-        return sums, nans
-
-    sums, nans = _repeat(run)
-    expected = np.bincount(idx, np.nan_to_num(data), minlength=N_COLS)
-    np.testing.assert_allclose(sums, expected * mask, rtol=1e-12, atol=1e-12)
-    np.testing.assert_array_equal(nans, np.bincount(idx[np.isnan(data)], minlength=N_COLS) * mask)
+    _check_nanmean(fractional_csr, np.arange(N_COLS) % 3 != 1, tol=1e-12)
 
 
 def test_qc_repeatable(fractional_csr):
     ptr, idx, values = fractional_csr
     data = values.astype(np.float32)
-    csr = cp.asarray(ptr), cp.asarray(idx), cp.asarray(data)
-
-    def run():
-        sums, counts = cp.zeros(N_COLS, cp.float32), cp.zeros(N_COLS, cp.int32)
-        _qc_cuda.sparse_qc_genes(*csr, sums_genes=sums, gene_ex=counts)
-        return sums, counts
-
-    sums, counts = _repeat(run)
+    sums, counts = _qc_genes((ptr, idx, data))
     np.testing.assert_allclose(sums, np.bincount(idx, data, minlength=N_COLS), rtol=2e-6, atol=2e-5)
     np.testing.assert_array_equal(counts, np.bincount(idx, data != 0, minlength=N_COLS))
 
@@ -302,7 +295,6 @@ def test_qc_repeatable(fractional_csr):
 @pytest.mark.parametrize(("is_csc", "n_groups"), [(False, 3), (True, 3), (True, 17), (True, 513)])
 def test_sparse_aggr_repeatable(fractional_csr, is_csc, n_groups):
     ptr, idx, data = fractional_csr
-    compressed = tuple(map(cp.asarray, fractional_csr))
     # Interpret the same compressed arrays as CSC of the transpose.
     major = np.repeat(np.arange(N_ROWS), np.diff(ptr))
     rows, cols = (idx, major) if is_csc else (major, idx)
@@ -312,52 +304,18 @@ def test_sparse_aggr_repeatable(fractional_csr, is_csc, n_groups):
         # Exercise repeated group codes in a warp with and without shared bins.
         cats[::3] = 0
     mask = np.arange(n_cells) % 7 != 0
-    gpu_cats, gpu_mask = cp.asarray(cats), cp.asarray(mask)
-
-    def run():
-        sums, counts, squares = (cp.zeros((n_groups, n_genes)) for _ in range(3))
-        _aggr_cuda.sparse_aggr(
-            *compressed,
-            out_sum=sums,
-            out_count=counts,
-            out_sqsum=squares,
-            cats=gpu_cats,
-            mask=gpu_mask,
-            n_cells=n_cells,
-            n_genes=n_genes,
-            is_csc=is_csc,
-        )
-        return sums, counts, squares
-
+    results = _aggregate(fractional_csr, cats, mask, n_groups=n_groups, n_genes=n_genes, is_csc=is_csc)
     active = mask[rows]
     keys = cats[rows[active]] * n_genes + cols[active]
-    for out, weights in zip(_repeat(run), (data, data != 0, data**2), strict=True):
+    for out, weights in zip(results, (data, data != 0, data**2), strict=True):
         expected = np.bincount(keys, weights[active], minlength=out.size)
         np.testing.assert_allclose(out.ravel(), expected, rtol=1e-12, atol=1e-12)
 
 
 def test_ligrec_repeatable(fractional_csr):
     ptr, idx, values = fractional_csr
-    data = values.astype(np.float32)
-    csr = cp.asarray(ptr), cp.asarray(idx), cp.asarray(data)
     clusters = np.arange(N_ROWS, dtype=np.int32) % 3
-    gpu_clusters = cp.asarray(clusters)
-
-    def run():
-        sums = cp.zeros((N_COLS, 3), cp.float32)
-        counts = cp.zeros((N_COLS, 3), cp.int32)
-        g = cp.zeros_like(sums)
-        _ligrec_cuda.sum_count_sparse(*csr, clusters=gpu_clusters, sum=sums, count=counts, rows=N_ROWS, ncls=3)
-        _ligrec_cuda.mean_sparse(*csr, clusters=gpu_clusters, g=g, rows=N_ROWS, ncls=3)
-        return sums, counts, g
-
-    sums, counts, g = _repeat(run)
-    positive = data > 0
-    keys = (idx * 3 + np.repeat(clusters, np.diff(ptr)))[positive]
-    expected = np.bincount(keys, data[positive], minlength=sums.size)
-    for result in (sums, g):
-        np.testing.assert_allclose(result.ravel(), expected, rtol=2e-6)
-    np.testing.assert_array_equal(counts.ravel(), np.bincount(keys, minlength=counts.size))
+    _check_ligrec((ptr, idx, values.astype(np.float32)), clusters, ncls=3, rtol=2e-6)
 
 
 @pytest.mark.parametrize(
@@ -376,12 +334,7 @@ def test_partial_results_never_leak_into_fallback(values):
     idx = cp.zeros(len(values), cp.int64)
     ptr = cp.arange(len(values) + 1, dtype=cp.int64)
 
-    def run():
-        sums, squares = cp.zeros(1), cp.zeros(1)
-        _mean_var_cuda.mean_var_minor_tiled(ptr, idx, data, sums, squares, major=data.size, minor=1, nnz=data.size)
-        return sums, squares
-
-    total, squared = _repeat(run)
+    total, squared = _mean_var((ptr, idx, data), n_cols=1)
     np.testing.assert_array_equal(total, [sum(values)])
     np.testing.assert_array_equal(squared, [sum(x * x for x in values)])
 
@@ -393,25 +346,8 @@ def test_packed_grouped_fractional_tiled():
     values = (raw.astype(np.float64) + 4) / 8
     groups = np.arange(N_ROWS, dtype=np.int32) % 3
     keys = np.repeat(groups, np.diff(ptr)) * N_COLS + idx
-    csr = tuple(map(cp.asarray, (ptr, idx, values)))
-    cats, mask = cp.asarray(groups), cp.ones(N_ROWS, cp.bool_)
-
-    def run():
-        sums, counts, squares = (cp.zeros((3, N_COLS)) for _ in range(3))
-        _aggr_cuda.sparse_aggr(
-            *csr,
-            out_sum=sums,
-            out_count=counts,
-            out_sqsum=squares,
-            cats=cats,
-            mask=mask,
-            n_cells=N_ROWS,
-            n_genes=N_COLS,
-            is_csc=False,
-        )
-        return sums, counts, squares
-
-    for out, weights in zip(_repeat(run), (values, values != 0, values**2), strict=True):
+    results = _aggregate((ptr, idx, values), groups, np.ones(N_ROWS, bool), n_groups=3)
+    for out, weights in zip(results, (values, values != 0, values**2), strict=True):
         np.testing.assert_array_equal(out.ravel(), np.bincount(keys, weights, minlength=out.size))
 
 
@@ -446,24 +382,11 @@ def test_ordered_grouped_masked_chunk_tail():
     cats, mask = rows % 2, rows % 4 != 1
     idx = cp.arange(chunk + 7, dtype=cp.int32) % width
     data = cp.full(idx.size, -0.5, cp.float32)
-    sums, counts, squares = (cp.zeros((2, width)) for _ in range(3))
-    _aggr_cuda.sparse_aggr(
-        cp.asarray(ptr),
-        idx,
-        data,
-        out_sum=sums,
-        out_count=counts,
-        out_sqsum=squares,
-        cats=cp.asarray(cats),
-        mask=cp.asarray(mask),
-        n_cells=rows.size,
-        n_genes=width,
-        is_csc=False,
-    )
+    sums, counts, squares = _aggregate((ptr, idx, data), cats, mask, n_groups=2, n_genes=width)
     expected = np.zeros((2, width))
     expected[:] = np.bincount(cats[:full_rows][mask[:full_rows]])[:, None]
     expected[1, :3] += 1
     expected[0, 5:7] += 1
-    np.testing.assert_array_equal(counts.get(), expected)
-    np.testing.assert_array_equal(sums.get(), -expected / 2)
-    np.testing.assert_array_equal(squares.get(), expected / 4)
+    np.testing.assert_array_equal(counts, expected)
+    np.testing.assert_array_equal(sums, -expected / 2)
+    np.testing.assert_array_equal(squares, expected / 4)

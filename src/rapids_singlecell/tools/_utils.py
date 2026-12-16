@@ -9,7 +9,6 @@ from cupyx.scipy.sparse import issparse, isspmatrix_csc, isspmatrix_csr
 from rapids_singlecell._compat import DaskArray
 from rapids_singlecell._keys import _embedding_keys, _existing_preset_keys
 from rapids_singlecell._settings import settings
-from rapids_singlecell._utils._sparse_rows import _known_unsorted
 from rapids_singlecell.get._out import _resolve_obs
 from rapids_singlecell.get._utils import GraphAcc, LayerAcc, _get_arr
 from rapids_singlecell.preprocessing._utils import _sum_dask_partials
@@ -144,17 +143,14 @@ def _sparse_nan_sums(X, axis, mask):
                 X.indptr, X.indices, X.data, means=sums, nans=nans, mask=mask, major=length, minor=minor, stream=stream
             )
         else:
-            _nm.nan_mean_minor_tiled(
-                X.indptr,
+            _nm.nan_mean_minor(
                 X.indices,
                 X.data,
                 means=sums,
                 nans=nans,
                 mask=mask,
-                major=X.shape[axis],
-                minor=length,
+                indptr=X.indptr,
                 nnz=X.nnz,
-                assume_unsorted=_known_unsorted(X),
                 stream=stream,
             )
     return cp.stack((sums, nans))

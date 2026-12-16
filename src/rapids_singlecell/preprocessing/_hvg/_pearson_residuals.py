@@ -9,7 +9,6 @@ import pandas as pd
 from cupyx.scipy.sparse import issparse
 
 from rapids_singlecell._cuda import _pr_cuda
-from rapids_singlecell._utils._sparse_rows import _known_unsorted
 from rapids_singlecell.get import _get_obs_rep
 from rapids_singlecell.preprocessing._utils import (
     _check_gpu_X,
@@ -100,7 +99,6 @@ def _highly_variable_pearson_residuals(
                 sums_genes=sums_genes,
                 sums_cells=sums_cells,
                 n_genes=n_genes,
-                assume_unsorted=_known_unsorted(X_batch),
                 stream=stream,
             )
             sum_total = float(sums_genes.sum())

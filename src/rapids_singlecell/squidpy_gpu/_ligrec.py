@@ -17,8 +17,6 @@ from cupyx.scipy import sparse
 from cupyx.scipy.sparse import issparse as cpissparse
 from scipy.sparse import csc_matrix, issparse
 
-from rapids_singlecell._utils._sparse_rows import _known_unsorted
-
 from ._spatial_data import _extract_adata
 from ._utils import _assert_categorical_obs, _create_sparse_df
 
@@ -467,7 +465,6 @@ def ligrec(
             count=count_gt0,
             rows=data_cp.shape[0],
             ncls=n_clusters,
-            assume_unsorted=_known_unsorted(data_cp),
             stream=cp.cuda.get_current_stream().ptr,
         )
         mean_cp = sum_gt0 / total_counts
@@ -496,7 +493,6 @@ def ligrec(
                 g=g,
                 rows=data_cp.shape[0],
                 ncls=n_clusters,
-                assume_unsorted=_known_unsorted(data_cp),
                 stream=cp.cuda.get_current_stream().ptr,
             )
 

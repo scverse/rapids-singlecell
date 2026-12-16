@@ -1,4 +1,8 @@
 #include <cuda_runtime.h>
+#include <nanobind/stl/optional.h>
+
+#include <optional>
+
 #include "../nb_types.h"
 #include "../rmm_scratch.h"
 
@@ -35,7 +39,6 @@ void def_mean_var_major(nb::module_& m) {
         "major"_a, "minor"_a, "stream"_a = 0);
 }
 
-// Minor-axis sums given just the index and data vectors.
 template <typename T, typename IdxT, typename Device>
 void def_mean_var_minor(nb::module_& m) {
     m.def(
@@ -43,53 +46,23 @@ void def_mean_var_minor(nb::module_& m) {
         [](gpu_array_c<const IdxT, Device> indices,
            gpu_array_c<const T, Device> data, gpu_array_c<double, Device> means,
            gpu_array_c<double, Device> vars, long long nnz,
+           std::optional<gpu_array_c<const IdxT, Device>> indptr,
            std::uintptr_t stream) {
+            const int rows = minor_rows(indptr, indices, data, nnz);
             nb_require(means.ndim() == 1 && vars.ndim() == 1 &&
-                           means.size() == vars.size(),
-                       "mean_var: expected equal-length output vectors");
-            nb_require(indices.ndim() == 1 && data.ndim() == 1 && nnz >= 0 &&
-                           (size_t)nnz <= indices.size() &&
-                           (size_t)nnz <= data.size() &&
+                           means.size() == vars.size() &&
                            means.size() <= INT_MAX,
-                       "mean_var: inconsistent input lengths");
+                       "mean_var: expected equal-length output vectors");
             MeanVarOp<T> op{data.data(), means.data(), vars.data()};
-            minor_reduce_flat<IdxT>(indices.data(), op, nnz,
-                                    (cudaStream_t)stream, (int)means.size());
+            minor_reduce<IdxT>(
+                indptr ? indptr->data() : nullptr, indices.data(), op, rows,
+                static_cast<int>(means.size()), nnz, (cudaStream_t)stream);
         },
         "indices"_a, "data"_a, "means"_a.noconvert(), "vars"_a.noconvert(),
-        nb::kw_only(), "nnz"_a, "stream"_a = 0);
+        nb::kw_only(), "nnz"_a, "indptr"_a = nb::none(), "stream"_a = 0);
 }
 
-// Minor-axis reduction with CSR row metadata for the shared-memory path.
-template <typename T, typename IdxT, typename Device>
-void def_mean_var_minor_tiled(nb::module_& m) {
-    m.def(
-        "mean_var_minor_tiled",
-        [](gpu_array_c<const IdxT, Device> indptr,
-           gpu_array_c<const IdxT, Device> indices,
-           gpu_array_c<const T, Device> data, gpu_array_c<double, Device> means,
-           gpu_array_c<double, Device> vars, int major, int minor,
-           long long nnz, bool assume_unsorted, std::uintptr_t stream) {
-            require_csr_arrays("mean_var", indptr, indices, data);
-            nb_require(means.ndim() == 1 && vars.ndim() == 1 &&
-                           means.size() == vars.size(),
-                       "mean_var: expected equal-length output vectors");
-            nb_require(major >= 0 && minor >= 0 &&
-                           indptr.size() == (size_t)major + 1 &&
-                           means.size() == (size_t)minor && nnz >= 0 &&
-                           (size_t)nnz == data.size(),
-                       "mean_var: inconsistent major, minor or nnz");
-            MeanVarOp<T> op{data.data(), means.data(), vars.data()};
-            minor_reduce<IdxT>(indptr.data(), indices.data(), op, major, minor,
-                               nnz, assume_unsorted, (cudaStream_t)stream);
-        },
-        "indptr"_a, "indices"_a, "data"_a, "means"_a.noconvert(),
-        "vars"_a.noconvert(), nb::kw_only(), "major"_a, "minor"_a, "nnz"_a,
-        "assume_unsorted"_a = false, "stream"_a = 0);
-}
-
-// Expose the planner so callers can ask which path a matrix would take:
-// tile width, tile count, and whether unsorted rows would rescan or go atomic.
+// Expose tile selection for the cross-tile regression tests.
 void def_tile_plan(nb::module_& m) {
     m.def(
         "tile_plan",
@@ -105,8 +78,6 @@ void def_tile_plan(nb::module_& m) {
             d["n_tiles"] = p.n_tiles;
             d["rows_per_block"] = p.rows_per_block;
             d["smem_bytes"] = p.smem_bytes;
-            d["rescan_if_unsorted"] =
-                p.use_tiled && p.n_tiles <= SWEEP_MAX_RESCAN_TILES;
             return d;
         },
         "nnz"_a, "n_rows"_a, "n_cols"_a,
@@ -124,11 +95,6 @@ void register_bindings(nb::module_& m) {
     def_mean_var_minor<float, long long, Device>(m);
     def_mean_var_minor<double, int, Device>(m);
     def_mean_var_minor<double, long long, Device>(m);
-
-    def_mean_var_minor_tiled<float, int, Device>(m);
-    def_mean_var_minor_tiled<float, long long, Device>(m);
-    def_mean_var_minor_tiled<double, int, Device>(m);
-    def_mean_var_minor_tiled<double, long long, Device>(m);
 }
 
 NB_MODULE(_mean_var_cuda, m) {

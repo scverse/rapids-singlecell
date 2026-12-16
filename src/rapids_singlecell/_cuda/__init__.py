@@ -71,24 +71,6 @@ def _preload_rapids_runtime_libs() -> None:
 
 _preload_rapids_runtime_libs()
 
-# Modules whose CUDA kernels use device scratch. They allocate through a
-# CuPy-backed allocator injected here, so temporaries land on the caller's
-# current device resource (RMM pool / UVM aware) without linking librmm.
-_SCRATCH_MODULES = frozenset(
-    {
-        "_aggr_cuda",
-        "_hvg_cuda",
-        "_ligrec_cuda",
-        "_mean_var_cuda",
-        "_nanmean_cuda",
-        "_pr_cuda",
-        "_qc_cuda",
-        "_qc_dask_cuda",
-        "_rank_stream_cuda",
-        "_spca_cuda",
-        "_wilcoxon_cuda",
-    }
-)
 _scratch_allocator = None
 
 
@@ -127,7 +109,7 @@ def __getattr__(name: str):
                 "installed for your CUDA version."
             )
             raise ImportError(msg) from exc
-        if name in _SCRATCH_MODULES:
+        if hasattr(mod, "_set_scratch_allocator"):
             mod._set_scratch_allocator(*_get_scratch_allocator())
         return mod
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

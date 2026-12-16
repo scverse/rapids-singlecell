@@ -48,11 +48,13 @@ constexpr int BLOCK_SIZE_DENSE = 256;
 
 // CSC has one contiguous segment per gene. CSR uses the grouped minor axis.
 template <typename T, typename IdxT, int MASK>
-static inline void launch_sparse_aggr(
-    bool is_csc, const IdxT* indptr, const IdxT* index, const T* data,
-    double* out_sum, double* out_count, double* out_sqsum, const int* cats,
-    const bool* mask, size_t n_cells, size_t n_genes, int n_groups,
-    long long nnz, bool assume_unsorted, cudaStream_t stream) {
+static inline void launch_sparse_aggr(bool is_csc, const IdxT* indptr,
+                                      const IdxT* index, const T* data,
+                                      double* out_sum, double* out_count,
+                                      double* out_sqsum, const int* cats,
+                                      const bool* mask, size_t n_cells,
+                                      size_t n_genes, int n_groups,
+                                      long long nnz, cudaStream_t stream) {
     if (!n_cells || !n_genes || !nnz || !n_groups) return;
     if (is_csc) {
         // Replicate small histograms across lanes to avoid contention. Four
@@ -73,9 +75,8 @@ static inline void launch_sparse_aggr(
         return;
     }
     AggrOp<T, MASK> op{data, out_sum, out_count, out_sqsum};
-    grouped_minor_reduce<IdxT>(indptr, index, op, (int)n_cells, (int)n_genes,
-                               nnz, assume_unsorted, stream, cats, mask,
-                               n_groups);
+    minor_reduce<IdxT, true>(indptr, index, op, (int)n_cells, (int)n_genes, nnz,
+                             stream, {cats, mask, n_groups});
 }
 
 template <typename T, int MASK>
@@ -134,7 +135,7 @@ void def_sparse_aggr(nb::module_& m) {
            std::optional<gpu_array_c<double, Device>> out_sqsum,
            gpu_array_c<const int, Device> cats,
            gpu_array_c<const bool, Device> mask, size_t n_cells, size_t n_genes,
-           bool is_csc, bool assume_unsorted, std::uintptr_t stream) {
+           bool is_csc, std::uintptr_t stream) {
             double* ps = out_sum ? out_sum->data() : nullptr;
             double* pc = out_count ? out_count->data() : nullptr;
             double* pq = out_sqsum ? out_sqsum->data() : nullptr;
@@ -165,7 +166,7 @@ void def_sparse_aggr(nb::module_& m) {
     launch_sparse_aggr<T, IdxT, M>(                                   \
         is_csc, indptr.data(), index.data(), data.data(), ps, pc, pq, \
         cats.data(), mask.data(), n_cells, n_genes, n_groups,         \
-        (long long)data.shape(0), assume_unsorted, (cudaStream_t)stream)
+        (long long)data.shape(0), (cudaStream_t)stream)
             AGGR_DISPATCH_MASK(active, LAUNCH);
 #undef LAUNCH
         },
@@ -173,7 +174,7 @@ void def_sparse_aggr(nb::module_& m) {
         "out_sum"_a.noconvert() = nb::none(),
         "out_count"_a.noconvert() = nb::none(),
         "out_sqsum"_a.noconvert() = nb::none(), "cats"_a, "mask"_a, "n_cells"_a,
-        "n_genes"_a, "is_csc"_a, "assume_unsorted"_a = false, "stream"_a = 0);
+        "n_genes"_a, "is_csc"_a, "stream"_a = 0);
 }
 
 template <typename T, typename DataContig, typename Device>

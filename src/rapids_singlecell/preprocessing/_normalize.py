@@ -15,7 +15,6 @@ from rapids_singlecell._compat import (
     _meta_dense,
     _meta_sparse,
 )
-from rapids_singlecell._utils._sparse_rows import _known_unsorted
 from rapids_singlecell.get import _get_arr
 from rapids_singlecell.get._out import (
     DEPR_INPLACE,
@@ -768,7 +767,6 @@ def normalize_pearson_residuals(
                 sums_genes=sums_genes,
                 sums_cells=sums_cells,
                 n_genes=n_genes,
-                assume_unsorted=_known_unsorted(X),
                 stream=stream,
             )
             inv_sum_total = float(1.0 / sums_genes.sum())

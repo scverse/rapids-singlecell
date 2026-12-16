@@ -17,7 +17,6 @@ from scverse_misc import deprecated_arg
 from rapids_singlecell._compat import DaskArray, _meta_dense
 from rapids_singlecell._cuda import _aggr_cuda
 from rapids_singlecell._settings import Preset, settings
-from rapids_singlecell._utils._sparse_rows import _known_unsorted
 from rapids_singlecell.preprocessing._utils import _as_float_counts, _check_gpu_X
 
 from ._out import DEPR_USE
@@ -254,7 +253,6 @@ class Aggregate:
                     n_cells=X_part.shape[0],
                     n_genes=X_part.shape[1],
                     is_csc=cp_sparse.isspmatrix_csc(X_part),
-                    assume_unsorted=_known_unsorted(X_part),
                     stream=cp.cuda.get_current_stream().ptr,
                 )
             else:
@@ -338,7 +336,6 @@ class Aggregate:
             n_cells=self.data.shape[0],
             n_genes=n_genes,
             is_csc=self.data.format == "csc",
-            assume_unsorted=_known_unsorted(self.data),
             stream=cp.cuda.get_current_stream().ptr,
         )
         return self._build_result(funcs, sums=sums, counts=counts, sq_sums=sq_sums, dof=dof)

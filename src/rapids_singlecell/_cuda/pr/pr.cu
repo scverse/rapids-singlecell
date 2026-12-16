@@ -59,13 +59,12 @@ static inline void launch_sparse_sum_csc(const IdxT* indptr, const IdxT* index,
                                          const T* data, T* sums_genes,
                                          T* sums_cells, int n_genes,
                                          int n_cells, long long nnz,
-                                         bool assume_unsorted,
+
                                          cudaStream_t stream) {
     row_reduce<T, IdxT>(indptr, index, data, nullptr, sums_genes, nullptr,
                         n_genes, nnz, stream);
-    MinorSumOp<T> op{data, sums_cells, nullptr};
-    minor_reduce<IdxT>(indptr, index, op, n_genes, n_cells, nnz,
-                       assume_unsorted, stream);
+    MinorSumOp<T> op{data, sums_cells};
+    minor_reduce<IdxT>(indptr, index, op, n_genes, n_cells, nnz, stream);
 }
 
 template <typename T, typename IdxT>
@@ -168,7 +167,7 @@ void def_sparse_sum_csc(nb::module_& m) {
         [](gpu_array_c<const IdxT, Device> indptr,
            gpu_array_c<const IdxT, Device> index,
            gpu_array_c<const T, Device> data, gpu_array_c<T, Device> sums_genes,
-           gpu_array_c<T, Device> sums_cells, int n_genes, bool assume_unsorted,
+           gpu_array_c<T, Device> sums_cells, int n_genes,
            std::uintptr_t stream) {
             require_csr_arrays("sparse_sum_csc", indptr, index, data);
             nb_require(n_genes >= 0 && indptr.size() == (size_t)n_genes + 1 &&
@@ -180,12 +179,11 @@ void def_sparse_sum_csc(nb::module_& m) {
             launch_sparse_sum_csc<T, IdxT>(
                 indptr.data(), index.data(), data.data(), sums_genes.data(),
                 sums_cells.data(), n_genes, (int)sums_cells.shape(0),
-                (long long)data.shape(0), assume_unsorted,
-                (cudaStream_t)stream);
+                (long long)data.shape(0), (cudaStream_t)stream);
         },
         "indptr"_a, "index"_a, "data"_a, nb::kw_only(),
         "sums_genes"_a.noconvert(), "sums_cells"_a.noconvert(), "n_genes"_a,
-        "assume_unsorted"_a = false, "stream"_a = 0);
+        "stream"_a = 0);
 }
 
 // Helper to define csc_hvg_res for a given dtype and index type

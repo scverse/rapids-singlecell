@@ -10,7 +10,6 @@ from natsort import natsorted
 from pandas.api.types import infer_dtype
 
 from rapids_singlecell._compat import DaskArray
-from rapids_singlecell._utils._sparse_rows import _known_unsorted
 
 if TYPE_CHECKING:
     from anndata import AnnData
@@ -97,16 +96,13 @@ def _sparse_sums(X, axis):
             stream=cp.cuda.get_current_stream().ptr,
         )
     else:
-        _mv.mean_var_minor_tiled(
-            X.indptr,
+        _mv.mean_var_minor(
             X.indices,
             X.data,
             sums[0],
             sums[1],
-            major=X.shape[axis],
-            minor=length,
+            indptr=X.indptr,
             nnz=X.nnz,
-            assume_unsorted=_known_unsorted(X),
             stream=cp.cuda.get_current_stream().ptr,
         )
     return sums

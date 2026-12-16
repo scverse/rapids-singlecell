@@ -103,7 +103,7 @@ void def_check_zero_genes(nb::module_& m) {
         [](gpu_array_c<const IdxT, Device> indices,
            gpu_array_c<int, Device> out, long long nnz, int num_genes,
            std::optional<gpu_array_c<const IdxT, Device>> indptr,
-           bool assume_unsorted, std::uintptr_t stream) {
+           std::uintptr_t stream) {
             nb_require(
                 indices.ndim() == 1 && nnz >= 0 &&
                     static_cast<size_t>(nnz) == indices.size(),
@@ -113,16 +113,12 @@ void def_check_zero_genes(nb::module_& m) {
                        "check_zero_genes: out must have num_genes entries");
             auto s = reinterpret_cast<cudaStream_t>(stream);
             MinorCountOp op{out.data(), 0};
-            if (!indptr) {
-                launch_flat<IdxT>(indices.data(), op, nnz, s, num_genes);
-                return;
-            }
-            const int rows = validate_offsets(*indptr, nnz, s);
-            launch_minor<IdxT>(indptr->data(), indices.data(), op, rows,
-                               num_genes, nnz, assume_unsorted, s);
+            const int rows = indptr ? validate_offsets(*indptr, nnz, s) : 0;
+            launch_minor<IdxT>(indptr ? indptr->data() : nullptr,
+                               indices.data(), op, rows, num_genes, nnz, s);
         },
         "indices"_a, nb::kw_only(), "out"_a.noconvert(), "nnz"_a, "num_genes"_a,
-        "indptr"_a = nb::none(), "assume_unsorted"_a = false, "stream"_a = 0);
+        "indptr"_a = nb::none(), "stream"_a = 0);
 }
 
 template <typename Device>

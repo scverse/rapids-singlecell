@@ -105,7 +105,7 @@ void def_clip_square_sum(nb::module_& m) {
            gpu_array_c<const T, Device> data,
            gpu_array_c<const double, Device> clip_val,
            gpu_array_c<double, Device> sq_sum, gpu_array_c<double, Device> sum,
-           bool is_csc, bool assume_unsorted, std::uintptr_t stream) {
+           bool is_csc, std::uintptr_t stream) {
             require_csr_arrays("clip_square_sum", indptr, indices, data);
             nb_require(
                 clip_val.ndim() == 1 && sum.ndim() == 1 && sq_sum.ndim() == 1 &&
@@ -133,11 +133,11 @@ void def_clip_square_sum(nb::module_& m) {
             ClipSumOp<T> op{data.data(), clip_val.data(), sq_sum.data(),
                             sum.data()};
             minor_reduce<IdxT>(indptr.data(), indices.data(), op, major, genes,
-                               data.size(), assume_unsorted, s);
+                               data.size(), s);
         },
         "indptr"_a, "indices"_a, "data"_a, nb::kw_only(), "clip_val"_a,
         "sq_sum"_a.noconvert(), "sum"_a.noconvert(), "is_csc"_a = false,
-        "assume_unsorted"_a = false, "stream"_a = 0);
+        "stream"_a = 0);
 }
 
 template <typename T, typename Device>
