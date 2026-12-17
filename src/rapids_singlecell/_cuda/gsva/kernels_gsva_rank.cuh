@@ -144,7 +144,7 @@ __global__ void sparse_rank_kernel(
     const int* __restrict__ values, const int* __restrict__ zero_ranks,
     const Key* __restrict__ base_keys, const int* __restrict__ target_genes,
     const int* __restrict__ row_ids, int nrows_group, int capacity, int nvar,
-    int ntarget, long long nobs, int* dos, int* srs) {
+    int ntarget, long long nobs, int* dos) {
     extern __shared__ Key keys[];
     for (int group = blockIdx.x; group < nrows_group; group += gridDim.x) {
         const int row = row_ids[group];
@@ -194,8 +194,6 @@ __global__ void sparse_rank_kernel(
                 lower_bound_key(keys, count, key) +
                 dos[static_cast<long long>(row) * ntarget + target];
             dos[static_cast<long long>(row) * ntarget + target] = rank;
-            srs[static_cast<long long>(row) * ntarget + target] =
-                abs(2 * rank - nvar - 2) / 2;
         }
         __syncthreads();
     }
@@ -325,7 +323,7 @@ void register_bindings(nb::module_& m) {
         "sparse_rank",
         [](Indices indptr, Indices indices, Indices values, Indices zero_ranks,
            Keys base_keys, Indices target_genes, Indices row_ids, int capacity,
-           Matrix dos, Matrix srs, std::uintptr_t stream) {
+           Matrix dos, std::uintptr_t stream) {
             const size_t nobs = dos.shape(0), ntarget = dos.shape(1);
             const size_t nvar = zero_ranks.size();
             nb_require(nobs <= INT32_MAX && nvar <= 65536 && ntarget <= nvar &&
@@ -336,12 +334,10 @@ void register_bindings(nb::module_& m) {
                 capacity > 0 && capacity <= 8192 &&
                     (capacity & (capacity - 1)) == 0,
                 "GSVA sparse rank capacity must be a power of two <= 8192");
-            nb_require(indptr.size() == nobs + 1 &&
-                           values.size() == indices.size() &&
-                           base_keys.size() == nvar &&
-                           target_genes.size() == ntarget &&
-                           srs.shape(0) == nobs && srs.shape(1) == ntarget,
-                       "GSVA sparse rank shape mismatch");
+            nb_require(
+                indptr.size() == nobs + 1 && values.size() == indices.size() &&
+                    base_keys.size() == nvar && target_genes.size() == ntarget,
+                "GSVA sparse rank shape mismatch");
             if (!row_ids.size() || !ntarget) {
                 return;
             }
@@ -360,12 +356,11 @@ void register_bindings(nb::module_& m) {
                 base_keys.data(), target_genes.data(), row_ids.data(),
                 static_cast<int>(row_ids.size()), capacity,
                 static_cast<int>(nvar), static_cast<int>(ntarget), nobs,
-                dos.data(), srs.data());
+                dos.data());
             CUDA_CHECK_LAST_ERROR(sparse_rank_kernel);
         },
         "indptr"_a, "indices"_a, "values"_a, "zero_ranks"_a, "base_keys"_a,
-        "target_genes"_a, "row_ids"_a, "capacity"_a, "dos"_a, "srs"_a,
-        "stream"_a = 0);
+        "target_genes"_a, "row_ids"_a, "capacity"_a, "dos"_a, "stream"_a = 0);
 }
 
 }  // namespace gsva_rank

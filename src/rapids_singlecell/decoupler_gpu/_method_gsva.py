@@ -160,7 +160,7 @@ def _rank_shared_limit() -> int:
 def _rank_sparse_ecdf(
     mat: csps.csr_matrix,
     cnct: cp.ndarray,
-) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+) -> tuple[cp.ndarray, cp.ndarray]:
     nobs, nvar = mat.shape
     stream = cp.cuda.get_current_stream().ptr
     if not mat.has_canonical_format:
@@ -176,8 +176,7 @@ def _rank_sparse_ecdf(
         or mat.indptr.dtype != cp.int32
         or mat.indices.dtype != cp.int32
     ):
-        dos, srs = _rankmat(_density(_sparse_to_dense(mat), None))
-        return dos, srs, cnct
+        return _rankmat(_density(_sparse_to_dense(mat), None)), cnct
     values, zero_ranks = _sparse_ecdf_values(mat)
     target_genes = cp.unique(cnct)
     target_lookup = cp.full(nvar, -1, dtype=cp.int32)
@@ -187,7 +186,6 @@ def _rank_sparse_ecdf(
     _gs.sparse_base_keys(zero_ranks, nobs, base_keys, stream)
     base_keys.sort()
     dos = cp.empty((nobs, target_genes.size), dtype=cp.int32)
-    srs = cp.empty_like(dos)
     lower = -1
     for capacity in (1024, 2048, 4096, 8192):
         row_ids = np.flatnonzero((row_sizes > lower) & (row_sizes <= capacity)).astype(np.int32)
@@ -203,14 +201,13 @@ def _rank_sparse_ecdf(
                 row_ids,
                 capacity,
                 dos,
-                srs,
                 stream,
             )
         lower = capacity
-    return dos, srs, cnct
+    return dos, cnct
 
 
-def _rankmat(mat: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray]:
+def _rankmat(mat: cp.ndarray) -> cp.ndarray:
     nobs, nvar = mat.shape
     if (
         mat.dtype == cp.float32
@@ -233,18 +230,11 @@ def _rankmat(mat: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray]:
         del order
         cp.subtract(np.int32(nvar + 1), ranks, out=ranks)
         dos = ranks
-    # Upstream stores this half-rank distance in an integer output matrix.
-    srs = dos.copy()
-    cp.multiply(srs, 2, out=srs)
-    cp.subtract(srs, nvar + 2, out=srs)
-    cp.abs(srs, out=srs)
-    cp.floor_divide(srs, 2, out=srs)
-    return dos, srs
+    return dos
 
 
 def _score_sets(
     dos: cp.ndarray,
-    srs: cp.ndarray,
     cnct: cp.ndarray,
     starts: cp.ndarray,
     offsets: cp.ndarray,
@@ -267,7 +257,6 @@ def _score_sets(
         source_ids = cp.asarray(source_ids, dtype=cp.int32)
         _gs.score(
             dos,
-            srs,
             cnct,
             starts,
             offsets,
@@ -346,15 +335,15 @@ def _func_gsva(
     if mat.shape[0] > 1:
         _log(f"gsva - computing density with kcdf={kcdf}", level="info", verbose=verbose)
         if is_sparse:
-            dos, srs, cnct = _rank_sparse_ecdf(mat, cnct)
+            dos, cnct = _rank_sparse_ecdf(mat, cnct)
         else:
             mat = _density(mat, kcdf)
-            dos, srs = _rankmat(mat)
+            dos = _rankmat(mat)
     elif is_sparse:
         mat = _sparse_to_dense(mat)
-        dos, srs = _rankmat(mat)
+        dos = _rankmat(mat)
     else:
-        dos, srs = _rankmat(mat)
+        dos = _rankmat(mat)
     _log(
         f"gsva - calculating {starts.size} scores with maxdiff={maxdiff}, absrnk={absrnk}",
         level="info",
@@ -362,7 +351,6 @@ def _func_gsva(
     )
     es = _score_sets(
         dos,
-        srs,
         cnct,
         starts,
         offsets,

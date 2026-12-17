@@ -15,9 +15,11 @@ from rapids_singlecell.decoupler_gpu import _method_gsva as g
 from rapids_singlecell.get import X_to_GPU
 
 
-def _data(kcdf):
+def _data(kcdf, nvar=38):
+    # Decoupler 2.3.1 truncates half-ranks (scverse/decoupler#407). Use even
+    # feature counts for comparisons with that release and test odd scores below.
     rng = np.random.default_rng(820)
-    mat = (rng.poisson(3, size=(9, 37)) if kcdf == "poisson" else rng.normal(size=(9, 37))).astype(np.float32)
+    mat = (rng.poisson(3, size=(9, nvar)) if kcdf == "poisson" else rng.normal(size=(9, nvar))).astype(np.float32)
     frame = pd.DataFrame(mat, columns=[f"g{i}" for i in range(mat.shape[1])])
     sets = [np.arange(7), np.arange(5, 18), np.arange(20, 37, 2)]
     net = pd.DataFrame(
@@ -67,7 +69,7 @@ def test_public_gsva_matches_decoupler(kcdf, nonblocking, maxdiff, absrnk, tau):
 @pytest.mark.parametrize("kcdf", ["gaussian", "poisson", None])
 @pytest.mark.parametrize("sparse", [False, True])
 def test_filters_empty_values_before_ranking(kcdf, sparse):
-    frame, net = _data("poisson")
+    frame, net = _data("poisson", nvar=37)
     frame.iloc[0, :] = 0
     frame.iloc[:, 3] = 0
     expected, _ = dc_cpu.mt.gsva(frame, net, tmin=0, kcdf=kcdf)
@@ -215,10 +217,10 @@ def test_sparse_anndata_batching_matches_decoupler(backed, bsize, tmp_path):
 def test_sparse_ecdf_matches_dense_with_zeros_ties_and_negative_values():
     mat = np.array(
         [
-            [0, -2, 0, 3, 1],
-            [0, 0, 2, 3, 0],
-            [-1, 0, 2, 0, 1],
-            [0, -2, 0, 0, 0],
+            [0, -2, 0, 3, 1, 0],
+            [0, 0, 2, 3, 0, 0],
+            [-1, 0, 2, 0, 1, -1],
+            [0, -2, 0, 0, 0, 0],
         ],
         dtype=np.float32,
     )
@@ -264,9 +266,8 @@ def test_sparse_ecdf_rank_edge_cases_match_decoupler(mat):
 
     expected = dc_cpu.mt._gsva._rankmat(dc_cpu.mt._gsva._density(mat.toarray(), None))
     targets = cp.arange(mat.shape[1], dtype=cp.int32)
-    dos, srs, cnct = g._rank_sparse_ecdf(csr_matrix(mat), targets)
+    dos, cnct = g._rank_sparse_ecdf(csr_matrix(mat), targets)
     np.testing.assert_array_equal(dos.get(), expected[0])
-    np.testing.assert_array_equal(srs.get(), expected[1])
     np.testing.assert_array_equal(cnct.get(), targets.get())
 
 
@@ -293,12 +294,29 @@ def test_sparse_ecdf_outside_fast_path_matches_dense(nvar):
     np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
 
 
+@pytest.mark.parametrize("sparse", [False, True])
+def test_gsva_preserves_half_ranks(sparse):
+    from cupyx.scipy.sparse import csr_matrix
+
+    # Each column contains 1..5, so the first row retains its order after ECDF.
+    # Its symmetric ranks are [1.5, 0.5, 0.5, 1.5, 2.5]. Truncating them
+    # gives a zero-weight first set and changes the second set's score.
+    mat = cp.asarray([np.roll(np.arange(1, 6), i) for i in range(5)], dtype=cp.float32)
+    scores, _ = g._func_gsva(
+        csr_matrix(mat) if sparse else mat,
+        cnct=cp.asarray([1, 2, 2, 4], dtype=cp.int32),
+        starts=cp.asarray([0, 2], dtype=cp.int32),
+        offsets=cp.asarray([2, 2], dtype=cp.int32),
+        kcdf=None,
+    )
+    np.testing.assert_allclose(scores[0], [-1 / 3, 5 / 6])
+
+
 def test_rank_ties_and_single_observation_match_decoupler():
     mat = np.array([[1, 1, 2, 0], [0, 0, 0, 0]], dtype=np.float32)
-    expected_dos, expected_srs = dc_cpu.mt._gsva._rankmat(mat)
-    dos, srs = g._rankmat(cp.asarray(mat))
+    expected_dos, _ = dc_cpu.mt._gsva._rankmat(mat)
+    dos = g._rankmat(cp.asarray(mat))
     np.testing.assert_array_equal(dos.get(), expected_dos)
-    np.testing.assert_array_equal(srs.get(), expected_srs)
 
 
 @pytest.mark.parametrize("tau", [0, 0.5, 1, 2])
@@ -315,18 +333,18 @@ def test_signed_symmetric_walk_matches_decoupler(tau):
 
 
 @pytest.mark.parametrize("factor", [1, 11, 683], ids=["warp", "sorted", "fallback"])
+@pytest.mark.parametrize("hits", [(10, 16, 26), (0, 17, 18)], ids=["symmetric", "half-ranks"])
 @pytest.mark.parametrize("tau", [0, 0.5, 1, 2])
-def test_signed_symmetric_walk_all_score_kernels(factor, tau):
-    # Scaling the same symmetric walk dispatches sets of 3, 33, and 2049
-    # targets. Compare the reference scorer directly to avoid quadratic ranking.
+def test_all_score_kernels(factor, hits, tau):
+    # Scaling the walk dispatches sets of 3, 33, and 2049 targets. Supply
+    # exact weights to the reference scorer to also cover Decoupler 2.3.1.
     nvar = 37 * factor
-    targets = np.concatenate([np.arange(i * factor, (i + 1) * factor, dtype=np.int32) for i in (10, 16, 26)])
+    targets = np.concatenate([np.arange(i * factor, (i + 1) * factor, dtype=np.int32) for i in hits])
     dos = np.arange(1, nvar + 1, dtype=np.int32)[None, :]
-    srs = np.abs(2 * dos - nvar - 2) // 2
+    srs = np.abs(nvar / 2 - np.arange(nvar, 0, -1))[None, :]
     expected = dc_cpu.mt._gsva._ks_fset(dos, srs, targets + 1, False, False, tau)
     actual = g._score_sets(
         cp.asarray(dos),
-        cp.asarray(srs),
         cp.asarray(targets),
         cp.asarray([0], dtype=cp.int32),
         cp.asarray([targets.size], dtype=cp.int32),
@@ -339,8 +357,8 @@ def test_signed_symmetric_walk_all_score_kernels(factor, tau):
 
 @pytest.mark.parametrize(("maxdiff", "absrnk"), [(True, False), (True, True), (False, False)])
 def test_degenerate_sets_match_decoupler(maxdiff, absrnk):
-    mat = np.arange(5, dtype=np.float32)[None, :]
-    sets = [np.arange(5), np.array([2])]
+    mat = np.arange(6, dtype=np.float32)[None, :]
+    sets = [np.arange(6), np.array([2])]
     sizes = np.array(list(map(len, sets)), dtype=np.int32)
     cnct = np.concatenate(sets).astype(np.int32)
     starts = np.r_[0, np.cumsum(sizes)[:-1]].astype(np.int32)
@@ -402,7 +420,7 @@ def test_poisson_cdf_tiles_preserve_density_order():
     actual = g._poisson_density_columns(cp.asarray(mat), max_entries=16).get()
     np.testing.assert_allclose(actual, expected, rtol=1e-14, atol=1e-14)
     expected_ranks = dc_cpu.mt._gsva._rankmat(expected)[0]
-    actual_ranks = g._rankmat(cp.asarray(actual))[0].get()
+    actual_ranks = g._rankmat(cp.asarray(actual)).get()
     np.testing.assert_array_equal(actual_ranks, expected_ranks)
 
 
