@@ -8,13 +8,15 @@ import cupy as cp
 from cupyx.scipy.sparse import issparse
 from cupyx.scipy.sparse.linalg import LinearOperator
 
-from ._csr_adjoint import _centered_panel, _CSRAdjoint, _screen_centered, _select_center
+from ._csr_adjoint import _centered_panel, _CSRAdjoint
 from ._csr_canonical import _CompactCSR, _long_rows, _prepare_svd_csr
 
 _accumulator = """
 template <typename T> struct SvdAccumulator { using type = T; };
 template <> struct SvdAccumulator<float> { using type = double; };
+template <> struct SvdAccumulator<complex<float>> { using type = complex<double>; };
 template <typename T> __device__ bool needs_wide_sum(T) { return false; }
+__device__ bool needs_wide_sum(complex<float> x) { return !isfinite(x.real()) || !isfinite(x.imag()); }
 __device__ bool needs_wide_sum(float x) { return !isfinite(x); }
 """
 
@@ -63,6 +65,17 @@ _column_norm_double = cp.ReductionKernel(
 def _column_norm(scores, *, out):
     kernel = _column_norm_double if out.dtype == cp.float64 else _column_norm_single
     return kernel(scores, axis=0, out=out)
+
+
+def _adjoint_dot(A):
+    """Apply the adjoint without requiring a transpose operator to implement conj()."""
+    if isinstance(A, LinearOperator):
+        return A.H.dot
+    transpose = A.T
+    dot = transpose.dot if hasattr(transpose, "dot") else transpose.__matmul__
+    if A.dtype.kind == "c":
+        return lambda x: dot(x.conj()).conj()
+    return dot
 
 
 def _svd_flip(U, Vh):
@@ -247,7 +260,7 @@ def _add_centered_columns(X, V, out, precise_center, *, adjoint, cached=None):
         hi, lo = mean[col : col + capacity], low[col : col + capacity]
         step = max(1, capacity // sel.size)
         if adjoint:
-            total = cp.zeros((sel.size, *V.shape[1:]), dtype=out.dtype)
+            total = cp.zeros((sel.size, *V.shape[1:]), dtype=cp.result_type(out.dtype, cp.float64))
         else:
             weights = V[sel]
         for start in range(0, X.shape[0], step):
@@ -276,21 +289,6 @@ def _centered_dot(X, V, mean, precise_center, *, cached=None, rows_reversed=Fals
     if precise_center is not None:
         _add_centered_columns(X, V, out, precise_center, adjoint=False, cached=cached)
     return out[::-1] if rows_reversed else out
-
-
-def _transform_center(X, center, rounded):
-    """Find held-out values whose projection needs elementwise centering."""
-    if center is None:
-        return None
-    mean, low, fitted_sensitive = center
-    if X.ndim != 2 or X.shape[1] != mean.size:
-        raise ValueError("dimension mismatch")
-    sensitive = fitted_sensitive.copy()
-    if issparse(X):
-        _screen_centered(X.data.real, X.indices, mean, low, rounded, 0, sensitive)
-    else:
-        _screen_centered(X.real, cp.empty(0, dtype=cp.int32), mean, low, rounded, X.shape[1], sensitive)
-    return _select_center(sensitive, mean, low)
 
 
 def mean_centered_operator(

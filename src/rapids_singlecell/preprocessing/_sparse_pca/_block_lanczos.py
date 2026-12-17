@@ -18,11 +18,10 @@ from typing import TYPE_CHECKING
 import cupy as cp
 import cupyx.scipy.linalg as cpla
 from cupyx.scipy.sparse import issparse
-from cupyx.scipy.sparse.linalg import LinearOperator
 
 from rapids_singlecell._utils._random import _seed_from_rng
 
-from ._operators import _svd_flip, mean_centered_operator
+from ._operators import _adjoint_dot, _svd_flip, mean_centered_operator
 
 if TYPE_CHECKING:
     from rapids_singlecell._utils._random import RNGLike, SeedLike
@@ -126,7 +125,7 @@ def randomized_svd(
         Number of extra random vectors for better approximation.
         Total subspace dimension is k + n_oversamples.
     n_iter
-        Number of power iterations. More iterations improve accuracy
+        Nonnegative number of power iterations. More iterations improve accuracy
         for matrices with slowly decaying singular values.
     rng
         Random seed or :class:`~numpy.random.Generator` for reproducibility.
@@ -155,11 +154,12 @@ def randomized_svd(
         raise ValueError("k must be between 1 and the smaller matrix dimension.")
     if n_oversamples < 0:
         raise ValueError("n_oversamples must be nonnegative.")
+    if n_iter < 0:
+        raise ValueError("n_iter must be nonnegative.")
     if issparse(A):
         A = mean_centered_operator(A)
-    AH = A.H if isinstance(A, LinearOperator) else A.T.conj()
     dot = A.dot if hasattr(A, "dot") else A.__matmul__
-    dot_h = AH.dot if hasattr(AH, "dot") else AH.__matmul__
+    dot_h = _adjoint_dot(A)
     dtype = A.dtype
     # CuPy generators are seeded, so this is where the host generator
     # collapses into an integer.

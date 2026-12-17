@@ -46,6 +46,40 @@ def test_compact_indices(ncols, source, target):
     assert x.indices.dtype == host.indices.dtype == source
 
 
+@pytest.mark.parametrize("device", [False, True])
+@pytest.mark.parametrize("canonical", [False, True])
+def test_svd_ignores_spare_csr_capacity(device, canonical):
+    # At 65536 features a SciPy CSR with int32 columns skips index compaction.
+    x = scipy_sparse.csr_matrix(([1.0, 2.0, 3.0], [1, 3, 65535], [0, 2, 3]), shape=(2, 65536))
+    if device:
+        x = sparse.csr_matrix(x)
+    xp = cp if device else np
+    x.data = xp.pad(x.data, (0, 4), constant_values=42)
+    x.indices = xp.pad(x.indices, (0, 4))
+    x.has_canonical_format = canonical
+    view, reversed_rows = _prepare_svd_csr(x if device else _csr_canonical._upload_csr(x))
+    assert not reversed_rows and view.nnz == 3
+    np.testing.assert_array_equal(view.data.get(), [1.0, 2.0, 3.0])
+    np.testing.assert_array_equal(view.indices.get(), [1, 3, 65535])
+    assert x.data.size == x.indices.size == 7
+
+
+@pytest.mark.parametrize("dtype", [cp.int8, cp.uint8])
+def test_svd_byte_indices_are_plain_column_ids(dtype):
+    dense = cp.arange(1, 21, dtype=cp.float64).reshape(5, 4)
+    x = sparse.csr_matrix(dense)
+    x.indices = x.indices.astype(dtype)
+    _check_products(mean_centered_operator(x), dense.get(), (1,))
+    assert x.indices.dtype == dtype
+
+
+@pytest.mark.parametrize("solver", ["lanczos", "randomized"])
+def test_svd_rejects_bool(solver):
+    x = sparse.csr_matrix(cp.eye(5, dtype=cp.bool_))
+    with pytest.raises(ValueError, match="Sparse SVD requires"):
+        rsc.pp.pca(x, n_comps=2, svd_solver=solver)
+
+
 def test_compact_csr_sort_at_uint16_limit():
     # Duplicate sums at the largest valid ID depend on input order.
     data = np.array([2**60, 3, -(2**60), 1], dtype=np.float64)
@@ -89,10 +123,11 @@ def test_compact_host_pca(solver, zero_center, duplicates):
         np.testing.assert_array_equal(current, original, strict=True)
 
 
-def test_compact_host_pca_missing_gene():
+@pytest.mark.parametrize("zero_center", [False, True])
+def test_compact_host_pca_missing_gene(zero_center):
     host = scipy_sparse.eye(8, 9, format="csr", dtype=np.float32)
     with pytest.raises(ValueError, match="genes with zero expression"):
-        rsc.pp.pca(host, n_comps=2, svd_solver="lanczos")
+        rsc.pp.pca(host, n_comps=2, svd_solver="lanczos", zero_center=zero_center)
 
 
 def _check_products(op, matrix, widths):
@@ -332,7 +367,7 @@ def test_stable_coo_duplicates():
 
 @pytest.mark.parametrize("solver", ["lanczos", "randomized"])
 @pytest.mark.parametrize("descending", [False, True])
-@pytest.mark.parametrize("index_dtype", [cp.int32, cp.int64])
+@pytest.mark.parametrize("index_dtype", [cp.uint16, cp.int32, cp.int64])
 def test_large_block_pca_reuses_csr(monkeypatch, solver, descending, index_dtype):
     from rapids_singlecell.preprocessing._sparse_pca import _svd_lanczos
 
@@ -349,10 +384,14 @@ def test_large_block_pca_reuses_csr(monkeypatch, solver, descending, index_dtype
         x.data = x.data.reshape(dense.shape)[:, ::-1].copy().ravel()
         x.has_sorted_indices = False
         x.has_canonical_format = False
-    x.indices = x.indices.astype(index_dtype)
-    x.indptr = x.indptr.astype(index_dtype)
+    if index_dtype == cp.uint16:
+        # The SciPy upload has already narrowed the column IDs before solver selection.
+        x = x.get()
+    else:
+        x.indices = x.indices.astype(index_dtype)
+        x.indptr = x.indptr.astype(index_dtype)
     buffers = x.data, x.indices, x.indptr
-    before = [a.get() for a in buffers]
+    before = [a.copy() if isinstance(a, np.ndarray) else a.get() for a in buffers]
     kwargs = {"n_comps": 32, "svd_solver": solver, "rng": 42, "return_info": True}
     with monkeypatch.context() as patch:
         patch.setattr(_sparse_svd_pca, "_LARGE_MATRIX_ROWS", 512)
@@ -363,7 +402,7 @@ def test_large_block_pca_reuses_csr(monkeypatch, solver, descending, index_dtype
 
     for current, original, values in zip((x.data, x.indices, x.indptr), buffers, before, strict=True):
         assert current is original
-        cp.testing.assert_array_equal(current, values)
+        np.testing.assert_array_equal(cp.asnumpy(current), values)
     for a, b in zip(actual, repeated, strict=True):
         assert a.get().tobytes() == b.get().tobytes()
     if solver == "randomized":
@@ -376,3 +415,20 @@ def test_large_block_pca_reuses_csr(monkeypatch, solver, descending, index_dtype
         np.testing.assert_allclose(variance, reference**2 / (len(dense) - 1), rtol=2e-5)
         np.testing.assert_allclose(components @ components.T, np.eye(32), atol=2e-5)
         np.testing.assert_allclose(scores, centered @ components.T, rtol=1e-5, atol=1e-4)
+
+
+def test_wide_vector_cache_preserves_full_column_ids():
+    # The final feature shares its low byte with column zero. Only the
+    # adjoint's exact tile bounds distinguish them in the vector cache.
+    rows, cols = 513, 65_537
+    idx = cp.arange(0, cols, 32, dtype=cp.int32)
+    ptr = cp.arange(rows + 1, dtype=cp.int32) * idx.size
+    data = cp.random.default_rng(42).standard_normal(rows * idx.size, dtype=cp.float32)
+    x = sparse.csr_matrix((data, cp.tile(idx, rows), ptr), shape=(rows, cols))
+    cached = _CSRAdjoint(x)
+    direct = _CSRAdjoint(x, use_index=False)
+    for dtype in (cp.float32, cp.float64, cp.float32):
+        rhs = cp.arange(rows, dtype=dtype)
+        cp.testing.assert_array_equal(cached.dot(rhs), direct.dot(rhs))
+    assert cached._vector_cache[1].dtype == cp.uint8
+    assert x.indices.dtype == cp.int32

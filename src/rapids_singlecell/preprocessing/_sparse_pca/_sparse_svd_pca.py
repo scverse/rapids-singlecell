@@ -18,8 +18,8 @@ from rapids_singlecell._utils._random import _LegacyRng
 from ._block_lanczos import randomized_svd
 from ._csr_adjoint import _CSRAdjoint
 from ._csr_canonical import _compact_csr, _prepare_svd_csr, _use_tile_bounds
-from ._operators import _centered_dot, _sum_squares, _transform_center, mean_centered_operator
-from ._svd_lanczos import _LARGE_MATRIX_ROWS, lanczos_svd
+from ._operators import _centered_dot, _sum_squares, mean_centered_operator
+from ._svd_lanczos import _LARGE_MATRIX_ROWS, _BlockNotConverged, lanczos_svd
 
 if TYPE_CHECKING:
     from typing import Self
@@ -31,12 +31,12 @@ if TYPE_CHECKING:
 SVDSolver = Literal["lanczos", "randomized"]
 
 _explained_variance = cp.ElementwiseKernel(
-    "T singular, int64 dof, float64 total_variance",
+    "T singular, int64 dof, float64 factor, float64 total_variance",
     "T variance, R ratio",
     """
-    const double component_variance = (double(singular) / dof) * double(singular);
-    variance = component_variance;
-    ratio = component_variance / total_variance;
+    const double scaled = double(singular) / dof;
+    variance = scaled * double(singular);
+    ratio = (scaled * factor) * double(singular) / total_variance;
     """,
     "svd_explained_variance",
 )
@@ -109,98 +109,101 @@ class PCA_sparse_svd:
     def _fit(self, X, *, return_scores=False):
         from ._helper import _check_matrix_for_zero_genes
 
-        self.n_components_ = min(X.shape) if self.n_components is None else self.n_components
+        k = min(X.shape) if self.n_components is None else self.n_components
         prepared, rows_reversed = _prepare_svd_csr(X)
         # Centering already counts stored entries, including explicit zeros.
         if not self.zero_center or not prepared.shape[0]:
             _check_matrix_for_zero_genes(prepared)
         rng = np.random.default_rng(self.rng)
-        if self._use_block_products(prepared):
-            return self._fit_prepared(prepared, rows_reversed, rng, return_scores=return_scores, block=True)
+        state = rng.state.get_state(legacy=False) if isinstance(rng, _LegacyRng) else rng.bit_generator.state
 
-        compact = _compact_csr(prepared)
-        if compact is not prepared:
-            # A temporary index can fit but leave too little room for the solver.
-            # Release any sorted index copy and recreate it only on a retry.
-            del prepared
-            state = rng.state.get_state(legacy=False) if isinstance(rng, _LegacyRng) else rng.bit_generator.state
+        # An unconverged block sweep retries the same seed on the compact scalar path.
+        attempts = (True, False) if self._use_block_products(prepared, k) else (False,)
+        for block in attempts:
+            if not block:
+                prepared = _compact_csr(prepared)
             try:
-                return self._fit_prepared(compact, rows_reversed, rng, return_scores=return_scores)
-            except MemoryError:
+                return self._fit_prepared(prepared, rows_reversed, rng, k, return_scores=return_scores, block=block)
+            except (_BlockNotConverged, MemoryError) as error:
                 if isinstance(rng, _LegacyRng):
                     rng.state.set_state(state)
                 else:
                     rng.bit_generator.state = state
-            # Leave the exception handler so the traceback releases solver buffers.
-            del compact
-            prepared, rows_reversed = _prepare_svd_csr(X)
-        return self._fit_prepared(prepared, rows_reversed, rng, return_scores=return_scores)
+                if isinstance(error, MemoryError):
+                    break
+        # A temporary index can fit but leave too little room for the solver.
+        # Release the traceback and any sorted copy before retrying without it.
+        del prepared
+        prepared, rows_reversed = _prepare_svd_csr(X)
+        return self._fit_prepared(prepared, rows_reversed, rng, k, return_scores=return_scores, use_index=False)
 
-    def _use_block_products(self, X):
+    def _use_block_products(self, X, k):
         # Wide products share each existing CSR index across a warp. Keep
         # only the adjoint's small table of row offsets on large matrices.
         nrows = X.shape[0]
-        if nrows <= _LARGE_MATRIX_ROWS or not _use_tile_bounds(X):
+        if nrows < _LARGE_MATRIX_ROWS or not _use_tile_bounds(X):
             return False
         if self.svd_solver == "randomized":
-            return X.dtype.kind == "f" and self.n_components_ + self.n_oversamples >= 24
-        # Eight 32-column float32 panels cost 1024 bytes per row. Only
-        # switch when the byte index alone would cost at least that much.
-        return (
-            self.svd_solver == "lanczos"
-            and X.dtype == cp.float32
-            and 32 <= self.n_components_ <= 64
-            and X.indices.itemsize > 2
-            and X.nnz >= 1024 * nrows
-        )
+            return X.dtype.kind == "f" and k + self.n_oversamples >= 24
+        # Amortize the eight initial 32-column panels over long rows,
+        # including SciPy inputs uploaded with compact feature IDs.
+        return self.svd_solver == "lanczos" and X.dtype == cp.float32 and 32 <= k <= 64 and X.nnz >= 1024 * nrows
 
-    def _fit_prepared(self, X, rows_reversed, rng, *, return_scores, block=False):
-        self.n_samples_, self.n_features_in_ = X.shape
-        self.dtype = X.dtype
-
-        adjoint = _CSRAdjoint(X)
-        mean = center = None
+    def _fit_prepared(self, X, rows_reversed, rng, k, *, return_scores, block=False, use_index=True):
+        adjoint = _CSRAdjoint(X, use_index=use_index)
         precise_center = None
         # Normalize before summing so a finite variance can survive an overflowing sum of squares.
-        dof = self.n_samples_ - 1
+        dof = X.shape[0] - 1
         scale = 1.0 / dof if dof else float("nan")
-        if self.zero_center:
+
+        def stats(scale):
+            if not self.zero_center:
+                return None, _sum_squares(X.data[::-1] if rows_reversed else X.data, scale)
             if X.dtype.kind == "c":
                 raise TypeError("Centered sparse PCA requires real-valued input.")
             reference_row = X.shape[0] - 1 if rows_reversed else 0
-            mean, total_variance = adjoint.centered_stats(scale=scale, reference_row=reference_row, check_genes=True)
+            return adjoint.centered_stats(scale=scale, reference_row=reference_row, check_genes=True)
+
+        factor = 1.0
+        mean, total_variance = stats(scale)
+        # When individual contributions can underflow, rescale both energies
+        # by the same power of two before forming their ratio.
+        if X.data.real.dtype == cp.float64 and total_variance < np.finfo(float).tiny * X.nnz:
+            factor = 2.0**1023
+            mean, total_variance = stats(scale * factor)
+        if mean is not None:
             mean = mean.astype(X.dtype, copy=False)
-            center = adjoint.center
             precise_center = adjoint.precise_center
-        else:
-            total_variance = _sum_squares(X.data[::-1] if rows_reversed else X.data, scale)
 
         X_op = mean_centered_operator(
             X, mean, adjoint=adjoint, precise_center=precise_center, rows_reversed=rows_reversed
         )
-        left, S, Vt = self._run_svd(X_op, rng, block=block)
+        left, S, Vt = self._run_svd(X_op, rng, k, block=block)
         variance = cp.empty_like(S)
         ratio = cp.empty_like(S, dtype=cp.float64 if self.zero_center else S.dtype)
-        _explained_variance(S, dof, total_variance, variance, ratio)
+        _explained_variance(S, dof, factor, total_variance, variance, ratio)
         scores = None
         if return_scores:
             # Lanczos refinement already computed the projected scores.
             scores = left if self.svd_solver == "lanczos" else X_op.dot(Vt.T.conj())
 
-        # Publish arrays only after every allocation in this attempt succeeded.
+        # A failed refit must leave the previous model intact.
+        self.n_components_ = k
+        self.n_samples_, self.n_features_in_ = X.shape
+        self.dtype = X.dtype
         self.mean_ = mean
-        self._center = center
+        self._precise_center = precise_center
         self.components_ = Vt
         self.explained_variance_ = variance
         self.explained_variance_ratio_ = ratio
         return scores
 
-    def _run_svd(self, X_op, rng, *, block):
+    def _run_svd(self, X_op, rng, k, *, block):
         """Run the selected SVD solver."""
         if self.svd_solver == "lanczos":
             return lanczos_svd(
                 X_op,
-                k=self.n_components_,
+                k=k,
                 rng=rng,
                 _return_scores=True,
                 _block=block,
@@ -209,7 +212,7 @@ class PCA_sparse_svd:
             n_iter = self.n_iter if self.n_iter is not None else 2
             return randomized_svd(
                 X_op,
-                k=self.n_components_,
+                k=k,
                 n_oversamples=self.n_oversamples,
                 n_iter=n_iter,
                 rng=rng,
@@ -218,23 +221,28 @@ class PCA_sparse_svd:
         else:
             raise ValueError(f"Unknown svd_solver '{self.svd_solver}'. Must be one of: 'lanczos', 'randomized'")
 
-    def transform(self, X: spmatrix) -> cp.ndarray:
+    def transform(self, X: spmatrix | cp.ndarray | np.ndarray) -> cp.ndarray:
         """
         Apply dimensionality reduction to X.
 
         Parameters
         ----------
         X
-            Sparse matrix of shape (n_samples, n_features).
+            Sparse or dense matrix of shape (n_samples, n_features), or one dense feature vector.
 
         Returns
         -------
         X_new
-            Transformed data of shape (n_samples, n_components).
+            Transformed data of shape (n_samples, n_components), or one vector of scores.
         """
-        V = self.components_.T.conj()
         X, rows_reversed = _prepare_svd_csr(X) if issparse(X) else (cp.asarray(X), False)
-        precise_center = _transform_center(X, getattr(self, "_center", None), self.mean_)
+        if X.ndim == 1:
+            return self.transform(X[None, :])[0]
+        V = self.components_.T.conj()
+        if X.ndim != 2 or X.shape[1] != self.n_features_in_:
+            raise ValueError("dimension mismatch")
+        # Precision is part of the fitted map and must be independent of batch composition.
+        precise_center = getattr(self, "_precise_center", None)
         return _centered_dot(X, V, self.mean_, precise_center, rows_reversed=rows_reversed)
 
     def fit_transform(self, X: spmatrix, y=None) -> cp.ndarray:

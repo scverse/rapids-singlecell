@@ -6,7 +6,9 @@ import cupy as cp
 import numpy as np
 import pytest
 from cupyx.scipy.sparse import csr_matrix
+from cupyx.scipy.sparse.linalg import LinearOperator
 
+from rapids_singlecell.preprocessing._sparse_pca import _sparse_svd_pca as pca
 from rapids_singlecell.preprocessing._sparse_pca import _svd_lanczos as lanczos
 
 
@@ -68,11 +70,80 @@ def test_repeated_singular_value_near_cutoff(large_lanczos, monkeypatch):
     np.testing.assert_allclose(values.get(), spectrum[:50], rtol=2e-5)
 
 
+@pytest.mark.parametrize(("dtype", "delta"), [(np.float32, 0), (np.float64, 0), (np.float64, 1e-10)])
+def test_repeated_singular_subspaces(dtype, delta):
+    # A single start finds fewer than five copies despite small Ritz residuals.
+    rng = np.random.default_rng(0)
+    s = np.repeat([9, 7], 5) * (1 - delta * (np.arange(10) % 5))
+    u, _ = np.linalg.qr(rng.standard_normal((200, 60)))
+    v, _ = np.linalg.qr(rng.standard_normal((60, 60)))
+    matrix = csr_matrix(cp.asarray((u * np.r_[s, np.linspace(5, 0.1, 50)]) @ v.T, dtype=dtype))
+    _, values, _ = lanczos.lanczos_svd(matrix, 10, rng=0)
+    np.testing.assert_allclose(values.get(), s, rtol=2e-5)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_operator_returns_basis_view(transpose):
+    # The projection and its adjoint exercise both in-place deflation steps.
+    embed = LinearOperator((80, 60), matvec=lambda v: cp.pad(v, (0, 20)), rmatvec=lambda u: u[:60], dtype=cp.float64)
+    u, s, vt = lanczos.lanczos_svd(embed.H if transpose else embed, 5, refine_results=False, rng=42)
+    cp.testing.assert_allclose(s, cp.ones(5), atol=1e-14)
+    cp.testing.assert_allclose(u.T @ u, cp.eye(5), atol=1e-14)
+    cp.testing.assert_allclose(vt @ vt.T, cp.eye(5), atol=1e-14)
+    cp.testing.assert_allclose(u[:60], vt[:, :60].T, atol=1e-14)
+
+
+def test_tied_singular_values_across_sweeps():
+    # A sweep can find just one more copy of the largest value before a
+    # lower pair also meets tolerance. Keep probing the tied subspace.
+    d = cp.linspace(0.95, 0.1, 512, dtype=cp.float64)
+    d[:14] = 1
+    _, values, _ = lanczos.lanczos_svd(cp.diag(d), 14, rng=42)
+    cp.testing.assert_allclose(values, d[:14], rtol=2e-5)
+
+
+def test_lanczos_zero_operator():
+    u, s, vt = lanczos.lanczos_svd(csr_matrix((80, 30), dtype=cp.float64), 5, rng=42)
+    cp.testing.assert_array_equal(s, cp.zeros(5))
+    cp.testing.assert_allclose(u.T @ u, cp.eye(5), atol=1e-14)
+    cp.testing.assert_allclose(vt @ vt.T, cp.eye(5), atol=1e-14)
+
+
+def test_clustered_spectrum_without_initial_locks(large_lanczos):
+    # Mixing all 14 wanted directions on every stalled sweep loses the
+    # trailing components even with a 50-vector basis.
+    spectrum = cp.linspace(1, 0.8, 1024, dtype=cp.float32)
+    matrix = csr_matrix(cp.diag(spectrum))
+    _, values, _ = large_lanczos(matrix, k=14, max_iter=30, rng=0)
+    cp.testing.assert_allclose(values, spectrum[:14], rtol=2e-5)
+
+
+def test_lanczos_unconverged_warning(large_lanczos, monkeypatch):
+    matrix = cp.diag(cp.linspace(1, 0.01, 144))
+    bidiag = Mock(wraps=lanczos._lanczos_bidiag)
+    monkeypatch.setattr(lanczos, "_lanczos_bidiag", bidiag)
+    with pytest.warns(RuntimeWarning, match="max_iter=1"):
+        large_lanczos(matrix, k=5, tol=1e-10, max_iter=1, rng=42)
+    assert bidiag.call_args.kwargs["ncv"] == 50
+
+
+def test_block_sweep_continues(monkeypatch):
+    # Nine blocks are insufficient. Preserve the basis and extend to twelve.
+    d = cp.linspace(0.9, 0.01, 1024, dtype=cp.float32)
+    d[:50] = cp.linspace(2, 1, 50)
+    operator = lanczos.mean_centered_operator(csr_matrix(cp.diag(d)))
+    product = Mock(wraps=operator.rmatmat)
+    monkeypatch.setattr(operator, "rmatmat", product)
+    _, values, _ = lanczos.lanczos_svd(operator, 50, rng=42, _block=True)
+    assert product.call_count == 12
+    cp.testing.assert_allclose(values, d[:50], rtol=2e-5)
+
+
 @pytest.mark.parametrize("failure", ["rank", "residual", "memory"])
 def test_block_sweep_fallback_preserves_seed(failure, monkeypatch):
     # Eight complete blocks exhaust a rank-256 range. A full-rank matrix
     # with a slowly decaying spectrum instead fails the residual check.
-    d = cp.linspace(1, 0.01, 512, dtype=cp.float32)
+    d = cp.linspace(1, 0.01, 1024, dtype=cp.float32)
     k = 50 if failure == "rank" else 32
     block = Mock(wraps=lanczos._block_lanczos)
     if failure == "rank":
@@ -81,13 +152,25 @@ def test_block_sweep_fallback_preserves_seed(failure, monkeypatch):
     elif failure == "memory":
         block.side_effect = MemoryError
     monkeypatch.setattr(lanczos, "_block_lanczos", block)
-    matrix = csr_matrix(cp.diag(d))
+    matrix = csr_matrix(cp.eye(d.size, dtype=d.dtype))
+    matrix.data[:] = d
     rng, reference = np.random.default_rng(42), np.random.default_rng(42)
-    actual = lanczos.lanczos_svd(matrix, k, rng=rng, _block=True)
+
+    def fit(seed):
+        model = pca.PCA_sparse_svd(k, rng=seed, zero_center=False)
+        return model.fit_transform(matrix), model.components_, model.explained_variance_
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pca.PCA_sparse_svd, "_use_block_products", lambda *_args: True)
+        compact = Mock(wraps=pca._compact_csr)
+        patch.setattr(pca, "_compact_csr", compact)
+        actual = fit(rng)
     block.assert_called_once()
-    expected = lanczos.lanczos_svd(matrix, k, rng=reference)
+    if failure != "memory":
+        compact.assert_called_once()
+    expected = fit(reference)
     if failure == "rank":
-        cp.testing.assert_allclose(actual[1], d[:k], rtol=2e-5)
+        cp.testing.assert_allclose(actual[2], d[:k] ** 2 / (d.size - 1), rtol=2e-5)
     for a, b in zip(actual, expected, strict=True):
         assert a.get().tobytes() == b.get().tobytes()
     np.testing.assert_array_equal(rng.random(8), reference.random(8))

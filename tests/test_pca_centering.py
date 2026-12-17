@@ -138,3 +138,51 @@ def test_float64_component_energy_overflow(solver):
     model = PCA_sparse_svd(1, svd_solver=solver, rng=42).fit(cusparse.csr_matrix(x))
     np.testing.assert_allclose(model.explained_variance_.get(), (1e308 / 3) * 4, rtol=1e-12)
     np.testing.assert_allclose(model.explained_variance_ratio_.get(), 1, rtol=1e-12)
+
+
+@pytest.mark.parametrize("solver", ["lanczos", "randomized"])
+@pytest.mark.parametrize(("zero_center", "phase"), [(True, 1.0), (False, 1.0), (False, 1j)])
+def test_subnormal_variance_ratio(solver, zero_center, phase):
+    # Orthogonal columns with energy ratio 49:16. Each normalized square
+    # rounds to zero, and even the rounded variances have a different ratio.
+    x = cp.asarray([[7, 4], [7, -4], [-7, 4], [-7, -4]] * 8) * (phase * 2.0**-538)
+    model = PCA_sparse_svd(2, svd_solver=solver, zero_center=zero_center, rng=42).fit(cusparse.csr_matrix(x))
+    np.testing.assert_array_equal(model.explained_variance_.get(), np.array([13, 4]) * 2.0**-1074)
+    np.testing.assert_allclose(model.explained_variance_ratio_.get(), np.array([49, 16]) / 65, rtol=1e-12)
+
+
+@pytest.mark.parametrize("zero_center", [False, True])
+def test_transform_vector(zero_center):
+    x = cp.arange(12.0).reshape(4, 3)
+    model = PCA_sparse_svd(1, zero_center=zero_center, rng=42).fit(cusparse.csr_matrix(x))
+    cp.testing.assert_array_equal(model.transform(x[0]), model.transform(x[:1])[0])
+
+
+def test_failed_refit_preserves_model():
+    x = cusparse.csr_matrix(cp.eye(5, dtype=cp.float32))
+    model = PCA_sparse_svd(None, rng=42).fit(x)
+    before = vars(model).copy()
+    with pytest.raises(ValueError, match="zero expression"):
+        model.fit(cusparse.csr_matrix((4, 3), dtype=cp.float64))
+    assert vars(model) == before
+
+
+@pytest.mark.parametrize("solver", ["lanczos", "randomized"])
+def test_transform_center_independent_of_batch(solver):
+    x = cp.asarray([[1e8 - 100_000], [1e8 + 100_008]], dtype=cp.float32)
+    model = PCA_sparse_svd(1, svd_solver=solver, rng=42).fit(cusparse.csr_matrix(x))
+    holdout = cp.asarray([[1e8], [0], [1], [2], [3]], dtype=x.dtype)
+    for values in (holdout, cusparse.csr_matrix(holdout)):
+        single = model.transform(values[:1])
+        cp.testing.assert_array_equal(single, model.transform(values)[:1])
+        cp.testing.assert_allclose(single @ model.components_, [[-4.0]], rtol=1e-6)
+
+
+def test_tiled_centered_adjoint_accumulates_in_double(monkeypatch):
+    monkeypatch.setattr(_operators, "_PANEL_CAPACITY", 1)
+    x = cusparse.csr_matrix(cp.array([[3], [3], [1], [1]], dtype=cp.float32))
+    mean = cp.array([2.0], dtype=x.dtype)
+    center = cp.array([0]), mean.astype(cp.float64), cp.zeros(1)
+    op = _operators.mean_centered_operator(x, mean, precise_center=center)
+    rhs = cp.array([1e8, 1, 1e8, 0], dtype=x.dtype)
+    cp.testing.assert_array_equal(op.H @ rhs, cp.array([1], dtype=x.dtype))

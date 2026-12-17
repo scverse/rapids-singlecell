@@ -79,7 +79,7 @@ def pca(
     svd_solver: str | None = None,
     rng: SeedLike | RNGLike | None = None,
     mask: NDArray[np.bool] | AdRef | str | Default | None = _empty,
-    dtype: str = "float32",
+    dtype: str | None = None,
     chunked: bool = False,
     chunk_size: int = None,
     return_info: bool = False,
@@ -186,9 +186,9 @@ def pca(
         Boolean gene mask or name of a column in `.var`, e.g. `mask_var='selected'` is `mask=A.var['selected']`.
 
     dtype
-        Numpy data type string to which to convert the result.
-        For uncentered complex sparse SVD, use `"complex64"` or `"complex128"`
-        to retain the imaginary part of the scores.
+        Data type of the scores. Defaults to `"float32"` for real data.
+        Uncentered complex sparse SVD preserves the input's complex precision
+        by default. Specifying a real dtype discards the imaginary part.
 
     chunked
         If `True`, perform an incremental PCA on segments of `chunk_size`.
@@ -225,7 +225,7 @@ def pca(
 
         - `n_oversamples`: Nonnegative number of extra random vectors for better approximation.
           Higher values improve accuracy. Default is 10.
-        - `n_iter`: Number of power iterations. Higher values improve
+        - `n_iter`: Nonnegative number of power iterations. Higher values improve
           accuracy for matrices with slowly decaying singular values. Default is 2.
 
     Returns
@@ -337,6 +337,14 @@ def pca(
     return None
 
 
+def _mask_coo(X, mask):
+    """Filter COO coordinates before conversion so duplicate entries retain their input order."""
+    mask = cp.get_array_module(X.data).asarray(mask)
+    keep = mask[X.col]
+    columns = mask.cumsum(dtype=X.col.dtype) - 1
+    return type(X)((X.data[keep], (X.row[keep], columns[X.col[keep]])), shape=(X.shape[0], int(mask.sum())))
+
+
 def _pca_compute(
     X,
     n_comps,
@@ -347,7 +355,7 @@ def _pca_compute(
     rng: np.random.Generator,
     chunked: bool,
     chunk_size: int | None,
-    dtype: str,
+    dtype: str | None,
     kwargs: dict,
 ):
     if isinstance(X, DaskArray):
@@ -359,7 +367,9 @@ def _pca_compute(
             )
         _check_gpu_X(X, allow_dask=True)
     if mask is not None:
-        if isspmatrix_csr(X):
+        if (cpissparse(X) or issparse(X)) and X.format == "coo":
+            X = _mask_coo(X, mask)
+        elif isspmatrix_csr(X):
             from ._sparse_pca._helper import _prepare_csr
 
             with X.data.device:
@@ -432,7 +442,9 @@ def _pca_compute(
         else:
             pca_func, X_pca = _run_cuml_tsvd(X, n_comps, svd_solver=svd_solver)
 
-    if X_pca.dtype.descr != np.dtype(dtype).descr:
+    if dtype is None:
+        dtype = X_pca.dtype.name if X_pca.dtype.kind == "c" else "float32"
+    if X_pca.dtype != np.dtype(dtype):
         X_pca = X_pca.astype(dtype)
 
     return pca_func, X_pca, n_comps

@@ -27,12 +27,13 @@ _pack = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
 # A warp handles one column and up to 32 adjacent right-hand sides. For a
 # narrow block the remaining lanes split the column in a fixed reduction tree.
 _product = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
-    "raw uint64 keys, raw int64 starts, raw X data, raw V rhs, int32 row_bits, int32 pos_bits, "
+    "raw uint64 keys, raw int32 starts, raw X data, raw V rhs, int32 row_bits, int32 pos_bits, bool sparse, "
     "int64 width, int32 tile, bool moments, int64 ncols, int32 groups",
     "raw T out",
     """
     const ptrdiff_t tiles = (width + tile - 1) / tile;
-    const ptrdiff_t col = (i / 32) / tiles;
+    const ptrdiff_t slot = (i / 32) / tiles;
+    const ptrdiff_t col = sparse ? keys[starts[slot]] >> (pos_bits + row_bits) : slot;
     const int lane = threadIdx.x % 32;
     const ptrdiff_t k = ((i / 32) % tiles) * tile + lane % tile;
     const ptrdiff_t row0 = (col / ncols) << row_bits;
@@ -43,7 +44,7 @@ _product = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
     ptrdiff_t count = 0;
     if (k < width) {
         for (int g = 0; g < groups; ++g) {
-            const ptrdiff_t bucket = col + g * ncols;
+            const ptrdiff_t bucket = slot + g * ncols;
             const ptrdiff_t begin = starts[bucket], end = starts[bucket + 1];
             count += end - begin;
             const ptrdiff_t base = row0 + (ptrdiff_t(g) << row_bits);
@@ -106,7 +107,10 @@ class _ColumnIndex:
             row_bits -= min(row_bits, max(0, pos_bits - _GROUP_BITS))
         groups = ((nrows - 1) >> row_bits) + 1
         buckets = groups * ncols
-        if (nnz + buckets + 1) * 8 > _INDEX_BYTES or buckets.bit_length() + row_bits + pos_bits > 64:
+        # Even the largest allowed position fits in int32. If most columns
+        # are empty, store boundaries for occupied columns only.
+        index_bytes = 8 * nnz + 4 * (min(nnz, buckets) + 1)
+        if index_bytes > _INDEX_BYTES or buckets.bit_length() + row_bits + pos_bits > 64:
             return None
         return cls(X, row_bits, pos_bits, groups)
 
@@ -118,8 +122,16 @@ class _ColumnIndex:
         self.keys = cp.empty(X.nnz, dtype=cp.uint64)
         _pack(X.indptr, X.indices, self.row_bits, self.pos_bits, ncols, self.keys, size=nrows * 32)
         self.keys.sort()
-        edges = cp.arange(ncols * groups + 1, dtype=cp.uint64) << cp.uint64(self.row_bits + self.pos_bits)
-        self.starts = cp.searchsorted(self.keys, edges)
+        shift = cp.uint64(self.row_bits + self.pos_bits)
+        self.sparse = X.nnz < ncols  # Always a single row group.
+        if self.sparse:
+            boundary = cp.empty(X.nnz + 1, dtype=cp.bool_)
+            boundary[0] = boundary[-1] = True
+            boundary[1:-1] = (self.keys[1:] >> shift) != (self.keys[:-1] >> shift)
+            self.starts = cp.flatnonzero(boundary).astype(cp.int32)
+        else:
+            edges = cp.arange(ncols * groups + 1, dtype=cp.uint64) << shift
+            self.starts = cp.searchsorted(self.keys, edges).astype(cp.int32)
 
     def product(self, data, rhs, out, *, moments):
         width = 1 if moments else out.shape[1]
@@ -135,6 +147,10 @@ class _ColumnIndex:
             parts = cp.empty((self.groups, ncols, 1), dtype=dtype)
         else:
             parts = out
+        slots = ncols
+        if self.sparse:
+            out.fill(0)
+            slots = self.starts.size - 1
         _product(
             self.keys,
             self.starts,
@@ -142,13 +158,14 @@ class _ColumnIndex:
             rhs,
             self.row_bits,
             self.pos_bits,
+            self.sparse,
             width,
             tile,
             moments,
             ncols,
             1 if split else self.groups,
             parts,
-            size=(self.groups if split else 1) * ncols * ((width + tile - 1) // tile) * 32,
+            size=(self.groups if split else 1) * slots * ((width + tile - 1) // tile) * 32,
         )
         if split:
             parts.sum(axis=0, dtype=dtype, out=out)

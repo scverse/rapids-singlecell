@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import cupy as cp
@@ -701,6 +703,17 @@ def test_sparse_solver_reproducibility(svd_solver, zero_center, dtype):
     np.testing.assert_allclose(variance_ratio, variance / total_variance, rtol=tol)
 
 
+@pytest.mark.parametrize("device", [False, True])
+def test_masked_coo_pca(device):
+    x = sparse.coo_matrix(([1.0, 7.0, 2.0, 3.0, 4.0], ([2, 0, 1, 2, 3], [3, 0, 1, 3, 1])), shape=(4, 5))
+    mask = np.array([False, True, False, True, False])
+    kwargs = {"n_comps": 2, "svd_solver": "lanczos", "rng": 42}
+    expected = rsc.pp.pca(x.tocsr()[:, mask], **kwargs)
+    actual = rsc.pp.pca(cusparse.coo_matrix(x) if device else x, mask=mask, **kwargs)
+    assert actual.dtype == np.float32
+    cp.testing.assert_array_equal(actual, expected)
+
+
 @pytest.mark.parametrize("svd_solver", ["lanczos", "randomized"])
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
 def test_sparse_solver_complex_projection_and_variance(svd_solver, dtype):
@@ -709,8 +722,9 @@ def test_sparse_solver_complex_projection_and_variance(svd_solver, dtype):
     X.data += 1j * rng.standard_normal(X.nnz)
     mask = np.arange(X.shape[1]) % 3 != 1
     selected = X[:, mask]
-    kwargs = {"n_comps": 5, "svd_solver": svd_solver, "zero_center": False, "dtype": X.dtype, "rng": 42}
+    kwargs = {"n_comps": 5, "svd_solver": svd_solver, "zero_center": False, "rng": 42}
     scores, components, ratio, variance = map(cp.asnumpy, rsc.pp.pca(selected, return_info=True, **kwargs))
+    assert scores.dtype == dtype
     tol = 64 * np.finfo(dtype).eps
     np.testing.assert_allclose(scores, selected @ components.conj().T, rtol=tol, atol=tol)
     assert np.isrealobj(ratio)
@@ -719,7 +733,7 @@ def test_sparse_solver_complex_projection_and_variance(svd_solver, dtype):
     np.testing.assert_allclose(ratio, variance / total_variance, rtol=tol)
 
     adata = AnnData(X)
-    rsc.pp.pca(adata, mask=mask, **kwargs)
+    rsc.pp.pca(adata, mask=mask, dtype=dtype, **kwargs)
     loadings = cp.asnumpy(adata.varm["PCs"])
     masked_scores = cp.asnumpy(adata.obsm["X_pca"])
     assert loadings.dtype == np.result_type(dtype, np.float64)
@@ -1411,9 +1425,10 @@ class TestSVDSolvers:
         with pytest.raises(ValueError, match="smaller matrix dimension"):
             rsc.pp.pca(sparse.eye(3, format="csr"), n_comps=k, svd_solver=svd_solver)
 
-    def test_negative_oversampling(self):
-        with pytest.raises(ValueError, match="n_oversamples"):
-            randomized_svd(cp.eye(3), k=2, n_oversamples=-1)
+    @pytest.mark.parametrize("parameter", ["n_oversamples", "n_iter"])
+    def test_negative_randomized_parameter(self, parameter):
+        with pytest.raises(ValueError, match=parameter):
+            randomized_svd(cp.eye(3), k=2, **{parameter: -1})
 
     @pytest.mark.parametrize(
         "matrix", [[[3, 4]], [[1, 2, 0, -1], [0, 3, -2, 1]], [[3], [4]]], ids=["one-row", "two-rows", "one-column"]
@@ -1686,17 +1701,61 @@ class TestSVDSolvers:
 
         np.testing.assert_allclose(result_op.get(), expected.get(), rtol=1e-10)
 
-    @pytest.mark.parametrize("width", [3, 33])
-    def test_float32_block_product_cancellation(self, width):
-        X = np.ones((2, 64), dtype=np.float32)
+    @pytest.mark.parametrize("svd_func", [lanczos_svd, randomized_svd])
+    @pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+    def test_dot_only_transpose(self, svd_func, dtype):
+        x = cp.asarray(np.random.default_rng(42).standard_normal((12, 8)), dtype=dtype)
+        if np.issubdtype(dtype, np.complexfloating):
+            x += 1j * x[::-1].copy()
+        op = SimpleNamespace(shape=x.shape, dtype=x.dtype, dot=x.dot, T=SimpleNamespace(dot=x.T.dot))
+        _, values, _ = svd_func(op, k=3, rng=42)
+        cp.testing.assert_allclose(values, cp.linalg.svd(x, compute_uv=False)[:3], rtol=1e-10)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+    @pytest.mark.parametrize("width", [1, 3, 33])
+    def test_block_product_cancellation(self, width, dtype):
+        X = np.ones((2, 64), dtype=dtype)
         X[0, :32], X[0, 32:] = 2.0**127, -(2.0**127)
-        rhs = np.ones((64, width), dtype=np.float32)
-        rhs[:, 1] = 2  # Individual products also overflow before cancellation.
+        if dtype == np.complex64:
+            X *= 1j
+        rhs = np.ones((64, width), dtype=dtype)
+        if width > 1:
+            rhs[:, 1] = 2  # Individual products also overflow before cancellation.
         rhs[-1, -1] = 0  # Leave one large, representable result.
         op = mean_centered_operator(cusparse.csr_matrix(cp.asarray(X)))
         result = op.dot(cp.asarray(rhs))
-        assert result.dtype == np.float32
-        np.testing.assert_array_equal(result.get(), X.astype(np.float64) @ rhs)
+        assert result.dtype == dtype
+        np.testing.assert_array_equal(result.get(), X.astype(np.result_type(dtype, np.float64)) @ rhs)
+
+    def test_csr_column_index_memory_fallback(self):
+        x = sparse.random(200, 4096, density=0.01, format="csr", random_state=42)
+        with patch.object(_csr_column_index._ColumnIndex, "build", side_effect=MemoryError):
+            _check_csr_adjoint(x, widths=(1, 3))
+
+    def test_centering_screen_is_column_wide(self):
+        # One exact match per column is common on quantized inputs. These
+        # columns have ordinary spread and need no dense panels.
+        x = cp.zeros((100, 256), dtype=cp.float32)
+        x[0], x[1] = 1, 99
+        # Dense columns can also have many exact matches but substantial spread.
+        x[:, :128] = 2
+        x[0, :128], x[1, :128] = 1, 3
+        adjoint = _CSRAdjoint(cusparse.csr_matrix(x))
+        adjoint.centered_stats()
+        assert adjoint.precise_center is None
+
+    @pytest.mark.parametrize("solver", ["lanczos", "randomized"])
+    @pytest.mark.parametrize("pairs", [1, 4])
+    def test_centering_outlier_order(self, solver, pairs):
+        # The mean is exactly representable. The smaller component depends
+        # on one-ulp differences, even when the reference row is an outlier.
+        offsets = [[-100_000, -100_000], [100_000, 100_000]] * pairs + [[8, -8], [-8, 8]]
+        x = cp.array(offsets, dtype=cp.float32) + 1e8
+        for rows in (x, x[::-1]):
+            _, _, _, variance = rsc.pp.pca(
+                cusparse.csr_matrix(rows), n_comps=2, svd_solver=solver, rng=42, return_info=True
+            )
+            cp.testing.assert_allclose(variance[1], 256 / (len(x) - 1), rtol=2e-6)
 
     @pytest.mark.parametrize("width", [1, 35])
     def test_centered_adjoint_long_column(self, width):
@@ -1853,7 +1912,8 @@ def test_lanczos_unconverged_leading_pair(monkeypatch, max_iter, *, refine_resul
 
     monkeypatch.setattr(_svd_lanczos, "_lanczos_bidiag", fixed_first_start)
     X_gpu = cusparse.csr_matrix(cp.asarray(X))
-    result = lanczos_svd(X_gpu, k=2, ncv=ncv, max_iter=max_iter, refine_results=refine_results, tol=1e-4, rng=0)
+    with pytest.warns(RuntimeWarning, match="max_iter=1") if max_iter == 1 else nullcontext():
+        result = lanczos_svd(X_gpu, k=2, ncv=ncv, max_iter=max_iter, refine_results=refine_results, tol=1e-4, rng=0)
     U, s, Vt = map(cp.asnumpy, result)
     reference = X[:, :ncv] if max_iter == 1 else X
     _, expected_s, expected_vt = np.linalg.svd(reference, full_matrices=False)
@@ -1872,11 +1932,11 @@ def test_lanczos_unconverged_leading_pair(monkeypatch, max_iter, *, refine_resul
     ids=["float64", "float32"],
 )
 def test_lanczos_multilock_restart(dtype, *, tol, sv_rtol, angle_tol, resid_tol, orth_tol, monkeypatch):
-    """Check the leading unlocked Ritz vector seeds the next sweep after multi-vector locking."""
+    """Check the next sweep starts in the unlocked Ritz subspace after multi-vector locking."""
     from rapids_singlecell.preprocessing._sparse_pca import _svd_lanczos
 
     m, n, k = 96, 64, 20
-    ncv = 32
+    ncv = k + 10
     assert ncv < min(m, n)
 
     spectrum = 20.0 * 0.97 ** np.arange(n)
@@ -1895,8 +1955,12 @@ def test_lanczos_multilock_restart(dtype, *, tol, sv_rtol, angle_tol, resid_tol,
         basis = kwargs["V_full"]
         if n_locked_seq and start > n_locked_seq[-1]:
             first_unlocked = start - n_locked_seq[-1]
-            alignment = np.abs(ritz[first_unlocked] @ kwargs["v_start"].get())
-            np.testing.assert_allclose(alignment, 1, atol=orth_tol, rtol=0)
+            wanted = ritz[first_unlocked : k - n_locked_seq[-1]]
+            alignment = np.abs(wanted @ kwargs["v_start"].get())
+            if dtype == np.float64:
+                np.testing.assert_allclose(alignment, 1 / np.sqrt(k - start), atol=orth_tol, rtol=0)
+            else:
+                np.testing.assert_allclose(alignment[0], 1, atol=orth_tol, rtol=0)
         n_locked_seq.append(start)
         a, b = original(*args, **kwargs)
         projected = np.diag(a.get()) + np.diag(b[1:-1].get(), 1)
@@ -1910,6 +1974,7 @@ def test_lanczos_multilock_restart(dtype, *, tol, sv_rtol, angle_tol, resid_tol,
 
     # --- guard: the test must actually exercise multi-vector locking ------------
     d_per_restart = np.diff(np.asarray(n_locked_seq))
+    assert len(n_locked_seq) <= 10, "Tight tolerance should not require one sweep per component."
     assert len(n_locked_seq) >= 3, (
         f"expected at least 2 restarts, saw {len(n_locked_seq)} sweep(s); "
         "this configuration no longer exercises the restart path"

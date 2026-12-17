@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 from cupyx.scipy.sparse import csr_matrix
 
-from rapids_singlecell.preprocessing._sparse_pca import _block_lanczos
+from rapids_singlecell.preprocessing._sparse_pca import _block_lanczos, _csr_column_index
+from rapids_singlecell.preprocessing._sparse_pca._csr_adjoint import _CSRAdjoint
+from rapids_singlecell.preprocessing._sparse_pca._csr_canonical import _compact_csr
 from rapids_singlecell.preprocessing._sparse_pca._sparse_svd_pca import PCA_sparse_svd
 
 
@@ -23,7 +25,11 @@ def test_randomized_sparse_workspace():
 
     def run():
         model = PCA_sparse_svd(20, svd_solver="randomized", rng=42)
-        scores = model.fit_transform(X)
+        # A retry on uncompressed indices would hide an oversized allocation.
+        with patch.object(model, "_fit_prepared", wraps=model._fit_prepared) as fit:
+            scores = model.fit_transform(X)
+        fit.assert_called_once()
+        assert fit.call_args.args[0].indices.dtype == cp.uint16
         return scores, model.components_, model.explained_variance_, model.explained_variance_ratio_
 
     expected = run()
@@ -35,9 +41,29 @@ def test_randomized_sparse_workspace():
         assert a.get().tobytes() == b.get().tobytes()
 
 
-def test_single_group_wide_adjoint_workspace():
-    from rapids_singlecell.preprocessing._sparse_pca._csr_adjoint import _CSRAdjoint
+@pytest.mark.parametrize("per_row", [600, 700])
+def test_compact_column_index_budget(monkeypatch, per_row):
+    # Exercise high unsigned feature IDs with and without empty columns.
+    rows, cols = 100, 65535
+    offsets = cp.arange(rows * per_row, dtype=cp.int32)
+    indices = cp.sort(((offsets + 12345) % cols).reshape(rows, -1), axis=1)
+    ptr = cp.arange(rows + 1, dtype=cp.int32) * per_row
+    x = csr_matrix(((offsets % 31 - 15).astype(cp.float64), indices.ravel(), ptr), shape=(rows, cols))
+    compact = _compact_csr(x)
+    assert compact.indices.dtype == cp.uint16
+    limit = 8 * x.nnz + 4 * (min(cols, x.nnz) + 1)
+    monkeypatch.setattr(_csr_column_index, "_INDEX_BYTES", limit)
+    op = _CSRAdjoint(compact)
+    assert op.index is not None
+    assert op.index.keys.nbytes + op.index.starts.nbytes <= limit
+    for rhs in (cp.arange(rows, dtype=cp.float64), cp.ones((rows, 3))):
+        cp.testing.assert_array_equal(op.dot(rhs), x.T @ rhs)
+    mean, energy = op.centered_stats()
+    cp.testing.assert_allclose(mean, (x.T @ cp.ones(rows)) / rows)
+    cp.testing.assert_allclose(energy, x.data @ x.data - rows * (mean @ mean))
 
+
+def test_single_group_wide_adjoint_workspace():
     # Each row contains every fourth feature. A single 32-wide partial
     # would take 8 MiB on top of the 4 MiB output, even with no row splits.
     rows, cols = 32, 32768

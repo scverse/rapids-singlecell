@@ -8,7 +8,7 @@ import cupy as cp
 
 from ._csr_adjoint_block import _block_adjoint
 from ._csr_canonical import _CompactCSR, _long_rows, _use_tile_bounds
-from ._csr_column_index import _ColumnIndex
+from ._csr_column_index import _INDEX_BYTES, _ColumnIndex
 
 _TILE = 256
 _LONG_TILE = 1024
@@ -113,10 +113,9 @@ _column_mean = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
         low = (double(reference) - (mean - y)) + (offset - y) + fma(-double(nrows), offset, shifted) / nrows;
     }
     zero_energy = (missing * scale * mean) * mean;
-    // Missing zeros provide an ordinary-scale deviation for sparse columns.
-    // A fully populated column can lose half its input precision when centering.
-    const double tol = sizeof(X) == 4 ? sqrt(0x1p-23) : 0x1p-26;
-    sensitive = count == nrows && reference != 0 && fabs(offset) <= tol * fabs(double(reference));
+    // A missing zero is a full-scale deviation. With a single feature,
+    // centering directly also preserves residuals below one ulp of its mean.
+    sensitive = ncols == 1 || (missing == 0 && mean != 0);
     """,
     "svd_csr_column_mean",
     preamble=_lower_bound
@@ -129,19 +128,6 @@ _column_mean = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
     """,
 )
 
-_center_delta = """
-// Use the same precision test for training rows and subsequent transforms.
-template <typename M>
-__device__ double center_delta(double x, double mean, double low, M rounded, int* sensitive) {
-    const double delta = (x - mean) - low;
-    const double mean_error = (mean - double(rounded)) + low;
-    const double tol = sizeof(M) == 4 ? sqrt(0x1p-23) : 0x1p-26;
-    if (x != 0 && (fabs(delta) <= 0x1p-26 * fabs(x) || fabs(mean_error) > tol * fabs(delta)))
-        atomicExch(sensitive, 1);
-    return delta;
-}
-"""
-
 _centered_energy = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
     "raw X data, raw I cols, raw float64 mean, raw float64 low, raw float64 zeros, "
     "int64 nnz, int64 ncols, int64 stride, float64 scale",
@@ -151,13 +137,18 @@ _centered_energy = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-s
     for (ptrdiff_t col = i; col < ncols; col += stride) energy += zeros[col];
     for (ptrdiff_t j = i; j < nnz; j += stride) {
         const I col = cols[j];
-        const double delta = center_delta(data[j], mean[col], low[col], X(mean[col]), &sensitive[col]);
+        const double delta = (double(data[j]) - mean[col]) - low[col];
+        // Bound cancellation by the largest centered deviation, independent of
+        // row order. Use a panel when projection would lose over a third of
+        // the significand. Sparse columns have already been ruled out above.
+        constexpr double tol = sizeof(X) == 4 ? 0x1p-8 : 0x1p-18;
+        if (ncols > 1 && zeros[col] == 0 && mean[col] != 0 && fabs(delta) > tol * fabs(mean[col]))
+            atomicExch(&sensitive[col], 0);
         energy += (delta * scale) * delta;
     }
     partial = energy;
     """,
     "svd_csr_centered_energy",
-    preamble=_center_delta,
 )
 
 _centered_panel = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
@@ -174,17 +165,6 @@ _centered_panel = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-st
     preamble=_lower_bound,
 )
 
-_screen_centered = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
-    "X x, raw I cols, raw float64 mean, raw float64 low, raw M rounded, int64 dense_width",
-    "raw int32 sensitive",
-    """
-    const ptrdiff_t col = dense_width ? i % dense_width : ptrdiff_t(cols[i]);
-    center_delta(x, mean[col], low[col], rounded[col], &sensitive[col]);
-    """,
-    "svd_screen_centered",
-    preamble=_center_delta,
-)
-
 
 def _select_center(sensitive, mean, low):
     selected = cp.flatnonzero(sensitive)
@@ -193,8 +173,7 @@ def _select_center(sensitive, mean, low):
     return None
 
 
-# Each warp owns its counters. When lanes handle different rows, they take
-# turns updating a shared column in ascending lane order.
+# Each warp owns its counters and resolves write conflicts in lane order.
 @cache
 def _adjoint_kernel(width, lanes, *, moments, wide_block, tile):
     return cp.ElementwiseKernel(
@@ -218,12 +197,27 @@ def _adjoint_kernel(width, lanes, *, moments, wide_block, tile):
             if (r < stop) {
                 gene_tile_span<true>(rows, cols, bounds, r, nrows, ncols, col0, col1, interval, a, b);
             }
-            for (int t = 0; t < 32 && first + t < stop; t += 32 / LANES) {
-                const int slot = t + lane / LANES;
+            // Pack occupied row spans so a cluster of features in a few
+            // rows doesn't leave most of the warp idle.
+            int count = min(ptrdiff_t(32), stop - first);
+            #if LANES < 32 && WIDTH == 1
+            __shared__ int slots[WARPS][32];
+            const unsigned active = __ballot_sync(0xffffffff, a < b);
+            count = __popc(active);
+            if (a < b) slots[warp][__popc(active & ((1u << lane) - 1))] = lane;
+            __syncwarp();
+            #endif
+            for (int t = 0; t < count; t += 32 / LANES) {
+                const int row = t + lane / LANES;
+                int slot = row;
+                #if LANES < 32 && WIDTH == 1
+                slot = row < count ? slots[warp][row] : 0;
+                #endif
                 const ptrdiff_t begin = __shfl_sync(0xffffffff, a, slot);
-                const ptrdiff_t end = __shfl_sync(0xffffffff, b, slot);
+                ptrdiff_t end = __shfl_sync(0xffffffff, b, slot);
+                if (row >= count) end = begin;
                 A weights[WIDTH];
-                if (LANES < 32 && !MOMENTS && first + slot < stop)
+                if (LANES < 32 && !MOMENTS && row < count)
                     for (int k = 0; k < WIDTH; ++k)
                         weights[k] = rhs_start+k < rhs_width ? A(rhs[(first+slot)*rhs_width+rhs_start+k]) : A(0);
                 auto add = [&](int f, A value) {
@@ -243,15 +237,16 @@ def _adjoint_kernel(width, lanes, *, moments, wide_block, tile):
                     for (ptrdiff_t j = begin + lane; j < end; j += 32)
                         add(cols[j] - J(col0), A(data[j]));
                 } else {
-                    for (ptrdiff_t j = begin + lane % LANES; __any_sync(0xffffffff, j < end); j += LANES) {
+                    // On collision only the first lane advances. The others
+                    // retry the same entry in the next deterministic round.
+                    ptrdiff_t j = begin + lane % LANES;
+                    while (__any_sync(0xffffffff, j < end)) {
                         const int f = j < end ? int(cols[j] - J(col0)) : TILE;
+                        const A value = j < end ? A(data[j]) : A(0);
                         const unsigned peers = __match_any_sync(0xffffffff, f);
-                        if (j < end) {
-                            const A value = A(data[j]);
-                            for (unsigned rest = peers; rest; rest &= rest - 1) {
-                                if (lane == __ffs(rest) - 1) add(f, value);
-                                __syncwarp(peers);
-                            }
+                        if (j < end && lane == __ffs(peers) - 1) {
+                            add(f, value);
+                            j += LANES;
                         }
                         __syncwarp();
                     }
@@ -278,8 +273,10 @@ def _adjoint_kernel(width, lanes, *, moments, wide_block, tile):
 class _CSRAdjoint:
     """Apply the conjugate transpose and compute column moments from canonical CSR."""
 
-    def __init__(self, X):
+    def __init__(self, X, *, use_index=True):
         self.X = X
+        self._vector_cache = None
+        self._use_index = use_index
         nrows, ncols = X.shape
         self.columns = X.indices
         if isinstance(X, _CompactCSR) and X.low is not None:
@@ -292,23 +289,51 @@ class _CSRAdjoint:
         # searching every row for every feature tile on each iteration.
         # Select the same reduction order if the optional byte index could
         # not be allocated or the fit retried with the original column IDs.
-        self.index = None if _use_tile_bounds(X) else _ColumnIndex.build(X)
+        self.index = None
+        if use_index and not _use_tile_bounds(X):
+            try:
+                self.index = _ColumnIndex.build(X)
+            except MemoryError:
+                # The sorted positions are optional. Products can read CSR directly.
+                pass
         if self.index is not None:
             return
         # Longer rows amortize one lookup over a wider span. Vector products
         # can use the full span while blocks search within it as needed.
-        self.interval = _LONG_TILE if ncols > _LONG_TILE and _long_rows(X) else _TILE
-        # Widen the search intervals if a fine table would exceed 1/16 of the
-        # CSR storage or 1 GiB. A binary search handles subdivisions on demand.
+        self.interval = _LONG_TILE if ncols > _LONG_TILE and _use_tile_bounds(X) else _TILE
+        # Limit the lookup table independently of index compaction. A binary
+        # search handles subdivisions of wider intervals on demand.
         max_offset = int(cp.diff(X.indptr).max()) if ncols > 65535 and nrows else max(ncols, 1)
         offset_dtype = cp.min_scalar_type(max_offset)
-        limit = min(1 << 30, (X.data.nbytes + X.indices.nbytes + X.indptr.nbytes) // 16)
+        limit = min(1 << 30, X.data.nbytes // 8)
         while nrows * ((ncols - 1) // self.interval) * offset_dtype.itemsize > limit:
             self.interval *= 2
         n_bounds = max(0, (ncols - 1) // self.interval)
         self.bounds = cp.empty((n_bounds, nrows), dtype=offset_dtype)
         if self.bounds.size:
             _bounds_kernel(X.indptr, X.indices, nrows, self.interval, self.bounds)
+
+    def _vector_workspace(self, shape, dtype):
+        """Reuse Lanczos partial sums on the same stream to avoid synchronizing allocators."""
+        stream = cp.cuda.get_current_stream()
+        if self._vector_cache is not None:
+            owner, columns, parts = self._vector_cache
+            if stream == owner and parts.dtype == dtype and parts.shape == shape:
+                return columns, parts
+            return self.columns, cp.empty(shape, dtype=dtype)
+
+        parts = cp.empty(shape, dtype=dtype)
+        columns = self.columns
+        # Wide matrices retain 32-bit feature IDs for the forward product.
+        # With exact 256-column spans, the adjoint needs only the low byte.
+        if self._use_index and self.interval == _TILE and columns.itemsize >= 4 and self.X.shape[1] > 65535:
+            if self.bounds.nbytes + columns.size <= _INDEX_BYTES:
+                try:
+                    columns = columns.astype(cp.uint8)
+                except MemoryError:
+                    pass
+        self._vector_cache = stream, columns, parts
+        return columns, parts
 
     def _run(self, rhs, *, moments):
         X = self.X
@@ -328,7 +353,7 @@ class _CSRAdjoint:
         budget = min(_PARTIAL_BYTES, max(1 << 20, X.data.nbytes // 2))
         max_width = budget // (ncols * acc_dtype.itemsize)
         row_tiles = nrows * ((ncols + _TILE - 1) // _TILE)
-        sparse_tiles = X.nnz <= 4 * row_tiles
+        sparse_tiles = X.nnz < 8 * row_tiles
         # Stage the tile when at least three quarters of a warp has work.
         # Dense feature panels amortize staging with as few as 16 columns.
         wide_block = (
@@ -340,25 +365,36 @@ class _CSRAdjoint:
         else:
             width = 3 if moments else min(4, cols, max(1, max_width))
             tile, threads = _TILE, _THREADS
-            if (width == 1 or moments) and _long_rows(X) and ncols > _LONG_TILE:
+            if width == 1 and sparse_tiles:
+                # Match the lookup interval so sparse vectors need no binary
+                # searches. Keep enough row groups to fill the device.
+                tile = min(self.interval, 512)
+                max_width = min(max_width, max(1, 4096 * tile // ncols))
+            elif (width == 1 or moments) and _long_rows(X) and ncols > _LONG_TILE:
                 tile = min(self.interval, _LONG_TILE)
                 # A few thousand blocks saturate the device. Further row splits
                 # just add partial outputs and reduction traffic.
                 max_width = min(max_width, max(1, (32 << 20) // (ncols * acc_dtype.itemsize)))
         groups = min((nrows + 63) // 64, max(1, max_width // width))
         ntiles = (ncols + tile - 1) // tile
-        parts = cp.empty((groups, ncols, width), dtype=acc_dtype)
+        shape = (groups, ncols, width)
+        if rhs.ndim == 1 and not moments:
+            columns, parts = self._vector_workspace(shape, acc_dtype)
+        else:
+            columns, parts = self.columns, cp.empty(shape, dtype=acc_dtype)
         if rhs.ndim == 2 and rhs.strides[1] != rhs.itemsize:
             rhs = cp.ascontiguousarray(rhs)
         # Share a warp across rows when a tile has few entries per row.
         lanes = 32
-        if sparse_tiles:
-            lanes = 1 if width > 1 else (4 if X.nnz > 2 * row_tiles else 2)
+        if sparse_tiles and width == 1:
+            lanes = 8
+        elif X.nnz <= 4 * row_tiles:
+            lanes = 1
         kernel = _adjoint_kernel(width, lanes, moments=moments, wide_block=wide_block, tile=tile)
         for start in range(0, cols, width):
             kernel(
                 X.indptr,
-                self.columns,
+                columns,
                 X.data,
                 self.bounds,
                 rhs,
@@ -396,7 +432,6 @@ class _CSRAdjoint:
         X = self.X
         nrows, ncols = X.shape
         self.precise_center = None
-        self.center = None
         if not nrows:
             return cp.full(ncols, cp.nan, dtype=cp.float64), cp.asarray(0, dtype=cp.float64)
         # Center relative to an observed row to retain small differences even
@@ -410,7 +445,7 @@ class _CSRAdjoint:
         # A zero group count selects ordinary CSR row searches. When a column
         # index exists, revisit only its stored entries to resolve cancellation.
         index = self.index
-        if index is None:
+        if index is None or index.sparse:
             starts, keys, groups, pos_bits = X.indptr, X.indices, 0, 0
         else:
             starts, keys, groups, pos_bits = index.starts, index.keys, index.groups, index.pos_bits
@@ -426,6 +461,5 @@ class _CSRAdjoint:
         if data.strides[0] < 0:
             data, indices = data[::-1], indices[::-1]
         _centered_energy(data, indices, mean, low, zeros, X.nnz, ncols, stride, scale, energy, sensitive)
-        self.center = mean, low, sensitive
         self.precise_center = _select_center(sensitive, mean, low)
         return mean, energy.sum()
