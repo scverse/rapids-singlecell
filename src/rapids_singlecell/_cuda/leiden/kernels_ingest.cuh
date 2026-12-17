@@ -1291,12 +1291,11 @@ inline bool check_data_is_f32(const any_ro_array& data) {
         "leiden: data must have float32 or float64 dtype");
 }
 
-// Host arrays are read in place, which needs pageable memory access.
 inline void require_pageable_access() {
     if (!device_info().pageable_access)
         throw std::invalid_argument(
-            "leiden: host (NumPy) input arrays need a GPU that reads "
-            "pageable host memory; copy the arrays to the device instead");
+            "leiden: NumPy input requires GPU access to pageable host memory "
+            "through host page tables; copy the arrays to the device instead");
 }
 
 inline int current_cuda_device() {
