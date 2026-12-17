@@ -13,7 +13,7 @@ using Rank = long long;
 // All rows form the ranking population for one-vs-rest, or only reference rows
 // for a named comparison. The prefix selects how many population records a
 // range contains.
-__device__ int population(const int* prefix, int lo, int hi) {
+__device__ inline int population(const int* prefix, int lo, int hi) {
     return prefix ? prefix[hi] - prefix[lo] : hi - lo;
 }
 
@@ -32,7 +32,7 @@ struct StreamSyncGuard {
     }
 };
 
-__device__ int lower(const Key* keys, int lo, int hi, Key target) {
+__device__ inline int lower(const Key* keys, int lo, int hi, Key target) {
     if (lo == hi || keys[lo] >= target) return lo;
     if (keys[hi - 1] < target) return hi;
     return sorted_lower_bound(keys, lo, hi, target);
@@ -136,7 +136,7 @@ void check_current_device(const Arrays&... arrays) {
                "Wilcoxon records belong to another device");
 }
 
-int key_bits(int n) {
+inline int key_bits(int n) {
     return n < 2 ? 0 : 32 - __builtin_clz(n - 1);
 }
 
@@ -218,8 +218,8 @@ void rank_panel(Array<Key, Device> keys, Array<const int, Device> ptr,
     sync.active = false;
 }
 
-__device__ unsigned dictionary_slot(unsigned key, unsigned* table,
-                                    unsigned mask, int* failed) {
+__device__ inline unsigned dictionary_slot(unsigned key, unsigned* table,
+                                           unsigned mask, int* failed) {
     if (!key) return 0;  // Slot zero represents +0.
     if (*failed) return 0;
     unsigned hash = (key ^ (key >> 16)) * 0x7feb352du;
@@ -252,7 +252,8 @@ __global__ void transpose_tile(const int* ptr, const int* indices,
     int n_cols = min(128, stop - col0);
     size_t k = 0;
     if (threadIdx.x < n_cols) {
-        k = (size_t)(col0 + threadIdx.x) * gridDim.x + blockIdx.x;
+        // The prefix is local to this gene range, even for later windows.
+        k = (size_t)(col0 - first + threadIdx.x) * gridDim.x + blockIdx.x;
         cursor[threadIdx.x] = bits >= 0 && k ? prefix[k - 1] - offset : 0;
     }
     for (int t = 0; t < tiles_per; ++t) {
@@ -316,8 +317,8 @@ void transpose_csr(
         rows > 0 && rows <= INT_MAX && ptr.size() == rows + 1 &&
             indices.size() == data.size() && data.size() <= INT_MAX &&
             failed.size() == 1 && first >= 0 && first < stop &&
-            (size_t)stop <= prefix.shape(0) && stop - first <= 128 * 65535 &&
-            tiles_per > 0 &&
+            (size_t)(stop - first) == prefix.shape(0) &&
+            stop - first <= 128 * 65535 && tiles_per > 0 &&
             prefix.shape(1) == ((rows + 31) / 32 + tiles_per - 1) / tiles_per &&
             offset >= 0 && (size_t)offset + words.size() <= data.size(),
         "invalid CSR transpose shape or range");

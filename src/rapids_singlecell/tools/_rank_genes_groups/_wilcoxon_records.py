@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from functools import lru_cache, partial
 from typing import Any
@@ -27,6 +27,25 @@ _STAGE_SLOTS = threading.BoundedSemaphore(2)
 _COPY_WORKERS = min(8, os.cpu_count() or 1)
 
 
+@contextmanager
+def _translate_oom():
+    """Make CUDA allocation failures eligible for the same retries as MemoryError."""
+    try:
+        yield
+    except RuntimeError as err:
+        if isinstance(err, (cp.cuda.runtime.CUDARuntimeError, cp.cuda.cusparse.CuSparseError)):
+            if err.status != 2:  # cudaErrorMemoryAllocation or CUSPARSE_STATUS_ALLOC_FAILED
+                raise
+        elif not str(err).startswith("std::bad_alloc"):
+            # The C++ CUDA checks append cudaGetErrorString to the operation name.
+            op, _, reason = str(err).rpartition(": ")
+            if reason != "out of memory" or not (
+                op.endswith(" failed") or op.startswith(("CUDA error in ", "cudaHostRegister failed ("))
+            ):
+                raise
+        raise MemoryError(str(err)) from err
+
+
 @lru_cache(maxsize=1)
 def _copy_pool():
     return ThreadPoolExecutor(max_workers=_COPY_WORKERS)
@@ -45,12 +64,25 @@ def range_base(data, bits):
     return ext[:1] if hi - lo < 1 << (32 - bits) else None
 
 
+def _canonical_chunk(x):
+    if cpsp.issparse(x) and x.format in ("csr", "csc") and not x.has_sorted_indices:
+        # Sorting compressed indices avoids CuPy's full COO workspace. A fresh
+        # wrapper rechecks uniqueness instead of reusing the cached False flag.
+        ordered = type(x)(x.sorted_indices())
+        if ordered.has_canonical_format:
+            return ordered
+        # cuSPARSE may reorder equal indices. Give sum_duplicates the original input.
+        del ordered
+    result = x.copy()
+    result.sum_duplicates()
+    return result
+
+
 def csc_records(chunk, labels, dtype=np.float32):
     if not chunk.shape[0] or not chunk.shape[1]:
         return np.zeros(chunk.shape[1] + 1, np.int32), cp.empty(0, cp.uint32), cp.empty(0, cp.uint16), 0
     if not getattr(chunk, "has_canonical_format", True):
-        chunk = chunk.copy()
-        chunk.sum_duplicates()
+        chunk = _canonical_chunk(chunk)
     arr = chunk if chunk.dtype == dtype else chunk.astype(dtype)
     p = csc_matrix(cp.asarray(arr) if isinstance(arr, np.ndarray) else arr)
     w, groups = p.data.astype(cp.float32, copy=False).view(cp.uint32), labels[p.indices]
@@ -61,19 +93,27 @@ def pack_records(x, labels, bounds):
     rows, cols = x.shape
     if _wc is None or x.dtype != cp.float32 or labels.dtype != np.uint16 or len(labels) != rows or rows >= 2**31:
         return None
-    shards, b0, b1 = list(zip(bounds[:-1], bounds[1:], strict=True)), int(bounds[0]), int(bounds[-1])
     with _data_device(x):
+        fmt = getattr(x, "format", None)
+        if not isinstance(x, cp.ndarray):
+            if (
+                not (cpsp.issparse(x) and fmt in ("csr", "csc"))
+                or x.nnz >= 2**31
+                or (fmt == "csr" and cols > 128 * 65535)
+            ):
+                return None
+            if not x.has_canonical_format:
+                # Limit sorting and duplicate reduction to the requested genes.
+                if bounds[0] or bounds[-1] < cols:
+                    x = x[:, bounds[0] : bounds[-1]]
+                    cols, bounds = x.shape[1], np.asarray(bounds) - bounds[0]
+                x = _canonical_chunk(x)
+        shards, b0, b1 = list(zip(bounds[:-1], bounds[1:], strict=True)), int(bounds[0]), int(bounds[-1])
         if isinstance(x, cp.ndarray):
             if any(rows * int(hi - lo) >= 2**31 for lo, hi in shards):
                 return None
             ldev = cp.asarray(labels)
             return [csc_records(x[:, lo:hi], ldev) for lo, hi in shards]
-        fmt = getattr(x, "format", None)
-        if not (cpsp.issparse(x) and fmt in ("csr", "csc")) or x.nnz >= 2**31 or (fmt == "csr" and cols > 128 * 65535):
-            return None
-        if not x.has_canonical_format:
-            x = x.copy()
-            x.sum_duplicates()
         if not x.nnz or b0 >= b1:
             empty = cp.empty(0, cp.uint32)
             return [(np.zeros(hi - lo + 1, np.int32), empty, empty.view(cp.uint16), 0) for lo, hi in shards]
@@ -92,17 +132,16 @@ def pack_records(x, labels, bounds):
             return pieces
         tiles = (rows + 31) // 32
         t_per = (tiles + (bud := max(1, min(2**25, x.nnz) // cols)) - 1) // bud
-        prefix, failed = cp.empty((cols, (tiles + t_per - 1) // t_per), cp.int32), cp.zeros(1, cp.int32)
+        prefix = cp.empty((b1 - b0, (tiles + t_per - 1) // t_per), cp.int32)
+        failed = cp.zeros(1, cp.int32)
         # Standalone zero-length allocations report CUDA even under RMM managed
         # memory. Views keep all nanobind arguments on the same DLPack device type.
         empty, no_c = failed[:0].view(cp.uint32), failed[:0].view(cp.uint16)
         ip, ix = cp.ascontiguousarray(x.indptr, cp.int32), cp.ascontiguousarray(x.indices, cp.int32)
-        tx = partial(_wc.transpose_csr, ip, ix, vals, ldev, t_per, prefix, failed)
-        if b0:
-            prefix[b0 - 1, -1] = 0
-        tx(b0, b1, 0, empty, no_c, empty, -1, st.ptr)
-        cp.cumsum(prefix[b0:b1].ravel(), dtype=cp.int32, out=prefix[b0:b1].ravel())
-        off, tbl = np.r_[np.int32(0), prefix[b0:b1, -1].get()], range_base(vals, bits)
+        tx = partial(_wc.transpose_csr, ip, ix, vals, ldev, t_per)
+        tx(prefix, failed, b0, b1, 0, empty, no_c, empty, -1, st.ptr)
+        cp.cumsum(prefix.ravel(), dtype=cp.int32, out=prefix.ravel())
+        off, tbl = np.r_[np.int32(0), prefix[:, -1].get()], range_base(vals, bits)
         if tbl is None:
             slots = 1 << min(32 - bits, 22, max(1, (int(off[-1]) // 64).bit_length()))
             tbl = cp.zeros(slots, cp.uint32) if (np.diff(off[np.asarray(bounds) - b0]) >= 2 * slots).all() else empty
@@ -112,7 +151,7 @@ def pack_records(x, labels, bounds):
                 ptr = off[lo - b0 : hi - b0 + 1] - off[lo - b0]
                 w, c = cp.empty(int(ptr[-1]), cp.uint32), no_c if mode else cp.empty(int(ptr[-1]), cp.uint16)
                 if w.size:
-                    tx(lo, hi, off[lo - b0], w, c, tbl, mode, st.ptr)
+                    tx(prefix[lo - b0 : hi - b0], failed, lo, hi, off[lo - b0], w, c, tbl, mode, st.ptr)
                 pieces.append((ptr, w, tbl if mode else c, mode))
                 if tbl.size > 1 and failed.item():
                     del pieces, w, c
@@ -132,8 +171,9 @@ def _copy_to_host(a: cp.ndarray) -> np.ndarray:
         # span many gigabytes and must stay in ordinary host memory.
         width = min(a.size, _STAGE_BYTES // a.dtype.itemsize)
         try:
-            raw = cp.cuda.alloc_pinned_memory(2 * _STAGE_BYTES)  # type: ignore[attr-defined]
-        except (MemoryError, cp.cuda.runtime.CUDARuntimeError):  # type: ignore[attr-defined]
+            with _translate_oom():
+                raw = cp.cuda.alloc_pinned_memory(2 * _STAGE_BYTES)  # type: ignore[attr-defined]
+        except MemoryError:
             return a.get()
         buffers = np.frombuffer(raw, a.dtype, count=2 * width).reshape(2, width)
         out = np.empty(a.shape, a.dtype)
@@ -246,8 +286,9 @@ def _rank_columns(blocks, context, options, budget, *, recover_oom: bool = True)
                 for i, (off, words, aux, bits) in enumerate(blocks):
                     if bits and aux.nbytes <= remaining:
                         try:
-                            cached[i] = off, words, cp.asarray(aux), bits
-                        except rec:
+                            with _translate_oom():
+                                cached[i] = off, words, cp.asarray(aux), bits
+                        except MemoryError:
                             break
                         remaining -= aux.nbytes
                 if remaining == budget:
@@ -259,11 +300,14 @@ def _rank_columns(blocks, context, options, budget, *, recover_oom: bool = True)
                     pending.append(min(start + max_c, max(start + 1, stop)))
                 end = pending[-1]
                 try:
-                    ranked = rank_records(cached or blocks, start, end, context, options)
-                except rec:
+                    with _translate_oom():
+                        ranked = rank_records(cached or blocks, start, end, context, options)
+                except MemoryError:
                     if cached is not None:
                         cached = None
                         continue
+                    if not recover_oom and end == start + 1:
+                        raise
                     ranked = None
                 if ranked is None:
                     if end - start > 1:
@@ -273,8 +317,9 @@ def _rank_columns(blocks, context, options, budget, *, recover_oom: bool = True)
                     continue
                 if not results:
                     results = [np.zeros((a.shape[0], n_cols), dtype=a.dtype, order="F") for a in ranked]
-                for out, vals in zip(results, ranked, strict=True):
-                    out[:, start:end] = vals.get()
+                with _translate_oom():
+                    for out, vals in zip(results, ranked, strict=True):
+                        out[:, start:end] = vals.get()
                 del ranked, vals
                 start = pending.pop()
         except rec:
