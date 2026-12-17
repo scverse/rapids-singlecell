@@ -215,7 +215,7 @@ Choose a row count that leaves room for reading, normalization and sorting on on
 
 For CSC stores, open `X` with `anndata.experimental.read_elem_lazy(group["X"], chunks=(-1, 128))` and use {func}`~rapids_singlecell.get.anndata_to_GPU` on the resulting AnnData. CSC normalization first computes row sums across all gene chunks. Ranking then processes each full-height gene chunk once, so choose a width that fits on one worker. With AnnData 0.13 GPU reads, avoid a final chunk of just one gene in CSC or one cell in CSR.
 
-Start at least one GPU worker before ranking. On clusters with multiple workers, choose devices when starting the cluster. Each worker uses its current GPU, including when `multi_gpu=True`. If a worker leaves or stays paused while ranking, check worker memory and retry once the cluster is running.
+Start at least one GPU worker before ranking. On clusters with multiple workers, choose devices when starting the cluster. Each worker uses its current GPU, including when `multi_gpu=True`. A paused worker can finish a running task. If an idle worker stays paused for about ten seconds, check worker memory. If a worker leaves or shuts down, retry once the cluster is running.
 
 On distributed row-chunked `float32` GPU inputs, Dask `map_blocks` collects values and group labels for a window of genes. Workers check the packed size before copying records to host RAM. If a window exceeds the budget, workers retry fewer genes. A nonfinite value can trigger a reread for its gene. Completed windows stay in the result.
 
@@ -225,7 +225,8 @@ For packed records, Wilcoxon budgets up to 30% of the RMM pool and 25% of device
 
 - Set `rapids-singlecell.wilcoxon.batch-size` in Dask to override the GPU sorting budget, capped at the smaller of 25% of device memory and the RMM pool limit.
 - Set `rapids-singlecell.wilcoxon.host-batch-size` for host records (`0` keeps records on the GPU).
-- For host arrays, other dtypes or two-dimensional chunking, each distributed worker targets up to one eighth of its GPU memory pool for full-height gene batches, capped by the GPU sorting budget. A custom `array.chunk-size` overrides that target up to the sorting budget. Local schedulers always use `array.chunk-size`. When sparse input would require many passes, Wilcoxon samples up to three blocks to estimate the space for stored values, indices and pointers. Uneven sparsity can make individual batches larger than the target. On a memory error, Wilcoxon retries with fewer genes. For inputs already split only along genes, each worker ranks one chunk at a time and splits it in memory if ranking runs out of space.
+- For host arrays, other dtypes or two-dimensional chunking, each distributed worker targets up to one eighth of its GPU memory pool for full-height gene batches, capped by the GPU sorting budget. A custom `array.chunk-size` overrides that target up to the sorting budget. Local schedulers always use `array.chunk-size`. If the estimate reaches 100 passes, Wilcoxon warns you. To reduce rereads, use a distributed GPU worker or increase `array.chunk-size` if memory allows.
+- When sparse input would require many passes, Wilcoxon samples up to three blocks to estimate the space for stored values, indices and pointers. Uneven sparsity can make individual batches larger than the target. On a memory error, Wilcoxon retries with fewer genes and gradually increases the batch size after successful passes. For inputs already split only along genes, each worker ranks one chunk at a time and splits it in memory if ranking runs out of space.
 
 ## Troubleshooting
 

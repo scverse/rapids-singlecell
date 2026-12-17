@@ -158,11 +158,13 @@ def wilcoxon(
         # A mask can exclude every gene. Keep the public group fields without
         # passing zero-sized managed buffers to the CUDA kernels.
         n_groups = len(rg.groups_order)
+        groups = np.asarray([i for i in range(n_groups) if i != rg.ireference], dtype=np.intp)
+        if not groups.size:
+            return None
         if rg.comp_pts:
             rg.pts = np.empty((n_groups, 0))
             if rg.ireference is None:
                 rg.pts_rest = np.empty_like(rg.pts)
-        groups = np.asarray([i for i in range(n_groups) if i != rg.ireference], dtype=np.intp)
         shape = (groups.size, 0)
         return groups, np.empty(shape), np.empty(shape), np.empty(shape)
 
