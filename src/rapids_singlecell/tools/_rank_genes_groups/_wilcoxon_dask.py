@@ -17,16 +17,19 @@ import cupyx.scipy.sparse as cpsp
 import dask
 import dask.array as da
 import numpy as np
+import scipy.sparse as sp
 import scverse_misc
 from dask.local import identity
 
 import rapids_singlecell as rsc
+from rapids_singlecell._utils._multi_gpu import parse_device_ids
 
 from . import _wilcoxon_records as _records
 from ._utils import _canonicalize_sparse, _data_device
 from ._wilcoxon import _run_wilcoxon_shard, _validate_wilcoxon_sparse_dtype
 from ._wilcoxon_host import _run_sharded_wilcoxon
 
+_WORKER_POLL_SECONDS = 2
 _DaskWilcoxonResult = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]
 _HALF_INTEGER_LIMIT, _MAX_RECORD_GROUPS, _DENSE_CSC_MAX_ENTRIES = 2**52, 2**16 - 1, 2**31 - 1
 
@@ -36,11 +39,21 @@ def _free_gpu() -> None:
     cp.get_default_memory_pool().free_all_blocks()  # type: ignore[attr-defined]
 
 
-def _worker_rank_memory(dask_worker):
+def _worker_rank_memory(dask_worker, *, multi_gpu=False, shared=False):
     import psutil  # type: ignore[import-untyped]
     from distributed.comm import get_address_host
     from distributed.system import MEMORY_LIMIT
 
+    try:
+        count = cp.cuda.runtime.getDeviceCount()
+    except cp.cuda.runtime.CUDARuntimeError as exc:
+        raise RuntimeError(f"Cannot access CUDA on Dask worker {dask_worker.address}.") from exc
+    if not count:
+        raise RuntimeError(f"Wilcoxon requires a GPU on each Dask worker. No GPU on {dask_worker.address}.")
+    if multi_gpu is not False:
+        devices = parse_device_ids(multi_gpu=multi_gpu)
+        if shared and multi_gpu is not True and devices != [cp.cuda.Device().id]:
+            raise ValueError("With multiple Dask workers, use one GPU per worker and configure devices on the cluster.")
     rmm = next((p for p in dask_worker.plugins.values() if type(p).__name__ == "RMMSetup"), None)
     pooled = getattr(rmm, "initial_pool_size", None) is not None or getattr(rmm, "async_alloc", False)
     pool = getattr(rmm, "maximum_pool_size", None) if pooled else None
@@ -57,7 +70,7 @@ def _rank_budgets(memory, input_bytes):
     gpus = Counter((h, gpu) for _, _, h, _, _, gpu in memory)
     shares = [(total // gpus[h, gpu], cap) for total, cap, h, _, _, gpu in memory]
     lim = min(total for total, _ in shares) // 4
-    pool = min(total if cap is None else cap for total, cap in shares)
+    pool = min(total if cap is None else min(total, cap) for total, cap in shares)
     cfg = dask.config.get("rapids-singlecell.wilcoxon.batch-size", default=None)
     default = min(lim, 3 * pool // 10)
     if (bs := default if cfg is None else parse_bytes(cfg)) <= 0:
@@ -111,55 +124,130 @@ def _rank_dask_batch(rows, template, fmt, options, *, rejected: bool = False):
         return stats | {k: v for k in ("pts", "pts_rest") if (v := getattr(rg, k)) is not None}
 
 
+def _share_array_data(X, client):
+    """Send in-memory array literals once. Keep file-backed sources and transforms lazy."""
+    from dask.delayed import Delayed
+    from dask.highlevelgraph import HighLevelGraph, MaterializedLayer
+
+    graph = X.__dask_graph__()
+    sources = {}
+    for name, layer in graph.layers.items():
+        if isinstance(layer, MaterializedLayer):
+            for key, value in layer.items():
+                if (
+                    type(value) is np.ndarray
+                    or isinstance(value, cp.ndarray)
+                    or sp.issparse(value)
+                    or cpsp.issparse(value)
+                ):
+                    sources[key] = name
+    if not sources:
+        return X
+
+    # A sliced from_array can still contain all the original NumPy chunks.
+    needed = graph.cull(X.__dask_keys__()).get_all_external_keys()
+    tasks = [Delayed(k, {k: graph.layers[name][k]}) for k, name in sources.items() if k in needed]
+    # Keep Dask's keys and submit through the same stream as releases from an
+    # earlier rank. An out-of-band scatter can race those releases.
+    layers = graph.layers.copy()
+    for task, future in zip(tasks, client.compute(tasks, optimize_graph=False), strict=True):
+        name = sources[task.key]
+        if layers[name] is graph.layers[name]:
+            layers[name] = copy(layers[name])
+            layers[name].mapping = dict(layers[name])
+        layers[name].mapping[task.key] = future
+    return da.Array(HighLevelGraph(layers, graph.dependencies), X.name, chunks=X.chunks, meta=X._meta, dtype=X.dtype)
+
+
 def _checked(client, workers, operation, futures, **kwargs):
     """Stop waiting for pinned tasks if their worker leaves, without timing out healthy ranks."""
     from distributed import as_completed
 
     completed = isinstance(operation, as_completed)
-    if completed and operation.has_ready():
-        return next(operation)
 
     async def run():
         with client.as_current():
             task = asyncio.ensure_future(anext(operation) if completed else operation(futures, **kwargs))
+        stalled = Counter()
         try:
             while not task.done():
-                done, _ = await asyncio.wait({task}, timeout=2)
+                done, _ = await asyncio.wait({task}, timeout=_WORKER_POLL_SECONDS)
                 if done:
                     break
-                if missing := set(workers).difference(await client.nthreads()):
+                info = (await client.scheduler.identity(n_workers=-1))["workers"]
+                inactive = {w for w in workers if w in info and info[w]["status"] != "running"}
+                stalled = Counter({w: stalled[w] + 1 for w in inactive})
+                missing = set(workers).difference(info)
+                if missing or any(n >= 5 for n in stalled.values()):
                     await client.cancel(list(futures), force=False)
                     with suppress(Exception, asyncio.CancelledError):
                         await asyncio.wait_for(task, timeout=1)
-                    raise RuntimeError(f"Wilcoxon lost Dask workers {sorted(missing)}. Retry on the updated cluster.")
+                    if missing:
+                        raise RuntimeError(
+                            f"Wilcoxon lost Dask workers {sorted(missing)}. Retry on the updated cluster."
+                        )
+                    raise RuntimeError(
+                        f"Wilcoxon stalled on paused Dask workers {sorted(inactive)}. Check worker memory."
+                    )
             return task.result()
         finally:
             task.cancel()
 
-    return client.sync(run)
+    with _records._translate_oom():
+        result = next(operation) if completed and operation.has_ready() else client.sync(run)
+        if completed and result[0].cancelled():
+            result[0].result()  # Propagate the cancellation with its original reason.
+        return result
+
+
+def _rank_gene_chunk(block, template, fmt, options):
+    """Retry a full-height block in place without rereading its source."""
+    try:
+        with _records._translate_oom():
+            return _rank_dask_batch([block], template, fmt, options)
+    except MemoryError:
+        if block.shape[1] <= 1:
+            raise
+    _free_gpu()
+    if getattr(block, "format", None) == "coo":
+        block = block.asformat(fmt or "csc")
+    mid = block.shape[1] // 2
+    left = _rank_gene_chunk(block[:, :mid], template, fmt, options)
+    right = _rank_gene_chunk(block[:, mid:], template, fmt, options)
+    return {k: np.concatenate((v, right[k]), axis=1) for k, v in left.items()}
 
 
 def _rank_dask_gene_chunks(X, template, fmt, options, *, client, workers, compute_kw):
     starts = np.cumsum((0, *X.chunks[1][:-1]))
-    items = [(int(starts[j]), t) for j, (w, t) in enumerate(zip(X.chunks[1], X.to_delayed()[0], strict=True)) if w > 0]
+    tasks = X.to_delayed()[0]
+    items = [(int(starts[j]), t) for j, t in enumerate(tasks) if X.chunks[1][j]]
     if not workers:
-        yield from ((c, _rank_dask_batch([t.compute(**compute_kw)], template, fmt, options)) for c, t in items)
+        yield from ((c, _rank_gene_chunk(t.compute(**compute_kw), template, fmt, options)) for c, t in items)
         return
-    from distributed import as_completed, futures_of
+    from distributed import as_completed
 
-    pers, done, pending, rem = bool(futures_of(X)), as_completed(loop=client.loop, with_results=True), {}, iter(items)
+    done, pending = as_completed(loop=client.loop, with_results=True), {}
+    locations = _block_locations(client, X, workers)
+    remaining = dict(enumerate(items))
+    local = {w: [] for w in workers}
+    for i, (_, task) in reversed(remaining.items()):
+        for w in locations.get(task.key, ()):
+            local[w].append(i)
 
     def push(w):
-        if (item := next(rem, None)) is not None:
-            tgt = None if pers else [w]
-            part = client.compute(item[1], workers=tgt)
-            job = client.submit(_rank_dask_batch, [part], template, fmt, options, workers=tgt, pure=False)
+        if remaining:
+            while local[w] and local[w][-1] not in remaining:
+                local[w].pop()
+            item = remaining.pop(local[w].pop() if local[w] else next(iter(remaining)))
+            # Only pin the rank task. Shared upstream reads can run on any worker.
+            part = client.compute(dask.optimize(item[1])[0])
+            job = client.submit(_rank_gene_chunk, part, template, fmt, options, workers=[w], pure=False)
             pending[job] = (item[0], w, part)
             done.add(job)
 
-    for w in workers:
-        push(w)
     try:
+        for w in workers:
+            push(w)
         while pending:
             job, batch = _checked(client, workers, done, pending)
             col_start, w, part = pending.pop(job)
@@ -185,7 +273,7 @@ def _rank_dask_window(window, width, template, options, *, client, workers, comp
     try:
         for s in range(0, len(tasks), lim):
             wave = tasks[s : s + lim]
-            proj_all.extend(proj := client.compute(wave.ravel().tolist()))
+            proj_all.extend(proj := client.compute(list(dask.optimize(*wave.ravel()))))
             _checked(client, workers, wait, proj)
             if any(f.status == "error" for f in proj):
                 _checked(client, workers, client.gather, proj)
@@ -247,7 +335,11 @@ def _gene_bytes(x, labels):
 def _block_locations(client, X, workers):
     # Adaptive clusters can add owners after we captured the workers monitored by _checked.
     active = set(workers)
-    return {key: [w for w in owners if w in active] for key, owners in client.who_has(X).items()}
+    return {
+        key: [w for w in owners if w in active]
+        for key, owners in client.who_has(X).items()
+        if isinstance(key, tuple) and key[0] == X.name
+    }
 
 
 def _sample_gene_sizes(client, X, codes, concurrency, *, workers=None):
@@ -262,8 +354,8 @@ def _sample_gene_sizes(client, X, codes, concurrency, *, workers=None):
             futs = []
             for j, t in enumerate(batch):
                 row = smp[i * len(workers) + j]
-                src = locations.get((X.name, row, 0)) if locations else [workers[j]]
-                futs.append(client.compute(t, workers=src or None))
+                src = locations.get((X.name, row, 0))
+                futs.append(client.compute(dask.optimize(t)[0], workers=src or None))
         else:
             futs = client.compute(batch)
         try:
@@ -319,8 +411,9 @@ def _project_window(
     blk = X.map_blocks(partial(_pack_row, edges=edges), codes, chunks=(1, 1), meta=np.empty((0, 0), object))
     packed, rows, active = dask.optimize(blk)[0], range(X.numblocks[0]), min(X.numblocks[0], concurrency)
     # Let the scheduler pack persisted chunks where they already live.
-    sources = (list(dict.fromkeys(workers)) if on_host or isinstance(X._meta, cp.ndarray) else [])[:active]
-    lanes = [iter(rows[i :: len(sources)]) for i in range(len(sources))] if sources else [iter(rows)]
+    owners = list(dict.fromkeys(workers))
+    n_lanes = min(active, len(owners)) if on_host or isinstance(X._meta, cp.ndarray) else 1
+    lanes = [iter(rows[i::n_lanes]) for i in range(n_lanes)]
     done, pending, prev = as_completed(loop=client.loop, with_results=True), {}, [[] for _ in lanes]
     is_hsp, st = on_host and getattr(X._meta, "format", None) in ("csr", "csc"), ({} if state is None else state)
     wave_mode = drain_host = bool(st.get("wave")) and is_hsp
@@ -340,10 +433,10 @@ def _project_window(
         batch, src_p = [], packed_l if drop else packed
         for i in slots:
             if (r := next(lanes[i], None)) is not None:
-                src = [sources[i]] if sources else None
-                if locations:
-                    src = locations.get((X.name, r, 0)) or None
-                batch.append((i, r, src, client.compute(src_p[r, 0].to_delayed().item(), workers=src)))
+                src = owners if len(owners) == 1 else (locations or {}).get((X.name, r, 0)) or None
+                # Cull the delayed result without fusing the shared input a second time.
+                task = src_p[r, 0].to_delayed(optimize_graph=False).item()
+                batch.append((i, r, src, client.compute(dask.optimize(task)[0], workers=src)))
         if wave_mode:
             _checked(client, workers, wait, [t for *_, t in batch])
         for i, r, src, task in batch:
@@ -355,9 +448,9 @@ def _project_window(
                 piece = client.submit(_piece, task, j, row_res, workers=src)
                 if remote := (not src or owner != src[0]):
                     piece = client.submit(identity, piece, workers=[owner], pure=False)
+                if remote and not drain_host:
+                    arrived.append(client.submit(bool, piece, workers=[owner]))
                 if on_host:
-                    if remote and not drain_host:
-                        arrived.append(client.submit(bool, piece, workers=[owner]))
                     piece = client.submit(_records._host_part, piece, workers=[owner])
                     (arrived if drain_host else drained).append(client.submit(bool, piece, workers=[owner]))
                 parts.append(piece)
@@ -537,13 +630,7 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
                     width, cap = max_w, min(1.5 * win_bud, cap * nxt_w / (stop - start))
                     rk = partial(client.submit, _records._rank_columns, pure=False)
                     jobs = [rk(c, ctx, options, budget, workers=[w]) for c, w in zip(cols, wlist, strict=False)]
-                    direct = getattr(client, "direct_to_workers", None) is not False
-                    try:
-                        batches = _checked(client, wlist, client.gather, jobs, direct=direct)
-                    except OSError:
-                        if not direct:
-                            raise
-                        batches = _checked(client, wlist, client.gather, jobs, direct=False)
+                    batches = _checked(client, wlist, client.gather, jobs)
             except MemoryError:
                 # Retrying the first half must never consume the second half's
                 # records at the first half's offset. Free them for the retry.
@@ -593,13 +680,13 @@ def _sparse_batch_width(X, budget, entry_bytes, compute_kw, *, client, workers):
     # Fetch only nnz scalars, one block at a time. Bound the expansion even
     # when all sampled blocks are empty or much sparser than the other rows.
     rows, cols = (np.flatnonzero(axis) for axis in X.chunks)
-    blocks = X.to_delayed()
+    blocks = X.to_delayed(optimize_graph=False)
     samples = min(3, len(rows))
     density = 1 / 64
     for i in range(samples):
         r = rows[(2 * i + 1) * len(rows) // (2 * samples)]
         c = cols[(2 * i + 1) * len(cols) // (2 * samples)]
-        probe = blocks[r, c].nnz
+        probe = dask.optimize(blocks[r, c].nnz)[0]
         if workers:
             future = client.compute(probe)
             try:
@@ -626,14 +713,33 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
         return None
     sched = get_scheduler(collections=[X])
     client = getattr(sched, "__self__", None)
-    workers = client.nthreads() if client is not None and hasattr(client, "nthreads") else {}
+    workers = {}
+    multi_gpu = options["multi_gpu"] if options["multi_gpu"] is not None else False
+    tgt_b = parse_bytes(dask.config.get("array.chunk-size"))
+    if client is not None and hasattr(client, "nthreads"):
+        info = client.scheduler_info()["workers"]
+        workers = {w: m["nthreads"] for w, m in info.items() if m["status"] == "running"}
+        if not workers:
+            raise RuntimeError("Wilcoxon requires a running Dask worker. Start or resume GPU workers before ranking.")
+        # A temporarily paused worker can resume and reclaim its GPU mid-rank.
+        shared = len(info) > 1
+        mem = client.run(_worker_rank_memory, workers=list(workers), multi_gpu=multi_gpu, shared=shared)
+        gpu_b, host_b, pool_b = _rank_budgets(mem.values(), X.nbytes)
+        # Leave space for the projected chunks, the joined input and ranking scratch.
+        default = dask.config.get("array.chunk-size", config=dask.config.merge(*dask.config.defaults))
+        target = pool_b // 8 if dask.config.get("array.chunk-size") == default else tgt_b
+        tgt_b = min(target, gpu_b)
+        if shared:
+            multi_gpu = False
+        X = _share_array_data(X, client)
+    elif multi_gpu is not False:
+        parse_device_ids(multi_gpu=multi_gpu)
+    options["multi_gpu"] = multi_gpu
     fmt = getattr(X._meta, "format", None)
     eb = X.itemsize + (X._meta.indices.itemsize if fmt is not None else 0)
-    tgt_b = parse_bytes(dask.config.get("array.chunk-size"))
     is_gpu = isinstance(X._meta, cp.ndarray) or (cpsp.issparse(X._meta) and fmt in ("csr", "csc"))
-    row_blk = is_gpu and X.numblocks[0] > 1 and X.numblocks[1] == 1 and X.shape[1] > 0
+    row_blk = is_gpu and X.numblocks[0] > 1 and X.numblocks[1] == 1
     fits = X.dtype == np.float32 and X.shape[0] < 2**31 and len(rg.group_sizes) <= _MAX_RECORD_GROUPS
-    options["multi_gpu"] = False if options["multi_gpu"] is None else options["multi_gpu"]
     use_rec = bool(workers) and row_blk and fits and options["multi_gpu"] is False
     ckw, tmpl = ({"num_workers": 1} if sched is threaded.get else {}), None
 
@@ -642,7 +748,7 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
         if tmpl is None:
             tmpl = copy(rg)
             del tmpl.X, tmpl.labels, tmpl.var_names
-            tmpl = client.scatter(tmpl, broadcast=True, hash=False) if workers else tmpl
+            tmpl = client.scatter(tmpl, workers=list(workers), broadcast=True, hash=False) if workers else tmpl
         return tmpl
 
     sparse_width = None
@@ -660,32 +766,39 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
                 with suppress(MemoryError):
                     sparse_width = _sparse_batch_width(X, tgt_b, eb, ckw, client=client, workers=workers)
             batch_width = sparse_width
-        win_w = max(1, min(batch_width * n_w, (X.shape[1] + 1) // 2, hi - lo))
+        win_w = limit = min(batch_width * n_w, hi - lo)
+        successes = 0
         while True:
             stop, width = min(hi, start + win_w), (win_w + n_w - 1) // n_w
             try:
                 kw = {"client": client, "workers": workers, "compute_kw": ckw}
-                batches = _rank_dask_window(X[:, start:stop], width, t, options, **kw)
+                with _records._translate_oom():
+                    batches = _rank_dask_window(X[:, start:stop], width, t, options, **kw)
             except MemoryError:
                 if stop - start <= 1:
                     raise
                 win_w = (stop - start + 1) // 2
+                successes = 0
                 continue
             for i, batch in enumerate(batches):
                 yield start + i * width, batch
             if stop == hi:
                 break
             start = stop
+            successes += 1
+            if successes == 3:
+                win_w = min(limit, win_w + (win_w + 1) // 2)
+                successes = 0
 
-    if client is not None and use_rec:
-        mem = client.run(_worker_rank_memory, workers=list(workers))
-        gpu_b, host_b, pool_b = _rank_budgets(mem.values(), X.nbytes)
+    if use_rec:
         cfg = dask.config.get("rapids-singlecell.wilcoxon.host-batch-size", default=None)
         if (host_b := host_b if cfg is None else parse_bytes(cfg)) < 0:
             raise ValueError("Wilcoxon host-batch-size must be nonnegative.")
         kw = {"host_budget": host_b, "pool_bytes": pool_b, "fallback": fallback}
-        batches = rank_record_windows(rg, options, client, workers, gpu_b, **kw)
-    elif X.numblocks[0] == 1 and X.shape[1] > 0:
+        record_input = copy(rg)
+        record_input.X = X
+        batches = rank_record_windows(record_input, options, client, workers, gpu_b, **kw)
+    elif X.numblocks[0] == 1:
         batches = _rank_dask_gene_chunks(X, make_tmpl(), fmt, options, client=client, workers=workers, compute_kw=ckw)
     else:
         batches = fallback(0, X.shape[1])

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask
 import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
 from anndata import AnnData
+from distributed import futures_of, wait
 from scanpy.datasets import pbmc3k_processed, pbmc68k_reduced
 from scipy import sparse
 
@@ -171,26 +173,34 @@ def test_rank_genes_groups_ttest_dask(client, data_kind, dtype, method, mean_in_
             )
 
 
-@pytest.mark.parametrize("data_kind", ["sparse", "dense"])
-def test_rank_genes_groups_wilcoxon_persisted_dask(client, data_kind):
+@pytest.mark.parametrize("data_kind", ["sparse", "dense", "sparse_float64"])
+def test_rank_genes_groups_wilcoxon_persisted_dask(dist_client, data_kind):
+    config = {}
     if data_kind == "dense":
         adata = pbmc68k_reduced()
-        dask_data = adata.copy()
-        dask_data.X = as_dense_cupy_dask_array(dask_data.X).persist()
-        rsc.get.anndata_to_GPU(adata)
+        x = as_dense_cupy_dask_array(adata.X)
         groupby = "bulk_labels"
     elif data_kind == "sparse":
         adata = pbmc3k_processed()
-        org_var_names = adata.var_names
-        adata = adata.raw.to_adata()
-        adata = adata[:, org_var_names].copy()
-        dask_data = adata.copy()
-        dask_data.X = as_sparse_cupy_dask_array(dask_data.X).persist()
-        rsc.get.anndata_to_GPU(adata)
+        adata = adata.raw.to_adata()[:, adata.var_names].copy()
+        x = as_sparse_cupy_dask_array(adata.X)
         groupby = "louvain"
+    else:
+        # Force more than eight windows so Wilcoxon probes nnz on persisted blocks.
+        config["array.chunk-size"] = "4 KiB"
+        values = np.random.default_rng(42).integers(0, 5, (120, 65)).astype(np.float64)
+        groupby = "group"
+        adata = AnnData(sparse.csr_matrix(values), obs={groupby: pd.Categorical(["a", "b", "c"] * 40)})
+        x = as_sparse_cupy_dask_array(adata.X)
 
+    dask_data = adata.copy()
+    dask_data.X = dist_client.persist(x)
+    assert futures_of(dask_data.X)
+    wait(dask_data.X)
+    rsc.get.anndata_to_GPU(adata)
     expected = rsc.tl.rank_genes_groups(adata, groupby=groupby, method="wilcoxon", use=A.X, out=True)
-    result = rsc.tl.rank_genes_groups(dask_data, groupby=groupby, method="wilcoxon", use=A.X, out=True)
+    with dask.config.set(config):
+        result = rsc.tl.rank_genes_groups(dask_data, groupby=groupby, method="wilcoxon", use=A.X, out=True)
     assert len(result["scores"]) == adata.n_vars
     for group in expected["scores"].dtype.names:
         exp_map = dict(zip(expected["names"][group], np.asarray(expected["scores"][group], dtype=float), strict=True))

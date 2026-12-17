@@ -201,9 +201,10 @@ def rank_genes_groups(
         columns, and results are gathered on the current device. Device-resident
         t-test/binned input runs on its owning GPU. On small host inputs the
         sharding overhead can make multi-GPU slower than a single GPU.
-        For exact Wilcoxon on Dask, ``None`` defaults to ``False`` (one GPU per
-        worker on the packed-record streaming path); passing ``True`` or a
-        device list applies within each worker on the windowed path.
+        For exact Wilcoxon on Dask, each worker uses its current GPU by
+        default. With multiple workers, ``True`` also uses one GPU per worker.
+        Choose devices when starting the cluster. With one worker or a local
+        scheduler, ``True`` or a device list selects GPUs within that process.
     n_bins
         Number of histogram bins for `'wilcoxon_binned'`. Higher values give
         a better approximation at slightly increased cost. Default is 1000
