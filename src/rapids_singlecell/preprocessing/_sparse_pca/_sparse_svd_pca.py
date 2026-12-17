@@ -17,7 +17,7 @@ from rapids_singlecell._utils._random import _LegacyRng
 
 from ._block_lanczos import randomized_svd
 from ._csr_adjoint import _CSRAdjoint
-from ._csr_canonical import _compact_csr, _prepare_svd_csr, _use_tile_bounds
+from ._csr_canonical import _compact_csr, _ignore_oom, _prepare_svd_csr, _use_tile_bounds
 from ._operators import _centered_dot, _sum_squares, mean_centered_operator
 from ._svd_lanczos import _LARGE_MATRIX_ROWS, _BlockNotConverged, lanczos_svd
 
@@ -115,25 +115,34 @@ class PCA_sparse_svd:
         if not self.zero_center or not prepared.shape[0]:
             _check_matrix_for_zero_genes(prepared)
         rng = np.random.default_rng(self.rng)
+        block = self._use_block_products(prepared, k)
+        if block and self.svd_solver == "randomized":
+            # Wide randomized products already use the original CSR without
+            # an optional index. Retrying would require the same workspace.
+            return self._fit_prepared(prepared, rows_reversed, rng, k, return_scores=return_scores)
+
         state = rng.state.get_state(legacy=False) if isinstance(rng, _LegacyRng) else rng.bit_generator.state
 
-        # An unconverged block sweep retries the same seed on the compact scalar path.
-        attempts = (True, False) if self._use_block_products(prepared, k) else (False,)
-        for block in attempts:
-            if not block:
-                prepared = _compact_csr(prepared)
-            try:
-                return self._fit_prepared(prepared, rows_reversed, rng, k, return_scores=return_scores, block=block)
-            except (_BlockNotConverged, MemoryError) as error:
-                if isinstance(rng, _LegacyRng):
-                    rng.state.set_state(state)
-                else:
-                    rng.bit_generator.state = state
-                if isinstance(error, MemoryError):
-                    break
+        def restore_rng():
+            if isinstance(rng, _LegacyRng):
+                rng.state.set_state(state)
+            else:
+                rng.bit_generator.state = state
+
+        with _ignore_oom():
+            if block:
+                try:
+                    return self._fit_prepared(prepared, rows_reversed, rng, k, return_scores=return_scores, block=True)
+                except _BlockNotConverged:
+                    # Retry the same seed on the compact scalar path.
+                    restore_rng()
+            prepared = _compact_csr(prepared)
+            return self._fit_prepared(prepared, rows_reversed, rng, k, return_scores=return_scores)
+
         # A temporary index can fit but leave too little room for the solver.
         # Release the traceback and any sorted copy before retrying without it.
         del prepared
+        restore_rng()
         prepared, rows_reversed = _prepare_svd_csr(X)
         return self._fit_prepared(prepared, rows_reversed, rng, k, return_scores=return_scores, use_index=False)
 

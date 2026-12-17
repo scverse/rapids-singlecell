@@ -13,6 +13,11 @@ from rapids_singlecell.preprocessing._sparse_pca._csr_canonical import _compact_
 from rapids_singlecell.preprocessing._sparse_pca._sparse_svd_pca import PCA_sparse_svd
 
 
+def test_randomized_integer_dtype():
+    with pytest.raises(ValueError, match="float32, float64, complex64 or complex128"):
+        _block_lanczos.randomized_svd(cp.eye(6, dtype=cp.int32), k=3)
+
+
 def test_randomized_sparse_workspace():
     # 2% density puts this matrix just above the column-index cutoff.
     # A full set of 32-wide partial sums used to require 127 MiB by itself.

@@ -8,13 +8,16 @@ using Lanczos bidiagonalization with Classical Gram-Schmidt (CGS2) orthogonaliza
 from __future__ import annotations
 
 import warnings
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
+import scverse_misc
 from cupy.cuda import cublas
 from cupyx.scipy.sparse import issparse
 
+import rapids_singlecell
 from rapids_singlecell._utils._random import _seed_from_rng
 
 from ._block_lanczos import _cholesky_qr2
@@ -23,6 +26,7 @@ from ._operators import _adjoint_dot, _column_norm, _svd_flip, mean_centered_ope
 if TYPE_CHECKING:
     from rapids_singlecell._utils._random import RNGLike, SeedLike
 
+_SKIP = tuple(str(Path(m.__file__).parent) for m in (rapids_singlecell, scverse_misc))
 _LARGE_MATRIX_ROWS = 100_000
 
 # Simple fused AXPY kernel - faster than function call overhead
@@ -288,18 +292,14 @@ def _block_projection(right, adjoints, k):
     return vectors.astype(right.dtype), s, residual
 
 
-def _lock_count(values, residuals, tol, *, last_locked, tie_tol, sweep, max_iter):
+def _lock_count(values, residuals, tol, *, last_locked, tie_tol, exhausted):
     """Lock a converged prefix and decide if a tie warrants an independent start."""
     converged = residuals <= tol * values[0]
     count = values.size if converged.all() else int(converged.argmin())
-    if sweep == max_iter:
-        if count < values.size:
-            warnings.warn(
-                f"Lanczos reached max_iter={max_iter} with {values.size - count} components still unlocked.",
-                RuntimeWarning,
-                stacklevel=3,
-            )
-        return values.size, False
+    if exhausted and count == values.size:
+        # The sweep already exhausted the range. Restarting on roundoff
+        # can turn noise in the null space into spurious Ritz pairs.
+        return count, False
 
     # A single start can miss copies of a repeated singular value. Lock
     # through the first tie and probe its complement independently before
@@ -409,7 +409,9 @@ def lanczos_svd(
 
     # Ritz value errors scale with residual². Use the same tolerance for
     # ties within a sweep and for detecting a missed value across sweeps.
-    tie_tol = max(32 * np.finfo(dtype).eps, min(tol**2, 1e-6))
+    roundoff = 32 * float(np.finfo(dtype).eps)
+    tie_tol = max(roundoff, min(tol**2, 1e-6))
+    largest = 0.0
     # With a short request the 50-vector floor can converge every wanted
     # pair from one start. Keep a slot for an independent probe on small inputs.
     probe = 1 < k and 3 * k < ncv < min(m, n) and max(m, n) <= _LARGE_MATRIX_ROWS
@@ -439,24 +441,46 @@ def lanczos_svd(
         remaining = k - n_locked
         # Check both convergence and multiplicity with one host transfer.
         resid = betas[-1] * cp.abs(p[-1, :remaining])
-        values, residuals = cp.stack((s[:remaining], resid)).get()
+        checks = cp.concatenate((s[:remaining], resid, alphas[-1:], betas[-1:])).get()
+        values, residuals = checks[:remaining], checks[remaining:-2]
+        largest = max(largest, float(values[0]))
+        null_tail = values[-1] <= roundoff * largest
+        # A short basis may contain null directions while still finding
+        # repeated nonzero values. Check that both recurrences have stopped.
+        exhausted = null_tail and max(checks[-2:]) <= roundoff * largest
         if n_locked + steps == min(m, n):
             n_keep, fresh_start = remaining, False
         else:
             n_keep, fresh_start = _lock_count(
-                values, residuals, tol, last_locked=last_locked, tie_tol=tie_tol, sweep=sweep, max_iter=max_iter
+                values, residuals, tol, last_locked=last_locked, tie_tol=tie_tol, exhausted=exhausted
             )
 
-        if n_keep and sweep < max_iter:
-            cutoff = values[0] * (1 - tie_tol)
+        cutoff = values[0] * (1 - tie_tol)
+        if probe and sweep == 1 and n_keep and not exhausted and cutoff > values[-1]:
+            n_keep, fresh_start = min(n_keep, k - 1), True
+
+        if sweep == max_iter:
+            # Small residuals alone do not rule out a missing repeated value.
+            if n_keep < remaining or cutoff > last_locked:
+                warnings.warn(
+                    f"Lanczos reached max_iter={max_iter} before verifying the leading {k} singular values.",
+                    RuntimeWarning,
+                    skip_file_prefixes=_SKIP,
+                )
             if cutoff > last_locked:
-                # The complement exposed a hidden copy above the locked
-                # tail. Replace that tail and check for more copies.
-                n_locked = int(cp.count_nonzero(locked_S[:n_locked] >= cutoff))
+                # Keep the best k pairs available across both bases. Compare
+                # extra Ritz values to the locked tail, smallest locked first.
+                extra = min(n_locked, steps - remaining)
+                tail = locked_S[n_locked - extra : n_locked][::-1]
+                n_locked -= int(cp.count_nonzero(s[remaining : remaining + extra] > tail))
                 remaining = k - n_locked
-                n_keep, fresh_start = 1, True
-            elif probe and sweep == 1 and cutoff > values[-1]:
-                n_keep, fresh_start = min(n_keep, k - 1), True
+            n_keep = remaining
+        elif n_keep and cutoff > last_locked:
+            # The complement exposed a hidden copy above the locked
+            # tail. Replace that tail and check for more copies.
+            n_locked = int(cp.count_nonzero(locked_S[:n_locked] >= cutoff))
+            remaining = k - n_locked
+            n_keep, fresh_start = 1, True
 
         if n_keep < remaining:
             # Compute the restart before overwriting any of the current basis.
@@ -473,8 +497,9 @@ def lanczos_svd(
         if n_keep:
             start = n_locked
             end = n_locked + n_keep
-            if end == k and values[-1] == 0 and not _return_scores:
-                # A @ v cannot recover left singular vectors in the null space.
+            if end == k and null_tail and not _return_scores:
+                # A @ v cannot recover a left null vector. Retain the orthogonal
+                # Ritz vectors even when a numerical zero is slightly positive.
                 refine_results = False
             # Refinement reconstructs U from the final right singular vectors.
             left = cp.dot(left_basis, p[:, :n_keep]) if end < k or not refine_results else None
@@ -492,10 +517,9 @@ def lanczos_svd(
             locked_S[start:end] = s[:n_keep]
 
             n_locked = end
-            last_locked = values[n_keep - 1]
-
             if n_locked >= k:
                 break
+            last_locked = values[n_keep - 1]
 
         v_start /= cp.linalg.norm(v_start)
 

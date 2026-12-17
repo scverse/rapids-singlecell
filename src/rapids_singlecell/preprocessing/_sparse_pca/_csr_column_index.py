@@ -63,9 +63,11 @@ _product = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
             }
         }
     }
+    // A final warp may contain fewer than eight four-lane columns.
+    const unsigned mask = lanes == 4 ? 0xfu << (threadIdx.x % 32 - lane) : 0xffffffffu;
     for (int delta = lanes / 2; delta >= tile; delta /= 2) {
-        sum += shift_down(sum, delta);
-        if (moments) magnitude += shift_down(magnitude, delta);
+        sum += shift_down(sum, delta, mask, lanes);
+        if (moments) magnitude += shift_down(magnitude, delta, mask, lanes);
     }
     if (lane < tile && k < width) {
         if (moments) {
@@ -81,9 +83,11 @@ _product = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
     preamble="""
     template <typename T> struct Wide { using type = double; };
     template <typename T> struct Wide<complex<T>> { using type = complex<double>; };
-    __device__ double shift_down(double x, int d) { return __shfl_down_sync(0xffffffff, x, d); }
-    __device__ complex<double> shift_down(complex<double> x, int d) {
-        return {shift_down(x.real(), d), shift_down(x.imag(), d)};
+    __device__ double shift_down(double x, int d, unsigned mask, int width) {
+        return __shfl_down_sync(mask, x, d, width);
+    }
+    __device__ complex<double> shift_down(complex<double> x, int d, unsigned mask, int width) {
+        return {shift_down(x.real(), d, mask, width), shift_down(x.imag(), d, mask, width)};
     }
     """,
 )

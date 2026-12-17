@@ -6,9 +6,9 @@ from functools import cache
 
 import cupy as cp
 
+from . import _csr_column_index
 from ._csr_adjoint_block import _block_adjoint
-from ._csr_canonical import _CompactCSR, _long_rows, _use_tile_bounds
-from ._csr_column_index import _INDEX_BYTES, _ColumnIndex
+from ._csr_canonical import _CompactCSR, _ignore_oom, _long_rows, _use_tile_bounds
 
 _TILE = 256
 _LONG_TILE = 1024
@@ -72,17 +72,21 @@ _reference_row = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stu
 )
 
 _column_mean = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
-    "float64 shifted_sum, float64 count, float64 magnitude, X reference, int64 nrows, "
-    "raw I starts, raw J keys, raw R rows, raw X data, float64 scale, int64 ncols, int32 groups, int32 pos_bits",
-    "float64 mean, float64 low, float64 zero_energy, int32 sensitive",
+    "raw float64 sums, raw float64 counts, raw float64 magnitudes, raw X refs, int64 nrows, "
+    "raw I starts, raw J keys, raw R rows, raw X data, float64 scale, int64 ncols, int32 groups, int32 pos_bits, "
+    "int32 workers",
+    "raw float64 means, raw float64 lows, raw float64 zeros, raw int32 sensitive",
     """
+    const ptrdiff_t col = i / workers;
+    const int lane = threadIdx.x % workers;
+    const double count = counts[col], shifted_sum = sums[col], reference = refs[col];
     const double missing = nrows - count;
-    const double shifted = fma(-missing, double(reference), shifted_sum);
+    const double shifted = fma(-missing, reference, shifted_sum);
     const double offset = shifted / nrows;
-    double total = fma(count, double(reference), shifted_sum);
+    double total = fma(count, reference, shifted_sum);
     // Shifting a column with opposite signs can erase a small net sum.
     // Only rescan columns with severe cancellation, using Neumaier summation.
-    const double bound = magnitude + fabs(double(reference)) * count;
+    const double bound = magnitudes[col] + fabs(reference) * count;
     const bool cancelled = bound > 0 && fabs(total) <= 0x1p-26 * bound;
     if (cancelled) {
         double sum = 0, correction = 0;
@@ -90,35 +94,55 @@ _column_mean = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
             // Occupied positions are already in row order within each group.
             const auto mask = (1ULL << pos_bits) - 1;
             for (int g = 0; g < groups; ++g) {
-                const ptrdiff_t bucket = g * ncols + i;
+                const ptrdiff_t bucket = g * ncols + col;
                 const I end = starts[bucket + 1];
-                for (I j = starts[bucket]; j < end; ++j) {
+                for (ptrdiff_t j = ptrdiff_t(starts[bucket]) + lane; j < end; j += workers) {
                     const auto key = keys[j];
                     const auto pos = (key & mask) + (sizeof(J) == 4 ? rows[key >> pos_bits] : 0);
                     neumaier_add(data[pos], sum, correction);
                 }
             }
         } else {
-            for (ptrdiff_t r = 0; r < nrows; ++r) {
-                const I stop = starts[r + 1], j = gene_lower_bound(keys, starts[r], stop, i);
-                if (j < stop && keys[j] == i) neumaier_add(data[j], sum, correction);
+            for (ptrdiff_t r = lane; r < nrows; r += workers) {
+                const I stop = starts[r + 1], j = gene_lower_bound(keys, starts[r], stop, col);
+                if (j < stop && keys[j] == col) neumaier_add(data[j], sum, correction);
+            }
+        }
+        // Tall inputs assign a full block to the column. Preserve the low
+        // terms when joining thread-local sums in a fixed reduction tree.
+        if (workers > 1) {
+            __shared__ double2 parts[256];
+            parts[lane] = make_double2(sum, correction);
+            __syncthreads();
+            for (int step = workers / 2; step; step /= 2) {
+                if (lane < step) {
+                    const auto other = parts[lane + step];
+                    neumaier_add(other.x, sum, correction);
+                    neumaier_add(other.y, sum, correction);
+                    parts[lane] = make_double2(sum, correction);
+                }
+                __syncthreads();
             }
         }
         total = sum + correction;
     }
+    if (lane) continue;
+    double mean, low;
     if (cancelled || missing > count) {
         mean = total / nrows;
         low = fma(-double(nrows), mean, total) / nrows;
     } else {
-        mean = double(reference) + offset;
-        const double y = mean - double(reference);
+        mean = reference + offset;
+        const double y = mean - reference;
         // Recover the rounding errors in both the addition and the division.
-        low = (double(reference) - (mean - y)) + (offset - y) + fma(-double(nrows), offset, shifted) / nrows;
+        low = (reference - (mean - y)) + (offset - y) + fma(-double(nrows), offset, shifted) / nrows;
     }
-    zero_energy = (missing * scale * mean) * mean;
+    means[col] = mean;
+    lows[col] = low;
+    zeros[col] = (missing * scale * mean) * mean;
     // A missing zero is a full-scale deviation. With a single feature,
     // centering directly also preserves residuals below one ulp of its mean.
-    sensitive = ncols == 1 || (missing == 0 && mean != 0);
+    sensitive[col] = ncols == 1 || (missing == 0 && mean != 0);
     """,
     "svd_csr_column_mean",
     preamble=_lower_bound
@@ -294,11 +318,8 @@ class _CSRAdjoint:
         # not be allocated or the fit retried with the original column IDs.
         self.index = None
         if use_index and not _use_tile_bounds(X):
-            try:
-                self.index = _ColumnIndex.build(X)
-            except MemoryError:
-                # The sorted positions are optional. Products can read CSR directly.
-                pass
+            with _ignore_oom():
+                self.index = _csr_column_index._ColumnIndex.build(X)
         if self.index is not None:
             return
         # Longer rows amortize one lookup over a wider span. Vector products
@@ -330,11 +351,9 @@ class _CSRAdjoint:
         # Wide matrices retain 32-bit feature IDs for the forward product.
         # With exact 256-column spans, the adjoint needs only the low byte.
         if self._use_index and self.interval == _TILE and columns.itemsize >= 4 and self.X.shape[1] > 65535:
-            if self.bounds.nbytes + columns.size <= _INDEX_BYTES:
-                try:
+            if self.bounds.nbytes + columns.size <= _csr_column_index._INDEX_BYTES:
+                with _ignore_oom():
                     columns = columns.astype(cp.uint8)
-                except MemoryError:
-                    pass
         self._vector_cache = stream, columns, parts
         return columns, parts
 
@@ -452,8 +471,33 @@ class _CSRAdjoint:
             starts, keys, groups, pos_bits = X.indptr, X.indices, 0, 0
         else:
             starts, keys, groups, pos_bits = index.starts, index.keys, index.groups, index.pos_bits
-        mean, low, zeros, sensitive = _column_mean(
-            sums, counts, magnitude, reference, nrows, starts, keys, X.indptr, X.data, scale, ncols, groups, pos_bits
+        # Only tall columns need a cooperative rescan. Keep one thread per
+        # column for short indexed lists on very wide matrices.
+        workers = 256 if nrows >= 4096 and (not groups or X.nnz >= 64 * ncols) else 1
+        mean = cp.empty(ncols, dtype=cp.float64)
+        low, zeros = cp.empty((2, ncols), dtype=cp.float64)
+        sensitive = cp.empty(ncols, dtype=cp.int32)
+        _column_mean(
+            sums,
+            counts,
+            magnitude,
+            reference,
+            nrows,
+            starts,
+            keys,
+            X.indptr,
+            X.data,
+            scale,
+            ncols,
+            groups,
+            pos_bits,
+            workers,
+            mean,
+            low,
+            zeros,
+            sensitive,
+            size=ncols * workers,
+            block_size=256,
         )
         # Coalesced partial sums bound the reduction workspace to 2 MiB.
         stride = min(1 << 18, (max(X.nnz, ncols) + 15) // 16)

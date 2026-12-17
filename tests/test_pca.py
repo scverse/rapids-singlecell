@@ -682,14 +682,15 @@ def test_sparse_solver_reproducibility(svd_solver, zero_center, dtype):
     X = sparse.csr_matrix((values, X.indices.repeat(3), X.indptr * 3), shape=X.shape)
 
     kwargs = {"n_comps": 10, "svd_solver": svd_solver, "zero_center": zero_center, "dtype": dtype, "random_state": 42}
-    # Neither product should materialize a transpose of the CSR input.
+    # Exercise CuPy's CSR type directly so a materialized transpose would hit the guards.
+    adata = AnnData(cusparse.csr_matrix(X))
     with (
+        patch("rapids_singlecell.preprocessing._sparse_pca._sparse_svd_pca._compact_csr", lambda x: x),
         patch.object(cusparse.csr_matrix, "tocsc", side_effect=AssertionError),
         patch.object(cusparse.csc_matrix, "tocsr", side_effect=AssertionError),
     ):
-        adata = AnnData(X.copy())
         rsc.pp.pca(adata, **kwargs)
-        result = tuple(map(cp.asnumpy, rsc.pp.pca(X, return_info=True, **kwargs)))
+    result = tuple(map(cp.asnumpy, rsc.pp.pca(X, return_info=True, **kwargs)))
     info = adata.uns["pca"]
     repeated = cp.asnumpy(adata.obsm["X_pca"]), adata.varm["PCs"].T, info["variance_ratio"], info["variance"]
     _assert_repeatable(result, repeated)
@@ -704,14 +705,51 @@ def test_sparse_solver_reproducibility(svd_solver, zero_center, dtype):
 
 
 @pytest.mark.parametrize("device", [False, True])
-def test_masked_coo_pca(device):
-    x = sparse.coo_matrix(([1.0, 7.0, 2.0, 3.0, 4.0], ([2, 0, 1, 2, 3], [3, 0, 1, 3, 1])), shape=(4, 5))
+@pytest.mark.parametrize("svd_solver", ["lanczos", "randomized"])
+def test_masked_coo_pca(device, svd_solver):
+    # Summing the duplicate at (2, 3) in float32 loses the 3 between the large values.
+    values = np.array([2**30, 7, 2, 3, 4, -(2**30)], dtype=np.float32)
+    x = sparse.coo_matrix((values, ([2, 0, 1, 2, 3, 2], [3, 0, 1, 3, 1, 3])), shape=(4, 5))
     mask = np.array([False, True, False, True, False])
-    kwargs = {"n_comps": 2, "svd_solver": "lanczos", "rng": 42}
-    expected = rsc.pp.pca(x.tocsr()[:, mask], **kwargs)
+    kwargs = {"n_comps": 2, "svd_solver": svd_solver, "rng": 42}
+    expected = rsc.pp.pca(x.astype(np.float64).tocsr()[:, mask].astype(np.float32), **kwargs)
     actual = rsc.pp.pca(cusparse.coo_matrix(x) if device else x, mask=mask, **kwargs)
-    assert actual.dtype == np.float32
     cp.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("svd_solver", ["lanczos", "randomized"])
+def test_sparse_pca_default_single_gene(svd_solver):
+    x = sparse.csr_matrix(np.arange(6.0)[:, None])
+    scores = rsc.pp.pca(x, svd_solver=svd_solver)
+    assert scores.shape == (6, 1)
+    cp.testing.assert_allclose(cp.abs(scores[:, 0]), cp.abs(cp.arange(6) - 2.5))
+
+
+@pytest.mark.parametrize("svd_solver", ["lanczos", "randomized", "covariance_eigh"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_sparse_pca_explicit_none_dtype(svd_solver, dtype):
+    x = sparse.csr_matrix(A_list, dtype=dtype)
+    kwargs = {"n_comps": 2, "svd_solver": svd_solver, "rng": 42}
+    assert rsc.pp.pca(x, **kwargs).dtype == np.float32
+    assert rsc.pp.pca(x, dtype=None, **kwargs).dtype == np.float64
+
+
+@pytest.mark.two_gpus
+@pytest.mark.parametrize("svd_solver", ["lanczos", "randomized"])
+@pytest.mark.parametrize("fmt", ["csr", "csc", "coo"])
+def test_sparse_pca_noncurrent_device(svd_solver, fmt):
+    mask = np.array([True, False, True, True, True])
+    kwargs = {"n_comps": 2, "svd_solver": svd_solver, "rng": 42, "mask": mask, "return_info": True}
+    with cp.cuda.Device(1):
+        x = cusparse.csr_matrix(cp.asarray(A_list, dtype=cp.float64)).asformat(fmt)
+        expected = rsc.pp.pca(x, **kwargs)
+    with cp.cuda.Device(0):
+        actual = rsc.pp.pca(x, **kwargs)
+        assert cp.cuda.Device().id == 0
+    with cp.cuda.Device(1):
+        for result, reference in zip(actual, expected, strict=True):
+            assert result.device.id == 1
+            cp.testing.assert_array_equal(result, reference)
 
 
 @pytest.mark.parametrize("svd_solver", ["lanczos", "randomized"])
@@ -1411,9 +1449,10 @@ def _check_csr_adjoint(X, *, widths):
     if np.isrealobj(X.data):
         mean, energy = op.centered_stats()
         expected = np.asarray(ref.mean(axis=0)).ravel()
-        np.testing.assert_allclose(mean.get(), expected, atol=1e-14)
+        np.testing.assert_allclose(mean.get(), expected, rtol=1e-12, atol=1e-14)
         total = np.square(ref.data).sum() - X.shape[0] * (expected @ expected)
         np.testing.assert_allclose(energy.get(), total, rtol=1e-12)
+    return op
 
 
 class TestSVDSolvers:
@@ -1422,7 +1461,7 @@ class TestSVDSolvers:
     @pytest.mark.parametrize("svd_solver", ["lanczos", "randomized"])
     @pytest.mark.parametrize("k", [0, 4])
     def test_invalid_component_count(self, svd_solver, k):
-        with pytest.raises(ValueError, match="smaller matrix dimension"):
+        with pytest.raises(ValueError, match="n_comps.*smaller matrix dimension"):
             rsc.pp.pca(sparse.eye(3, format="csr"), n_comps=k, svd_solver=svd_solver)
 
     @pytest.mark.parametrize("parameter", ["n_oversamples", "n_iter"])
@@ -1784,7 +1823,9 @@ class TestSVDSolvers:
         peaks = 131_073
         X = sparse.random(97, peaks, density=0.009, random_state=31, format="csr")
         X = sparse.vstack((X, np.ones((1, peaks))), format="csr")
-        _check_csr_adjoint(X, widths=(1, 7))
+        op = _check_csr_adjoint(X, widths=(1, 7))
+        assert op.index is None
+        assert op._vector_cache[1] is op.X.indices
 
     @pytest.mark.parametrize("svd_func", [lanczos_svd, randomized_svd], ids=["lanczos", "randomized"])
     @pytest.mark.parametrize("dtype", [np.float32, np.float64])

@@ -10,7 +10,7 @@ from cupyx.scipy import sparse
 from scipy import sparse as scipy_sparse
 
 import rapids_singlecell as rsc
-from rapids_singlecell.preprocessing._sparse_pca import _csr_canonical, _helper, _sparse_svd_pca
+from rapids_singlecell.preprocessing._sparse_pca import _csr_canonical, _csr_column_index, _helper, _sparse_svd_pca
 from rapids_singlecell.preprocessing._sparse_pca._csr_adjoint import _CSRAdjoint
 from rapids_singlecell.preprocessing._sparse_pca._csr_canonical import _prepare_svd_csr
 from rapids_singlecell.preprocessing._sparse_pca._operators import mean_centered_operator
@@ -46,21 +46,26 @@ def test_compact_indices(ncols, source, target):
     assert x.indices.dtype == host.indices.dtype == source
 
 
-@pytest.mark.parametrize("device", [False, True])
+@pytest.mark.parametrize(("device", "ncols"), [(False, 65535), (False, 65536), (True, 65536)])
 @pytest.mark.parametrize("canonical", [False, True])
-def test_svd_ignores_spare_csr_capacity(device, canonical):
-    # At 65536 features a SciPy CSR with int32 columns skips index compaction.
-    x = scipy_sparse.csr_matrix(([1.0, 2.0, 3.0], [1, 3, 65535], [0, 2, 3]), shape=(2, 65536))
+def test_svd_ignores_spare_csr_capacity(device, ncols, canonical):
+    # Cover both SciPy uploads, with and without uint16 compaction.
+    cols = [1, 3, ncols - 1]
+    x = scipy_sparse.csr_matrix(([1.0, 2.0, 3.0], cols, [0, 2, 3]), shape=(2, ncols))
     if device:
         x = sparse.csr_matrix(x)
     xp = cp if device else np
     x.data = xp.pad(x.data, (0, 4), constant_values=42)
     x.indices = xp.pad(x.indices, (0, 4))
     x.has_canonical_format = canonical
-    view, reversed_rows = _prepare_svd_csr(x if device else _csr_canonical._upload_csr(x))
+    gpu = x if device else _csr_canonical._upload_csr(x)
+    if not device:
+        assert gpu.data.size == gpu.indices.size == 3
+        assert gpu.indices.dtype == (cp.uint16 if ncols == 65535 else cp.int32)
+    view, reversed_rows = _prepare_svd_csr(gpu)
     assert not reversed_rows and view.nnz == 3
     np.testing.assert_array_equal(view.data.get(), [1.0, 2.0, 3.0])
-    np.testing.assert_array_equal(view.indices.get(), [1, 3, 65535])
+    np.testing.assert_array_equal(view.indices.get(), cols)
     assert x.data.size == x.indices.size == 7
 
 
@@ -145,19 +150,23 @@ def _check_products(op, matrix, widths):
             assert result.tobytes() == (product @ rhs).get().tobytes()
 
 
-def test_compact_device_allocation_failure():
+@pytest.mark.parametrize("pooled", [False, True])
+def test_compact_device_allocation_failure(pooled):
     x = sparse.csr_matrix(cp.eye(256, dtype=cp.float32))
 
     def exhausted(size):
-        raise MemoryError("pool exhausted")
+        if pooled:
+            raise MemoryError("pool exhausted")
+        raise cp.cuda.runtime.CUDARuntimeError(2)
 
     with cp.cuda.using_allocator(exhausted):
         assert _csr_canonical._compact_csr(x) is x
 
 
+@pytest.mark.parametrize("pooled", [False, True])
 @pytest.mark.parametrize(("solver", "zero_center"), [("lanczos", False), ("randomized", True)])
 @pytest.mark.parametrize("keyword", ["rng", "random_state"])
-def test_compact_retry_after_solver_allocation_failure(solver, zero_center, keyword, monkeypatch):
+def test_compact_retry_after_solver_allocation_failure(solver, zero_center, keyword, pooled, monkeypatch):
     # Fail after the solver has consumed its seed, independently of GPU workspace sizes.
     x = sparse.csr_matrix(cp.random.default_rng(42).standard_normal((73, 769), dtype=cp.float32))
     make_rng = np.random.RandomState if keyword == "random_state" else np.random.default_rng
@@ -169,7 +178,9 @@ def test_compact_retry_after_solver_allocation_failure(solver, zero_center, keyw
     def fail_once(*args):
         if not buffers:
             buffers.append(weakref.ref(args[-1]))
-            raise MemoryError("solver workspace exhausted")
+            if pooled:
+                raise MemoryError("solver workspace exhausted")
+            raise cp.cuda.runtime.CUDARuntimeError(2)
         # Neither the traceback nor a partially fitted model may retain the failed attempt.
         assert buffers[0]() is None
         return variance(*args)
@@ -182,6 +193,25 @@ def test_compact_retry_after_solver_allocation_failure(solver, zero_center, keyw
     for result, reference in zip(actual, expected, strict=True):
         cp.testing.assert_array_equal(result, reference)
     np.testing.assert_array_equal(rng.random(8), reference_rng.random(8))
+
+
+def test_large_randomized_oom_does_not_repeat_fit(monkeypatch):
+    x = sparse.csr_matrix(cp.ones((64, 512), dtype=cp.float32))
+    monkeypatch.setattr(_sparse_svd_pca, "_LARGE_MATRIX_ROWS", x.shape[0])
+    model = PCA_sparse_svd(16, svd_solver="randomized", rng=42)
+    with patch.object(model, "_fit_prepared", side_effect=MemoryError) as fit, pytest.raises(MemoryError):
+        model.fit(x)
+    fit.assert_called_once()
+
+
+def test_non_allocation_cuda_error_propagates():
+    x = sparse.csr_matrix(cp.eye(32, dtype=cp.float32))
+    model = PCA_sparse_svd(4, svd_solver="randomized", rng=42)
+    error = cp.cuda.runtime.CUDARuntimeError(1)  # cudaErrorInvalidValue
+    with patch.object(model, "_fit_prepared", side_effect=error) as fit, pytest.raises(type(error)) as exc:
+        model.fit(x)
+    assert exc.value is error
+    fit.assert_called_once()
 
 
 @pytest.mark.parametrize("solver", ["lanczos", "randomized"])
@@ -208,9 +238,8 @@ def test_compact_device_pca(solver, width, monkeypatch):
 
 @pytest.mark.parametrize(("width", "long_rows"), [(65535, False), (2048, True), (65535, True)])
 @pytest.mark.parametrize("ptr_dtype", [cp.int32, cp.int64])
-def test_compact_column_boundaries(width, long_rows, ptr_dtype, monkeypatch):
-    from rapids_singlecell.preprocessing._sparse_pca import _csr_column_index
-
+@pytest.mark.parametrize("upload", [False, True])
+def test_compact_column_boundaries(width, long_rows, ptr_dtype, upload, monkeypatch):
     # Exercise high unsigned IDs, full tiles, skipped tiles and an empty row.
     monkeypatch.setattr(_csr_column_index, "_INDEX_BYTES", 0)
     first = np.arange(width) if long_rows else np.array([0, 32767, 32768, 65534])
@@ -218,17 +247,26 @@ def test_compact_column_boundaries(width, long_rows, ptr_dtype, monkeypatch):
     columns = np.concatenate(rows)
     data = np.random.default_rng(42).standard_normal(len(columns))
     host = scipy_sparse.csr_matrix((data, columns, np.cumsum([0, *map(len, rows)])), shape=(len(rows), width))
-    x = sparse.csr_matrix(host)
-    x.indptr = x.indptr.astype(ptr_dtype)
+    if upload:
+        host.indptr = host.indptr.astype(ptr_dtype)
+        x, reversed_rows = _prepare_svd_csr(_csr_canonical._upload_csr(host))
+        assert not reversed_rows and x.indices.dtype == cp.uint16
+    else:
+        x = sparse.csr_matrix(host)
+        x.indptr = x.indptr.astype(ptr_dtype)
     view = _csr_canonical._compact_csr(x)
     assert view.indptr is x.indptr and view.data is x.data
     if long_rows:
+        assert view.indices is x.indices
+        assert _csr_canonical._compact_csr(view) is view
         targets = np.arange(256, width, 256)
         assert view.low.nbytes + view.bounds.nbytes == x.nnz + 2 * len(rows) * targets.size
         np.testing.assert_array_equal(view.bounds.get(), np.stack([np.searchsorted(r, targets) for r in rows], axis=1))
     else:
         assert view.indices.dtype == cp.uint16
-    _check_products(mean_centered_operator(view, adjoint=_CSRAdjoint(view)), host, (1, 3, 33))
+    adjoint = _CSRAdjoint(view)
+    assert adjoint.index is None
+    _check_products(mean_centered_operator(view, adjoint=adjoint), host, (1, 3, 33))
 
 
 @pytest.mark.parametrize("index_dtype", [cp.int32, cp.int64])
@@ -417,7 +455,7 @@ def test_large_block_pca_reuses_csr(monkeypatch, solver, descending, index_dtype
         np.testing.assert_allclose(scores, centered @ components.T, rtol=1e-5, atol=1e-4)
 
 
-def test_wide_vector_cache_preserves_full_column_ids():
+def test_wide_vector_cache_preserves_full_column_ids(monkeypatch):
     # The final feature shares its low byte with column zero. Only the
     # adjoint's exact tile bounds distinguish them in the vector cache.
     rows, cols = 513, 65_537
@@ -432,3 +470,8 @@ def test_wide_vector_cache_preserves_full_column_ids():
         cp.testing.assert_array_equal(cached.dot(rhs), direct.dot(rhs))
     assert cached._vector_cache[1].dtype == cp.uint8
     assert x.indices.dtype == cp.int32
+
+    monkeypatch.setattr(_csr_column_index, "_INDEX_BYTES", 0)
+    limited = _CSRAdjoint(x)
+    cp.testing.assert_array_equal(limited.dot(rhs), direct.dot(rhs))
+    assert limited._vector_cache[1] is x.indices

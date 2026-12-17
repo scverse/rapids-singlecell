@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
 from functools import cache
@@ -11,6 +12,18 @@ import numpy as np
 from cupyx.scipy.sparse import csr_matrix
 
 from . import _helper
+
+
+@contextmanager
+def _ignore_oom():
+    """Skip optional workspace when either the memory pool or cudaMalloc runs out."""
+    try:
+        yield
+    except MemoryError:
+        pass
+    except cp.cuda.runtime.CUDARuntimeError as error:
+        if error.status != 2:  # cudaErrorMemoryAllocation
+            raise
 
 
 @dataclass
@@ -79,25 +92,26 @@ _encode_tiles = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stub
 
 def _compact_csr(X):
     """Narrow only the gene IDs of an already canonical GPU CSR for repeated products."""
-    dtype = _compact_dtype(X)
-    if dtype is None:
-        return X
     ids = X.indices
-    try:
-        # Long rows share the adjoint's lookup table for the high byte.
+    with _ignore_oom():
+        # Long rows share the adjoint's lookup table for the high byte,
+        # even when the SciPy upload has already narrowed the IDs to uint16.
         # Keep the original IDs for random access and the energy reduction.
-        if _use_tile_bounds(X):
+        if X.nnz and _use_tile_bounds(X):
+            if isinstance(X, _CompactCSR) and X.low is not None:
+                return X
             nrows, ncols = X.shape
             ntiles = (ncols + 255) // 256
             low = cp.empty(X.nnz, dtype=cp.uint8)
             bounds = cp.empty((ntiles - 1, nrows), dtype=cp.uint16)
             _encode_tiles(X.indptr, ids, nrows, ntiles, low, bounds, size=nrows * 256, block_size=256)
             return _CompactCSR(X.data, ids, X.indptr, X.shape, low, bounds)
-        # Match the physical order of the values for the flat energy reduction.
-        ids = ids[::-1].astype(dtype)[::-1] if ids.strides[0] < 0 else ids.astype(dtype)
-        return _CompactCSR(X.data, ids, X.indptr, X.shape)
-    except MemoryError:
-        return X
+        dtype = _compact_dtype(X)
+        if dtype is not None:
+            # Match the physical order of the values for the flat energy reduction.
+            ids = ids[::-1].astype(dtype)[::-1] if ids.strides[0] < 0 else ids.astype(dtype)
+            return _CompactCSR(X.data, ids, X.indptr, X.shape)
+    return X
 
 
 def _trim_capacity(X, nnz):

@@ -54,9 +54,8 @@ def _choose_representation(adata, use_rep=None, n_pcs=None, *, use=None):
                     )
                 X = adata.obsm[pca_key][:, :n_pcs]
             else:
-                n_pcs_pca = n_pcs if n_pcs is not None else settings.N_PCS
-
-                pca(adata, n_comps=n_pcs_pca)
+                # PCA sizes its default to the observations and the selected features.
+                pca(adata, n_comps=n_pcs)
                 X = adata.obsm[_embedding_keys("pca").obsm][:, :n_pcs]
         else:
             X = adata.X

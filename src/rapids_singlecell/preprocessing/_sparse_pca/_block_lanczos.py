@@ -150,6 +150,8 @@ def randomized_svd(
            https://arxiv.org/abs/2403.06218
     """
     m, n = A.shape
+    if A.dtype.char not in "fdFD":
+        raise ValueError("Randomized SVD requires float32, float64, complex64 or complex128 values.")
     if not 1 <= k <= min(m, n):
         raise ValueError("k must be between 1 and the smaller matrix dimension.")
     if n_oversamples < 0:

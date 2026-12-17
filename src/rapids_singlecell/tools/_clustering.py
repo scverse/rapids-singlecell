@@ -12,6 +12,7 @@ from natsort import natsorted
 from scverse_misc import Deprecation, deprecated, deprecated_arg
 
 from rapids_singlecell._keys import _resolve_obsm_key
+from rapids_singlecell._settings import Default
 from rapids_singlecell._utils._random import (
     RNGLike,
     SeedLike,
@@ -26,6 +27,7 @@ from rapids_singlecell.get._out import (
     _resolve_obs,
     deprecated_copy,
 )
+from rapids_singlecell.get._utils import MultiAcc
 
 from ._utils import _choose_representation, _use_graph
 
@@ -35,7 +37,7 @@ if TYPE_CHECKING:
     from anndata import AnnData
     from scipy import sparse
 
-    from rapids_singlecell.get._utils import AdRef, GraphAcc, LayerAcc, MultiAcc
+    from rapids_singlecell.get._utils import AdRef, GraphAcc, LayerAcc
 
 _DEPR_ADJACENCY = Deprecation("0.19.0", "Store the graph in `.obsp` and pass `use=A.obsp[...]` instead.")
 
@@ -337,7 +339,7 @@ def louvain(
 def kmeans(
     adata: AnnData,
     n_clusters: int = 8,
-    n_pcs: int = 50,
+    n_pcs: int | Default | None = Default(repr="50"),
     *,
     n_init: int = 1,
     rng: SeedLike | RNGLike | None = None,
@@ -359,7 +361,8 @@ def kmeans(
         n_clusters
             Number of clusters to compute
         n_pcs
-            Use this many PCs. If `n_pcs==0` use `.X`.
+            Use this many PCs. By default, use up to 50 available PCs.
+            Pass `None` to use the entire embedding or `0` to use `.X`.
         n_init
             Number of initializations to run the KMeans algorithm
         rng
@@ -389,9 +392,14 @@ def kmeans(
 
     key = _out_key(out, key_added, kind="obs", default="kmeans")
     use = _resolve_obs(use)
-    if use is None:
-        use_rep = _resolve_obsm_key(adata, "X_pca" if use_rep is None else use_rep)
-    X = _choose_representation(adata, use_rep=use_rep, n_pcs=n_pcs, use=use)
+    if use is None and n_pcs != 0:
+        use_rep = _resolve_obsm_key(adata, use_rep)
+    X = _choose_representation(adata, use_rep=use_rep, n_pcs=None if isinstance(n_pcs, Default) else n_pcs, use=use)
+    # Apply the default cap after PCA so new and cached embeddings agree.
+    if isinstance(n_pcs, Default) and (
+        isinstance(use, MultiAcc) or (use is None and _resolve_obsm_key(adata, use_rep) in adata.obsm)
+    ):
+        X = X[:, :50]
 
     kmeans_out = KMeans(
         # cuML's KMeans is seeded, so draw the seed right here
@@ -400,7 +408,7 @@ def kmeans(
         random_state=_seed_from_rng(rng),
         **kwargs,
     ).fit(X)
-    groups = kmeans_out.labels_
+    groups = cp.asnumpy(kmeans_out.labels_)
 
     labels = pd.Categorical(values=groups.astype("U"), categories=natsorted(map(str, np.unique(groups))))
     if key is True:

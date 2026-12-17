@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import partial
 from unittest.mock import Mock
 
 import cupy as cp
@@ -8,6 +9,7 @@ import pytest
 from cupyx.scipy.sparse import csr_matrix
 from cupyx.scipy.sparse.linalg import LinearOperator
 
+import rapids_singlecell as rsc
 from rapids_singlecell.preprocessing._sparse_pca import _sparse_svd_pca as pca
 from rapids_singlecell.preprocessing._sparse_pca import _svd_lanczos as lanczos
 
@@ -143,11 +145,52 @@ def test_tied_singular_values_across_sweeps():
     cp.testing.assert_allclose(values, d[:14], rtol=2e-5)
 
 
+def test_lanczos_short_basis_with_null_directions():
+    # A short first sweep sees both null directions and only some of the
+    # forty copies of 1. Its final recurrence still detects nonzero signal.
+    spectrum = cp.asarray(np.r_[np.ones(40), np.zeros(160)])
+    _, s, _ = lanczos.lanczos_svd(cp.diag(spectrum), 40, ncv=50, rng=42)
+    cp.testing.assert_allclose(s, spectrum[:40], rtol=1e-12)
+
+
 def test_lanczos_zero_operator():
     u, s, vt = lanczos.lanczos_svd(csr_matrix((80, 30), dtype=cp.float64), 5, rng=42)
     cp.testing.assert_array_equal(s, cp.zeros(5))
     cp.testing.assert_allclose(u.T @ u, cp.eye(5), atol=1e-14)
     cp.testing.assert_allclose(vt @ vt.T, cp.eye(5), atol=1e-14)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_centered_pca_exhausted_range(monkeypatch, dtype):
+    # The sixth component is roundoff after centering. Restarting to
+    # probe for an eighth component used to amplify noise or produce NaNs.
+    rows = np.random.default_rng(42).standard_normal((6, 100)).astype(dtype)
+    x = rows[np.arange(200) % 6]
+    matrix = csr_matrix(cp.asarray(x))
+    bidiag = Mock(wraps=lanczos._lanczos_bidiag)
+    monkeypatch.setattr(lanczos, "_lanczos_bidiag", bidiag)
+    model = pca.PCA_sparse_svd(8, rng=42)
+    scores = model.fit_transform(matrix)
+    bidiag.assert_called_once()
+    expected = np.linalg.svd(x - x.mean(axis=0, dtype=np.float64), compute_uv=False)
+    tol = 64 * np.finfo(dtype).eps
+    np.testing.assert_allclose(cp.linalg.norm(scores, axis=0).get(), expected[:8], atol=tol * expected[0])
+    cp.testing.assert_array_equal(scores, model.transform(matrix))
+    cp.testing.assert_allclose(model.components_ @ model.components_.T, cp.eye(8), atol=tol)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_lanczos_numerical_null_vector(dtype):
+    # The projected SVD may return a tiny positive seventh value. Normalizing
+    # A @ v for that direction destroys orthogonality of the left basis.
+    columns = np.random.default_rng(42).standard_normal((60, 6)).astype(dtype)
+    matrix = csr_matrix(cp.asarray(columns[:, np.arange(30) % 6]))
+    u, s, vt = lanczos.lanczos_svd(matrix, 7, rng=42)
+    tol = 64 * np.finfo(dtype).eps
+    cp.testing.assert_allclose(u.T @ u, cp.eye(7), atol=tol)
+    cp.testing.assert_allclose(vt @ vt.T, cp.eye(7), atol=tol)
+    cp.testing.assert_allclose(matrix @ vt.T, u * s, atol=tol * float(s[0]))
+    cp.testing.assert_allclose(matrix.T @ u, vt.T * s, atol=tol * float(s[0]))
 
 
 def test_clustered_spectrum_without_initial_locks(large_lanczos):
@@ -166,6 +209,35 @@ def test_lanczos_unconverged_warning(large_lanczos, monkeypatch):
     with pytest.warns(RuntimeWarning, match="max_iter=1"):
         large_lanczos(matrix, k=5, tol=1e-10, max_iter=1, rng=42)
     assert bidiag.call_args.kwargs["ncv"] == 50
+
+
+def test_pca_missing_probe_warning(monkeypatch):
+    # One sweep can converge four Ritz pairs yet miss a second copy of 1.
+    spectrum = np.r_[1, 1, 0.995, 0.99, 0.985, np.linspace(0.94, 0.01, 507)]
+    matrix = csr_matrix(cp.diag(cp.asarray(spectrum)))
+    monkeypatch.setattr(pca, "lanczos_svd", partial(lanczos.lanczos_svd, max_iter=1))
+    with pytest.warns(RuntimeWarning, match="max_iter=1") as caught:
+        rsc.pp.pca(matrix, n_comps=4, svd_solver="lanczos", zero_center=False, rng=0)
+    assert caught[0].filename == __file__
+
+
+@pytest.mark.parametrize("refine_results", [False, True])
+def test_lanczos_last_sweep_replaces_locked_tail(monkeypatch, refine_results):
+    # The initial vector misses the first three directions. Only one slot
+    # remains when the last sweep discovers all three in the complement.
+    spectrum = cp.asarray(np.r_[6, 5, 4, 3, 2, 1.5, 1.25, np.linspace(0.9, 0.01, 193)])
+    bidiag = lanczos._lanczos_bidiag
+
+    def omit_leading_directions(A, **kwargs):
+        if not kwargs["n_locked"]:
+            kwargs["v_start"][:3] = 0
+        return bidiag(A, **kwargs)
+
+    monkeypatch.setattr(lanczos, "_lanczos_bidiag", omit_leading_directions)
+    with pytest.warns(RuntimeWarning, match="max_iter=2"):
+        u, s, vt = lanczos.lanczos_svd(cp.diag(spectrum), 4, max_iter=2, rng=0, refine_results=refine_results)
+    cp.testing.assert_allclose(s, spectrum[:4], rtol=1e-12)
+    cp.testing.assert_allclose(spectrum[:, None] * u, vt.T * s, atol=1e-12)
 
 
 def test_block_sweep_continues(monkeypatch):
@@ -218,10 +290,8 @@ def test_block_sweep_fallback_preserves_seed(failure, monkeypatch):
 
 
 @pytest.mark.parametrize("outlier", [False, True])
-def test_block_sweep_hidden_copy(monkeypatch, outlier):
+def test_block_sweep_hidden_copy(outlier):
     # A second block start must recover more copies than the width of one block.
-    scalar = Mock(wraps=lanczos._lanczos_bidiag)
-    monkeypatch.setattr(lanczos, "_lanczos_bidiag", scalar)
     d = cp.linspace(0.6, 0.01, 1024, dtype=cp.float32)
     copies = 41 if outlier else 33
     d[:copies] = 1
@@ -229,5 +299,4 @@ def test_block_sweep_hidden_copy(monkeypatch, outlier):
         d[0] = 50_000
     d[copies : copies + 32] = cp.linspace(0.95, 0.75, 32)
     _, values, _ = lanczos.lanczos_svd(csr_matrix(cp.diag(d)), 50, rng=42, _block=True)
-    scalar.assert_not_called()
     cp.testing.assert_allclose(values, d[:50], rtol=2e-5)

@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 import cupy as cp
 import numpy as np
 from anndata import AnnData
+from cupyx.scipy.sparse import coo_matrix, isspmatrix_csc, isspmatrix_csr
 from cupyx.scipy.sparse import issparse as cpissparse
-from cupyx.scipy.sparse import isspmatrix_csc, isspmatrix_csr
 from scipy.sparse import issparse
 from scverse_misc import Deprecation, deprecated_arg
 
@@ -79,7 +80,7 @@ def pca(
     svd_solver: str | None = None,
     rng: SeedLike | RNGLike | None = None,
     mask: NDArray[np.bool] | AdRef | str | Default | None = _empty,
-    dtype: str | None = None,
+    dtype: str | Default | None = Default(),
     chunked: bool = False,
     chunk_size: int = None,
     return_info: bool = False,
@@ -121,17 +122,21 @@ def pca(
         The (annotated) data matrix of shape `n_obs` × `n_vars`. Rows correspond
         to cells and columns to genes. If a matrix is passed instead of an
         :class:`~anndata.AnnData` object, the PCA representation is returned.
-        Sparse Lanczos and randomized SVD leave the input unchanged. On large
-        CuPy CSR matrices with long rows, block products can reuse the original
-        column indices with a small table of row offsets. When compacting
-        indices, the solvers choose their width independently of row offsets.
+        Sparse Lanczos and randomized SVD leave the input unchanged. They sum
+        duplicate COO entries in input order with double precision for both
+        SciPy and CuPy matrices. On large CuPy CSR matrices with long rows,
+        block products can reuse the original column indices with a small
+        table of row offsets. When compacting indices, the solvers choose
+        their width independently of row offsets.
         They use up to 16 bits for at most 65,535 features, 32 bits for 65,536
         through 2,147,483,647 features, and 64 bits beyond that. SciPy CSR
         inputs transfer compact indices directly.
 
     n_comps
-        Number of principal components to compute. Defaults to 50, or 1 - minimum
-        dimension size of selected representation.
+        Number of principal components to compute. Defaults to `settings.N_PCS`
+        (50), capped at one less than the smaller dimension and at least one.
+        Sparse Lanczos and randomized SVD accept values from 1 through the
+        smaller dimension of the selected representation, inclusive.
 
     use
         Which matrix to run PCA on, e.g. `A.X`, `A.layers['counts']` or `A.obsm['x']`.
@@ -188,7 +193,8 @@ def pca(
     dtype
         Data type of the scores. Defaults to `"float32"` for real data.
         Uncentered complex sparse SVD preserves the input's complex precision
-        by default. Specifying a real dtype discards the imaginary part.
+        by default. Explicitly passing `None` selects `"float64"`. Specifying
+        a real dtype discards the imaginary part.
 
     chunked
         If `True`, perform an incremental PCA on segments of `chunk_size`.
@@ -249,24 +255,29 @@ def pca(
 
     rng = np.random.default_rng(rng)
 
+    def compute(X, mask):
+        # Masking, solver workspaces and score conversion all belong on the input GPU.
+        with X.data.device if cpissparse(X) else nullcontext():
+            return _pca_compute(
+                X,
+                n_comps,
+                mask=mask,
+                zero_center=zero_center,
+                svd_solver=svd_solver,
+                rng=rng,
+                chunked=chunked,
+                chunk_size=chunk_size,
+                dtype=dtype,
+                kwargs=kwargs,
+            )
+
     if not isinstance(data, AnnData):
         if layer is not None or use is not None or out is not False:
             raise ValueError("`use` and `out` can only be used with an AnnData object.")
         X = data
         mask = _mask_arg(mask, mask_var, dim="var")
         mask = None if isinstance(mask, Default) else _check_mask(X, mask, "var")
-        pca_func, X_pca, _ = _pca_compute(
-            X,
-            n_comps,
-            mask=mask,
-            zero_center=zero_center,
-            svd_solver=svd_solver,
-            rng=rng,
-            chunked=chunked,
-            chunk_size=chunk_size,
-            dtype=dtype,
-            kwargs=kwargs,
-        )
+        pca_func, X_pca, _ = compute(X, mask)
         if return_info:
             return (
                 X_pca,
@@ -298,18 +309,7 @@ def pca(
         mask = _mask_arg(None, "highly_variable", dim="var") if hvg else None
     mask_param, mask_var = _ref_to_json(mask), _check_mask(adata, mask, "var")
 
-    pca_func, X_pca, n_comps = _pca_compute(
-        X,
-        n_comps,
-        mask=mask_var,
-        zero_center=zero_center,
-        svd_solver=svd_solver,
-        rng=rng,
-        chunked=chunked,
-        chunk_size=chunk_size,
-        dtype=dtype,
-        kwargs=kwargs,
-    )
+    pca_func, X_pca, n_comps = compute(X, mask_var)
 
     loadings = _as_numpy(pca_func.components_.T)
     if loadings.dtype.kind == "c":
@@ -355,7 +355,7 @@ def _pca_compute(
     rng: np.random.Generator,
     chunked: bool,
     chunk_size: int | None,
-    dtype: str | None,
+    dtype: str | Default | None,
     kwargs: dict,
 ):
     if isinstance(X, DaskArray):
@@ -372,17 +372,12 @@ def _pca_compute(
         elif isspmatrix_csr(X):
             from ._sparse_pca._helper import _prepare_csr
 
-            with X.data.device:
-                X = _prepare_csr(X)[:, mask]
+            X = _prepare_csr(X)[:, mask]
         else:
             X = X[:, mask]
 
     if n_comps is None:
-        min_dim = min(X.shape[0], X.shape[1])
-        if settings.N_PCS >= min_dim:
-            n_comps = min_dim - 1
-        else:
-            n_comps = settings.N_PCS
+        n_comps = min(settings.N_PCS, max(1, min(X.shape) - 1))
 
     # Auto-select sparse solver based on matrix dimensions
     # Lanczos is faster for large feature counts (>8000)
@@ -442,10 +437,11 @@ def _pca_compute(
         else:
             pca_func, X_pca = _run_cuml_tsvd(X, n_comps, svd_solver=svd_solver)
 
-    if dtype is None:
+    if isinstance(dtype, Default):
         dtype = X_pca.dtype.name if X_pca.dtype.kind == "c" else "float32"
-    if X_pca.dtype != np.dtype(dtype):
-        X_pca = X_pca.astype(dtype)
+    score_dtype = np.dtype(dtype)
+    if X_pca.dtype != score_dtype:
+        X_pca = X_pca.astype(score_dtype)
 
     return pca_func, X_pca, n_comps
 
@@ -485,8 +481,11 @@ def _run_sparse_svd_pca(
     from ._sparse_pca._csr_canonical import _upload_csr
     from ._sparse_pca._sparse_svd_pca import PCA_sparse_svd
 
+    if not 1 <= n_comps <= min(X.shape):
+        raise ValueError(f"n_comps must be between 1 and the smaller matrix dimension ({min(X.shape)}), got {n_comps}.")
     if issparse(X):
-        X = _upload_csr(X.tocsr())
+        # SciPy's COO-to-CSR conversion would sum duplicates in the input dtype.
+        X = coo_matrix(X) if X.format == "coo" else _upload_csr(X.tocsr())
 
     # Build kwargs for PCA_sparse_svd
     kwargs = {
