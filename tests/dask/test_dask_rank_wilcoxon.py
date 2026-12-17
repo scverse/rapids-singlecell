@@ -591,9 +591,11 @@ def test_wilcoxon_requires_running_gpu_worker(dist_client, monkeypatch):
     with pytest.raises(ValueError, match="Invalid GPU device"):
         rsc.tl.rank_genes_groups(adata, "group", **kw, multi_gpu=[-1])
     for workers in ({}, {"w": {"status": "paused"}}):
-        monkeypatch.setattr(dist_client, "scheduler_info", lambda workers=workers: {"workers": workers})
+        scheduler_info = Mock(return_value={"workers": workers})
+        monkeypatch.setattr(dist_client, "scheduler_info", scheduler_info)
         with pytest.raises(RuntimeError, match="running Dask worker"):
             rsc.tl.rank_genes_groups(adata, "group", **kw)
+        scheduler_info.assert_called_once_with(n_workers=-1)
     monkeypatch.setattr(cp.cuda.runtime, "getDeviceCount", lambda: 0)
     with pytest.raises(RuntimeError, match="No GPU on w"):
         _wd._worker_rank_memory(SimpleNamespace(address="w"))

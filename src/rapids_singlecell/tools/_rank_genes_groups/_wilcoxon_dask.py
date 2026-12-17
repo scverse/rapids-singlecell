@@ -717,7 +717,8 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
     multi_gpu = options["multi_gpu"] if options["multi_gpu"] is not None else False
     tgt_b = parse_bytes(dask.config.get("array.chunk-size"))
     if client is not None and hasattr(client, "nthreads"):
-        info = client.scheduler_info()["workers"]
+        # Older Distributed releases return only five workers by default.
+        info = client.scheduler_info(n_workers=-1)["workers"]
         workers = {w: m["nthreads"] for w, m in info.items() if m["status"] == "running"}
         if not workers:
             raise RuntimeError("Wilcoxon requires a running Dask worker. Start or resume GPU workers before ranking.")
