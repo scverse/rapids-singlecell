@@ -140,16 +140,14 @@ struct PackedMinor {
     }
 };
 template <typename Op>
-__device__ void finish_minor(Op op, size_t i, unsigned v, unsigned high,
-                             unsigned count, unsigned negative, PackedSum low,
-                             PackedSum frac) {
+__device__ void finish_minor(Op op, size_t i, long long whole, unsigned high,
+                             unsigned count, PackedSum low, PackedSum frac) {
     // Combine the signed whole and the 55 fractional bits before
     // rounding. Converting either limb first can lose the tie breaker.
-    const long long whole = (long long)v - negative;
     double sum = double(whole);
     if (low) {
         const PackedSum bits = (PackedSum(whole) << 55) + low;
-        const int hi = int(whole >> 9) + (bits < low);
+        const long long hi = (whole >> 9) + (bits < low);
         sum = (hi < 0 ? -wide_square(-bits, -hi - (bits != 0))
                       : wide_square(bits, hi)) *
               0x1p-55;
@@ -173,6 +171,7 @@ __global__ void finish_packed_kernel(PackedMinor<Op> op, size_t size) {
     const unsigned high = v >> 32;
     unsigned count = Op::counts ? high : 0;
     if constexpr (Op::counts && Op::squares) count = op.counts[i];
-    finish_minor(op.op, i, unsigned(v), high, count, op.negatives[i],
-                 op.remainder[i], Op::squares ? op.remainder[size + i] : 0);
+    finish_minor(op.op, i, (long long)unsigned(v) - op.negatives[i], high,
+                 count, op.remainder[i],
+                 Op::squares ? op.remainder[size + i] : 0);
 }

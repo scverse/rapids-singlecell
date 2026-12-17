@@ -91,7 +91,7 @@ template <typename IdxT, int MASK>
 __global__ void wide_aggr_kernel(const IdxT* ptr, const IdxT* idx,
                                  AggrOp<float, MASK> op, const int* cats,
                                  RowGroups groups, int cols, long long nnz,
-                                 int* invalid) {
+                                 int* invalid, const float* normalization) {
     if (invalid[0] || blockIdx.x >= groups.offsets[groups.count]) return;
     const int row = groups.order[blockIdx.x];
     const int g = cats[row];
@@ -105,13 +105,13 @@ __global__ void wide_aggr_kernel(const IdxT* ptr, const IdxT* idx,
     }
     const size_t base = size_t(g) * cols;
     const bool asc = idx[start] < idx[end - 1];
-    const float scale = moment_scale(op.data[0]);
+    const float scale = *normalization == 0.f ? 1.f : *normalization * 0x1p27f;
     bool bad = false;
     for (long long p = start + threadIdx.x; p < end; p += blockDim.x) {
         const IdxT col = idx[p];
         const float v = op.data[p];
         const float x = v * scale;
-        if (col < 0 || col >= cols ||
+        if (col < 0 || col >= cols || (x == 0.f && v != 0.f) ||
             !(x >= 0 && x <= 0x1p31f && x == truncf(x))) {
             bad = true;
             continue;
@@ -138,12 +138,13 @@ __global__ void wide_aggr_kernel(const IdxT* ptr, const IdxT* idx,
         atomicExch(invalid + 1, 1);
 }
 
-static __global__ void finish_wide_squares(const float* data, double* sums,
-                                           double* squares, size_t size,
-                                           const int* invalid) {
+static __global__ void finish_wide_squares(const float* normalization,
+                                           double* sums, double* squares,
+                                           size_t size, const int* invalid) {
     const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= size || invalid[0] || invalid[1]) return;
-    const double unit = moment_scale(data[0]) == 1.f ? 1. : 0x1p-27;
+    const double unit =
+        *normalization == 0.f ? 1. : __frcp_rn(*normalization) * 0x1p-27;
     const PackedSum packed = __double_as_longlong(sums[k]);
     const PackedSum low = __double_as_longlong(squares[k]);
     sums[k] = double(packed & ((1ull << 48) - 1)) * unit;
@@ -203,7 +204,7 @@ AggrMode aggr_mode(const IdxT* ptr, size_t rows, AggrOp<T, MASK> op, size_t nnz,
              : nnz <= (1u << 24) && nnz <= size * 12 && nnz >= size * 3);
     if (!grouped && !check_range) return AggrMode::general;
     const size_t words = grouped ? labels.count + 1 : 1;
-    RmmScratchPool pool;
+    RmmScratchPool pool(stream);
     auto* invalid = pool.alloc<int>(words);
     nb::gil_scoped_release release;
     MinorSync guard{stream};

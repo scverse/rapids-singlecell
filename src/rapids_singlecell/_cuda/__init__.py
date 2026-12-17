@@ -74,6 +74,29 @@ _preload_rapids_runtime_libs()
 _scratch_allocator = None
 
 
+class _StreamHandle:
+    def __init__(self, ptr: int):
+        self.ptr = ptr
+
+    def __cuda_stream__(self):
+        return 0, self.ptr
+
+
+def _allocate_on_stream(alloc, nbytes: int, stream: int) -> int:
+    # A pool can immediately reuse memory with work still pending on
+    # its allocation stream. Run even custom allocators on the launch stream.
+    import cupy as cp
+
+    if stream in (0, 1):  # null and cudaStreamLegacy
+        target = cp.cuda.Stream.null
+    elif stream == 2:  # cudaStreamPerThread
+        target = cp.cuda.Stream.ptds
+    else:
+        target = cp.cuda.Stream.from_external(_StreamHandle(stream))
+    with target:
+        return alloc(nbytes)
+
+
 def _get_scratch_allocator():
     """(alloc, free) backed by CuPy's current allocator; shared process-wide."""
     global _scratch_allocator

@@ -146,7 +146,7 @@ bool try_fixed_nanmean(const IdxT* idx, NanMeanOp<T> op, int cols,
     if (!cols || cols > (1 << 21) || nnz < (1 << 18) || nnz > (1 << 28) ||
         nnz < 8LL * cols)
         return false;
-    RmmScratchPool pool;
+    RmmScratchPool pool(stream);
     const size_t bytes =
         size_t(cols) * (sizeof(T) == sizeof(float) ? 12 : 16) + sizeof(int);
     auto* sums = pool.alloc<PackedSum>((bytes + 7) / 8);

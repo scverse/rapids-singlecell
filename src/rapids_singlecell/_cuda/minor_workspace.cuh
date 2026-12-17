@@ -14,7 +14,8 @@ struct MinorWorkspace {
     T* data;
     bool shared = false;
     template <size_t N>
-    MinorWorkspace(const T (&storage)[N], size_t count) {
+    MinorWorkspace(const T (&storage)[N], size_t count, cudaStream_t stream)
+        : pool(stream) {
         if (count <= N) {
             cuda_check(
                 cudaGetSymbolAddress(reinterpret_cast<void**>(&data), storage),

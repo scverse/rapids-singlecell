@@ -72,13 +72,8 @@ template <typename T, typename IdxT>
 __global__ void sum_moments(const IdxT* idx, const T* data, long long nnz,
                             int cols, PackedSum* sums, PackedSum* squares,
                             PackedSum* carries, int* invalid) {
-    const T first = data[0];
-    const bool integral = first == trunc(double(first));
-    if (!(first >= (integral ? -0x1p31 : 0.) && first <= 0x1p31)) {
-        if (!blockIdx.x && !threadIdx.x) *invalid = 1;
-        return;
-    }
-    if (!blockIdx.x && !threadIdx.x) invalid[1] = !integral;
+    const float scale = __int_as_float(invalid[1]);
+    const bool integral = scale == 0.f;
     __shared__ MinorCache<2> cache;
     cache.clear();
     bool bad = false;
@@ -125,8 +120,11 @@ __global__ void sum_moments(const IdxT* idx, const T* data, long long nnz,
             a = (sq << 32) | j;
             b = sq >> 32;
         } else if constexpr (sizeof(T) == sizeof(float)) {
-            const float scaled = x * 0x1p27f;
-            if (!(scaled >= 0 && scaled <= 0x1p39f &&
+            if (x == 0.f) continue;
+            const float scaled = x * (scale * 0x1p27f);
+            // Up to 46 bits per input leaves room for a square and
+            // a carry. Reject any underflow of a nonzero input.
+            if (!(scaled >= 1 && scaled <= 0x1p46f &&
                   scaled == truncf(scaled))) {
                 bad = true;
                 continue;
@@ -135,17 +133,19 @@ __global__ void sum_moments(const IdxT* idx, const T* data, long long nnz,
             b = a * a;
             upper = __umul64hi(a, a) << 32;
         } else {
-            const double sq = __dmul_rn(x, x);
             if (x == 0.) continue;
-            if (!(x >= 0.125 && x < 4096)) {
+            const double scaled = x * scale;
+            if (!(scaled >= 0.125 && scaled < 0x1p18)) {
                 bad = true;
                 continue;
             }
-            // The input has at most 55 fractional bits, its rounded
-            // square at most 58. Count high words along with the carries.
-            a = moment_low<3>(x);
+            // The scaled input needs at most 55 fractional bits and
+            // its rounded square at most 58. The upper square word
+            // stays below 2^30 before adding the carry.
+            const double sq = __dmul_rn(scaled, scaled);
+            a = moment_low<3>(scaled);
             b = moment_low<6>(sq);
-            upper = __double2uint_rz(x * 0x1p-9) |
+            upper = __double2uint_rz(scaled * 0x1p-9) |
                     (PackedSum(__double2uint_rz(sq * 0x1p-6)) << 32);
         }
         add(int(col), cache.claim(int(col)), a, b, x < 0, upper);
@@ -167,9 +167,11 @@ __global__ void finish_moments(MeanVarOp<T> op, int cols, const PackedSum* sums,
     const unsigned carry = counts;
     if (invalid[1]) {
         constexpr bool single = sizeof(T) == sizeof(float);
-        op.finish(col, wide_square(sum, carry) * (single ? 0x1p-27 : 0x1p-55),
-                  wide_square(sq, counts >> 32) * (single ? 0x1p-54 : 0x1p-58),
-                  0);
+        const double unit = __frcp_rn(__int_as_float(invalid[1]));
+        const double sum_scale = (single ? 0x1p-27 : 0x1p-55) * unit;
+        const double sq_scale = (single ? 0x1p-54 : 0x1p-58) * unit * unit;
+        op.finish(col, wide_square(sum, carry) * sum_scale,
+                  wide_square(sq, counts >> 32) * sq_scale, 0);
     } else {
         const PackedSum low = (sq << 32) | (sum >> 32);
         const unsigned high = (sq >> 32) - (low < carry);
@@ -189,7 +191,7 @@ bool try_wide_moments(const IdxT* idx, MeanVarOp<T> op, long long nnz, int cols,
         nnz > UINT_MAX)
         return false;
     const size_t words = size_t(cols) * 3 + 1;
-    MinorWorkspace<PackedSum> workspace(moment_workspace, words);
+    MinorWorkspace<PackedSum> workspace(moment_workspace, words, stream);
     auto* sums = workspace.data;
     auto* squares = sums + cols;
     auto* carries = squares + cols;
@@ -199,6 +201,10 @@ bool try_wide_moments(const IdxT* idx, MeanVarOp<T> op, long long nnz, int cols,
     MinorSync guard{stream};
     cuda_check(cudaMemsetAsync(sums, 0, words * sizeof(PackedSum), stream),
                "clear column moments");
+    choose_moment_scale<<<1, 256, 0, stream>>>(
+        op.data, nnz, reinterpret_cast<float*>(invalid + 1),
+        sizeof(T) == sizeof(float) ? 19 : 18);
+    CUDA_CHECK_LAST_ERROR(choose_moment_scale);
     sum_moments<<<blocks, 512, 0, stream>>>(idx, op.data, nnz, cols, sums,
                                             squares, carries, invalid);
     CUDA_CHECK_LAST_ERROR(sum_moments);

@@ -31,7 +31,7 @@ inline int validate_offsets(const Array& indptr, long long nnz,
     nb_require(!minor_capturing(stream),
                "indptr validation cannot run during stream capture");
     const int major = static_cast<int>(indptr.size() - 1);
-    RmmScratchPool pool;
+    RmmScratchPool pool(stream);
     int* invalid = pool.alloc<int>(1);
     nb::gil_scoped_release release;
     MinorSync guard{stream};

@@ -1,9 +1,12 @@
 #pragma once
 
+#include <type_traits>
+
 #include "ordered_minor.cuh"
 #include "packed_minor.cuh"
 
 constexpr int TINY_FLAT_COLS = 64;
+constexpr int TINY_COUNT_LIMIT = 1 << 14;
 inline bool tiny_flat(int cols, long long nnz) {
     return nnz && nnz <= 8192 && cols >= 32 && cols <= 1024;
 }
@@ -56,18 +59,48 @@ struct TinyBatch {
     static constexpr int value = N;
 };
 
+// Convert a small count without FP64 arithmetic in the inner loop.
+// Return a sentinel for non-integral or out-of-range values.
+template <typename T>
+__device__ int tiny_count(T v) {
+    constexpr int miss = TINY_COUNT_LIMIT;
+    if constexpr (sizeof(T) == sizeof(float)) {
+        const int x = __float2int_rz(v);
+        return x == v && x > -miss && x < miss ? x : miss;
+    } else {
+        // A 14-bit integer has no low mantissa word. Reconstruct the
+        // top 21 significand bits after truncation to reject fractions.
+        const unsigned hi = __double2hiint(v);
+        const unsigned mag = hi & 0x7fffffffu;
+        const unsigned exponent = (mag >> 20) - 1023;
+        const unsigned bits = (mag & 0xfffffu) | (1u << 20);
+        const int shift = 20 - (exponent & 15);
+        const int x = bits >> shift;
+        const bool ok = exponent < 14 && (unsigned(x) << shift) == bits;
+        const int signed_x = hi >> 31 ? -x : x;
+        return __double2loint(v) ? miss : !mag ? 0 : ok ? signed_x : miss;
+    }
+}
+
 // Each block owns a small slice of a single group. On small inputs it is
 // cheaper to reread the indices than to allocate and synchronize scratch.
-template <bool Grouped, int width, bool Fast, typename IdxT, typename Op>
+template <bool Grouped, int width, bool Fast, bool Integer = false,
+          typename IdxT, typename Op>
 __device__ __forceinline__ bool tiny_pass(const IdxT* ptr, const IdxT* idx,
                                           Op op, int rows, int cols, int nnz,
-                                          MinorRows labels, int2* segments) {
+                                          MinorRows labels, int2* segments,
+                                          int* counts) {
     const int group = blockIdx.y;
     const int lo = blockIdx.x * width;
     const int hi = min(lo + width, cols);
     const int tid = threadIdx.x;
     __shared__ unsigned digits[Op::squares ? 6 : 2][width];
-    __shared__ int sums[width], squares[width], counts[width];
+    // A sum-only retry also handles large whole parts mixed with
+    // fractions. At most 2^17 values fit in 41 magnitude bits.
+    constexpr bool wide_sum = !Integer && !Op::squares;
+    using Whole = std::conditional_t<wide_sum, PackedSum, int>;
+    __shared__ Whole sums[width];
+    __shared__ unsigned squares[width];
     __shared__ PackedSum frac[width * (Op::squares ? 2 : 1)];
     if (tid < width) {
         if constexpr (Fast) {
@@ -75,20 +108,35 @@ __device__ __forceinline__ bool tiny_pass(const IdxT* ptr, const IdxT* idx,
             for (int j = 0; j < (Op::squares ? 6 : 2); j++) digits[j][tid] = 0;
         } else {
             sums[tid] = 0;
-            frac[tid] = 0;
+            if constexpr (!Integer) frac[tid] = 0;
             if constexpr (Op::squares) {
                 squares[tid] = 0;
-                frac[width + tid] = 0;
+                if constexpr (!Integer) frac[width + tid] = 0;
             }
         }
         if constexpr (Op::counts) counts[tid] = 0;
     }
     bool retry = false;
     using Value = decltype(op.value(0, 0));
-    // With at most 2^17 values per key, even the sum of squares is
-    // below INT_MAX. Fractional wraps contribute units of 512.
+    // At most 2^17 magnitudes below 2^14 fit a signed 32-bit sum.
+    // Squares are nonnegative, so any overflow is independent of order.
+    const auto add_square = [&](int i, unsigned delta) {
+        const unsigned old = atomicAdd(squares + i, delta);
+        if (old + delta < old) retry = true;
+    };
     const auto add = [&](int i, Value v) {
-        if constexpr (Fast) {
+        if constexpr (Integer) {
+            const int x = tiny_count(v);
+            if (x == TINY_COUNT_LIMIT) {
+                retry = true;
+                return;
+            }
+            atomicAdd(sums + i, x);
+            if constexpr (Op::squares) add_square(i, x * x);
+            if constexpr (Op::counts)
+                if (x) atomicAdd(counts + i, 1);
+            return;
+        } else if constexpr (Fast) {
             // Exact Q25 values below 16 use a signed 30-bit integer.
             // Each of its two digits and all four square digits can
             // accumulate 2^17 times in a 32-bit shared atomic.
@@ -108,28 +156,29 @@ __device__ __forceinline__ bool tiny_pass(const IdxT* ptr, const IdxT* idx,
                               unsigned(sq >> (15 * j)) & 32767u);
             }
         } else {
-            if (!(v >= -127 && v <= 127)) {
+            constexpr int limit = wide_sum ? 1 << 24 : TINY_COUNT_LIMIT - 1;
+            if (!(v >= -limit && v <= limit)) {
                 retry = true;
                 return;
             }
             const int x = int(v);
             if (x == v) {
-                atomicAdd(sums + i, x);
-                if constexpr (Op::squares) atomicAdd(squares + i, x * x);
+                atomicAdd(sums + i, Whole(x));
+                if constexpr (Op::squares) add_square(i, x * x);
             } else {
                 unsigned whole;
                 if (v < 0 || !minor_fraction(v, frac + i, whole)) {
                     retry = true;
                     return;
                 }
-                if (whole) atomicAdd(sums + i, int(whole));
+                if (whole) atomicAdd(sums + i, Whole(whole));
                 if constexpr (Op::squares) {
                     if (!minor_fraction(__dmul_rn(v, v), frac + width + i,
                                         whole)) {
                         retry = true;
                         return;
                     }
-                    if (whole) atomicAdd(squares + i, int(whole));
+                    if (whole) add_square(i, whole);
                 }
             }
         }
@@ -148,7 +197,7 @@ __device__ __forceinline__ bool tiny_pass(const IdxT* ptr, const IdxT* idx,
                 const int p = base + i * stride;
                 const IdxT col = p < end ? idx[p] : -1;
                 columns[i] = col >= lo && col < hi ? int(col) - lo : -1;
-                values[i] = p < end ? op.value(p, max(0, columns[i] + lo)) : 0;
+                values[i] = columns[i] >= 0 ? op.value(p, columns[i] + lo) : 0;
             }
 #pragma unroll
             for (int i = 0; i < B; i++)
@@ -176,7 +225,7 @@ __device__ __forceinline__ bool tiny_pass(const IdxT* ptr, const IdxT* idx,
         }
         __shared__ int size;
         if (tid == 0) size = 0;
-        if constexpr (width == 64) {
+        if constexpr (width <= 64) {
             if (tid == 0) all = all && ptr[0] == 0 && ptr[rows] == nnz;
             flat = __syncthreads_and(all && !retry);
         } else
@@ -200,7 +249,7 @@ __device__ __forceinline__ bool tiny_pass(const IdxT* ptr, const IdxT* idx,
     if (flat) visit(TinyBatch<8>{}, tid, nnz, 1024);
 
     if (__syncthreads_or(retry)) {
-        if constexpr (Fast) return false;
+        if constexpr (Fast || Integer) return false;
         if (tid < width)
             replay_minor<Grouped>(ptr, idx, op, rows, cols, nnz, labels, lo);
     } else if (lo + tid < hi) {
@@ -221,16 +270,17 @@ __device__ __forceinline__ bool tiny_pass(const IdxT* ptr, const IdxT* idx,
             op.finish(group * cols + lo + tid, double(v) * 0x1p-25, sq,
                       Op::counts ? counts[tid] : 0);
         } else {
-            const int whole = sums[tid];
-            const PackedSum low = frac[tid],
-                            sq = Op::squares ? frac[width + tid] : 0;
-            const int high = Op::squares ? squares[tid] : 0,
-                      n = Op::counts ? counts[tid] : 0;
+            const long long whole = (long long)sums[tid];
+            const PackedSum low = Integer ? 0 : frac[tid],
+                            sq =
+                                Op::squares && !Integer ? frac[width + tid] : 0;
+            const unsigned high = Op::squares ? squares[tid] : 0;
+            const int n = Op::counts ? counts[tid] : 0;
             if (!low && !sq)
                 op.finish(group * cols + lo + tid, whole, high, n);
             else
-                finish_minor(op, group * cols + lo + tid, max(whole, 0), high,
-                             n, max(-whole, 0), low, sq);
+                finish_minor(op, group * cols + lo + tid, whole, high, n, low,
+                             sq);
         }
     }
     return true;
@@ -241,12 +291,22 @@ __device__ __forceinline__ void tiny_minor(const IdxT* ptr, const IdxT* idx,
                                            Op op, int rows, int cols, int nnz,
                                            MinorRows labels) {
     __shared__ int2 segments[Grouped ? 2048 : 1];
+    __shared__ int counts[Op::counts ? width : 1];
+    if constexpr (Grouped) {
+        // Raw counts need fewer atomics and can exceed the Q25 range.
+        // On a miss, still try the signed fractional path before replay.
+        const auto v = threadIdx.x < nnz ? op.data[threadIdx.x] : 0;
+        if (__syncthreads_and(tiny_count(v) != TINY_COUNT_LIMIT) &&
+            tiny_pass<Grouped, width, false, true>(
+                ptr, idx, op, rows, cols, nnz, labels, segments, counts))
+            return;
+    }
     if constexpr (sizeof(decltype(op.value(0, 0))) == sizeof(float))
         if (tiny_pass<Grouped, width, true>(ptr, idx, op, rows, cols, nnz,
-                                            labels, segments))
+                                            labels, segments, counts))
             return;
     tiny_pass<Grouped, width, false>(ptr, idx, op, rows, cols, nnz, labels,
-                                     segments);
+                                     segments, counts);
 }
 
 template <bool Grouped, int width, typename IdxT, typename Op>
@@ -263,8 +323,8 @@ void launch_tiny_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows,
     constexpr int width = Grouped ? 512 : TINY_FLAT_COLS;
     if constexpr (Grouped) {
         if (labels.count <= 2) {
-            dim3 grid((cols + 63) / 64, labels.count);
-            tiny_minor_kernel<true, 64><<<grid, 1024, 0, stream>>>(
+            dim3 grid((cols + 31) / 32, labels.count);
+            tiny_minor_kernel<true, 32><<<grid, 1024, 0, stream>>>(
                 ptr, idx, op, rows, cols, nnz, labels);
             CUDA_CHECK_LAST_ERROR(tiny_minor_kernel);
             return;

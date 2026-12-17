@@ -389,7 +389,7 @@ bool packed_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
     constexpr long long max_entries = Grouped ? INT_MAX : UINT_MAX;
     if (size > (1u << 21) || nnz > max_entries || size > 4 * size_t(nnz))
         return false;
-    RmmScratchPool pool;
+    RmmScratchPool pool(stream);
     // Two packed whole parts, negative magnitudes, one or two remainders
     // and an optional detection count. The last word is the status flag.
     constexpr int words_per_col =

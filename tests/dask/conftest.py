@@ -1,10 +1,23 @@
 from __future__ import annotations
 
+import warnings
+
 import dask
 import pytest
 from dask.distributed import Client
 from dask_cuda import LocalCUDACluster
 from dask_cuda.utils_test import IncreasedCloseTimeoutNanny
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol():
+    # A failed import in rapids_dask_dependency can leave its stacklevel
+    # wrapper installed. Include cluster setup and teardown in the guard.
+    warn = warnings.warn
+    try:
+        return (yield)
+    finally:
+        warnings.warn = warn
 
 
 @pytest.fixture(scope="session")

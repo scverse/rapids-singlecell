@@ -181,7 +181,7 @@ void ordered_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
     // allocation and free nodes, including a free if a later launch throws.
     const size_t pitch = (capacity + 63) / 64 * 64;
     const size_t total = bytes + 2 * pitch * (sizeof(Key) + sizeof(int));
-    RmmScratchPool pool;
+    RmmScratchPool pool(stream);
     const auto release_async = [stream](Key* p) { cudaFreeAsync(p, stream); };
     std::unique_ptr<Key, decltype(release_async)> graph(nullptr, release_async);
     Key* in;

@@ -53,11 +53,13 @@ template <typename IdxT, int MASK>
 bool try_wide_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<float, MASK> op,
                    int rows, int cols, long long nnz, MinorRows labels,
                    bool& reset, cudaStream_t stream) {
-    MinorWorkspace<int> workspace(group_workspace, rows + 2 * labels.count + 3);
+    MinorWorkspace<int> workspace(group_workspace, rows + 2 * labels.count + 4,
+                                  stream);
     int* invalid = workspace.data;
     int* cursor = invalid + 2;
     int* offsets = cursor + labels.count;
     int* order = offsets + labels.count + 1;
+    auto* scale = reinterpret_cast<float*>(order + rows);
     int status[2];
     nb::gil_scoped_release release;
     MinorSync guard{stream};
@@ -72,12 +74,14 @@ bool try_wide_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<float, MASK> op,
     const auto groups =
         group_rows(labels.groups, labels.mask, rows, labels.count, cursor,
                    offsets, order, stream);
+    choose_moment_scale<<<1, 256, 0, stream>>>(op.data, nnz, scale, 4);
+    CUDA_CHECK_LAST_ERROR(choose_moment_scale);
     wide_aggr_kernel<<<rows, BLOCK_SIZE_SPARSE, 0, stream>>>(
-        ptr, idx, op, labels.groups, groups, cols, nnz, invalid);
+        ptr, idx, op, labels.groups, groups, cols, nnz, invalid, scale);
     CUDA_CHECK_LAST_ERROR(wide_aggr_kernel);
     if constexpr (MASK & AGGR_SQSUM) {
         finish_wide_squares<<<strided_grid(size, 256), 256, 0, stream>>>(
-            op.data, op.out_sum, op.out_sqsum, size, invalid);
+            scale, op.out_sum, op.out_sqsum, size, invalid);
         CUDA_CHECK_LAST_ERROR(finish_wide_squares);
     }
     return check_group_status(guard, reset, status, invalid);
@@ -105,7 +109,8 @@ static inline void launch_sparse_aggr(
     if constexpr (MASK & AGGR_SUM) {
         if (!is_csc && n_cells && n_cells <= 2048 && n_genes <= 1024 &&
             (nnz <= 8192LL * std::max(n_groups, 2) ||
-             (n_groups == 1 && sizeof(T) == sizeof(float))) &&
+             (n_groups == 1 &&
+              (sizeof(T) == sizeof(float) || MASK == AGGR_SUM))) &&
             n_groups <= 32 && nnz && nnz <= (1 << 17)) {
             if (reset) clear();
             launch_tiny_minor<true>(indptr, index, op, int(n_cells),
@@ -167,7 +172,7 @@ static inline void launch_sparse_aggr(
         CUDA_CHECK_LAST_ERROR(grouped_sum_kernel);
     } else if (mode != AggrMode::general) {
         constexpr bool counts = MASK & AGGR_COUNT;
-        RmmScratchPool pool;
+        RmmScratchPool pool(stream);
         PackedSum* low = nullptr;
         if ((MASK & AGGR_SQSUM) && mode == AggrMode::fixed) {
             low = counts ? reinterpret_cast<PackedSum*>(out_sqsum)

@@ -6,38 +6,25 @@
 
 static __device__ int group_workspace[3 + (1 << 19)];
 
-// A square >= 64 contributes a whole high word at the fine scale.
-// Sample a block to decide whether to shift four fewer bits. This is
-// exact for x >= 0.5. The kernel checks *every* value and retries on
-// any range miss. Direct aggregation requires at least 65536 entries.
-static __global__ void choose_square_scale(const double* data, int* coarse) {
-    const int p = threadIdx.x;
-    const bool wide = data[p] >= 8.;
-    const int any = __syncthreads_or(wide);
-    if (!p) *coarse = any;
-}
-
 // Pack integers in [-511, 511] into a 12-bit count, a 22-bit biased sum and
 // a 30-bit sum of squares. A count wrap forces a retry before publication.
 template <int Lanes, typename T, typename IdxT, int MASK>
 __global__ void compact_moments_kernel(const IdxT* ptr, const IdxT* idx,
                                        AggrOp<T, MASK> op, MinorRows labels,
                                        int cols, int nnz, int rows,
-                                       int* invalid) {
+                                       int* invalid, const float* scale) {
     const int row = blockIdx.x * (blockDim.x / Lanes) + threadIdx.x / Lanes;
     if (row >= rows || invalid[0] || (labels.mask && !labels.mask[row])) return;
     const int g = labels.groups[row];
     if (g < 0 || g >= labels.count) return;
     const IdxT start = ptr[row], end = ptr[row + 1];
     if (start < 0 || start >= end || end > nnz) return;
-    const bool integral = op.data[0] == trunc(double(op.data[0]));
+    const bool integral = *scale == 0.f;
     auto* sums = reinterpret_cast<PackedSum*>(op.out_sum);
     auto* squares = reinterpret_cast<PackedSum*>(op.out_sqsum);
     auto* carries = reinterpret_cast<PackedSum*>(op.out_count);
     constexpr bool count = MASK & AGGR_COUNT;
     const int size = cols * labels.count;
-    const bool coarse =
-        !count && sizeof(T) == sizeof(double) && invalid[2 + size];
     bool bad = false;
     for (int p = (int(start) & ~31) + threadIdx.x % Lanes; p < end;
          p += Lanes) {
@@ -48,8 +35,9 @@ __global__ void compact_moments_kernel(const IdxT* ptr, const IdxT* idx,
             continue;
         }
         const int k = g * cols + int(col);
-        const double x = __ldcs(op.data + p);
-        if (x == 0.) continue;
+        const T v0 = __ldcs(op.data + p);
+        if (v0 == 0.) continue;
+        const T x = integral ? v0 : v0 * *scale;
         if (integral) {
             if (!(x >= -511 && x <= 511 && x == int(x))) {
                 bad = true;
@@ -70,16 +58,15 @@ __global__ void compact_moments_kernel(const IdxT* ptr, const IdxT* idx,
         if constexpr (sizeof(T) == sizeof(float) && !count) {
             // The 48-bit sum leaves 16 bits for carries from the square.
             // A 26-bit fractional part is exact for FP32 values >= 1/8.
-            const double scaled = x * 0x1p26;
-            if (!(x > 0 && x < 4096 && scaled == trunc(scaled))) {
+            const float scaled = x * 0x1p26f;
+            if (!(x > 0 && x < 4096 && scaled == truncf(scaled))) {
                 bad = true;
                 continue;
             }
-            const auto j = __double2ull_rz(scaled);
+            const auto j = __float2ull_rz(scaled);
             const auto b = j * j;
             const auto q = atomicAdd(square, b);
-            const PackedSum hi =
-                __double2uint_rz(x * x * 0x1p-12) + (q + b < q);
+            const PackedSum hi = __umul64hi(j, j) + (q + b < q);
             const auto a = j | (hi << 48);
             const auto prev = atomicAdd(sum, a);
             if ((prev & ((1ull << 48) - 1)) + j >= (1ull << 48) ||
@@ -88,21 +75,19 @@ __global__ void compact_moments_kernel(const IdxT* ptr, const IdxT* idx,
         } else {
             // x and its rounded square need at most 55 and 58
             // fractional bits. Track overflows separately from low words.
-            if (!(x >= (coarse ? 0.5 : 0.125) && x < 4096.)) {
+            if (!(x >= 0.125 && x < 4096.)) {
                 bad = true;
                 continue;
             }
             const double sq = __dmul_rn(x, x);
             const PackedSum a =
                 count ? (moment_low<3>(x) << 4) | 1 : moment_low<3>(x);
-            const PackedSum b = coarse ? moment_low<2>(sq) : moment_low<6>(sq);
+            const PackedSum b = moment_low<6>(sq);
             const auto s = atomicAdd(sum, a);
             const auto q = atomicAdd(square, b);
             const unsigned ha =
                 __double2uint_rz(x * (count ? 0x1p-5 : 0x1p-9)) + (s + a < s);
-            const unsigned hb =
-                __double2uint_rz(sq * (coarse ? 0x1p-10 : 0x1p-6)) +
-                (q + b < q);
+            const unsigned hb = __double2uint_rz(sq * 0x1p-6) + (q + b < q);
             if constexpr (count) {
                 // The sum holds four low count bits. The count plane
                 // stores 16 sum, 16 count and 32 square carry bits.
@@ -133,7 +118,8 @@ __global__ void compact_moments_kernel(const IdxT* ptr, const IdxT* idx,
 
 template <typename T, int MASK>
 __global__ void finish_compact_moments(AggrOp<T, MASK> op, int size,
-                                       const int* invalid, int* status) {
+                                       const int* invalid, int* status,
+                                       const float* scale) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k == 0 && status) {
         status[0] = invalid[0];
@@ -142,13 +128,16 @@ __global__ void finish_compact_moments(AggrOp<T, MASK> op, int size,
     const auto active = __ballot_sync(0xffffffffu, k < size);
     if (k >= size || invalid[0] || invalid[1]) return;
     PackedSum a = __double_as_longlong(op.out_sum[k]);
-    if (op.data[0] == trunc(double(op.data[0]))) {
+    if (*scale == 0.f) {
         const unsigned n = a & 4095;
         if constexpr (MASK & AGGR_COUNT) op.out_count[k] = n;
         op.out_sum[k] = int((a >> 12) & ((1u << 22) - 1)) - 511 * int(n);
         op.out_sqsum[k] = a >> 34;
         return;
     }
+    // All scales are powers of two. Undo the scaling exactly after rounding.
+    const double unit = __frcp_rn(*scale);
+    const double sq_unit = unit * unit;
     // Exchange one word per lane to restore the requested output planes.
     PackedSum b = __double_as_longlong(op.out_sqsum[k]);
     const PackedSum swap =
@@ -158,13 +147,12 @@ __global__ void finish_compact_moments(AggrOp<T, MASK> op, int size,
     else
         b = swap;
     if constexpr (sizeof(T) == sizeof(float) && !(MASK & AGGR_COUNT)) {
-        op.out_sum[k] = double(a & ((1ull << 48) - 1)) * 0x1p-26;
-        op.out_sqsum[k] = wide_square(b, a >> 48) * 0x1p-52;
+        op.out_sum[k] = double(a & ((1ull << 48) - 1)) * (unit * 0x1p-26);
+        op.out_sqsum[k] = wide_square(b, a >> 48) * (sq_unit * 0x1p-52);
     } else if constexpr (!(MASK & AGGR_COUNT)) {
         const unsigned extra = invalid[2 + k];
-        op.out_sum[k] = wide_square(a, extra & 511) * 0x1p-55;
-        op.out_sqsum[k] = wide_square(b, extra >> 9) *
-                          (invalid[2 + size] ? 0x1p-54 : 0x1p-58);
+        op.out_sum[k] = wide_square(a, extra & 511) * (unit * 0x1p-55);
+        op.out_sqsum[k] = wide_square(b, extra >> 9) * (sq_unit * 0x1p-58);
     } else {
         const PackedSum extra = __double_as_longlong(op.out_count[k]);
         // Each count wrap incremented the sum by one unit of 2^-55.
@@ -172,8 +160,8 @@ __global__ void finish_compact_moments(AggrOp<T, MASK> op, int size,
         const PackedSum low = (a >> 4) | (extra << 60);
         const unsigned high = ((extra & 65535) >> 4) - (low < wraps);
         op.out_count[k] = (a & 15) + (wraps << 4);
-        op.out_sum[k] = wide_square(low - wraps, high) * 0x1p-55;
-        op.out_sqsum[k] = wide_square(b, extra >> 32) * 0x1p-58;
+        op.out_sum[k] = wide_square(low - wraps, high) * (unit * 0x1p-55);
+        op.out_sqsum[k] = wide_square(b, extra >> 32) * (sq_unit * 0x1p-58);
     }
 }
 
@@ -186,12 +174,14 @@ template <int Lanes, bool Cached, typename T, typename IdxT>
 __global__ void __launch_bounds__(1024)
     direct_sum_kernel(const IdxT* ptr, const IdxT* idx, AggrOp<T, AGGR_SUM> op,
                       MinorRows labels, int cols, long long nnz, int rows,
-                      RowGroups groups, int* invalid) {
+                      RowGroups groups, int* invalid,
+                      const float* normalization) {
     if (*invalid) return;
     constexpr bool single = sizeof(T) == sizeof(float);
     __shared__ MinorCache<1> cache;
     if constexpr (Cached) cache.clear();
-    const float scale = single ? moment_scale(op.data[0]) : 1.f;
+    const float scale =
+        *normalization == 0.f ? 1.f : *normalization * (single ? 0x1p27f : 1.f);
     const float limit = rows <= 4096 ? 0x1p41f : 0x1p31f;
     bool bad = false;
     const int n = Cached ? groups.offsets[groups.count] : rows;
@@ -225,7 +215,8 @@ __global__ void __launch_bounds__(1024)
             const int k = g * cols + int(col);
             if constexpr (single) {
                 const float y = v * scale;
-                if (!(y >= -limit && y <= limit && y == truncf(y))) {
+                if ((y == 0.f && v != 0.f) ||
+                    !(y >= -limit && y <= limit && y == truncf(y))) {
                     bad = true;
                     return;
                 }
@@ -239,15 +230,16 @@ __global__ void __launch_bounds__(1024)
                 }
                 atomicAdd(op.out_sum + k, double(v));
             } else {
-                if (!(v >= 0.125 && v < 4096.)) {
+                const double x = v * scale;
+                if (!(x >= 0.125 && x < 4096.)) {
                     if (v != 0.) bad = true;
                     return;
                 }
-                const auto delta = moment_low<3>(v);
+                const auto delta = moment_low<3>(x);
                 auto* sums = reinterpret_cast<PackedSum*>(op.out_sum);
                 const auto prior = atomicAdd(sums + k, delta);
                 unsigned carry =
-                    __double2uint_rz(v * 0x1p-9) + (prior + delta < prior);
+                    __double2uint_rz(x * 0x1p-9) + (prior + delta < prior);
                 if (carry) {
                     const int bit = (k & 3) * 8;
                     auto* bytes = reinterpret_cast<unsigned*>(invalid + 2);
@@ -287,7 +279,7 @@ __global__ void __launch_bounds__(1024)
         cache.flush([&](int k, int slot) {
             const PackedSum delta = cache.values[0][slot];
             atomicAdd(op.out_sum + k,
-                      double((long long)delta) * (scale == 1.f ? 1. : 0x1p-27));
+                      double((long long)delta) * __frcp_rn(scale));
         });
     if (__any_sync(0xffffffffu, bad) && !(threadIdx.x % 32))
         atomicExch(invalid + 1, 1);
@@ -312,7 +304,8 @@ __global__ void check_direct_outputs(AggrOp<T, MASK> op, int size, int* invalid,
 }
 
 static __global__ void finish_direct_sum(double* sums, int size,
-                                         const int* invalid, int* status) {
+                                         const int* invalid, int* status,
+                                         const float* scale) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k == 0 && status) {
         status[0] = invalid[0];
@@ -321,7 +314,8 @@ static __global__ void finish_direct_sum(double* sums, int size,
     if (k >= size || invalid[0] || invalid[1]) return;
     const auto high = reinterpret_cast<const unsigned char*>(invalid + 2)[k];
     const PackedSum low = __double_as_longlong(sums[k]);
-    if (high || low) sums[k] = wide_square(low, high) * 0x1p-55;
+    const double unit = *scale == 0.f ? 1. : __frcp_rn(*scale);
+    if (high || low) sums[k] = wide_square(low, high) * (unit * 0x1p-55);
 }
 
 // A nonempty destination must stay untouched (flag 0). A failed
@@ -353,10 +347,10 @@ bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
     constexpr bool pair =
         MASK == (AGGR_SUM | AGGR_SQSUM) && sizeof(T) == sizeof(double);
     const int carry_words = pair ? size : fixed ? (size + 3) / 4 : 0;
-    const int aux =
-        grouped ? rows + 2 * labels.count + 1 : carry_words + int(pair);
-    MinorWorkspace<int> flags(group_workspace, 2 + aux);
+    const int aux = grouped ? rows + 2 * labels.count + 1 : carry_words;
+    MinorWorkspace<int> flags(group_workspace, 3 + aux, stream);
     int* invalid = flags.data;
+    auto* scale = reinterpret_cast<float*>(invalid + 2 + aux);
     const int blocks = device_smem_limits().n_sms * 2;
     // Hardware-coherent systems can publish both flags in the final
     // kernel. Keep the stack storage alive through the stream guard,
@@ -378,10 +372,11 @@ bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
             op, size, invalid, carry_words);
         CUDA_CHECK_LAST_ERROR(check_direct_outputs);
     }
-    if constexpr (pair) {
-        choose_square_scale<<<1, 256, 0, stream>>>(op.data, invalid + size + 2);
-        CUDA_CHECK_LAST_ERROR(choose_square_scale);
-    }
+    const int max_exponent =
+        MASK == AGGR_SUM && !fixed ? (rows <= 4096 ? 14 : 4) : 12;
+    choose_moment_scale<<<1, 256, 0, stream>>>(op.data, nnz, scale,
+                                               max_exponent);
+    CUDA_CHECK_LAST_ERROR(choose_moment_scale);
     if constexpr (MASK == AGGR_SUM) {
         RowGroups groups{};
         if (grouped) {
@@ -391,32 +386,32 @@ bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
                 group_rows(labels.groups, labels.mask, rows, labels.count,
                            cursor, offsets, offsets + labels.count + 1, stream);
             direct_sum_kernel<128, true><<<blocks, 1024, 0, stream>>>(
-                ptr, idx, op, labels, cols, nnz, rows, groups, invalid);
+                ptr, idx, op, labels, cols, nnz, rows, groups, invalid, scale);
         } else if (nnz < rows * 192LL) {
             direct_sum_kernel<32, false><<<(rows + 3) / 4, 128, 0, stream>>>(
-                ptr, idx, op, labels, cols, nnz, rows, groups, invalid);
+                ptr, idx, op, labels, cols, nnz, rows, groups, invalid, scale);
         } else {
             constexpr int lanes = fixed ? 128 : 256;
             direct_sum_kernel<lanes, false><<<rows, lanes, 0, stream>>>(
-                ptr, idx, op, labels, cols, nnz, rows, groups, invalid);
+                ptr, idx, op, labels, cols, nnz, rows, groups, invalid, scale);
         }
         CUDA_CHECK_LAST_ERROR(direct_sum_kernel);
         if constexpr (sizeof(T) == sizeof(double)) {
             finish_direct_sum<<<strided_grid(size, 256), 256, 0, stream>>>(
-                op.out_sum, size, invalid, direct ? status : nullptr);
+                op.out_sum, size, invalid, direct ? status : nullptr, scale);
             CUDA_CHECK_LAST_ERROR(finish_direct_sum);
         }
     } else {
         if (nnz < rows * 64LL) {
             compact_moments_kernel<32><<<(rows + 7) / 8, 256, 0, stream>>>(
-                ptr, idx, op, labels, cols, int(nnz), rows, invalid);
+                ptr, idx, op, labels, cols, int(nnz), rows, invalid, scale);
         } else {
             compact_moments_kernel<512><<<rows, 512, 0, stream>>>(
-                ptr, idx, op, labels, cols, int(nnz), rows, invalid);
+                ptr, idx, op, labels, cols, int(nnz), rows, invalid, scale);
         }
         CUDA_CHECK_LAST_ERROR(compact_moments_kernel);
         finish_compact_moments<<<strided_grid(size, 256), 256, 0, stream>>>(
-            op, size, invalid, direct ? status : nullptr);
+            op, size, invalid, direct ? status : nullptr, scale);
         CUDA_CHECK_LAST_ERROR(finish_compact_moments);
     }
     return check_group_status(guard, reset, status, direct ? nullptr : invalid);
