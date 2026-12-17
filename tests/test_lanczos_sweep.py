@@ -82,6 +82,47 @@ def test_repeated_singular_subspaces(dtype, delta):
     np.testing.assert_allclose(values.get(), s, rtol=2e-5)
 
 
+@pytest.mark.parametrize("k", [4, 8])
+def test_hidden_repeated_singular_subspace(k):
+    # The first sweep sees only one 10 and accepts several smaller values.
+    rng = np.random.default_rng(0)
+    u, _ = np.linalg.qr(rng.standard_normal((100, 100)))
+    v, _ = np.linalg.qr(rng.standard_normal((142, 100)))
+    spectrum = np.r_[10, 10, 10, np.linspace(9.7273, 1, 97)]
+    matrix = csr_matrix(cp.asarray((u * spectrum) @ v.T))
+    _, values, vt = lanczos.lanczos_svd(matrix, k=k, rng=0)
+    np.testing.assert_allclose(values.get(), spectrum[:k], rtol=2e-6)
+    overlap = vt[:3].get() @ v[:, :3]
+    np.testing.assert_allclose(overlap @ overlap.T, np.eye(3), atol=1e-7)
+
+
+@pytest.mark.parametrize("repeat", [1.0, 0.995])
+def test_hidden_diagonal_copy(repeat):
+    # A missing copy can also be below the leading value.
+    spectrum = np.r_[1.0, repeat, 0.995, 0.99, 0.985, np.linspace(0.94, 0.01, 507)]
+    matrix = cp.diag(cp.asarray(spectrum))
+    result = lanczos.lanczos_svd(matrix, k=4, rng=0)
+    np.testing.assert_allclose(result[1].get(), spectrum[:4], rtol=2e-6)
+    repeated = lanczos.lanczos_svd(matrix, k=4, rng=0)
+    for first, second in zip(result, repeated, strict=True):
+        assert first.get().tobytes() == second.get().tobytes()
+
+
+def test_large_converged_sweep_skips_probe(large_lanczos, monkeypatch):
+    spectrum = cp.linspace(0.9, 0.01, 512)
+    spectrum[:4] = cp.arange(5, 1, -1)
+    bidiag = Mock(wraps=lanczos._lanczos_bidiag)
+    monkeypatch.setattr(lanczos, "_lanczos_bidiag", bidiag)
+    _, values, _ = large_lanczos(cp.diag(spectrum), k=4, rng=0)
+    bidiag.assert_called_once()
+    cp.testing.assert_allclose(values, spectrum[:4], rtol=2e-6)
+
+
+def test_lanczos_unsupported_dtype():
+    with pytest.raises(ValueError, match="float32, float64, complex64 or complex128"):
+        lanczos.lanczos_svd(cp.ones((20, 10), dtype=cp.int32), k=2)
+
+
 @pytest.mark.parametrize("transpose", [False, True])
 def test_operator_returns_basis_view(transpose):
     # The projection and its adjoint exercise both in-place deflation steps.

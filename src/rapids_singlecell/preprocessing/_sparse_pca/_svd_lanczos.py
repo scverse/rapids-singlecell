@@ -288,7 +288,7 @@ def _block_projection(right, adjoints, k):
     return vectors.astype(right.dtype), s, residual
 
 
-def _lock_count(values, residuals, tol, *, last_locked, sweep, max_iter):
+def _lock_count(values, residuals, tol, *, last_locked, tie_tol, sweep, max_iter):
     """Lock a converged prefix and decide if a tie warrants an independent start."""
     converged = residuals <= tol * values[0]
     count = values.size if converged.all() else int(converged.argmin())
@@ -303,11 +303,10 @@ def _lock_count(values, residuals, tol, *, last_locked, sweep, max_iter):
 
     # A single start can miss copies of a repeated singular value. Lock
     # through the first tie and probe its complement independently before
-    # accepting smaller values. Ritz value errors scale with residual².
+    # accepting smaller values.
     prefix = values[:count]
-    threshold = max(32 * np.finfo(values.dtype).eps, min(tol**2, 1e-6))
     # Copies may emerge one at a time across consecutive sweeps.
-    tied = np.abs(np.diff(prefix, prepend=last_locked)) <= threshold * prefix
+    tied = np.abs(np.diff(prefix, prepend=last_locked)) <= tie_tol * prefix
     ends = np.flatnonzero(tied[:-1] & ~tied[1:])
     if ends.size:
         count = int(ends[0]) + 1
@@ -368,6 +367,8 @@ def lanczos_svd(
         A = mean_centered_operator(A)
     m, n = A.shape
     dtype = A.dtype
+    if dtype.char not in "fdFD":
+        raise ValueError("Lanczos SVD requires float32, float64, complex64 or complex128 values.")
     if not 1 <= k <= min(m, n):
         raise ValueError("k must be between 1 and the smaller matrix dimension.")
     if max_iter < 1:
@@ -406,6 +407,12 @@ def lanczos_svd(
     locked_S = cp.empty(k, dtype=U_full.real.dtype)
     ortho_buf = cp.empty(capacity, dtype=dtype)
 
+    # Ritz value errors scale with residual². Use the same tolerance for
+    # ties within a sweep and for detecting a missed value across sweeps.
+    tie_tol = max(32 * np.finfo(dtype).eps, min(tol**2, 1e-6))
+    # With a short request the 50-vector floor can converge every wanted
+    # pair from one start. Keep a slot for an independent probe on small inputs.
+    probe = 1 < k and 3 * k < ncv < min(m, n) and max(m, n) <= _LARGE_MATRIX_ROWS
     n_locked = 0
     last_locked = np.inf
     v_start = rng.standard_normal(n).astype(dtype)
@@ -427,6 +434,7 @@ def lanczos_svd(
         # The exact projection spanning a wide matrix's left space has one more right vector.
         extra_right = m < n and n_locked + steps == m
         p, s, qt = _projected_svd(alphas, betas, extra_right=extra_right)
+        left_basis = U_full[:, n_locked : n_locked + steps]
         right_basis = V_full[:, n_locked : n_locked + qt.shape[1]]
         remaining = k - n_locked
         # Check both convergence and multiplicity with one host transfer.
@@ -436,8 +444,19 @@ def lanczos_svd(
             n_keep, fresh_start = remaining, False
         else:
             n_keep, fresh_start = _lock_count(
-                values, residuals, tol, last_locked=last_locked, sweep=sweep, max_iter=max_iter
+                values, residuals, tol, last_locked=last_locked, tie_tol=tie_tol, sweep=sweep, max_iter=max_iter
             )
+
+        if n_keep and sweep < max_iter:
+            cutoff = values[0] * (1 - tie_tol)
+            if cutoff > last_locked:
+                # The complement exposed a hidden copy above the locked
+                # tail. Replace that tail and check for more copies.
+                n_locked = int(cp.count_nonzero(locked_S[:n_locked] >= cutoff))
+                remaining = k - n_locked
+                n_keep, fresh_start = 1, True
+            elif probe and sweep == 1 and cutoff > values[-1]:
+                n_keep, fresh_start = min(n_keep, k - 1), True
 
         if n_keep < remaining:
             # Compute the restart before overwriting any of the current basis.
@@ -458,9 +477,9 @@ def lanczos_svd(
                 # A @ v cannot recover left singular vectors in the null space.
                 refine_results = False
             # Refinement reconstructs U from the final right singular vectors.
-            left = cp.dot(U_full[:, start : start + steps], p[:, :n_keep]) if end < k or not refine_results else None
+            left = cp.dot(left_basis, p[:, :n_keep]) if end < k or not refine_results else None
             right = cp.dot(qt[:n_keep, :], right_basis.T).T
-            del right_basis
+            del left_basis, right_basis
             if end < k and U_full.shape[1] < capacity:
                 # First nonempty lock. The Ritz vectors and restart seed own
                 # their data, so release both old bases before growing them.
