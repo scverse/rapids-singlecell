@@ -18,10 +18,12 @@ take_lookup.register_lazy("cupyx", register_cupyx)
 def _concatenate_sparse(blocks, axis=0):
     # Dask slices concatenated blocks when masking or rechunking. CuPy's
     # default hstack of CSR and vstack of CSC yield non-sliceable COO.
+    # Dask also dispatches here when dense blocks precede a sparse one.
+    fmt = next(block.format for block in blocks if cpsp.issparse(block))
     if axis == 0:
-        return vstack(blocks, format=blocks[0].format)
+        return vstack(blocks, format=fmt)
     if axis == 1:
-        return hstack(blocks, format=blocks[0].format)
+        return hstack(blocks, format=fmt)
     raise ValueError(f"Cannot concatenate sparse matrices along axis {axis}.")
 
 

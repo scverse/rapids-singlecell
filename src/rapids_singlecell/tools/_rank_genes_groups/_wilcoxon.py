@@ -154,6 +154,18 @@ def wilcoxon(
     else:
         _warn_small_ovo_groups(rg, rg.group_sizes)
 
+    if X.shape[1] == 0:
+        # A mask can exclude every gene. Keep the public group fields without
+        # passing zero-sized managed buffers to the CUDA kernels.
+        n_groups = len(rg.groups_order)
+        if rg.comp_pts:
+            rg.pts = np.empty((n_groups, 0))
+            if rg.ireference is None:
+                rg.pts_rest = np.empty_like(rg.pts)
+        groups = np.asarray([i for i in range(n_groups) if i != rg.ireference], dtype=np.intp)
+        shape = (groups.size, 0)
+        return groups, np.empty(shape), np.empty(shape), np.empty(shape)
+
     if isinstance(X, DaskArray):
         from ._wilcoxon_dask import _run_dask_wilcoxon
 
