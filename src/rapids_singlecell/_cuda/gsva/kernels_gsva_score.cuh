@@ -9,12 +9,19 @@
 
 namespace gsva_score {
 
-__global__ void score_kernel(const int* dos, const int* srs, const int* cnct,
-                             const int* starts, const int* sizes,
-                             const int* source_ids, long long nobs,
-                             long long nfeat, long long nvar, long long nsrc,
-                             long long ngroups, int maxdiff, int absrnk,
-                             double tau, double* scores) {
+// Ascending rank is nvar - position. Keep half-ranks for odd nvar, using
+// the full feature count even when sparse ranks cover only target genes.
+__device__ __forceinline__ double rank_weight(int position, long long nvar,
+                                              double tau) {
+    const double rank = fabs(0.5 * double(nvar) - double(position));
+    return tau == 1.0 ? rank : pow(rank, tau);
+}
+
+__global__ void score_kernel(const int* dos, const int* cnct, const int* starts,
+                             const int* sizes, const int* source_ids,
+                             long long nobs, long long nfeat, long long nvar,
+                             long long nsrc, long long ngroups, int maxdiff,
+                             int absrnk, double tau, double* scores) {
     __shared__ double reduction[128];
     __shared__ double negative_reduction[128];
     for (long long task = blockIdx.x; task < nobs * ngroups;
@@ -26,8 +33,7 @@ __global__ void score_kernel(const int* dos, const int* srs, const int* cnct,
         double total = 0.0;
         for (int hit = threadIdx.x; hit < size; hit += blockDim.x) {
             const int gene = cnct[start + hit];
-            const double rank = double(srs[row * nfeat + gene]);
-            total += tau == 1.0 ? rank : pow(rank, tau);
+            total += rank_weight(dos[row * nfeat + gene] - 1, nvar, tau);
         }
         reduction[threadIdx.x] = total;
         __syncthreads();
@@ -55,17 +61,14 @@ __global__ void score_kernel(const int* dos, const int* srs, const int* cnct,
         for (int hit = threadIdx.x; hit < size; hit += blockDim.x) {
             const int gene = cnct[start + hit];
             const int position = dos[row * nfeat + gene] - 1;
-            const double rank = double(srs[row * nfeat + gene]);
-            const double weight = tau == 1.0 ? rank : pow(rank, tau);
+            const double weight = rank_weight(position, nvar, tau);
             double cumulative = 0.0;
             int hit_count = 0;
             for (int other = 0; other < size; ++other) {
                 const int other_gene = cnct[start + other];
-                if (dos[row * nfeat + other_gene] - 1 <= position) {
-                    const double other_rank =
-                        double(srs[row * nfeat + other_gene]);
-                    cumulative +=
-                        tau == 1.0 ? other_rank : pow(other_rank, tau);
+                const int other_position = dos[row * nfeat + other_gene] - 1;
+                if (other_position <= position) {
+                    cumulative += rank_weight(other_position, nvar, tau);
                     ++hit_count;
                 }
             }
@@ -101,18 +104,16 @@ __global__ void score_kernel(const int* dos, const int* srs, const int* cnct,
     }
 }
 
-__global__ void sorted_kernel(const int* dos, const int* srs, const int* cnct,
+__global__ void sorted_kernel(const int* dos, const int* cnct,
                               const int* starts, const int* sizes,
                               const int* source_ids, long long nobs,
                               long long nfeat, long long nvar, long long nsrc,
                               long long ngroups, int capacity, int maxdiff,
                               int absrnk, double tau, double* scores) {
-    extern __shared__ unsigned char scratch[];
+    extern __shared__ double scratch[];
     __shared__ double positive_reduction[128];
     __shared__ double negative_reduction[128];
-    unsigned long long* keys = reinterpret_cast<unsigned long long*>(scratch);
-    double* buffer = reinterpret_cast<double*>(keys + capacity);
-    int* positions = reinterpret_cast<int*>(buffer + capacity);
+    int* positions = reinterpret_cast<int*>(scratch + 2 * capacity);
     for (long long task = blockIdx.x; task < nobs * ngroups;
          task += gridDim.x) {
         const long long row = task / ngroups;
@@ -122,11 +123,9 @@ __global__ void sorted_kernel(const int* dos, const int* srs, const int* cnct,
         for (int hit = threadIdx.x; hit < capacity; hit += blockDim.x) {
             if (hit < size) {
                 const int gene = cnct[start + hit];
-                const unsigned position = dos[row * nfeat + gene] - 1;
-                keys[hit] = (static_cast<unsigned long long>(position) << 32) |
-                            static_cast<unsigned>(gene);
+                positions[hit] = dos[row * nfeat + gene] - 1;
             } else {
-                keys[hit] = 0xffffffffffffffffULL;
+                positions[hit] = INT_MAX;
             }
         }
         __syncthreads();
@@ -136,31 +135,24 @@ __global__ void sorted_kernel(const int* dos, const int* srs, const int* cnct,
                     const int other = hit ^ distance;
                     if (other > hit) {
                         const bool ascending = (hit & width) == 0;
-                        const auto left = keys[hit];
-                        const auto right = keys[other];
+                        const auto left = positions[hit];
+                        const auto right = positions[other];
                         if ((left > right) == ascending) {
-                            keys[hit] = right;
-                            keys[other] = left;
+                            positions[hit] = right;
+                            positions[other] = left;
                         }
                     }
                 }
                 __syncthreads();
             }
         }
+        double* input = scratch;
+        double* output = scratch + capacity;
         for (int hit = threadIdx.x; hit < capacity; hit += blockDim.x) {
-            if (hit < size) {
-                const auto key = keys[hit];
-                positions[hit] = int(key >> 32);
-                const int gene = int(unsigned(key));
-                const double rank = double(srs[row * nfeat + gene]);
-                buffer[hit] = tau == 1.0 ? rank : pow(rank, tau);
-            } else {
-                buffer[hit] = 0.0;
-            }
+            input[hit] =
+                hit < size ? rank_weight(positions[hit], nvar, tau) : 0.0;
         }
         __syncthreads();
-        double* input = buffer;
-        double* output = reinterpret_cast<double*>(keys);
         for (int offset = 1; offset < capacity; offset <<= 1) {
             for (int hit = threadIdx.x; hit < capacity; hit += blockDim.x) {
                 output[hit] =
@@ -220,12 +212,11 @@ __global__ void sorted_kernel(const int* dos, const int* srs, const int* cnct,
     }
 }
 
-__global__ void small_kernel(const int* dos, const int* srs, const int* cnct,
-                             const int* starts, const int* sizes,
-                             const int* source_ids, long long nobs,
-                             long long nfeat, long long nvar, long long nsrc,
-                             long long ngroups, int maxdiff, int absrnk,
-                             double tau, double* scores) {
+__global__ void small_kernel(const int* dos, const int* cnct, const int* starts,
+                             const int* sizes, const int* source_ids,
+                             long long nobs, long long nfeat, long long nvar,
+                             long long nsrc, long long ngroups, int maxdiff,
+                             int absrnk, double tau, double* scores) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const long long warps_per_block = blockDim.x >> 5;
@@ -236,31 +227,25 @@ __global__ void small_kernel(const int* dos, const int* srs, const int* cnct,
         const int source = source_ids[task - row * ngroups];
         const int size = sizes[source];
         const int start = starts[source];
-        int position = 0x7fffffff;
-        double weight = 0.0;
+        int position = INT_MAX;
         if (lane < size) {
             const int gene = cnct[start + lane];
             position = dos[row * nfeat + gene] - 1;
-            const double rank = double(srs[row * nfeat + gene]);
-            weight = tau == 1.0 ? rank : pow(rank, tau);
         }
         for (int width = 2; width <= 32; width <<= 1) {
             for (int distance = width >> 1; distance; distance >>= 1) {
                 const int other_position =
                     __shfl_xor_sync(0xffffffffu, position, distance);
-                const double other_weight =
-                    __shfl_xor_sync(0xffffffffu, weight, distance);
                 const bool ascending = (lane & width) == 0;
                 const bool keep_minimum = ((lane & distance) == 0) == ascending;
                 const bool take_other = keep_minimum
                                             ? other_position < position
                                             : other_position > position;
-                if (take_other) {
-                    position = other_position;
-                    weight = other_weight;
-                }
+                if (take_other) position = other_position;
             }
         }
+        const double weight =
+            lane < size ? rank_weight(position, nvar, tau) : 0.0;
         double cumulative = weight;
         for (int offset = 1; offset < 32; offset <<= 1) {
             const double prefix =
@@ -316,14 +301,12 @@ void register_bindings(nb::module_& m) {
     using Scores = Array<double, Device, 2>;
     m.def(
         "score",
-        [](RankMatrix dos, RankMatrix srs, Indices cnct, Indices starts,
-           Indices sizes, Indices source_ids, Scores scores, long long nvar,
-           int capacity, bool maxdiff, bool absrnk, double tau,
-           std::uintptr_t stream) {
+        [](RankMatrix dos, Indices cnct, Indices starts, Indices sizes,
+           Indices source_ids, Scores scores, long long nvar, int capacity,
+           bool maxdiff, bool absrnk, double tau, std::uintptr_t stream) {
             const size_t nobs = dos.shape(0), nfeat = dos.shape(1);
             const size_t nsrc = starts.size(), ngroups = source_ids.size();
-            nb_require(srs.shape(0) == nobs && srs.shape(1) == nfeat &&
-                           sizes.size() == nsrc && scores.shape(0) == nobs &&
+            nb_require(sizes.size() == nsrc && scores.shape(0) == nobs &&
                            scores.shape(1) == nsrc,
                        "GSVA score input/output shapes do not match");
             nb_require(nvar > 0 && nvar <= INT32_MAX &&
@@ -352,32 +335,30 @@ void register_bindings(nb::module_& m) {
             const auto grid = static_cast<unsigned>(std::min(nblocks, 65535LL));
             if (capacity == 32) {
                 small_kernel<<<grid, 128, 0, cuda_stream>>>(
-                    dos.data(), srs.data(), cnct.data(), starts.data(),
-                    sizes.data(), source_ids.data(), nrows, nfeatures, nvar,
-                    nsources, ng, maxdiff, absrnk, tau, scores.data());
+                    dos.data(), cnct.data(), starts.data(), sizes.data(),
+                    source_ids.data(), nrows, nfeatures, nvar, nsources, ng,
+                    maxdiff, absrnk, tau, scores.data());
                 CUDA_CHECK_LAST_ERROR(gsva_score_small);
             } else if (capacity) {
                 const int threads =
                     capacity <= 128 ? 32 : (capacity == 256 ? 64 : 128);
-                const size_t shared_bytes =
-                    static_cast<size_t>(capacity) *
-                    (sizeof(unsigned long long) + sizeof(double) + sizeof(int));
+                const size_t shared_bytes = static_cast<size_t>(capacity) *
+                                            (2 * sizeof(double) + sizeof(int));
                 sorted_kernel<<<grid, threads, shared_bytes, cuda_stream>>>(
-                    dos.data(), srs.data(), cnct.data(), starts.data(),
-                    sizes.data(), source_ids.data(), nrows, nfeatures, nvar,
-                    nsources, ng, capacity, maxdiff, absrnk, tau,
-                    scores.data());
+                    dos.data(), cnct.data(), starts.data(), sizes.data(),
+                    source_ids.data(), nrows, nfeatures, nvar, nsources, ng,
+                    capacity, maxdiff, absrnk, tau, scores.data());
                 CUDA_CHECK_LAST_ERROR(gsva_score_sorted);
             } else {
                 score_kernel<<<grid, 128, 0, cuda_stream>>>(
-                    dos.data(), srs.data(), cnct.data(), starts.data(),
-                    sizes.data(), source_ids.data(), nrows, nfeatures, nvar,
-                    nsources, ng, maxdiff, absrnk, tau, scores.data());
+                    dos.data(), cnct.data(), starts.data(), sizes.data(),
+                    source_ids.data(), nrows, nfeatures, nvar, nsources, ng,
+                    maxdiff, absrnk, tau, scores.data());
                 CUDA_CHECK_LAST_ERROR(gsva_score);
             }
         },
-        "dos"_a, "srs"_a, "cnct"_a, "starts"_a, "sizes"_a, "source_ids"_a,
-        "scores"_a, "nvar"_a, "capacity"_a, "maxdiff"_a, "absrnk"_a, "tau"_a,
+        "dos"_a, "cnct"_a, "starts"_a, "sizes"_a, "source_ids"_a, "scores"_a,
+        "nvar"_a, "capacity"_a, "maxdiff"_a, "absrnk"_a, "tau"_a,
         "stream"_a = 0);
 }
 
