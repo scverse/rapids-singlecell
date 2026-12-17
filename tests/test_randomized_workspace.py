@@ -41,8 +41,8 @@ def test_randomized_sparse_workspace():
         assert a.get().tobytes() == b.get().tobytes()
 
 
-@pytest.mark.parametrize("per_row", [600, 700])
-def test_compact_column_index_budget(monkeypatch, per_row):
+@pytest.mark.parametrize(("per_row", "key_bytes"), [(600, 8), (700, 8), (700, 4)])
+def test_compact_column_index_budget(monkeypatch, per_row, key_bytes):
     # Exercise high unsigned feature IDs with and without empty columns.
     rows, cols = 100, 65535
     offsets = cp.arange(rows * per_row, dtype=cp.int32)
@@ -51,16 +51,35 @@ def test_compact_column_index_budget(monkeypatch, per_row):
     x = csr_matrix(((offsets % 31 - 15).astype(cp.float64), indices.ravel(), ptr), shape=(rows, cols))
     compact = _compact_csr(x)
     assert compact.indices.dtype == cp.uint16
-    limit = 8 * x.nnz + 4 * (min(cols, x.nnz) + 1)
+    limit = key_bytes * x.nnz + 4 * (min(cols, x.nnz) + 1)
     monkeypatch.setattr(_csr_column_index, "_INDEX_BYTES", limit)
     op = _CSRAdjoint(compact)
     assert op.index is not None
+    assert op.index.keys.itemsize == key_bytes
     assert op.index.keys.nbytes + op.index.starts.nbytes <= limit
     for rhs in (cp.arange(rows, dtype=cp.float64), cp.ones((rows, 3))):
         cp.testing.assert_array_equal(op.dot(rhs), x.T @ rhs)
     mean, energy = op.centered_stats()
     cp.testing.assert_allclose(mean, (x.T @ cp.ones(rows)) / rows)
     cp.testing.assert_allclose(energy, x.data @ x.data - rows * (mean @ mean))
+
+
+def test_wide_column_index_row_offset_limit(monkeypatch):
+    # 17 row bits leave 15 bits for the position within each CSR row.
+    # Include the last representable position and the first one that would wrap.
+    rows, cols = 65537, 32769
+    monkeypatch.setattr(_csr_column_index, "_INDEX_BYTES", 4 * (2 * cols + 1))
+    for length in (32768, 32769):
+        ptr = cp.full(rows + 1, cols - length, dtype=cp.int64)
+        ptr[0], ptr[-1] = 0, cols
+        x = csr_matrix((cp.arange(cols, dtype=cp.float32), cp.arange(cols, dtype=cp.int32), ptr), shape=(rows, cols))
+        index = _csr_column_index._ColumnIndex.build(x)
+        if length == 32769:
+            assert index is None
+        else:
+            assert index is not None and index.keys.dtype == cp.uint32
+            rhs = cp.arange(rows, dtype=cp.float32)
+            cp.testing.assert_array_equal(_CSRAdjoint(x).dot(rhs), x.T @ rhs)
 
 
 def test_single_group_wide_adjoint_workspace():

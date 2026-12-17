@@ -87,10 +87,10 @@ def test_centered_opposite_signs(solver, values):
     np.testing.assert_allclose((model.transform(zero) @ model.components_).get(), [[-0.5]])
 
 
-@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("index", ["single", "grouped", "compact"])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_indexed_centered_cancellation(monkeypatch, grouped, dtype):
-    if grouped:
+def test_indexed_centered_cancellation(monkeypatch, index, dtype):
+    if index == "grouped":
         monkeypatch.setattr(_csr_column_index, "_GROUP_BITS", 13)
     # Separate the large terms across row groups. Even columns sum to zero,
     # while odd columns retain a unit residual between the large values.
@@ -101,7 +101,11 @@ def test_indexed_centered_cancellation(monkeypatch, grouped, dtype):
     dense[1024] = -(2.0**60)
     dense[512, ::2] = 2
     X = cusparse.csr_matrix(sparse.csr_matrix(dense))
+    if index == "compact":
+        monkeypatch.setattr(_csr_column_index, "_INDEX_BYTES", 4 * (X.nnz + X.shape[1] + 1))
     adjoint = _CSRAdjoint(X)
+    assert adjoint.index is not None
+    assert adjoint.index.keys.dtype == (cp.uint32 if index == "compact" else cp.uint64)
     expected_mean = -(np.arange(X.shape[1]) % 2) / X.shape[0]
     mean, energy = adjoint.centered_stats()
     np.testing.assert_array_equal(mean.get(), expected_mean)

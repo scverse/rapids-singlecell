@@ -73,7 +73,7 @@ _reference_row = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stu
 
 _column_mean = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
     "float64 shifted_sum, float64 count, float64 magnitude, X reference, int64 nrows, "
-    "raw I starts, raw J keys, raw X data, float64 scale, int64 ncols, int32 groups, int32 pos_bits",
+    "raw I starts, raw J keys, raw R rows, raw X data, float64 scale, int64 ncols, int32 groups, int32 pos_bits",
     "float64 mean, float64 low, float64 zero_energy, int32 sensitive",
     """
     const double missing = nrows - count;
@@ -92,8 +92,11 @@ _column_mean = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
             for (int g = 0; g < groups; ++g) {
                 const ptrdiff_t bucket = g * ncols + i;
                 const I end = starts[bucket + 1];
-                for (I j = starts[bucket]; j < end; ++j)
-                    neumaier_add(data[keys[j] & mask], sum, correction);
+                for (I j = starts[bucket]; j < end; ++j) {
+                    const auto key = keys[j];
+                    const auto pos = (key & mask) + (sizeof(J) == 4 ? rows[key >> pos_bits] : 0);
+                    neumaier_add(data[pos], sum, correction);
+                }
             }
         } else {
             for (ptrdiff_t r = 0; r < nrows; ++r) {
@@ -346,7 +349,7 @@ class _CSRAdjoint:
             out.fill(0)
             return out
         if self.index is not None:
-            return self.index.product(X.data, rhs, out, moments=moments)
+            return self.index.product(X, rhs, out, moments=moments)
         # Limit partial sums to half the size of the values buffer (1 MiB
         # minimum budget) or a single group. Choose both block width and row
         # splits from the input so free memory cannot change summation order.
@@ -450,7 +453,7 @@ class _CSRAdjoint:
         else:
             starts, keys, groups, pos_bits = index.starts, index.keys, index.groups, index.pos_bits
         mean, low, zeros, sensitive = _column_mean(
-            sums, counts, magnitude, reference, nrows, starts, keys, X.data, scale, ncols, groups, pos_bits
+            sums, counts, magnitude, reference, nrows, starts, keys, X.indptr, X.data, scale, ncols, groups, pos_bits
         )
         # Coalesced partial sums bound the reduction workspace to 2 MiB.
         stride = min(1 << 18, (max(X.nnz, ncols) + 15) // 16)

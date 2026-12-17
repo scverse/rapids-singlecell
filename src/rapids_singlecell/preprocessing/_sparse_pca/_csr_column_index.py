@@ -10,7 +10,7 @@ _GROUP_BITS = 21
 # Order entries in each row group by (column, row, position in CSR data).
 # The values stay in CSR so both directions read the same data.
 _pack = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
-    "raw I rows, raw J cols, int32 row_bits, int32 pos_bits, int64 ncols",
+    "raw I rows, raw J cols, int32 row_bits, int32 pos_bits, int64 ncols, bool compact",
     "raw uint64 keys",
     """
     const ptrdiff_t r = i / 32;
@@ -18,24 +18,25 @@ _pack = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
         const auto col = static_cast<unsigned long long>(cols[j]);
         const auto bucket = (r >> row_bits) * ncols + col;
         const auto local_row = r & ((1ULL << row_bits) - 1);
-        keys[j] = (((bucket << row_bits) | local_row) << pos_bits) | j;
+        const auto pos = compact ? j - rows[r] : j;
+        keys[j] = (((bucket << row_bits) | local_row) << pos_bits) | pos;
     }
     """,
     "svd_pack_csr_positions",
 )
 
-# A warp handles one column and up to 32 adjacent right-hand sides. For a
-# narrow block the remaining lanes split the column in a fixed reduction tree.
+# Lanes split a column in a fixed reduction tree. For a block, adjacent
+# lanes handle adjacent right-hand sides.
 _product = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
-    "raw uint64 keys, raw int32 starts, raw X data, raw V rhs, int32 row_bits, int32 pos_bits, bool sparse, "
-    "int64 width, int32 tile, bool moments, int64 ncols, int32 groups",
+    "raw K keys, raw int32 starts, raw I rows, raw X data, raw V rhs, int32 row_bits, int32 pos_bits, bool sparse, "
+    "int64 width, int32 tile, int32 lanes, bool moments, int64 ncols, int32 groups",
     "raw T out",
     """
     const ptrdiff_t tiles = (width + tile - 1) / tile;
-    const ptrdiff_t slot = (i / 32) / tiles;
-    const ptrdiff_t col = sparse ? keys[starts[slot]] >> (pos_bits + row_bits) : slot;
-    const int lane = threadIdx.x % 32;
-    const ptrdiff_t k = ((i / 32) % tiles) * tile + lane % tile;
+    const ptrdiff_t slot = (i / lanes) / tiles;
+    const ptrdiff_t col = sparse ? static_cast<unsigned long long>(keys[starts[slot]]) >> (pos_bits + row_bits) : slot;
+    const int lane = threadIdx.x % lanes;
+    const ptrdiff_t k = ((i / lanes) % tiles) * tile + lane % tile;
     const ptrdiff_t row0 = (col / ncols) << row_bits;
     const auto row_mask = (1ULL << row_bits) - 1, pos_mask = (1ULL << pos_bits) - 1;
     using Acc = typename Wide<T>::type;
@@ -48,10 +49,11 @@ _product = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
             const ptrdiff_t begin = starts[bucket], end = starts[bucket + 1];
             count += end - begin;
             const ptrdiff_t base = row0 + (ptrdiff_t(g) << row_bits);
-            for (ptrdiff_t j = begin + lane / tile; j < end; j += 32 / tile) {
+            for (ptrdiff_t j = begin + lane / tile; j < end; j += lanes / tile) {
                 const auto key = keys[j];
                 const auto r = base + ((key >> pos_bits) & row_mask);
-                const Acc x = data[key & pos_mask];
+                const auto pos = (key & pos_mask) + (sizeof(K) == 4 ? rows[r] : 0);
+                const Acc x = data[pos];
                 if (moments) {
                     sum += x - Acc(rhs[col]);
                     magnitude += abs(x);
@@ -61,7 +63,7 @@ _product = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
             }
         }
     }
-    for (int delta = 16; delta >= tile; delta /= 2) {
+    for (int delta = lanes / 2; delta >= tile; delta /= 2) {
         sum += shift_down(sum, delta);
         if (moments) magnitude += shift_down(magnitude, delta);
     }
@@ -109,18 +111,27 @@ class _ColumnIndex:
         buckets = groups * ncols
         # Even the largest allowed position fits in int32. If most columns
         # are empty, store boundaries for occupied columns only.
-        index_bytes = 8 * nnz + 4 * (min(nnz, buckets) + 1)
-        if index_bytes > _INDEX_BYTES or buckets.bit_length() + row_bits + pos_bits > 64:
-            return None
-        return cls(X, row_bits, pos_bits, groups)
+        boundaries = 4 * (min(nnz, buckets) + 1)
+        compact = 8 * nnz + boundaries > _INDEX_BYTES or buckets.bit_length() + row_bits + pos_bits > 64
+        if compact:
+            # The column occupies the high 32 bits until we build starts.
+            # Keep just the row and its local offset, using indptr on reads.
+            if nnz < ncols or 4 * (nnz + ncols + 1) > _INDEX_BYTES:
+                return None
+            groups = 1
+            row_bits = (nrows - 1).bit_length()
+            pos_bits = 32 - row_bits
+            if pos_bits < 0 or int(cp.diff(X.indptr).max()) > 1 << pos_bits:
+                return None
+        return cls(X, row_bits, pos_bits, groups, compact=compact)
 
-    def __init__(self, X, row_bits, pos_bits, groups):
+    def __init__(self, X, row_bits, pos_bits, groups, *, compact):
         nrows, ncols = X.shape
         self.groups = groups
         self.row_bits = row_bits
         self.pos_bits = pos_bits
         self.keys = cp.empty(X.nnz, dtype=cp.uint64)
-        _pack(X.indptr, X.indices, self.row_bits, self.pos_bits, ncols, self.keys, size=nrows * 32)
+        _pack(X.indptr, X.indices, self.row_bits, self.pos_bits, ncols, compact, self.keys, size=nrows * 32)
         self.keys.sort()
         shift = cp.uint64(self.row_bits + self.pos_bits)
         self.sparse = X.nnz < ncols  # Always a single row group.
@@ -132,8 +143,11 @@ class _ColumnIndex:
         else:
             edges = cp.arange(ncols * groups + 1, dtype=cp.uint64) << shift
             self.starts = cp.searchsorted(self.keys, edges).astype(cp.int32)
+            if compact:
+                del edges
+                self.keys = self.keys.astype(cp.uint32)
 
-    def product(self, data, rhs, out, *, moments):
+    def product(self, X, rhs, out, *, moments):
         width = 1 if moments else out.shape[1]
         # On smaller feature panels, use more warps to split long columns.
         ncols = out.shape[0]
@@ -151,21 +165,25 @@ class _ColumnIndex:
         if self.sparse:
             out.fill(0)
             slots = self.starts.size - 1
+        # A full warp wastes most lanes on very short columns.
+        lanes = 4 if width == 1 and self.keys.size <= 16 * slots else 32
         _product(
             self.keys,
             self.starts,
-            data,
+            X.indptr,
+            X.data,
             rhs,
             self.row_bits,
             self.pos_bits,
             self.sparse,
             width,
             tile,
+            lanes,
             moments,
             ncols,
             1 if split else self.groups,
             parts,
-            size=(self.groups if split else 1) * slots * ((width + tile - 1) // tile) * 32,
+            size=(self.groups if split else 1) * slots * ((width + tile - 1) // tile) * lanes,
         )
         if split:
             parts.sum(axis=0, dtype=dtype, out=out)
