@@ -19,11 +19,12 @@ def _ignore_oom():
     """Skip optional workspace when either the memory pool or cudaMalloc runs out."""
     try:
         yield
-    except MemoryError:
-        pass
-    except cp.cuda.runtime.CUDARuntimeError as error:
-        if error.status != 2:  # cudaErrorMemoryAllocation
+    except (MemoryError, cp.cuda.runtime.CUDARuntimeError) as error:
+        if isinstance(error, cp.cuda.runtime.CUDARuntimeError) and error.status != 2:  # cudaErrorMemoryAllocation
             raise
+        # Older CPython versions can keep the generator's traceback in a
+        # cycle with contextlib.__exit__. Release GPU buffers before retrying.
+        error.__traceback__ = None
 
 
 @dataclass
