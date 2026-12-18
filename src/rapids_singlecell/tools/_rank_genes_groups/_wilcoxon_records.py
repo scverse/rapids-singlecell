@@ -333,7 +333,8 @@ def _record_stats(arrays, rg):
         grp, sizes = arrays[3][: len(rg.group_sizes)], rg.group_sizes[:, None]
         stats["pts"] = grp / sizes
         if rg.ireference is None:
-            stats["pts_rest"] = (arrays[3].sum(axis=0) - grp) / (rg.n_obs - sizes)
+            with np.errstate(invalid="ignore"):
+                stats["pts_rest"] = (arrays[3].sum(axis=0) - grp) / (rg.n_obs - sizes)
     return stats
 
 
