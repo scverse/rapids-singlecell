@@ -473,7 +473,7 @@ def test_rank_columns_mixed_host_records():
 def test_rank_window_release(monkeypatch):
     pf, rf = [], []
     cli = SimpleNamespace(
-        nthreads=lambda: {"w0": 1, "w1": 1},
+        scheduler_info=lambda **kw: {"workers": {w: {"status": "running"} for w in ("w0", "w1")}},
         compute=lambda ts: [pf.append(f := Mock(status="finished")) or f for _ in ts],
         submit=lambda *_a, **_k: rf.append(f := Mock(status="pending")) or f,
         gather=lambda _f: (_ for _ in ()).throw(MemoryError("window OOM")),
@@ -516,6 +516,24 @@ def test_wilcoxon_coo_blocks_under_compressed_meta(client, kind):
     kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
     with dask.config.set({"array.chunk-size": 2 * len(values) * 12}):
         actual = rsc.tl.rank_genes_groups(AnnData(x, obs=obs), "group", **kw)
+    _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(matrix, obs=obs), "group", **kw))
+
+
+def test_wilcoxon_sample_coo_block(dist_client, monkeypatch):
+    # The first CSC block exceeds the budget before packing reaches the
+    # middle row block. That COO block is sampled to size the retry.
+    values = np.random.default_rng(42).integers(1, 5, (96, 6)).astype(np.float32)
+    obs = {"group": pd.Categorical(["a", "b"] * 48)}
+    matrix = cpsp.csc_matrix(cp.asarray(values))
+    x = da.from_array(matrix, chunks=(32, -1))
+    x = x.map_blocks(lambda b, block_id=None: b.tocoo() if block_id[0] == 1 else b, meta=x._meta)
+    sample = Mock(wraps=_wd._sample_gene_sizes)
+    monkeypatch.setattr(_wd, "_sample_gene_sizes", sample)
+    cfg = {"rapids-singlecell.wilcoxon.batch-size": 256, "rapids-singlecell.wilcoxon.host-batch-size": 0}
+    kw = dict(method="wilcoxon", use="X", out=True, pts=True, **U_OPTS)
+    with dask.config.set(cfg), pytest.warns(UserWarning, match="windowed"):
+        actual = rsc.tl.rank_genes_groups(AnnData(x, obs=obs), "group", **kw)
+    sample.assert_called_once()
     _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(matrix, obs=obs), "group", **kw))
 
 
@@ -650,13 +668,16 @@ def test_wilcoxon_replicated_blocks(monkeypatch):
             assert all(owner in locations[part.key] for part in parts)
 
 
-def test_wilcoxon_host_split_nondefault_client(monkeypatch):
-    """The fifth row block overflows the right half while the left still fits."""
+@pytest.mark.parametrize("dense_left", [False, True])
+def test_wilcoxon_host_split_nondefault_client(monkeypatch, dense_left):
+    """Keep the first half even if already submitted rows exceed the initial reservation."""
     values = np.random.default_rng(11).integers(1, 6, size=(96, 12)).astype(np.float32)
-    # Each worker receives 136 left and 232 right bytes per row block.
-    # Seven blocks are submitted before switching to the left half alone.
-    values[:, [2, 5]] = 0
-    values[::3, [1, 4]] = 0
+    # Each worker receives 232 bytes per dense half. Row five exceeds the
+    # initial reservation, but all eight left halves fit the full budget.
+    if not dense_left:
+        values[:, [2, 5]] = 0
+        values[::3, [1, 4]] = 0
+    budget = 8 * 232 if dense_left else 2100
     obs = {"group": pd.Categorical(["a", "b", "c"] * 32)}
     kw = {"method": "wilcoxon", "use": "X", "out": True}
     with (
@@ -668,7 +689,7 @@ def test_wilcoxon_host_split_nondefault_client(monkeypatch):
             dashboard_address=None,
             set_as_default=False,
         ) as client,
-        dask.config.set({"scheduler": client, "rapids-singlecell.wilcoxon.host-batch-size": 2100}),
+        dask.config.set({"scheduler": client, "rapids-singlecell.wilcoxon.host-batch-size": budget}),
     ):
         project = Mock(wraps=_wd._project_window)
         monkeypatch.setattr(_wd, "_project_window", project)
@@ -739,6 +760,40 @@ def test_wilcoxon_distributed_many_passes(dist_client, monkeypatch):
         pytest.raises(RuntimeError, match="stop after warning"),
     ):
         rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", use="X", out=True)
+
+
+@pytest.mark.parametrize("path", ["genes", "window", "pack", "rank"])
+def test_wilcoxon_retiring_worker(monkeypatch, path):
+    """A retiring worker remains registered but cannot accept new pinned jobs."""
+
+    def retire(worker, dask_scheduler):
+        dask_scheduler.handle_worker_status_change("closing_gracefully", worker, stimulus_id="retire-test")
+
+    with Client(
+        n_workers=2, threads_per_worker=1, processes=False, memory_limit=None, dashboard_address=None
+    ) as client:
+        values = cp.asarray(
+            np.random.default_rng(42).integers(0, 5, (96, 16)), dtype=cp.float64 if path == "window" else cp.float32
+        )
+        obs = {"group": pd.Categorical(["a", "b", "c"] * 32)}
+        x = da.from_array(values, chunks=(-1, 4) if path == "genes" else (12, -1))
+        target = "_project_window" if path == "rank" else "_share_array_data"
+        original = getattr(_wd, target)
+        worker = next(iter(client.nthreads()))
+
+        def start_retirement(*args, **kwargs):
+            result = original(*args, **kwargs)
+            client.run_on_scheduler(retire, worker)
+            monkeypatch.setattr(_wd, target, original)
+            return result
+
+        monkeypatch.setattr(_wd, "_WORKER_POLL_SECONDS", 0.05)
+        monkeypatch.setattr(_wd, target, start_retirement)
+        kw = dict(method="wilcoxon", use="X", out=True, pts=True, **U_OPTS)
+        with dask.config.set({"array.chunk-size": 4 * len(values) * values.itemsize}):
+            actual = rsc.tl.rank_genes_groups(AnnData(x, obs=obs), "group", **kw)
+        assert client.scheduler_info(n_workers=-1)["workers"][worker]["status"] == "closing_gracefully"
+        _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(values, obs=obs), "group", **kw))
 
 
 def test_wilcoxon_idle_worker_retirement(monkeypatch):

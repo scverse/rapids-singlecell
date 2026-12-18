@@ -64,11 +64,44 @@ def test_wilcoxon_empty_selection_vs_rest(client, lazy, masked):
 
 
 @pytest.mark.parametrize("method", ["t-test", "t-test_overestim_var", "wilcoxon_binned"])
-def test_rank_genes_rejects_tiled_csc(client, method):
+@pytest.mark.parametrize("lazy", [False, True])
+def test_rank_empty_mask_reference_only(client, method, lazy):
+    values = np.ones((80, 5), np.float32)
+    x = da.from_array(values, chunks=(40, -1)) if lazy else values
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
+    kw = {"method": method, "groups": ["b"], "reference": "b", "pts": True, "out": True}
+    full = rsc.tl.rank_genes_groups(adata, "group", **kw)
+    empty = rsc.tl.rank_genes_groups(adata, "group", mask=np.zeros(5, bool), **kw)
+    assert full.keys() == empty.keys()
+    pd.testing.assert_frame_equal(empty["pts"], full["pts"].iloc[:0])
+
+
+@pytest.mark.parametrize(
+    ("method", "lazy"),
+    [("t-test", False), ("wilcoxon_binned", False), ("wilcoxon", False), ("wilcoxon", True)],
+)
+def test_rank_empty_validates_devices(client, method, lazy):
+    values = np.ones((80, 5), np.float32)
+    x = da.from_array(values, chunks=(40, -1)) if lazy else values
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
+    with pytest.raises(ValueError, match="Invalid GPU device"):
+        rsc.tl.rank_genes_groups(adata, "group", method=method, mask=np.zeros(5, bool), multi_gpu=[-1])
+
+
+def test_wilcoxon_empty_validates_sparse_dtype(client):
+    x = sparse.csr_matrix((80, 5), dtype=np.complex64)
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
+    with pytest.raises(TypeError, match="complex sparse"):
+        rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", mask=np.zeros(5, bool))
+
+
+@pytest.mark.parametrize("method", ["t-test", "t-test_overestim_var", "wilcoxon_binned"])
+@pytest.mark.parametrize("mask", [None, np.zeros(6, bool)])
+def test_rank_genes_rejects_tiled_csc(client, method, mask):
     adata = AnnData(da.from_array(sparse.eye(6, format="csc"), chunks=(3, 2)))
     adata.obs["group"] = ["a", "b"] * 3
     with pytest.raises(ValueError, match="chunked only along variables"):
-        rsc.tl.rank_genes_groups(adata, "group", method=method)
+        rsc.tl.rank_genes_groups(adata, "group", method=method, mask=mask)
 
 
 @pytest.mark.parametrize(("method", "cap"), [("t-test", 256 << 10), ("wilcoxon_binned", 4 << 20)])

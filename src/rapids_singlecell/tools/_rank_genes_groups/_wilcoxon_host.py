@@ -328,6 +328,8 @@ def _run_sharded_wilcoxon(
     else:
         device_ids = parse_device_ids(multi_gpu=multi_gpu)
         device_ids.sort(key=lambda device_id: device_id != source_device)
+    if n_total_genes == 0 or rg.groups_order.size == 0:
+        return None
     ranges = _split_gene_ranges(X, n_devices=len(device_ids))
     device_ids = device_ids[: len(ranges)]
     ovo_host_context = _build_ovo_host_context(shard_rg) if rg.ireference is not None else None

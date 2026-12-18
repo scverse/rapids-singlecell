@@ -307,33 +307,13 @@ class _RankGenes:
         """Compute statistics for all groups."""
         self.mean_in_log_space = mean_in_log_space
         n_genes = self.X.shape[1]
-        if method != "logreg" and (n_genes == 0 or self.groups_order.size == 0):
-            # Keep the public fields for an empty selection without sending
-            # zero-sized buffers to the aggregation or ranking kernels.
-            groups = np.asarray([i for i in range(len(self.groups_order)) if i != self.ireference], dtype=np.intp)
-            shape = (groups.size, n_genes)
-            self.stats_arrays = {
-                "group_indices": groups,
-                "group_names": self.groups_order[groups].astype(str),
-                "var_names": np.asarray(self.var_names),
-                "gene_indices": np.empty(shape, dtype=np.intp),
-                "scores": np.empty(shape, dtype=np.float64 if return_u_values else np.float32),
-                "pvals": np.empty(shape),
-                "pvals_adj": np.empty(shape),
-                "logfoldchanges": np.empty(shape, dtype=np.float32),
-            }
-            if self.comp_pts and (groups.size or self.ireference is None):
-                self.pts = np.empty((len(self.groups_order), n_genes))
-                if self.ireference is None:
-                    self.pts_rest = np.empty_like(self.pts)
-            return
-
+        empty = method != "logreg" and (n_genes == 0 or self.groups_order.size == 0)
         # Devices for the host-streaming t-test / binned shards.
         self._multi_gpu = multi_gpu
         # Exact Wilcoxon ranks zeros as one tie block between negative and
         # positive values, so only the binned histograms need the sign check.
         self._sparse_negative_fallback = False
-        if method in {"wilcoxon", "wilcoxon_binned"}:
+        if not empty and method in {"wilcoxon", "wilcoxon_binned"}:
             # Fast paths rank each stored coordinate once, so they must see
             # scanpy's summed duplicate view even when no sign scan is needed.
             with _data_device(self.X):
@@ -351,9 +331,7 @@ class _RankGenes:
             n_genes_user = n_genes
 
         wilcoxon_result = None
-        if method in {"t-test", "t-test_overestim_var"}:
-            test_results = self.t_test(method)
-        elif method == "wilcoxon":
+        if method == "wilcoxon":
             from ._wilcoxon import wilcoxon
 
             self._score_dtype = np.dtype(np.float64 if return_u_values else np.float32)
@@ -365,6 +343,16 @@ class _RankGenes:
                 return_u_values=return_u_values,
             )
             test_results = []
+        elif empty:
+            # Host t-tests and binned Wilcoxon normally validate devices
+            # when they start streaming. No stream is needed here.
+            if isinstance(self.X, np.ndarray) or sp.issparse(self.X):
+                from rapids_singlecell._utils._multi_gpu import resolve_stream_devices
+
+                resolve_stream_devices(multi_gpu=multi_gpu)
+            test_results = []
+        elif method in {"t-test", "t-test_overestim_var"}:
+            test_results = self.t_test(method)
         elif method == "wilcoxon_binned":
             test_results = self.wilcoxon_binned(
                 tie_correct=tie_correct,
@@ -376,6 +364,28 @@ class _RankGenes:
             test_results = self.logreg(**kwds)
         else:
             assert_never(method)
+
+        if empty:
+            # Keep the public fields for an empty selection without sending
+            # zero-sized buffers to the aggregation or ranking kernels.
+            groups = np.asarray([i for i in range(len(self.groups_order)) if i != self.ireference], dtype=np.intp)
+            shape = (groups.size, n_genes)
+            self.stats_arrays = {
+                "group_indices": groups,
+                "group_names": self.groups_order[groups].astype(str),
+                "var_names": np.asarray(self.var_names),
+                "gene_indices": np.empty(shape, dtype=np.intp),
+                "scores": np.empty(shape, dtype=np.float64 if return_u_values else np.float32),
+                "pvals": np.empty(shape),
+                "pvals_adj": np.empty(shape),
+                "logfoldchanges": np.empty(shape, dtype=np.float32),
+            }
+            # Only exact Wilcoxon skips the reference when it has no test group.
+            if self.comp_pts and (method != "wilcoxon" or groups.size or self.ireference is None):
+                self.pts = np.empty((len(self.groups_order), n_genes))
+                if self.ireference is None:
+                    self.pts_rest = np.empty_like(self.pts)
+            return
 
         if not test_results and wilcoxon_result is None:
             self.stats_arrays = {
