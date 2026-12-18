@@ -116,7 +116,7 @@ void def_sum_count_dense(nb::module_& m) {
 }
 
 template <typename T, typename IdxT, typename Device>
-void def_sum_count_sparse(nb::module_& m) {
+void def_sparse_ligrec(nb::module_& m) {
     m.def(
         "sum_count_sparse",
         [](gpu_array_c<const IdxT, Device> indptr,
@@ -134,6 +134,20 @@ void def_sum_count_sparse(nb::module_& m) {
         "indptr"_a.noconvert(), "index"_a.noconvert(), "data"_a.noconvert(),
         nb::kw_only(), "clusters"_a.noconvert(), "sum"_a.noconvert(),
         "count"_a.noconvert(), "rows"_a, "ncls"_a, "stream"_a = 0);
+
+    m.def(
+        "mean_sparse",
+        [](gpu_array_c<const IdxT, Device> indptr,
+           gpu_array_c<const IdxT, Device> index,
+           gpu_array_c<const T, Device> data,
+           gpu_array_c<const int, Device> clusters, gpu_array_c<T, Device> g,
+           int rows, int ncls, std::uintptr_t stream) {
+            reduce_clusters<false>(indptr, index, data, clusters, g, nullptr,
+                                   rows, ncls, stream);
+        },
+        "indptr"_a.noconvert(), "index"_a.noconvert(), "data"_a.noconvert(),
+        nb::kw_only(), "clusters"_a.noconvert(), "g"_a.noconvert(), "rows"_a,
+        "ncls"_a, "stream"_a = 0);
 }
 
 template <typename T, typename Device>
@@ -147,23 +161,6 @@ void def_mean_dense(nb::module_& m) {
                                  cols, ncls, (cudaStream_t)stream);
         },
         "data"_a, nb::kw_only(), "clusters"_a, "g"_a, "rows"_a, "cols"_a,
-        "ncls"_a, "stream"_a = 0);
-}
-
-template <typename T, typename IdxT, typename Device>
-void def_mean_sparse(nb::module_& m) {
-    m.def(
-        "mean_sparse",
-        [](gpu_array_c<const IdxT, Device> indptr,
-           gpu_array_c<const IdxT, Device> index,
-           gpu_array_c<const T, Device> data,
-           gpu_array_c<const int, Device> clusters, gpu_array_c<T, Device> g,
-           int rows, int ncls, std::uintptr_t stream) {
-            reduce_clusters<false>(indptr, index, data, clusters, g, nullptr,
-                                   rows, ncls, stream);
-        },
-        "indptr"_a.noconvert(), "index"_a.noconvert(), "data"_a.noconvert(),
-        nb::kw_only(), "clusters"_a.noconvert(), "g"_a.noconvert(), "rows"_a,
         "ncls"_a, "stream"_a = 0);
 }
 
@@ -222,18 +219,13 @@ void register_bindings(nb::module_& m) {
     def_sum_count_dense<float, Device>(m);
     def_sum_count_dense<double, Device>(m);
 
-    def_sum_count_sparse<float, int, Device>(m);
-    def_sum_count_sparse<float, long long, Device>(m);
-    def_sum_count_sparse<double, int, Device>(m);
-    def_sum_count_sparse<double, long long, Device>(m);
+    def_sparse_ligrec<float, int, Device>(m);
+    def_sparse_ligrec<float, long long, Device>(m);
+    def_sparse_ligrec<double, int, Device>(m);
+    def_sparse_ligrec<double, long long, Device>(m);
 
     def_mean_dense<float, Device>(m);
     def_mean_dense<double, Device>(m);
-
-    def_mean_sparse<float, int, Device>(m);
-    def_mean_sparse<float, long long, Device>(m);
-    def_mean_sparse<double, int, Device>(m);
-    def_mean_sparse<double, long long, Device>(m);
 
     def_elementwise_diff<float, Device>(m);
     def_elementwise_diff<double, Device>(m);

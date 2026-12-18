@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <type_traits>
 
 #include "nb_types.h"
 #include "rmm_scratch.h"
@@ -17,6 +18,9 @@ struct MinorRows {
     const int* groups = nullptr;
     const bool* mask = nullptr;
     int count = 1;
+    __device__ int group(int row) const {
+        return mask && !mask[row] ? -1 : groups ? groups[row] : 0;
+    }
 };
 
 // Divide long rows among warps without changing any input positions.
@@ -64,10 +68,8 @@ __global__ void minor_keys_kernel(const IdxT* indptr, const IdxT* indices,
             }
             if (begin < 0 || begin >= end || end > nnz || end <= start)
                 continue;
-            const int group = labels.groups ? labels.groups[row] : 0;
-            if (group < 0 || group >= labels.count ||
-                (labels.mask && !labels.mask[row]))
-                continue;
+            const int group = labels.group(row);
+            if (group < 0 || group >= labels.count) continue;
             const Key base = Key(group) * cols;
             for (long long p = max(begin, start) + tid % 32; p < min(end, stop);
                  p += 32) {
@@ -100,40 +102,33 @@ __global__ void minor_runs_kernel(const Key* keys, const int* order, int n,
     // Sparse groups often have a single value. Handle short runs in
     // parallel without serializing up to 32 warp reductions.
     const bool short_run = first && (i + 8 >= n || keys[i + 8] != k);
-    if (short_run) {
+    const auto reduce = [&](Key key, int start, auto lanes) {
+        constexpr int stride = decltype(lanes)::value;
         double sum = 0., sq = 0.;
         int count = 0;
-        for (int p = i; p < n && keys[p] == k; ++p) {
-            const double v = op.value(offset + order[p], int(k % cols));
-            sum += minor_summand(op, v);
-            if constexpr (Op::squares) sq += __dmul_rn(v, v);
-            if constexpr (Op::counts) count += op.count(v);
-        }
-        op.finish(k, sum, sq, count);
-    }
-    unsigned heads = __ballot_sync(0xffffffff, first && !short_run);
-    while (heads) {
-        int head = __ffs(heads) - 1;
-        heads &= heads - 1;
-        const Key key = __shfl_sync(0xffffffff, k, head);
-        int start = i - lane + head;
-        double sum = 0., sq = 0.;
-        int count = 0;
-        for (int p = start + lane; p < n && keys[p] == key; p += 32) {
+        for (int p = start; p < n && keys[p] == key; p += stride) {
             const double v = op.value(offset + order[p], int(key % cols));
             sum += minor_summand(op, v);
             if constexpr (Op::squares) sq += __dmul_rn(v, v);
             if constexpr (Op::counts) count += op.count(v);
         }
 #pragma unroll
-        for (int delta = 16; delta; delta >>= 1) {
+        for (int delta = stride / 2; delta; delta >>= 1) {
             sum += __shfl_down_sync(0xffffffff, sum, delta);
             if constexpr (Op::squares)
                 sq += __shfl_down_sync(0xffffffff, sq, delta);
             if constexpr (Op::counts)
                 count += __shfl_down_sync(0xffffffff, count, delta);
         }
-        if (lane == 0) op.finish(key, sum, sq, count);
+        if (stride == 1 || lane == 0) op.finish(key, sum, sq, count);
+    };
+    if (short_run) reduce(k, i, std::integral_constant<int, 1>{});
+    unsigned heads = __ballot_sync(0xffffffff, first && !short_run);
+    while (heads) {
+        const int head = __ffs(heads) - 1;
+        heads &= heads - 1;
+        reduce(__shfl_sync(0xffffffff, k, head), i + head,
+               std::integral_constant<int, 32>{});
     }
 }
 
@@ -156,6 +151,14 @@ struct MinorSync {
     void finish() {
         cuda_check(cudaStreamSynchronize(stream), "wait for sparse reduction");
         pending = false;
+    }
+    int read(const int* flag) {
+        int status;
+        cuda_check(cudaMemcpyAsync(&status, flag, sizeof(status),
+                                   cudaMemcpyDeviceToHost, stream),
+                   "read sparse reduction status");
+        finish();
+        return status;
     }
 };
 

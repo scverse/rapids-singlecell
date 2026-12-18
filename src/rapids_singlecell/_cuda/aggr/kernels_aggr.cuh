@@ -27,6 +27,14 @@ struct AggrOp {
     __device__ bool count(double v) const {
         return v != 0.;
     }
+    // Borrow an output for accumulation only if all its bits are zero.
+    __device__ bool occupied(size_t k) const {
+        PackedSum bits = 0;
+        if constexpr (MASK & AGGR_SUM) bits |= __double_as_longlong(out_sum[k]);
+        if constexpr (counts) bits |= __double_as_longlong(out_count[k]);
+        if constexpr (squares) bits |= __double_as_longlong(out_sqsum[k]);
+        return bits != 0;
+    }
     __device__ void finish(size_t k, double sum, double sq, int n) const {
         if constexpr (MASK & AGGR_SUM) out_sum[k] += sum;
         if constexpr (counts) out_count[k] += n;
@@ -138,19 +146,6 @@ __global__ void wide_aggr_kernel(const IdxT* ptr, const IdxT* idx,
         atomicExch(invalid + 1, 1);
 }
 
-static __global__ void finish_wide_squares(const float* normalization,
-                                           double* sums, double* squares,
-                                           size_t size, const int* invalid) {
-    const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (k >= size || invalid[0] || invalid[1]) return;
-    const double unit =
-        *normalization == 0.f ? 1. : __frcp_rn(*normalization) * 0x1p-27;
-    const PackedSum packed = __double_as_longlong(sums[k]);
-    const PackedSum low = __double_as_longlong(squares[k]);
-    sums[k] = double(packed & ((1ull << 48) - 1)) * unit;
-    squares[k] = wide_square(low, packed >> 48) * (unit * unit);
-}
-
 // Atomic double additions are order-independent if every partial sum is
 // exact. With <= 2^24 contributions, integers up to 2^14 and their squares
 // fit in 53 bits. Sums of multiples of 2^-25 with |x| <= 16 also fit.
@@ -169,14 +164,7 @@ __global__ void check_aggr_kernel(const IdxT* ptr, size_t rows,
         if (!(x >= -16 && x <= 16 && scaled == int(scaled))) bad |= 2;
     }
     if (i < rows && ptr[i] > ptr[i + 1]) bad = 3;
-    if (i < size) {
-        if constexpr (MASK & AGGR_SUM)
-            if (__double_as_longlong(op.out_sum[i]) != 0) bad = 3;
-        if constexpr (MASK & AGGR_SQSUM)
-            if (__double_as_longlong(op.out_sqsum[i]) != 0) bad = 3;
-        if constexpr (MASK & AGGR_COUNT)
-            if (__double_as_longlong(op.out_count[i]) != 0) bad = 3;
-    }
+    if (i < size && op.occupied(i)) bad = 3;
     const unsigned integer = __ballot_sync(0xffffffffu, bad & 1);
     const unsigned fixed = __ballot_sync(0xffffffffu, bad & 2);
     if (threadIdx.x % 32 == 0 && (integer || fixed))
@@ -210,19 +198,11 @@ AggrMode aggr_mode(const IdxT* ptr, size_t rows, AggrOp<T, MASK> op, size_t nnz,
     MinorSync guard{stream};
     cuda_check(cudaMemsetAsync(invalid, 0, words * sizeof(int), stream),
                "clear sparse range flag");
-    const auto read_status = [&]() {
-        int status;
-        cuda_check(cudaMemcpyAsync(&status, invalid, sizeof(int),
-                                   cudaMemcpyDeviceToHost, stream),
-                   "read sparse range flag");
-        guard.finish();
-        return status;
-    };
     if (grouped) {
         check_group_rows<<<strided_grid(rows * WARP, 256), 256, 0, stream>>>(
             ptr, idx, rows, nnz, labels, invalid);
         CUDA_CHECK_LAST_ERROR(check_group_rows);
-        if (!read_status()) return AggrMode::grouped;
+        if (!guard.read(invalid)) return AggrMode::grouped;
         // An unsorted row need not force an integer sum through a sort.
         if (!check_range) return AggrMode::general;
         guard.pending = true;
@@ -233,7 +213,7 @@ AggrMode aggr_mode(const IdxT* ptr, size_t rows, AggrOp<T, MASK> op, size_t nnz,
     check_aggr_kernel<<<strided_grid(std::max(nnz, initial), 256), 256, 0,
                         stream>>>(ptr, rows, op, nnz, initial, invalid);
     CUDA_CHECK_LAST_ERROR(check_aggr_kernel);
-    const int status = read_status();
+    const int status = guard.read(invalid);
     if (!(status & 1)) return AggrMode::exact;
     if (!(status & 2) && nnz <= (1u << 24)) return AggrMode::fixed;
     return AggrMode::general;
@@ -360,15 +340,6 @@ template <int MASK>
 constexpr int csc_planes =
     !!(MASK & AGGR_SUM) + !!(MASK & AGGR_COUNT) + !!(MASK & AGGR_SQSUM);
 
-template <int MASK>
-__device__ inline void add_csc_totals(double* sums, double* counts,
-                                      double* squares, size_t i, double s,
-                                      double c, double sq) {
-    if constexpr (MASK & AGGR_SUM) sums[i] += s;
-    if constexpr (MASK & AGGR_COUNT) counts[i] += c;
-    if constexpr (MASK & AGGR_SQSUM) squares[i] += sq;
-}
-
 // Pool adjacent genes to balance uneven column lengths. Each warp
 // keeps the end offsets of its 16 genes in its first 16 lanes.
 constexpr int CSC_SUM_TILE = 16;
@@ -455,19 +426,17 @@ __device__ __forceinline__ bool csc_sum_tile(const IdxT* ptr, const IdxT* index,
 // (slots == 0) use the output directly, with no scratch or extra passes.
 template <typename T, typename IdxT, int MASK>
 __global__ void csc_aggr_warp_kernel(const IdxT* indptr, const IdxT* index,
-                                     const T* data, double* out_sum,
-                                     double* out_count, double* out_sqsum,
-                                     const int* cats, const bool* mask,
-                                     size_t n_cells, size_t n_genes,
-                                     int n_groups, long long nnz, int slots,
-                                     int shift) {
+                                     AggrOp<T, MASK> op, const int* cats,
+                                     const bool* mask, size_t n_cells,
+                                     size_t n_genes, int n_groups,
+                                     long long nnz, int slots, int shift) {
     constexpr unsigned full = 0xffffffffu;
     const int lane = threadIdx.x % 32;
     extern __shared__ double csc_bins[];
     if constexpr (MASK == AGGR_SUM) {
         if (n_groups <= 32 &&
-            csc_sum_tile(indptr, index, data, cats, mask, int(n_cells),
-                         int(n_genes), n_groups, nnz, out_sum, csc_bins))
+            csc_sum_tile(indptr, index, op.data, cats, mask, int(n_cells),
+                         int(n_genes), n_groups, nnz, op.out_sum, csc_bins))
             return;
     }
     const int part = threadIdx.x / 32;
@@ -478,6 +447,7 @@ __global__ void csc_aggr_warp_kernel(const IdxT* indptr, const IdxT* index,
     double* sums = csc_bins + part * csc_planes<MASK> * slots;
     double* counts = sums + ((MASK & AGGR_SUM) ? slots : 0);
     double* squares = counts + ((MASK & AGGR_COUNT) ? slots : 0);
+    AggrOp<T, MASK> bins{op.data, sums, counts, squares};
     for (int i = lane; i < slots; i += 32) {
         if constexpr (MASK & AGGR_SUM) sums[i] = 0.;
         if constexpr (MASK & AGGR_COUNT) counts[i] = 0.;
@@ -491,14 +461,13 @@ __global__ void csc_aggr_warp_kernel(const IdxT* indptr, const IdxT* index,
         const size_t cell = p < end ? static_cast<size_t>(index[p]) : n_cells;
         const int group =
             cell < n_cells && (!mask || mask[cell]) ? cats[cell] : -1;
-        const double v = p < end ? static_cast<double>(data[p]) : 0.;
+        const double v = p < end ? static_cast<double>(op.data[p]) : 0.;
         const int key = group >= 0 && group < n_groups && v != 0.
                             ? (group << shift) + shard
                             : -1;
         if (shift == 5) {
             // Each lane owns its bins throughout the entire column.
-            if (key >= 0)
-                add_csc_totals<MASK>(sums, counts, squares, key, v, 1., v * v);
+            if (key >= 0) bins.finish(key, v, v * v, 1);
             continue;
         }
         const unsigned peers = __match_any_sync(full, key);
@@ -514,12 +483,11 @@ __global__ void csc_aggr_warp_kernel(const IdxT* indptr, const IdxT* index,
                 }
             }
             if (lane == __ffs(peers) - 1) {
-                const double c = __popc(peers);
+                const int c = __popc(peers);
                 if (slots)
-                    add_csc_totals<MASK>(sums, counts, squares, key, s, c, sq);
+                    bins.finish(key, s, sq, c);
                 else
-                    add_csc_totals<MASK>(out_sum, out_count, out_sqsum,
-                                         group * n_genes + gene, s, c, sq);
+                    op.finish(group * n_genes + gene, s, sq, c);
             }
         }
         // A different lane may own this bin in the next chunk.
@@ -541,11 +509,11 @@ __global__ void csc_aggr_warp_kernel(const IdxT* indptr, const IdxT* index,
         if (i < slots && shard == 0) {
             const size_t k = (i >> shift) * n_genes + gene;
             if constexpr (MASK & AGGR_SUM)
-                if (s) atomicAdd(out_sum + k, s);
+                if (s) atomicAdd(op.out_sum + k, s);
             if constexpr (MASK & AGGR_COUNT)
-                if (c) atomicAdd(out_count + k, c);
+                if (c) atomicAdd(op.out_count + k, c);
             if constexpr (MASK & AGGR_SQSUM)
-                if (sq) atomicAdd(out_sqsum + k, sq);
+                if (sq) atomicAdd(op.out_sqsum + k, sq);
         }
     }
 }

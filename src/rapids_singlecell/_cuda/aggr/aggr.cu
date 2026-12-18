@@ -14,77 +14,32 @@ using namespace nb::literals;
 constexpr int BLOCK_SIZE_SPARSE = 64;
 constexpr int BLOCK_SIZE_DENSE = 256;
 
-// Expand a runtime accumulator mask (1..7) into a compile-time MASK template
-// argument. Each kernel instantiation emits only the requested atomicAdds, so
-// inactive (null) output buffers are never written. Mask 0 means no output
-// buffer was provided, which is always a caller bug.
-#define AGGR_DISPATCH_MASK(active, LAUNCH)                                   \
-    switch (active) {                                                        \
-        case 1:                                                              \
-            LAUNCH(1);                                                       \
-            break;                                                           \
-        case 2:                                                              \
-            LAUNCH(2);                                                       \
-            break;                                                           \
-        case 3:                                                              \
-            LAUNCH(3);                                                       \
-            break;                                                           \
-        case 4:                                                              \
-            LAUNCH(4);                                                       \
-            break;                                                           \
-        case 5:                                                              \
-            LAUNCH(5);                                                       \
-            break;                                                           \
-        case 6:                                                              \
-            LAUNCH(6);                                                       \
-            break;                                                           \
-        case 7:                                                              \
-            LAUNCH(7);                                                       \
-            break;                                                           \
-        default:                                                             \
-            throw std::runtime_error(                                        \
-                "aggr: at least one of out_sum/out_count/out_sqsum must be " \
-                "provided");                                                 \
+// Each non-empty subset of the output planes selects one specialization.
+template <class Launch>
+void dispatch_aggr(double* sums, double* counts, double* squares,
+                   Launch launch) {
+    const int mask = (sums ? AGGR_SUM : 0) | (counts ? AGGR_COUNT : 0) |
+                     (squares ? AGGR_SQSUM : 0);
+    switch (mask) {
+        case 1:
+            return launch(std::integral_constant<int, 1>{});
+        case 2:
+            return launch(std::integral_constant<int, 2>{});
+        case 3:
+            return launch(std::integral_constant<int, 3>{});
+        case 4:
+            return launch(std::integral_constant<int, 4>{});
+        case 5:
+            return launch(std::integral_constant<int, 5>{});
+        case 6:
+            return launch(std::integral_constant<int, 6>{});
+        case 7:
+            return launch(std::integral_constant<int, 7>{});
+        default:
+            throw std::runtime_error(
+                "aggr: at least one of out_sum/out_count/out_sqsum must be "
+                "provided");
     }
-
-// Only borrow empty planes for exact accumulation. An additive caller may
-// supply existing values, in which case we leave them untouched.
-template <typename IdxT, int MASK>
-bool try_wide_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<float, MASK> op,
-                   int rows, int cols, long long nnz, MinorRows labels,
-                   bool& reset, cudaStream_t stream) {
-    MinorWorkspace<int> workspace(group_workspace, rows + 2 * labels.count + 4,
-                                  stream);
-    int* invalid = workspace.data;
-    int* cursor = invalid + 2;
-    int* offsets = cursor + labels.count;
-    int* order = offsets + labels.count + 1;
-    auto* scale = reinterpret_cast<float*>(order + rows);
-    int status[2];
-    nb::gil_scoped_release release;
-    MinorSync guard{stream};
-    const size_t size = size_t(cols) * labels.count;
-    cuda_check(cudaMemsetAsync(invalid, 0, 2 * sizeof(int), stream),
-               "clear group status");
-    if (!reset) {
-        check_aggr_kernel<<<strided_grid(size, 256), 256, 0, stream>>>(
-            ptr, 0, op, 0, size, invalid);
-        CUDA_CHECK_LAST_ERROR(check_aggr_kernel);
-    }
-    const auto groups =
-        group_rows(labels.groups, labels.mask, rows, labels.count, cursor,
-                   offsets, order, stream);
-    choose_moment_scale<<<1, 256, 0, stream>>>(op.data, nnz, scale, 4);
-    CUDA_CHECK_LAST_ERROR(choose_moment_scale);
-    wide_aggr_kernel<<<rows, BLOCK_SIZE_SPARSE, 0, stream>>>(
-        ptr, idx, op, labels.groups, groups, cols, nnz, invalid, scale);
-    CUDA_CHECK_LAST_ERROR(wide_aggr_kernel);
-    if constexpr (MASK & AGGR_SQSUM) {
-        finish_wide_squares<<<strided_grid(size, 256), 256, 0, stream>>>(
-            scale, op.out_sum, op.out_sqsum, size, invalid);
-        CUDA_CHECK_LAST_ERROR(finish_wide_squares);
-    }
-    return check_group_status(guard, reset, status, invalid);
 }
 
 // CSC has one contiguous segment per gene. CSR uses the grouped minor axis.
@@ -138,8 +93,9 @@ static inline void launch_sparse_aggr(
               size <= size_t(nnz) / 32) &&
             nnz >= 65536 && size <= (1u << 21) && size <= size_t(nnz) * 2) {
             if (reset) clear();
-            if (try_direct_aggr(indptr, index, op, int(n_cells), int(n_genes),
-                                nnz, labels, reset, stream))
+            if (try_direct_aggr<false>(indptr, index, op, int(n_cells),
+                                       int(n_genes), nnz, labels, reset,
+                                       stream))
                 return;
         }
     }
@@ -154,8 +110,8 @@ static inline void launch_sparse_aggr(
             (wide || high_occupancy) && size <= INT_MAX &&
             size <= size_t(nnz)) {
             if (reset) clear();
-            if (try_wide_aggr(indptr, index, op, (int)n_cells, (int)n_genes,
-                              nnz, labels, reset, stream))
+            if (try_direct_aggr<true>(indptr, index, op, int(n_cells),
+                                      int(n_genes), nnz, labels, reset, stream))
                 return;
         }
     }
@@ -209,10 +165,9 @@ static inline void launch_sparse_aggr(
                                 : slots;
         const size_t bytes =
             parts * csc_planes<MASK> * scratch * sizeof(double);
-        csc_aggr_warp_kernel<T, IdxT, MASK>
-            <<<strided_grid(n_genes, parts), parts * 32, bytes, stream>>>(
-                indptr, index, data, out_sum, out_count, out_sqsum, cats, mask,
-                n_cells, n_genes, n_groups, nnz, slots, shift);
+        csc_aggr_warp_kernel<<<strided_grid(n_genes, parts), parts * 32, bytes,
+                               stream>>>(indptr, index, op, cats, mask, n_cells,
+                                         n_genes, n_groups, nnz, slots, shift);
         CUDA_CHECK_LAST_ERROR(csc_aggr_warp_kernel);
     } else {
         minor_reduce<IdxT, true>(indptr, index, op, (int)n_cells, (int)n_genes,
@@ -281,8 +236,6 @@ void def_sparse_aggr(nb::module_& m) {
             double* ps = out_sum ? out_sum->data() : nullptr;
             double* pc = out_count ? out_count->data() : nullptr;
             double* pq = out_sqsum ? out_sqsum->data() : nullptr;
-            int active = (ps ? AGGR_SUM : 0) | (pc ? AGGR_COUNT : 0) |
-                         (pq ? AGGR_SQSUM : 0);
             nb_require(n_cells <= INT_MAX && n_genes <= INT_MAX,
                        "sparse_aggr: dimensions exceed INT_MAX");
             int n_groups = -1;
@@ -296,24 +249,15 @@ void def_sparse_aggr(nb::module_& m) {
                 nb_require(n_groups < 0 || g == n_groups,
                            "sparse_aggr: outputs must have the same shape");
                 n_groups = g;
+                // Resetting the output must leave the input matrix intact.
+                require_separate(**plane, indptr, index, data, cats);
+                if (mask) require_separate(**plane, *mask);
             }
-            // Initialization clears the outputs, and the grouped kernel
-            // relies on row labels and indices remaining immutable.
             const size_t bytes = size_t(n_groups) * n_genes * sizeof(double);
             nb_require(!minor_overlap(ps, bytes, pc, bytes) &&
                            !minor_overlap(ps, bytes, pq, bytes) &&
                            !minor_overlap(pc, bytes, pq, bytes),
                        "sparse_aggr: output planes must not overlap");
-            for (double* out : {ps, pc, pq}) {
-                if (!out) continue;
-                const auto aliases = [&](const auto& a) {
-                    return minor_overlap(out, bytes, a.data(), a.nbytes());
-                };
-                nb_require(
-                    !aliases(indptr) && !aliases(index) && !aliases(data) &&
-                        !aliases(cats) && (!mask || !aliases(*mask)),
-                    "sparse_aggr: input and output buffers must not overlap");
-            }
             require_csr_arrays("sparse_aggr", indptr, index, data);
             nb_require(indptr.size() == (is_csc ? n_genes : n_cells) + 1,
                        "sparse_aggr: inconsistent indptr length");
@@ -322,15 +266,13 @@ void def_sparse_aggr(nb::module_& m) {
                     (!mask || (mask->ndim() == 1 && mask->size() == n_cells)),
                 "sparse_aggr: cats and mask must have n_cells entries");
             if (n_groups == 0 || !n_genes) return;
-            if (owner && (stream == 0 || stream == uintptr_t(cudaStreamLegacy)))
-                owner->wait_for_producer();
-#define LAUNCH(M)                                                     \
-    launch_sparse_aggr<T, IdxT, M>(                                   \
-        is_csc, indptr.data(), index.data(), data.data(), ps, pc, pq, \
-        cats.data(), mask ? mask->data() : nullptr, n_cells, n_genes, \
-        n_groups, (long long)data.shape(0), reset, (cudaStream_t)stream)
-            AGGR_DISPATCH_MASK(active, LAUNCH);
-#undef LAUNCH
+            const auto s = sparse_stream(owner, stream);
+            dispatch_aggr(ps, pc, pq, [&](auto active) {
+                launch_sparse_aggr<T, IdxT, decltype(active)::value>(
+                    is_csc, indptr.data(), index.data(), data.data(), ps, pc,
+                    pq, cats.data(), mask ? mask->data() : nullptr, n_cells,
+                    n_genes, n_groups, (long long)data.shape(0), reset, s);
+            });
         },
         "indptr"_a.noconvert(), "index"_a.noconvert(), "data"_a.noconvert(),
         nb::kw_only(), "out_sum"_a.noconvert() = nb::none(),
@@ -354,15 +296,12 @@ void def_dense_aggr(nb::module_& m) {
             double* ps = out_sum ? out_sum->data() : nullptr;
             double* pc = out_count ? out_count->data() : nullptr;
             double* pq = out_sqsum ? out_sqsum->data() : nullptr;
-            int active = (ps ? AGGR_SUM : 0) | (pc ? AGGR_COUNT : 0) |
-                         (pq ? AGGR_SQSUM : 0);
             constexpr bool is_f = std::is_same_v<DataContig, nb::f_contig>;
-#define LAUNCH(M)                                                       \
-    launch_dense_aggr<T, M>(is_f, data.data(), ps, pc, pq, cats.data(), \
-                            mask.data(), n_cells, n_genes,              \
-                            (cudaStream_t)stream)
-            AGGR_DISPATCH_MASK(active, LAUNCH);
-#undef LAUNCH
+            dispatch_aggr(ps, pc, pq, [&](auto active) {
+                launch_dense_aggr<T, decltype(active)::value>(
+                    is_f, data.data(), ps, pc, pq, cats.data(), mask.data(),
+                    n_cells, n_genes, (cudaStream_t)stream);
+            });
         },
         "data"_a, nb::kw_only(), "out_sum"_a = nb::none(),
         "out_count"_a = nb::none(), "out_sqsum"_a = nb::none(), "cats"_a,

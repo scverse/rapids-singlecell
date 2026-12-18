@@ -27,8 +27,7 @@ __device__ void replay_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows,
         const int row = r + lane;
         bool active = lane == 0;
         if constexpr (Grouped)
-            active = row < rows && labels.groups[row] == group &&
-                     (!labels.mask || labels.mask[row]);
+            active = row < rows && labels.group(row) == group;
         for (unsigned members = __ballot_sync(full, active); members;
              members &= members - 1) {
             const int j = r + __ffs(members) - 1;
@@ -53,11 +52,6 @@ __device__ void replay_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows,
     }
     if (first + lane < cols) op.finish(group * cols + first + lane, sum, sq, n);
 }
-
-template <int N>
-struct TinyBatch {
-    static constexpr int value = N;
-};
 
 // Convert a small count without FP64 arithmetic in the inner loop.
 // Return a sentinel for non-integral or out-of-range values.
@@ -215,8 +209,7 @@ __device__ __forceinline__ bool tiny_pass(const IdxT* ptr, const IdxT* idx,
             const int row = tid + 1024 * j;
             const IdxT start = row < rows ? ptr[row] : 0,
                        end = row < rows ? ptr[row + 1] : 0;
-            const bool member = row < rows && labels.groups[row] == group &&
-                                (!labels.mask || labels.mask[row]);
+            const bool member = row < rows && labels.group(row) == group;
             if (start > end) retry = true;
             if (row < rows && !member) all = false;
             pairs[j] = member && start >= 0 && start < end && end <= nnz
@@ -241,12 +234,13 @@ __device__ __forceinline__ bool tiny_pass(const IdxT* ptr, const IdxT* idx,
             __syncthreads();
             for (int i = tid / 32; i < size; i += 32) {
                 const int2 seg = segments[i];
-                visit(TinyBatch<2>{}, seg.x + tid % 32, seg.y, 32);
+                visit(std::integral_constant<int, 2>{}, seg.x + tid % 32, seg.y,
+                      32);
             }
         }
     } else
         __syncthreads();
-    if (flat) visit(TinyBatch<8>{}, tid, nnz, 1024);
+    if (flat) visit(std::integral_constant<int, 8>{}, tid, nnz, 1024);
 
     if (__syncthreads_or(retry)) {
         if constexpr (Fast || Integer) return false;
@@ -321,17 +315,11 @@ void launch_tiny_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows,
                        int cols, int nnz, MinorRows labels,
                        cudaStream_t stream) {
     constexpr int width = Grouped ? 512 : TINY_FLAT_COLS;
-    if constexpr (Grouped) {
-        if (labels.count <= 2) {
-            dim3 grid((cols + 31) / 32, labels.count);
-            tiny_minor_kernel<true, 32><<<grid, 1024, 0, stream>>>(
-                ptr, idx, op, rows, cols, nnz, labels);
-            CUDA_CHECK_LAST_ERROR(tiny_minor_kernel);
-            return;
-        }
-    }
-    dim3 grid((cols + width - 1) / width, labels.count);
-    tiny_minor_kernel<Grouped, width>
-        <<<grid, 1024, 0, stream>>>(ptr, idx, op, rows, cols, nnz, labels);
+    const bool narrow = Grouped && labels.count <= 2;
+    const int tile = narrow ? 32 : width;
+    dim3 grid((cols + tile - 1) / tile, labels.count);
+    const auto kernel = narrow ? tiny_minor_kernel<Grouped, 32, IdxT, Op>
+                               : tiny_minor_kernel<Grouped, width, IdxT, Op>;
+    kernel<<<grid, 1024, 0, stream>>>(ptr, idx, op, rows, cols, nnz, labels);
     CUDA_CHECK_LAST_ERROR(tiny_minor_kernel);
 }

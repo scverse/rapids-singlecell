@@ -12,7 +12,7 @@ __device__ inline bool minor_fraction(double v, PackedSum* remainder,
     PackedSum bits;
     if (shift < 12) {
         whole = 0;
-        bits = ((raw & ((1ull << 52) - 1)) | (1ull << 52)) << shift;
+        bits = moment_low<3>(v);
     } else {
         whole = unsigned(v) & ~511u;
         const double scaled = (v - whole) * 0x1p55;
@@ -47,17 +47,13 @@ struct PackedMinor {
         base = size_t(group) * cols + lo;
     }
     static constexpr bool extra = Op::squares && Op::counts;
-    static constexpr size_t bytes_per_col = (extra ? 3 : 2) * sizeof(unsigned);
+    static constexpr int planes = extra ? 3 : 2;
+    static constexpr size_t bytes_per_col = planes * sizeof(unsigned);
     __device__ void reject() const {
         // Out-of-range inputs can invalidate every lane. One
         // signal per active warp avoids hammering the same global word.
         const unsigned lanes = __activemask();
         if (threadIdx.x % 32 == __ffs(lanes) - 1) atomicExch(invalid, 1);
-    }
-    __device__ void zero_col(char* pad, int i, int) const {
-        auto* p = reinterpret_cast<unsigned*>(pad);
-        p[i] = p[tile_size + i] = 0;
-        if constexpr (extra) p[2 * tile_size + i] = 0;
     }
     __device__ bool convert(long long q, int col, size_t key, unsigned& value,
                             unsigned& high, bool& nonzero) const {
@@ -139,26 +135,22 @@ struct PackedMinor {
         }
     }
 };
+// Round the combined signed whole and 55 fractional bits once. Rounding
+// either part separately can lose the bit that breaks a tie.
+__device__ inline double minor_total(long long whole, PackedSum fraction) {
+    if (!fraction) return double(whole);
+    const PackedSum low = (PackedSum(whole) << 55) + fraction;
+    const long long high = (whole >> 9) + (low < fraction);
+    return (high < 0 ? -wide_square(-low, -high - (low != 0))
+                     : wide_square(low, high)) *
+           0x1p-55;
+}
+
 template <typename Op>
 __device__ void finish_minor(Op op, size_t i, long long whole, unsigned high,
                              unsigned count, PackedSum low, PackedSum frac) {
-    // Combine the signed whole and the 55 fractional bits before
-    // rounding. Converting either limb first can lose the tie breaker.
-    double sum = double(whole);
-    if (low) {
-        const PackedSum bits = (PackedSum(whole) << 55) + low;
-        const long long hi = (whole >> 9) + (bits < low);
-        sum = (hi < 0 ? -wide_square(-bits, -hi - (bits != 0))
-                      : wide_square(bits, hi)) *
-              0x1p-55;
-    }
-    double sq = 0.;
-    if constexpr (Op::squares) {
-        // Combine the whole and fractional words before rounding. Rounding
-        // the fractional part first can erase a bit that breaks a tie.
-        const PackedSum bits = (PackedSum(high) << 55) + frac;
-        sq = wide_square(bits, (high >> 9) + (bits < frac)) * 0x1p-55;
-    }
+    const double sum = minor_total(whole, low);
+    const double sq = Op::squares ? minor_total(high, frac) : 0.;
     if (sum || sq || count) op.finish(i, sum, sq, count);
 }
 

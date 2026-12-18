@@ -163,10 +163,5 @@ bool try_fixed_nanmean(const IdxT* idx, NanMeanOp<T> op, int cols,
     finish_nanmean<<<strided_grid(cols, 256), 256, 0, stream>>>(
         op, cols, sums, nans, carries, invalid);
     CUDA_CHECK_LAST_ERROR(finish_nanmean);
-    int status;
-    cuda_check(cudaMemcpyAsync(&status, invalid, sizeof(int),
-                               cudaMemcpyDeviceToHost, stream),
-               "read NaN sum status");
-    guard.finish();
-    return status == 0;
+    return guard.read(invalid) == 0;
 }

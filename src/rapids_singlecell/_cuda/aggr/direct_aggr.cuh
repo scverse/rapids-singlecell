@@ -116,10 +116,12 @@ __global__ void compact_moments_kernel(const IdxT* ptr, const IdxT* idx,
         atomicExch(invalid + 1, 1);
 }
 
-template <typename T, int MASK>
-__global__ void finish_compact_moments(AggrOp<T, MASK> op, int size,
-                                       const int* invalid, int* status,
-                                       const float* scale) {
+// The final pass publishes the status even on failure. Only successful
+// reductions may replace the borrowed output words with rounded totals.
+template <bool Wide, typename T, int MASK>
+__global__ void finish_direct_aggr(AggrOp<T, MASK> op, int size,
+                                   const int* invalid, int* status,
+                                   const float* scale) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k == 0 && status) {
         status[0] = invalid[0];
@@ -128,27 +130,39 @@ __global__ void finish_compact_moments(AggrOp<T, MASK> op, int size,
     const auto active = __ballot_sync(0xffffffffu, k < size);
     if (k >= size || invalid[0] || invalid[1]) return;
     PackedSum a = __double_as_longlong(op.out_sum[k]);
-    if (*scale == 0.f) {
+    // All scales are powers of two. Undo the scaling exactly after rounding.
+    const double unit = *scale == 0.f ? 1. : __frcp_rn(*scale);
+    if constexpr (MASK == AGGR_SUM) {
+        const auto high =
+            reinterpret_cast<const unsigned char*>(invalid + 2)[k];
+        if (high || a) op.out_sum[k] = wide_square(a, high) * (unit * 0x1p-55);
+        return;
+    }
+    if (!Wide && *scale == 0.f) {
         const unsigned n = a & 4095;
         if constexpr (MASK & AGGR_COUNT) op.out_count[k] = n;
         op.out_sum[k] = int((a >> 12) & ((1u << 22) - 1)) - 511 * int(n);
         op.out_sqsum[k] = a >> 34;
         return;
     }
-    // All scales are powers of two. Undo the scaling exactly after rounding.
-    const double unit = __frcp_rn(*scale);
-    const double sq_unit = unit * unit;
-    // Exchange one word per lane to restore the requested output planes.
     PackedSum b = __double_as_longlong(op.out_sqsum[k]);
-    const PackedSum swap =
-        __shfl_xor_sync(active, (k & 1) ? a : b, (k | 1) < size ? 1 : 0);
-    if (k & 1)
-        a = swap;
-    else
-        b = swap;
-    if constexpr (sizeof(T) == sizeof(float) && !(MASK & AGGR_COUNT)) {
-        op.out_sum[k] = double(a & ((1ull << 48) - 1)) * (unit * 0x1p-26);
-        op.out_sqsum[k] = wide_square(b, a >> 48) * (sq_unit * 0x1p-52);
+    if constexpr (!Wide) {
+        // Undo the pairing of adjacent bins in compact_moments_kernel.
+        const PackedSum swap =
+            __shfl_xor_sync(active, (k & 1) ? a : b, (k | 1) < size ? 1 : 0);
+        if (k & 1)
+            a = swap;
+        else
+            b = swap;
+    }
+    const double sq_unit = unit * unit;
+    if constexpr (Wide ||
+                  (sizeof(T) == sizeof(float) && !(MASK & AGGR_COUNT))) {
+        // Both layouts reserve the upper 16 bits for square carries.
+        const double step =
+            Wide ? (*scale == 0.f ? 1. : unit * 0x1p-27) : unit * 0x1p-26;
+        op.out_sum[k] = double(a & ((1ull << 48) - 1)) * step;
+        op.out_sqsum[k] = wide_square(b, a >> 48) * (step * step);
     } else if constexpr (!(MASK & AGGR_COUNT)) {
         const unsigned extra = invalid[2 + k];
         op.out_sum[k] = wide_square(a, extra & 511) * (unit * 0x1p-55);
@@ -290,49 +304,15 @@ template <typename T, int MASK>
 __global__ void check_direct_outputs(AggrOp<T, MASK> op, int size, int* invalid,
                                      int carry_words) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
-    PackedSum bits = 0;
-    if (k < size) {
-        bits = __double_as_longlong(op.out_sum[k]);
-        if constexpr (MASK & AGGR_SQSUM)
-            bits |= __double_as_longlong(op.out_sqsum[k]);
-        if constexpr (MASK & AGGR_COUNT)
-            bits |= __double_as_longlong(op.out_count[k]);
-    }
+    const bool occupied = k < size && op.occupied(k);
     if (k < carry_words) invalid[2 + k] = 0;
-    if (__any_sync(0xffffffffu, bits != 0) && !(threadIdx.x % 32))
+    if (__any_sync(0xffffffffu, occupied) && !(threadIdx.x % 32))
         atomicExch(invalid, 1);
 }
 
-static __global__ void finish_direct_sum(double* sums, int size,
-                                         const int* invalid, int* status,
-                                         const float* scale) {
-    const int k = blockIdx.x * blockDim.x + threadIdx.x;
-    if (k == 0 && status) {
-        status[0] = invalid[0];
-        status[1] = invalid[1];
-    }
-    if (k >= size || invalid[0] || invalid[1]) return;
-    const auto high = reinterpret_cast<const unsigned char*>(invalid + 2)[k];
-    const PackedSum low = __double_as_longlong(sums[k]);
-    const double unit = *scale == 0.f ? 1. : __frcp_rn(*scale);
-    if (high || low) sums[k] = wide_square(low, high) * (unit * 0x1p-55);
-}
-
-// A nonempty destination must stay untouched (flag 0). A failed
-// speculative update (flag 1) can be discarded before retrying.
-static inline bool check_group_status(MinorSync& guard, bool& reset,
-                                      int (&status)[2], const int* invalid) {
-    if (invalid)
-        cuda_check(cudaMemcpyAsync(status, invalid, sizeof(status),
-                                   cudaMemcpyDeviceToHost, guard.stream),
-                   "read group status");
-    guard.finish();
-    if (status[0]) return false;
-    reset = true;
-    return !status[1];
-}
-
-template <typename IdxT, typename T, int MASK>
+// Both wide and compact reductions borrow empty output planes. Two flags
+// precede the row permutation or carry words, followed by the sampled scale.
+template <bool Wide, typename IdxT, typename T, int MASK>
 bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
                      int rows, int cols, long long nnz, MinorRows labels,
                      bool& reset, cudaStream_t stream) {
@@ -341,23 +321,23 @@ bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
     // Grouping trades a row permutation for better cache locality. It
     // pays off for long rows, especially when outputs exceed 4 MiB.
     const bool grouped =
-        MASK == AGGR_SUM && !fixed && labels.count <= 64 &&
-        ((rows <= 8192 && nnz >= rows * 256LL) ||
-         (rows <= 65536 && size > (1 << 19) && nnz >= rows * 512LL));
+        Wide || (MASK == AGGR_SUM && !fixed && labels.count <= 64 &&
+                 ((rows <= 8192 && nnz >= rows * 256LL) ||
+                  (rows <= 65536 && size > (1 << 19) && nnz >= rows * 512LL)));
     constexpr bool pair =
         MASK == (AGGR_SUM | AGGR_SQSUM) && sizeof(T) == sizeof(double);
     const int carry_words = pair ? size : fixed ? (size + 3) / 4 : 0;
-    const int aux = grouped ? rows + 2 * labels.count + 1 : carry_words;
+    const size_t aux =
+        grouped ? group_workspace_size(rows, labels.count) : carry_words;
     MinorWorkspace<int> flags(group_workspace, 3 + aux, stream);
     int* invalid = flags.data;
     auto* scale = reinterpret_cast<float*>(invalid + 2 + aux);
-    const int blocks = device_smem_limits().n_sms * 2;
     // Hardware-coherent systems can publish both flags in the final
     // kernel. Keep the stack storage alive through the stream guard,
     // including the exceptional path. Other GPUs copy the two words.
     alignas(8) int status[2]{};
     const bool direct =
-        (fixed || MASK != AGGR_SUM) &&
+        !Wide && (fixed || MASK != AGGR_SUM) &&
         device_attribute(cudaDevAttrPageableMemoryAccessUsesHostPageTables) &&
         device_attribute(cudaDevAttrPageableMemoryAccess) &&
         device_attribute(cudaDevAttrConcurrentManagedAccess);
@@ -372,19 +352,24 @@ bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
             op, size, invalid, carry_words);
         CUDA_CHECK_LAST_ERROR(check_direct_outputs);
     }
-    const int max_exponent =
-        MASK == AGGR_SUM && !fixed ? (rows <= 4096 ? 14 : 4) : 12;
+    const int max_exponent = Wide ? 4
+                             : MASK == AGGR_SUM && !fixed
+                                 ? (rows <= 4096 ? 14 : 4)
+                                 : 12;
     choose_moment_scale<<<1, 256, 0, stream>>>(op.data, nnz, scale,
                                                max_exponent);
     CUDA_CHECK_LAST_ERROR(choose_moment_scale);
-    if constexpr (MASK == AGGR_SUM) {
-        RowGroups groups{};
+    RowGroups groups{};
+    if (grouped)
+        groups = group_rows(labels.groups, labels.mask, rows, labels.count,
+                            invalid + 2, stream);
+    if constexpr (Wide) {
+        wide_aggr_kernel<<<rows, 64, 0, stream>>>(
+            ptr, idx, op, labels.groups, groups, cols, nnz, invalid, scale);
+        CUDA_CHECK_LAST_ERROR(wide_aggr_kernel);
+    } else if constexpr (MASK == AGGR_SUM) {
         if (grouped) {
-            int* cursor = invalid + 2;
-            int* offsets = cursor + labels.count;
-            groups =
-                group_rows(labels.groups, labels.mask, rows, labels.count,
-                           cursor, offsets, offsets + labels.count + 1, stream);
+            const int blocks = device_smem_limits().n_sms * 2;
             direct_sum_kernel<128, true><<<blocks, 1024, 0, stream>>>(
                 ptr, idx, op, labels, cols, nnz, rows, groups, invalid, scale);
         } else if (nnz < rows * 192LL) {
@@ -396,11 +381,6 @@ bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
                 ptr, idx, op, labels, cols, nnz, rows, groups, invalid, scale);
         }
         CUDA_CHECK_LAST_ERROR(direct_sum_kernel);
-        if constexpr (sizeof(T) == sizeof(double)) {
-            finish_direct_sum<<<strided_grid(size, 256), 256, 0, stream>>>(
-                op.out_sum, size, invalid, direct ? status : nullptr, scale);
-            CUDA_CHECK_LAST_ERROR(finish_direct_sum);
-        }
     } else {
         if (nnz < rows * 64LL) {
             compact_moments_kernel<32><<<(rows + 7) / 8, 256, 0, stream>>>(
@@ -410,9 +390,20 @@ bool try_direct_aggr(const IdxT* ptr, const IdxT* idx, AggrOp<T, MASK> op,
                 ptr, idx, op, labels, cols, int(nnz), rows, invalid, scale);
         }
         CUDA_CHECK_LAST_ERROR(compact_moments_kernel);
-        finish_compact_moments<<<strided_grid(size, 256), 256, 0, stream>>>(
-            op, size, invalid, direct ? status : nullptr, scale);
-        CUDA_CHECK_LAST_ERROR(finish_compact_moments);
     }
-    return check_group_status(guard, reset, status, direct ? nullptr : invalid);
+    if constexpr (fixed || (MASK & AGGR_SQSUM)) {
+        finish_direct_aggr<Wide><<<strided_grid(size, 256), 256, 0, stream>>>(
+            op, size, invalid, direct ? status : nullptr, scale);
+        CUDA_CHECK_LAST_ERROR(finish_direct_aggr);
+    }
+    if (!direct)
+        cuda_check(cudaMemcpyAsync(status, invalid, sizeof(status),
+                                   cudaMemcpyDeviceToHost, stream),
+                   "read group status");
+    guard.finish();
+    // Leave additive destinations untouched (flag 0). A speculative
+    // update of an empty output can be discarded on retry (flag 1).
+    if (status[0]) return false;
+    reset = true;
+    return !status[1];
 }

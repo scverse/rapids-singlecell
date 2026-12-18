@@ -35,9 +35,15 @@ static __global__ void group_offsets_kernel(int* cursor, int* offsets,
     offsets[n_groups] = pos;
 }
 
+inline size_t group_workspace_size(int rows, int groups) {
+    // Per-group cursors, offsets with an end sentinel, then the row order.
+    return 2 * size_t(groups) + 1 + rows;
+}
+
 inline RowGroups group_rows(const int* cats, const bool* mask, int n_rows,
-                            int n_groups, int* cursor, int* offsets, int* order,
-                            cudaStream_t stream) {
+                            int n_groups, int* cursor, cudaStream_t stream) {
+    int* offsets = cursor + n_groups;
+    int* order = offsets + n_groups + 1;
     cuda_check(
         cudaMemsetAsync(cursor, 0, (size_t)n_groups * sizeof(int), stream),
         "clear group counts");

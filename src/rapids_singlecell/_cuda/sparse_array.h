@@ -13,14 +13,6 @@ struct CuPyFields {
     nb::object cp;
     nb::object type = cp.attr("ndarray");
     nb::object current_stream = cp.attr("cuda").attr("get_current_stream");
-    // Match CuPy's default DLPack handoff when a caller launches on
-    // the legacy stream. One event covers all arrays on this device.
-    void wait_for_producer() const {
-        auto producer = current_stream();
-        if (nb::cast<uintptr_t>(nb::getattr(producer, ptr)) != 0)
-            cp.attr("cuda").attr("Stream").attr("null").attr("wait_event")(
-                producer.attr("record")());
-    }
     nb::object i32 = cp.attr("dtype")("int32"), i64 = cp.attr("dtype")("int64"),
                f32 = cp.attr("dtype")("float32"),
                f64 = cp.attr("dtype")("float64"),
@@ -51,6 +43,20 @@ auto cupy_fields() {
     }
     return owner;
 }
+
+// Match CuPy's DLPack handoff to the legacy stream once for all arguments.
+inline cudaStream_t sparse_stream(const std::shared_ptr<CuPyFields>& f,
+                                  std::uintptr_t stream) {
+    auto s = reinterpret_cast<cudaStream_t>(stream);
+    if (f && (!s || s == cudaStreamLegacy)) {
+        auto producer = f->current_stream();
+        if (nb::cast<uintptr_t>(nb::getattr(producer, f->ptr)) != 0)
+            f->cp.attr("cuda").attr("Stream").attr("null").attr("wait_event")(
+                producer.attr("record")());
+    }
+    return s;
+}
+
 template <class T, class Device>
 struct SparseArray {
     gpu_array_c<T, Device> fallback;

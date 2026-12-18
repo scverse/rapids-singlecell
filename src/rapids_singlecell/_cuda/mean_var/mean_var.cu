@@ -11,20 +11,8 @@
 
 using namespace nb::literals;
 
-template <typename T, typename IdxT>
-static inline void launch_mean_var_major(const IdxT* indptr,
-                                         const IdxT* indices, const T* data,
-                                         double* means, double* vars, int major,
-                                         int minor, cudaStream_t stream) {
-    dim3 block(BLOCK_SIZE_MAJOR);
-    dim3 grid(major);
-    mean_var_major_kernel<T, IdxT><<<grid, block, 0, stream>>>(
-        indptr, indices, data, means, vars, major, minor);
-    CUDA_CHECK_LAST_ERROR(mean_var_major_kernel);
-}
-
 template <typename T, typename IdxT, typename Device>
-void def_mean_var_major(nb::module_& m) {
+void def_mean_var(nb::module_& m) {
     m.def(
         "mean_var_major",
         [](gpu_array_c<const IdxT, Device> indptr,
@@ -32,17 +20,16 @@ void def_mean_var_major(nb::module_& m) {
            gpu_array_c<const T, Device> data, gpu_array_c<double, Device> means,
            gpu_array_c<double, Device> vars, int major, int minor,
            std::uintptr_t stream) {
-            launch_mean_var_major<T, IdxT>(
+            mean_var_major_kernel<<<major, BLOCK_SIZE_MAJOR, 0,
+                                    (cudaStream_t)stream>>>(
                 indptr.data(), indices.data(), data.data(), means.data(),
-                vars.data(), major, minor, (cudaStream_t)stream);
+                vars.data(), major, minor);
+            CUDA_CHECK_LAST_ERROR(mean_var_major_kernel);
         },
         "indptr"_a.noconvert(), "indices"_a.noconvert(), "data"_a.noconvert(),
         "means"_a, "vars"_a, nb::kw_only(), "major"_a, "minor"_a,
         "stream"_a = 0);
-}
 
-template <typename T, typename IdxT, typename Device>
-void def_mean_var_minor(nb::module_& m) {
     m.def(
         "mean_var_minor",
         [owner = cupy_fields()](
@@ -54,21 +41,14 @@ void def_mean_var_minor(nb::module_& m) {
             std::uintptr_t stream) {
             const int rows =
                 minor_rows(indptr, indices, data, nnz, means, vars);
-            nb_require(means.ndim() == 1 && vars.ndim() == 1 &&
-                           means.size() == vars.size() &&
-                           means.size() <= INT_MAX,
-                       "mean_var: expected equal-length output vectors");
-            if (owner && (stream == 0 || stream == uintptr_t(cudaStreamLegacy)))
-                owner->wait_for_producer();
+            const int cols = minor_length("mean_var", means, vars);
+            const auto s = sparse_stream(owner, stream);
             MeanVarOp<T> op{data.data(), means.data(), vars.data()};
-            if (!minor_capturing((cudaStream_t)stream) &&
-                try_wide_moments(indices.data(), op, nnz,
-                                 static_cast<int>(means.size()),
-                                 (cudaStream_t)stream))
+            if (!minor_capturing(s) &&
+                try_wide_moments(indices.data(), op, nnz, cols, s))
                 return;
-            minor_reduce<IdxT>(
-                indptr ? indptr->data() : nullptr, indices.data(), op, rows,
-                static_cast<int>(means.size()), nnz, (cudaStream_t)stream);
+            minor_reduce<IdxT>(indptr ? indptr->data() : nullptr,
+                               indices.data(), op, rows, cols, nnz, s);
         },
         "indices"_a.noconvert(), "data"_a.noconvert(), "means"_a.noconvert(),
         "vars"_a.noconvert(), nb::kw_only(), "nnz"_a,
@@ -99,15 +79,10 @@ void def_tile_plan(nb::module_& m) {
 
 template <typename Device>
 void register_bindings(nb::module_& m) {
-    def_mean_var_major<float, int, Device>(m);
-    def_mean_var_major<float, long long, Device>(m);
-    def_mean_var_major<double, int, Device>(m);
-    def_mean_var_major<double, long long, Device>(m);
-
-    def_mean_var_minor<float, int, Device>(m);
-    def_mean_var_minor<float, long long, Device>(m);
-    def_mean_var_minor<double, int, Device>(m);
-    def_mean_var_minor<double, long long, Device>(m);
+    def_mean_var<float, int, Device>(m);
+    def_mean_var<float, long long, Device>(m);
+    def_mean_var<double, int, Device>(m);
+    def_mean_var<double, long long, Device>(m);
 }
 
 NB_MODULE(_mean_var_cuda, m) {

@@ -211,10 +211,5 @@ bool try_wide_moments(const IdxT* idx, MeanVarOp<T> op, long long nnz, int cols,
     finish_moments<<<strided_grid(cols, 256), 256, 0, stream>>>(
         op, cols, sums, squares, carries, invalid);
     CUDA_CHECK_LAST_ERROR(finish_moments);
-    int status;
-    cuda_check(cudaMemcpyAsync(&status, invalid, sizeof(int),
-                               cudaMemcpyDeviceToHost, stream),
-               "read moment status");
-    guard.finish();
-    return status == 0;
+    return guard.read(invalid) == 0;
 }

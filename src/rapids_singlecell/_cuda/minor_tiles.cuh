@@ -29,6 +29,16 @@ inline void require_csr_arrays(const char* what, const IndptrArr& indptr,
             ": indices and data must be equal-length vectors");
 }
 
+template <class First, class... Rest>
+inline int minor_length(const char* what, const First& first,
+                        const Rest&... rest) {
+    if (first.ndim() != 1 || first.size() > INT_MAX ||
+        ((rest.ndim() != 1 || rest.size() != first.size()) || ...))
+        throw std::invalid_argument(std::string(what) +
+                                    ": expected equal-length vectors");
+    return static_cast<int>(first.size());
+}
+
 // A block can publish its results while another still reads the inputs.
 inline bool minor_overlap(const void* out, size_t bytes, const void* src,
                           size_t n) {
@@ -38,12 +48,14 @@ inline bool minor_overlap(const void* out, size_t bytes, const void* src,
     return x < y ? y - x < bytes : x - y < n;
 }
 
-template <class Output, class... Arrays>
+// The first Outputs buffers must be disjoint from each other and all inputs.
+template <int Outputs = 1, class Output, class... Arrays>
 inline void require_separate(const Output& out, const Arrays&... arrays) {
     nb_require(!(minor_overlap(out.data(), out.nbytes(), arrays.data(),
                                arrays.nbytes()) ||
                  ...),
                "minor reduction: input and output buffers must not overlap");
+    if constexpr (Outputs > 1) require_separate<Outputs - 1>(arrays...);
 }
 
 // The flat bindings allow a prefix. A compressed matrix supplies every row.
@@ -52,8 +64,7 @@ template <class Ptr, class Index, class Data, class First, class Second,
 inline int minor_rows(const Ptr& indptr, const Index& index, const Data& data,
                       long long nnz, const First& first, const Second& second,
                       const Extra&... extra) {
-    require_separate(first, second, index, data, extra...);
-    require_separate(second, index, data, extra...);
+    require_separate<2>(first, second, index, data, extra...);
     if (!indptr) {
         nb_require(index.ndim() == 1 && data.ndim() == 1 && nnz >= 0 &&
                        size_t(nnz) <= index.size() &&
@@ -191,11 +202,13 @@ __device__ inline BlockRows block_rows(RowGroups groups, int rows_per_block,
     return {first, first + min(rows_per_block, end - first), group};
 }
 
+// The tile is a set of 32-bit planes, one word per column in each.
 template <typename Op>
-__device__ inline void zero_tile(const Op& op, char* pad, int tile_begin,
-                                 int width) {
-    for (int tile_col = threadIdx.x; tile_col < width; tile_col += blockDim.x) {
-        op.zero_col(pad, tile_col, tile_begin + tile_col);
+__device__ void zero_tile(const Op& op, char* pad, int width) {
+    auto* words = reinterpret_cast<unsigned*>(pad);
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+#pragma unroll
+        for (int p = 0; p < Op::planes; ++p) words[p * op.tile_size + i] = 0;
     }
 }
 
@@ -251,7 +264,7 @@ __global__ void __launch_bounds__(Threads, 1024 / Threads)
         const int width = min(op.tile_size, n_cols - lo);
         const int hi = lo + width;
         op.start_tile(rows.group, lo);
-        zero_tile(op, pad, lo, width);
+        zero_tile(op, pad, width);
         __syncthreads();
         for (int i = warp; i < rows.last - rows.first; i += Threads / WARP) {
             const int row =
@@ -312,7 +325,7 @@ __global__ void __launch_bounds__(Tiled ? FLAT_TILE_THREADS
     flat_minor_kernel(const IdxT* indices, Op op, long long nnz, int cols) {
     extern __shared__ __align__(16) char pad[];
     if constexpr (Tiled) {
-        zero_tile(op, pad, 0, cols);
+        zero_tile(op, pad, cols);
         __syncthreads();
     }
     const long long stride = (long long)blockDim.x * gridDim.x;
@@ -337,8 +350,8 @@ __global__ void atomic_per_row_kernel(const IdxT* indptr, const IdxT* indices,
                                       MinorRows labels) {
     const int row =
         blockIdx.x * (ATOMIC_BLOCK_THREADS / WARP) + threadIdx.x / WARP;
-    if (row >= rows || (labels.mask && !labels.mask[row])) return;
-    const int group = labels.groups ? labels.groups[row] : 0;
+    if (row >= rows) return;
+    const int group = labels.group(row);
     if (group < 0 || group >= labels.count) return;
     const long long start = indptr[row], end = indptr[row + 1];
     if (start < 0 || start >= end || end > nnz) return;
@@ -408,18 +421,17 @@ bool packed_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
     TilePlan plan{};
     if (Grouped && labels.count <= 256 && nnz >= 262144 && rows <= (1 << 24))
         plan = plan_tiles(nnz, rows, cols, acc.bytes_per_col, labels.count);
-    int *cursor = nullptr, *offsets = nullptr, *order = nullptr;
-    if (plan.use_tiled)
-        pool.alloc_all(cursor, labels.count, offsets, labels.count + 1, order,
-                       rows);
+    auto* cursor =
+        plan.use_tiled
+            ? pool.alloc<int>(group_workspace_size(rows, labels.count))
+            : nullptr;
     nb::gil_scoped_release release;
     MinorSync guard{stream};
     cuda_check(cudaMemsetAsync(buf, 0, (words + 1) * sizeof(unsigned), stream),
                "clear packed sparse sums");
     if (plan.use_tiled) {
-        const RowGroups groups =
-            group_rows(labels.groups, labels.mask, rows, labels.count, cursor,
-                       offsets, order, stream);
+        const auto groups = group_rows(labels.groups, labels.mask, rows,
+                                       labels.count, cursor, stream);
         launch_tiles<GROUPED_THREADS>(ptr, idx, acc, rows, cols, nnz, stream,
                                       plan, groups);
     } else if (labels.groups || labels.mask) {
@@ -434,12 +446,7 @@ bool packed_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
     finish_packed_kernel<<<strided_grid(size, 256), 256, 0, stream>>>(acc,
                                                                       size);
     CUDA_CHECK_LAST_ERROR(finish_packed_kernel);
-    int status;
-    cuda_check(cudaMemcpyAsync(&status, invalid, sizeof(int),
-                               cudaMemcpyDeviceToHost, stream),
-               "read packed sparse status");
-    guard.finish();
-    return status == 0;
+    return guard.read(invalid) == 0;
 }
 
 template <typename IdxT, bool Grouped = false, typename Op>
@@ -567,11 +574,8 @@ struct MinorCountOp {
     int tile_size;
     __device__ void start_tile(int, int) {
     }
-    static constexpr size_t bytes_per_col = sizeof(int);
-
-    __device__ void zero_col(char* pad, int tile_col, int) const {
-        reinterpret_cast<int*>(pad)[tile_col] = 0;
-    }
+    static constexpr int planes = 1;
+    static constexpr size_t bytes_per_col = planes * sizeof(int);
     __device__ void add(char* pad, long long, int tile_col) const {
         atomicAdd(&reinterpret_cast<int*>(pad)[tile_col], 1);
     }

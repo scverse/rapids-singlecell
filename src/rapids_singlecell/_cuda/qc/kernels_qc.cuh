@@ -37,16 +37,6 @@ __global__ void qc_dense_sub_kernel(const T* __restrict__ data,
     atomicAdd(&sums_cells[cell], data[idx]);
 }
 
-// A compressed matrix and its transpose use the same pair of output buffers
-// per axis. The minor dimension is inferred from the length of these buffers.
-template <typename Sums, typename Counts>
-inline int qc_length(const Sums& sums, const Counts& counts) {
-    nb_require(sums.ndim() == 1 && counts.ndim() == 1 &&
-                   sums.shape(0) == counts.shape(0) && sums.shape(0) <= INT_MAX,
-               "sparse_qc: sums and counts must be equal-length vectors");
-    return static_cast<int>(sums.shape(0));
-}
-
 /// Minor-axis totals and detection counts. Filters count positive values,
 /// while QC metrics count all nonzero values, including negative values.
 template <typename T>

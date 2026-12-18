@@ -107,18 +107,13 @@ void def_clip_square_sum(nb::module_& m) {
            gpu_array_c<double, Device> sq_sum, gpu_array_c<double, Device> sum,
            bool is_csc, std::uintptr_t stream) {
             require_csr_arrays("clip_square_sum", indptr, indices, data);
-            nb_require(
-                clip_val.ndim() == 1 && sum.ndim() == 1 && sq_sum.ndim() == 1 &&
-                    clip_val.size() == sum.size() &&
-                    sq_sum.size() == sum.size() && sum.size() <= INT_MAX &&
-                    (!is_csc || indptr.size() == sum.size() + 1),
-                "clip_square_sum: clip_val, sq_sum and sum must have "
-                "one entry per column");
-            require_separate(sum, sq_sum, clip_val, indptr, indices, data);
-            require_separate(sq_sum, clip_val, indptr, indices, data);
+            const int genes =
+                minor_length("clip_square_sum columns", sum, sq_sum, clip_val);
+            nb_require(!is_csc || indptr.size() == sum.size() + 1,
+                       "clip_square_sum: inconsistent column count");
+            require_separate<2>(sum, sq_sum, clip_val, indptr, indices, data);
             auto s = reinterpret_cast<cudaStream_t>(stream);
             const int major = validate_offsets(indptr, data.size(), s);
-            const int genes = static_cast<int>(sum.size());
             if (!genes) return;
             constexpr int threads = 256;
             if (is_csc) {

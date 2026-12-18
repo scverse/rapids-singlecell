@@ -41,12 +41,7 @@ inline int validate_offsets(const Array& indptr, long long nnz,
     check_offsets_kernel<<<strided_grid(indptr.size(), threads), threads, 0,
                            stream>>>(indptr.data(), major, nnz, invalid);
     CUDA_CHECK_LAST_ERROR(check_offsets_kernel);
-    int status;
-    cuda_check(cudaMemcpyAsync(&status, invalid, sizeof(int),
-                               cudaMemcpyDeviceToHost, stream),
-               "copy indptr validation flag");
-    guard.finish();
-    nb_require(!status,
+    nb_require(!guard.read(invalid),
                "indptr must start at zero, be nondecreasing and end at nnz");
     return major;
 }

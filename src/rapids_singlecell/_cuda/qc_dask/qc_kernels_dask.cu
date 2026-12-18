@@ -40,7 +40,7 @@ static inline void launch_qc_dense_genes(const T* data, T* sums_genes,
 }
 
 template <typename T, typename IdxT, typename Device>
-void def_sparse_qc_csr_cells(nb::module_& m) {
+void def_sparse_qc_csr(nb::module_& m) {
     m.def(
         "sparse_qc_csr_cells",
         [](gpu_array_c<const IdxT, Device> indptr,
@@ -49,11 +49,11 @@ void def_sparse_qc_csr_cells(nb::module_& m) {
            gpu_array_c<int, Device> cell_ex, int n_cells, bool positive_only,
            std::uintptr_t stream) {
             require_csr_arrays("sparse_qc_csr_cells", indptr, index, data);
-            nb_require(qc_length(sums_cells, cell_ex) == n_cells &&
-                           indptr.shape(0) == (size_t)n_cells + 1,
-                       "sparse_qc_csr_cells: inconsistent n_cells");
-            require_separate(sums_cells, cell_ex, indptr, index, data);
-            require_separate(cell_ex, indptr, index, data);
+            nb_require(
+                minor_length("sparse_qc", sums_cells, cell_ex) == n_cells &&
+                    indptr.shape(0) == (size_t)n_cells + 1,
+                "sparse_qc_csr_cells: inconsistent n_cells");
+            require_separate<2>(sums_cells, cell_ex, indptr, index, data);
             row_reduce<T, IdxT>(indptr.data(), index.data(), data.data(),
                                 nullptr, sums_cells.data(), cell_ex.data(),
                                 n_cells, data.size(), (cudaStream_t)stream,
@@ -62,10 +62,7 @@ void def_sparse_qc_csr_cells(nb::module_& m) {
         "indptr"_a, "index"_a, "data"_a, nb::kw_only(),
         "sums_cells"_a.noconvert(), "cell_ex"_a.noconvert(), "n_cells"_a,
         "positive_only"_a = false, "stream"_a = 0);
-}
 
-template <typename T, typename IdxT, typename Device>
-void def_sparse_qc_csr_genes(nb::module_& m) {
     m.def(
         "sparse_qc_csr_genes",
         [](gpu_array_c<const IdxT, Device> index,
@@ -77,7 +74,7 @@ void def_sparse_qc_csr_genes(nb::module_& m) {
                 minor_rows(indptr, index, data, nnz, sums_genes, gene_ex);
             nb_require(index.size() == data.size(),
                        "sparse_qc_csr_genes: invalid index or data length");
-            const int minor = qc_length(sums_genes, gene_ex);
+            const int minor = minor_length("sparse_qc", sums_genes, gene_ex);
             QcOp<T> op{data.data(), sums_genes.data(), gene_ex.data(),
                        positive_only};
             minor_reduce<IdxT>(indptr ? indptr->data() : nullptr, index.data(),
@@ -121,15 +118,10 @@ void def_sparse_qc_dense_genes(nb::module_& m) {
 
 template <typename Device>
 void register_bindings(nb::module_& m) {
-    def_sparse_qc_csr_cells<float, int, Device>(m);
-    def_sparse_qc_csr_cells<float, long long, Device>(m);
-    def_sparse_qc_csr_cells<double, int, Device>(m);
-    def_sparse_qc_csr_cells<double, long long, Device>(m);
-
-    def_sparse_qc_csr_genes<float, int, Device>(m);
-    def_sparse_qc_csr_genes<float, long long, Device>(m);
-    def_sparse_qc_csr_genes<double, int, Device>(m);
-    def_sparse_qc_csr_genes<double, long long, Device>(m);
+    def_sparse_qc_csr<float, int, Device>(m);
+    def_sparse_qc_csr<float, long long, Device>(m);
+    def_sparse_qc_csr<double, int, Device>(m);
+    def_sparse_qc_csr<double, long long, Device>(m);
 
     def_sparse_qc_dense_cells<float, Device>(m);
     def_sparse_qc_dense_cells<double, Device>(m);

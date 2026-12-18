@@ -69,19 +69,14 @@ void def_sparse_qc(nb::module_& m) {
             const auto& sums_minor = CSC ? sums_cells : sums_genes;
             const auto& ex_minor = CSC ? cell_ex : gene_ex;
             require_csr_arrays("sparse_qc", indptr, index, data);
-            nb_require(qc_length(sums_major, ex_major) == major &&
-                           indptr.size() == (size_t)major + 1,
-                       "sparse_qc: inconsistent compressed dimension");
-            const int minor = qc_length(sums_minor, ex_minor);
-            require_separate(sums_minor, ex_minor, sums_major, ex_major, indptr,
-                             index, data);
-            require_separate(ex_minor, sums_major, ex_major, indptr, index,
-                             data);
-            require_separate(sums_major, ex_major, indptr, index, data);
-            require_separate(ex_major, indptr, index, data);
-            if (owner && (stream == 0 || stream == uintptr_t(cudaStreamLegacy)))
-                owner->wait_for_producer();
-            auto s = (cudaStream_t)stream;
+            nb_require(
+                minor_length("sparse_qc", sums_major, ex_major) == major &&
+                    indptr.size() == (size_t)major + 1,
+                "sparse_qc: inconsistent compressed dimension");
+            const int minor = minor_length("sparse_qc", sums_minor, ex_minor);
+            require_separate<4>(sums_minor, ex_minor, sums_major, ex_major,
+                                indptr, index, data);
+            auto s = sparse_stream(owner, stream);
             QcOp<T> op{data.data(), sums_minor.data(), ex_minor.data(), false};
             if (major && major <= 4096 && tiny_flat(minor, data.size())) {
                 const int tiles = (minor + TINY_FLAT_COLS - 1) / TINY_FLAT_COLS;
@@ -101,6 +96,41 @@ void def_sparse_qc(nb::module_& m) {
         nb::kw_only(), "sums_cells"_a.noconvert(), "sums_genes"_a.noconvert(),
         "cell_ex"_a.noconvert(), "gene_ex"_a.noconvert(),
         CSC ? "n_genes"_a : "n_cells"_a, "stream"_a = 0);
+
+    // The mask always selects genes. Cells are the minor axis only for CSC.
+    constexpr auto name = CSC ? "sparse_qc_csc_sub" : "sparse_qc_csr_sub";
+    m.def(
+        name,
+        [](gpu_array_c<const IdxT, Device> indptr,
+           gpu_array_c<const IdxT, Device> index,
+           gpu_array_c<const T, Device> data, gpu_array_c<T, Device> sums_cells,
+           gpu_array_c<const bool, Device> mask, int major,
+           std::uintptr_t stream) {
+            require_csr_arrays(name, indptr, index, data);
+            const size_t cells = sums_cells.size(), genes = mask.size();
+            nb_require(major >= 0 && indptr.size() == size_t(major) + 1 &&
+                           sums_cells.ndim() == 1 && cells <= INT_MAX &&
+                           mask.ndim() == 1 && genes <= INT_MAX &&
+                           (CSC ? genes : cells) == size_t(major) &&
+                           (CSC || !data.size() || genes),
+                       "sparse_qc_sub: invalid sums or gene mask length");
+            require_separate(sums_cells, indptr, index, data, mask);
+            auto s = reinterpret_cast<cudaStream_t>(stream);
+            if constexpr (CSC) {
+                MinorSumOp<T> op{data.data(), sums_cells.data()};
+                minor_reduce<IdxT>(indptr.data(), index.data(), op, major,
+                                   int(cells), data.size(), s,
+                                   {nullptr, mask.data(), 1});
+            } else {
+                row_reduce<T, IdxT>(indptr.data(), index.data(), data.data(),
+                                    mask.data(), sums_cells.data(), nullptr,
+                                    major, data.size(), s, false, int(genes));
+            }
+        },
+        "indptr"_a.noconvert(CSC), "index"_a.noconvert(CSC),
+        "data"_a.noconvert(CSC), nb::kw_only(), "sums_cells"_a.noconvert(),
+        "mask"_a.noconvert(CSC), CSC ? "n_genes"_a : "n_cells"_a,
+        "stream"_a = 0);
 }
 
 template <typename T, typename Device>
@@ -118,60 +148,6 @@ void def_sparse_qc_dense(nb::module_& m) {
         },
         "data"_a, nb::kw_only(), "sums_cells"_a, "sums_genes"_a, "cell_ex"_a,
         "gene_ex"_a, "n_cells"_a, "n_genes"_a, "stream"_a = 0);
-}
-
-// Masked genes (rows of the CSC) summed per cell (minor axis).
-template <typename T, typename IdxT, typename Device>
-void def_sparse_qc_csc_sub(nb::module_& m) {
-    m.def(
-        "sparse_qc_csc_sub",
-        [](gpu_array_c<const IdxT, Device> indptr,
-           gpu_array_c<const IdxT, Device> index,
-           gpu_array_c<const T, Device> data, gpu_array_c<T, Device> sums_cells,
-           gpu_array_c<const bool, Device> mask, int n_genes,
-           std::uintptr_t stream) {
-            require_csr_arrays("sparse_qc_csc_sub", indptr, index, data);
-            nb_require(
-                n_genes >= 0 && indptr.shape(0) == (size_t)n_genes + 1 &&
-                    mask.ndim() == 1 && mask.shape(0) == (size_t)n_genes &&
-                    sums_cells.ndim() == 1 && sums_cells.shape(0) <= INT_MAX,
-                "sparse_qc_csc_sub: invalid sums or gene mask length");
-            require_separate(sums_cells, indptr, index, data, mask);
-            MinorSumOp<T> op{data.data(), sums_cells.data()};
-            minor_reduce<IdxT>(indptr.data(), index.data(), op, n_genes,
-                               (int)sums_cells.shape(0), data.size(),
-                               (cudaStream_t)stream, {nullptr, mask.data(), 1});
-        },
-        "indptr"_a.noconvert(), "index"_a.noconvert(), "data"_a.noconvert(),
-        nb::kw_only(), "sums_cells"_a.noconvert(), "mask"_a.noconvert(),
-        "n_genes"_a, "stream"_a = 0);
-}
-
-// Masked genes summed per cell (major axis of the CSR); no atomics.
-template <typename T, typename IdxT, typename Device>
-void def_sparse_qc_csr_sub(nb::module_& m) {
-    m.def(
-        "sparse_qc_csr_sub",
-        [](gpu_array_c<const IdxT, Device> indptr,
-           gpu_array_c<const IdxT, Device> index,
-           gpu_array_c<const T, Device> data, gpu_array_c<T, Device> sums_cells,
-           gpu_array_c<const bool, Device> mask, int n_cells,
-           std::uintptr_t stream) {
-            require_csr_arrays("sparse_qc_csr_sub", indptr, index, data);
-            nb_require(n_cells >= 0 && indptr.shape(0) == (size_t)n_cells + 1 &&
-                           sums_cells.ndim() == 1 &&
-                           sums_cells.shape(0) == (size_t)n_cells &&
-                           mask.ndim() == 1 && mask.shape(0) <= INT_MAX &&
-                           (data.shape(0) == 0 || mask.shape(0) > 0),
-                       "sparse_qc_csr_sub: invalid sums or gene mask length");
-            require_separate(sums_cells, indptr, index, data, mask);
-            row_reduce<T, IdxT>(indptr.data(), index.data(), data.data(),
-                                mask.data(), sums_cells.data(), nullptr,
-                                n_cells, data.size(), (cudaStream_t)stream,
-                                false, (int)mask.shape(0));
-        },
-        "indptr"_a, "index"_a, "data"_a, nb::kw_only(),
-        "sums_cells"_a.noconvert(), "mask"_a, "n_cells"_a, "stream"_a = 0);
 }
 
 template <typename T, typename Device>
@@ -199,16 +175,6 @@ void register_bindings(nb::module_& m) {
     def_sparse_qc<float, long long, Device, true>(m);
     def_sparse_qc<double, int, Device, true>(m);
     def_sparse_qc<double, long long, Device, true>(m);
-
-    def_sparse_qc_csc_sub<float, int, Device>(m);
-    def_sparse_qc_csc_sub<float, long long, Device>(m);
-    def_sparse_qc_csc_sub<double, int, Device>(m);
-    def_sparse_qc_csc_sub<double, long long, Device>(m);
-
-    def_sparse_qc_csr_sub<float, int, Device>(m);
-    def_sparse_qc_csr_sub<float, long long, Device>(m);
-    def_sparse_qc_csr_sub<double, int, Device>(m);
-    def_sparse_qc_csr_sub<double, long long, Device>(m);
 
     def_sparse_qc_dense<float, Device>(m);
     def_sparse_qc_dense<double, Device>(m);
