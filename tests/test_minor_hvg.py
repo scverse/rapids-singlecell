@@ -134,13 +134,7 @@ def test_invalid_sparse_shapes():
 
 
 def test_clip_overlapping_views():
+    csr = cp.array([0, 1], cp.int32), cp.zeros(1, cp.int32), cp.ones(1)
     limits = cp.ones(32)
     with pytest.raises(ValueError, match="overlap"):
-        _hvg_cuda.clip_square_sum(
-            cp.array([0, 1], cp.int32),
-            cp.zeros(1, cp.int32),
-            cp.ones(1),
-            clip_val=limits,
-            sq_sum=cp.zeros(32),
-            sum=limits,
-        )
+        _hvg_cuda.clip_square_sum(*csr, clip_val=limits, sq_sum=cp.zeros_like(limits), sum=limits)

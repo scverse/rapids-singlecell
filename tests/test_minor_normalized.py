@@ -17,26 +17,23 @@ def _reject_allocation(size):
     raise AssertionError(f"Unexpected allocation of {size} bytes")
 
 
-def _check(row, rows, mode, *, groups=1, no_retry=False):
-    """Repeat one row so that the exact expected totals need only one multiplication."""
-    cols = row.size
-    ptr = cp.arange(rows + 1, dtype=cp.int32) * cols
-    idx = cp.tile(cp.arange(cols, dtype=cp.int32), rows)
-    data = cp.tile(cp.asarray(row), rows)
-    cats = cp.arange(rows, dtype=cp.int32) % groups
-    x = row.astype(np.float64)
-    expected = {"out_sum": x}
-    if mode != "sum":
-        expected["out_sqsum"] = x * x
-    if mode == "triple":
-        expected["out_count"] = (x != 0).astype(np.float64)
-    shape = (cols,) if mode == "mv" else (groups, cols)
-    reference = {key: np.broadcast_to(v * (rows // groups), shape) for key, v in expected.items()}
+def _check_sums(data, *, groups=1, no_retry=False, **expected):
+    """Treat each row as stored CSR entries, cycling through the expected columns."""
+    rows, width = data.shape
+    cols = np.size(expected["out_sum"])
+    ptr = cp.arange(rows + 1, dtype=cp.int32) * width
+    data = data.ravel()
+    idx = cp.arange(data.size, dtype=cp.int32) % cols
+    shape = (cols,) if groups is None else (groups, cols)
+    if groups is not None:
+        cats = cp.arange(rows, dtype=cp.int32) % groups
+    reference = {key: np.broadcast_to(np.asarray(v, dtype=np.float64), shape) for key, v in expected.items()}
 
     for _ in range(3):
-        out = {key: cp.zeros(shape, cp.float64) for key in expected}
+        planes = cp.zeros((len(expected), *shape), cp.float64)
+        out = dict(zip(expected, planes, strict=True))
         with cp.cuda.using_allocator(_reject_allocation) if no_retry else nullcontext():
-            if mode == "mv":
+            if groups is None:
                 _mean_var_cuda.mean_var_minor(idx, data, out["out_sum"], out["out_sqsum"], indptr=ptr, nnz=data.size)
             else:
                 _aggr_cuda.sparse_aggr(
@@ -44,6 +41,19 @@ def _check(row, rows, mode, *, groups=1, no_retry=False):
                 )
         for key, result in out.items():
             np.testing.assert_array_equal(result.get().view(np.uint8), reference[key].view(np.uint8))
+
+
+def _check(row, rows, mode, *, groups=1, no_retry=False):
+    """Repeat one row so that the exact expected totals need only one multiplication."""
+    x = row.astype(np.float64)
+    n = rows // groups
+    expected = {"out_sum": x * n}
+    if mode != "sum":
+        expected["out_sqsum"] = x * x * n
+    if mode == "triple":
+        expected["out_count"] = (x != 0) * n
+    data = cp.tile(cp.asarray(row), (rows, 1))
+    _check_sums(data, groups=None if mode == "mv" else groups, no_retry=no_retry, **expected)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -95,38 +105,19 @@ def test_odd_grouped_output(dtype, mode, low):
     row = np.linspace(low, 7.875 if low < 0.5 else 15.875, 33, dtype=dtype)
     row[0] = np.nextafter(dtype(low), dtype(1))
     row[[1, 4]] = 0
-    _check(row, 2048, mode)
+    # Exercise the direct kernel in both precisions.
+    _check(row, 4096, mode, no_retry=True)
 
 
 def test_duplicate_group_count_wrap():
     # The low four bits and the sixteen carry bits of the count both wrap.
     nnz = 1 << 20
-    ptr = cp.array([0, nnz], cp.int32)
-    idx = cp.zeros(nnz, cp.int32)
-    data = cp.full(nnz, 0.125)
-    for _ in range(3):
-        out = cp.zeros((3, 1, 1))
-        _aggr_cuda.sparse_aggr(
-            ptr,
-            idx,
-            data,
-            cats=cp.zeros(1, cp.int32),
-            mask=None,
-            n_cells=1,
-            n_genes=1,
-            is_csc=False,
-            out_sum=out[0],
-            out_sqsum=out[1],
-            out_count=out[2],
-        )
-        np.testing.assert_array_equal(out.get().ravel(), [nnz / 8, nnz / 64, nnz])
+    _check_sums(cp.full((1, nnz), 0.125), out_sum=nnz / 8, out_sqsum=nnz / 64, out_count=nnz)
 
 
 def test_capture_rejects_temporary_labels():
     # An implicit cast would leave a dangling device pointer on graph replay.
-    ptr = cp.arange(3, dtype=cp.int32)
-    idx = cp.zeros(2, cp.int32)
-    data = cp.ones(2)
+    csr = cp.arange(3, dtype=cp.int32), cp.zeros(2, cp.int32), cp.ones(2)
     cats = cp.zeros(2, cp.int64)
     out = cp.zeros((1, 1))
     stream = cp.cuda.Stream(non_blocking=True)
@@ -134,19 +125,10 @@ def test_capture_rejects_temporary_labels():
     try:
         with pytest.raises(TypeError):
             _aggr_cuda.sparse_aggr(
-                ptr,
-                idx,
-                data,
-                cats=cats,
-                mask=None,
-                n_cells=2,
-                n_genes=1,
-                is_csc=False,
-                out_sum=out,
-                stream=stream.ptr,
+                *csr, cats=cats, mask=None, n_cells=2, n_genes=1, is_csc=False, out_sum=out, stream=stream.ptr
             )
         with pytest.raises(TypeError):
-            _ligrec_cuda.mean_sparse(ptr, idx, data, clusters=cats, g=out, rows=2, ncls=1, stream=stream.ptr)
+            _ligrec_cuda.mean_sparse(*csr, clusters=cats, g=out, rows=2, ncls=1, stream=stream.ptr)
     finally:
         stream.end_capture()
 
@@ -174,17 +156,9 @@ def test_tiny_large_counts(dtype, mode):
 
 
 def test_tiny_signed_fraction_after_integer_prefix():
-    rows = 2048
-    ptr = cp.arange(rows + 1, dtype=cp.int32)
-    idx = cp.zeros(rows, cp.int32)
-    data = cp.ones(rows, cp.float32)
+    data = cp.ones((2048, 1), cp.float32)
     data[1024:] = -(2.0**-22)
-    for _ in range(3):
-        out = cp.zeros((2, 1, 1))
-        _aggr_cuda.sparse_aggr(
-            ptr, idx, data, cats=idx, mask=None, n_cells=rows, n_genes=1, is_csc=False, out_sum=out[0], out_sqsum=out[1]
-        )
-        np.testing.assert_array_equal(out.get().ravel(), [1024 - 2**-12, 1024 + 2**-34])
+    _check_sums(data, out_sum=1024 - 2**-12, out_sqsum=1024 + 2**-34)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -207,15 +181,7 @@ def test_wide_moments_unsampled_underflow(dtype):
 
 def test_tiny_sum_preserves_low_bits_after_cancellation():
     rows, cols = 2048, 64
-    ptr = cp.arange(rows + 1, dtype=cp.int32) * cols
-    idx = cp.tile(cp.arange(cols, dtype=cp.int32), rows)
     data = cp.ones((rows, cols), cp.float64)
     data[:, 0] = 0
     data[:4, 0] = cp.array([16384.0, 1 + 2.0**-52, -16384.0, -1.0])
-    cats = cp.zeros(rows, cp.int32)
-    for _ in range(3):
-        out = cp.zeros((1, cols))
-        _aggr_cuda.sparse_aggr(
-            ptr, idx, data.ravel(), cats=cats, mask=None, n_cells=rows, n_genes=cols, is_csc=False, out_sum=out
-        )
-        np.testing.assert_array_equal(out.get()[0], [2.0**-52] + [rows] * (cols - 1))
+    _check_sums(data, out_sum=[2.0**-52] + [rows] * (cols - 1))
