@@ -1,20 +1,38 @@
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 
 import cupy as cp
 import cupyx.scipy.sparse as cpsp
+import dask
+import dask.array as da
 import numpy as np
 import pytest
 from scipy.sparse import csc_matrix
 
+from rapids_singlecell.tools._rank_genes_groups import _wilcoxon_dask as wd
 from rapids_singlecell.tools._rank_genes_groups import _wilcoxon_records as records
+
+
+def test_wilcoxon_row_tasks():
+    # Reoptimizing concatenated inputs can give the same task key different
+    # dependencies during sampling and packing.
+    x = da.concatenate([da.from_delayed(dask.delayed(np.full)((4, 8), i), (4, 8), int) for i in range(3)])
+    codes = da.from_array(np.arange(12)[:, None], chunks=(4, 1))
+    packs = x.map_blocks(partial(wd._pack_row, edges=[0, 8]), codes, chunks=(1, 1), meta=np.empty((0, 0), object))
+    sizes = x.map_blocks(wd._gene_bytes, codes, chunks=(1, 8), meta=np.empty((0, 0), np.int64))
+    pack, sample = wd._row_tasks(packs), wd._row_tasks(sizes)
+    a, b = pack(1), sample(1)
+    assert set(a.dask).isdisjoint(pack(0).dask)
+    assert set(a.dask) - {a.key} == set(b.dask) - {b.key}
 
 
 @pytest.mark.parametrize(
     "error",
     [
         cp.cuda.runtime.CUDARuntimeError(2),
+        cp.cuda.driver.CUDADriverError(2),
         cp.cuda.cusparse.CuSparseError(2),
         RuntimeError("Wilcoxon sort failed: out of memory"),
         RuntimeError("std::bad_alloc: out_of_memory: RMM failure"),
@@ -43,6 +61,7 @@ def test_retry_rank_columns(monkeypatch, error, recover_oom):
     "error",
     [
         cp.cuda.runtime.CUDARuntimeError(100),  # cudaErrorNoDevice
+        cp.cuda.driver.CUDADriverError(1),  # CUDA_ERROR_INVALID_VALUE
         cp.cuda.cusparse.CuSparseError(3),  # CUSPARSE_STATUS_INVALID_VALUE
         RuntimeError("Wilcoxon sort failed: invalid argument"),
         RuntimeError("worker exited: out of memory"),

@@ -306,6 +306,28 @@ class _RankGenes:
     ) -> None:
         """Compute statistics for all groups."""
         self.mean_in_log_space = mean_in_log_space
+        n_genes = self.X.shape[1]
+        if method != "logreg" and (n_genes == 0 or self.groups_order.size == 0):
+            # Keep the public fields for an empty selection without sending
+            # zero-sized buffers to the aggregation or ranking kernels.
+            groups = np.asarray([i for i in range(len(self.groups_order)) if i != self.ireference], dtype=np.intp)
+            shape = (groups.size, n_genes)
+            self.stats_arrays = {
+                "group_indices": groups,
+                "group_names": self.groups_order[groups].astype(str),
+                "var_names": np.asarray(self.var_names),
+                "gene_indices": np.empty(shape, dtype=np.intp),
+                "scores": np.empty(shape, dtype=np.float64 if return_u_values else np.float32),
+                "pvals": np.empty(shape),
+                "pvals_adj": np.empty(shape),
+                "logfoldchanges": np.empty(shape, dtype=np.float32),
+            }
+            if self.comp_pts and (groups.size or self.ireference is None):
+                self.pts = np.empty((len(self.groups_order), n_genes))
+                if self.ireference is None:
+                    self.pts_rest = np.empty_like(self.pts)
+            return
+
         # Devices for the host-streaming t-test / binned shards.
         self._multi_gpu = multi_gpu
         # Exact Wilcoxon ranks zeros as one tie block between negative and
@@ -325,7 +347,6 @@ class _RankGenes:
             if isinstance(self.X, DaskArray):
                 _check_gpu_X(self.X, allow_dask=True)
 
-        n_genes = self.X.shape[1]
         if n_genes_user is None:
             n_genes_user = n_genes
 

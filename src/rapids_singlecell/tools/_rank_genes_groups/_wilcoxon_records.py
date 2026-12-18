@@ -33,7 +33,9 @@ def _translate_oom():
     try:
         yield
     except RuntimeError as err:
-        if isinstance(err, (cp.cuda.runtime.CUDARuntimeError, cp.cuda.cusparse.CuSparseError)):
+        if isinstance(
+            err, (cp.cuda.runtime.CUDARuntimeError, cp.cuda.driver.CUDADriverError, cp.cuda.cusparse.CuSparseError)
+        ):
             if err.status != 2:  # cudaErrorMemoryAllocation or CUSPARSE_STATUS_ALLOC_FAILED
                 raise
         elif not str(err).startswith("std::bad_alloc"):

@@ -332,11 +332,12 @@ def test_wilcoxon_mixed_dense_sparse_rows(client, sparse_row, gpu):
 
 
 @pytest.mark.parametrize("lazy", [False, True])
-def test_wilcoxon_empty_mask_reference_only(client, lazy):
+@pytest.mark.parametrize("mask", [None, np.zeros(5, bool)])
+def test_wilcoxon_reference_only(client, lazy, mask):
     x = np.ones((80, 5), np.float32)
     adata = AnnData(da.from_array(x, chunks=(40, -1)) if lazy else x, obs={"group": pd.Categorical(["a", "b"] * 40)})
     kw = {"method": "wilcoxon", "use": "X", "groups": ["a"], "reference": "a", "pts": True, "out": True}
-    result = rsc.tl.rank_genes_groups(adata, "group", mask=np.zeros(5, bool), **kw)
+    result = rsc.tl.rank_genes_groups(adata, "group", mask=mask, **kw)
     assert set(result) == {"params"}
 
 
@@ -469,13 +470,13 @@ def test_rank_columns_mixed_host_records():
         np.testing.assert_array_equal(got, want.get())
 
 
-def test_rank_window_cancel(monkeypatch):
-    pf, rf, canc = [], [], []
+def test_rank_window_release(monkeypatch):
+    pf, rf = [], []
     cli = SimpleNamespace(
+        nthreads=lambda: {"w0": 1, "w1": 1},
         compute=lambda ts: [pf.append(f := Mock(status="finished")) or f for _ in ts],
         submit=lambda *_a, **_k: rf.append(f := Mock(status="pending")) or f,
         gather=lambda _f: (_ for _ in ()).throw(MemoryError("window OOM")),
-        cancel=lambda fs, *, force=True: canc.append((list(fs), force)),
     )
     drain = Mock()
     monkeypatch.setattr("distributed.wait", drain)
@@ -483,9 +484,39 @@ def test_rank_window_cancel(monkeypatch):
     win = da.from_array(np.ones((4, 4), np.float32), chunks=((2, 2), (4,)))
     with pytest.raises(MemoryError, match="window OOM"):
         _wd._rank_dask_window(win, 2, None, {}, client=cli, workers=["w0", "w1"], compute_kw={})
-    assert len(rf) == 2 and len(pf) == 4 and len(canc) == 1 and canc[0][1] is False
+    assert len(rf) == 2 and len(pf) == 4
     drain.assert_called_with(rf)
-    assert set(canc[0][0]) == set(rf) | set(pf) and all(f.release.call_count == 1 for f in (*rf, *pf))
+    assert all(f.release.call_count == 1 for f in (*rf, *pf))
+
+
+def test_wilcoxon_immediate_window_retry(dist_client, monkeypatch):
+    values = np.random.default_rng(42).integers(0, 5, (96, 12)).astype(np.float32)
+    obs = {"group": pd.Categorical(["a", "b"] * 48)}
+    adata = AnnData(da.from_array(values, chunks=(24, -1)), obs=obs)
+    kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
+
+    def fail(*args):
+        raise OSError("transient rank failure")
+
+    with monkeypatch.context() as patch, pytest.raises(OSError, match="transient rank") as failure:
+        patch.setattr(_wd, "_rank_dask_batch", fail)
+        rsc.tl.rank_genes_groups(adata, "group", **kw)
+    actual = rsc.tl.rank_genes_groups(adata, "group", **kw)
+    assert failure.value is not None
+    _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(values, obs=obs), "group", **kw))
+
+
+@pytest.mark.parametrize("kind", ["csr", "csc"])
+def test_wilcoxon_coo_blocks_under_compressed_meta(client, kind):
+    values = np.random.default_rng(42).integers(0, 5, (80, 12)).astype(np.float64)
+    obs = {"group": pd.Categorical(["a", "b"] * 40)}
+    matrix = getattr(cpsp, f"{kind}_matrix")(cp.asarray(values))
+    x = da.from_array(matrix, chunks=(20, -1))
+    x = x.map_blocks(lambda b: b.tocoo(), meta=x._meta)
+    kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
+    with dask.config.set({"array.chunk-size": 2 * len(values) * 12}):
+        actual = rsc.tl.rank_genes_groups(AnnData(x, obs=obs), "group", **kw)
+    _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(matrix, obs=obs), "group", **kw))
 
 
 @pytest.mark.parametrize("kind", ["csr", "csc"])
@@ -564,6 +595,34 @@ def test_wilcoxon_record_window_retry(dist_client, monkeypatch, *, oom):
     else:
         assert widths[0] == 12 and widths[1] < 6  # Skip a half-width retry that cannot fit.
     _assert_eq(actual, rsc.tl.rank_genes_groups(eager, "group", **kw))
+
+
+def test_wilcoxon_pack_limits(monkeypatch):
+    # All rows reside on the same worker. Four threads per worker are
+    # available, but the memory budget permits only one pack per GPU.
+    with Client(
+        n_workers=2, threads_per_worker=4, processes=False, memory_limit=None, dashboard_address=None
+    ) as client:
+        values = cp.ones((96, 8), dtype=cp.float32)
+        worker = next(iter(client.nthreads()))
+        x = client.persist(da.from_array(values, chunks=(12, -1)), workers=[worker])
+        wait(x)
+        obs = {"group": pd.Categorical(["a", "b"] * 48)}
+        checked, counts = _wd._checked, []
+
+        def trace(client, workers, operation, futures):
+            if isinstance(operation, as_completed):
+                counts.append(len(futures))
+            return checked(client, workers, operation, futures)
+
+        monkeypatch.setattr(_wd, "_checked", trace)
+        kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
+        for budget, limit in [(3 * 12 * 8 * 4, 1), (2**20, 2)]:
+            counts.clear()
+            monkeypatch.setattr(_wd, "_rank_budgets", lambda *_, budget=budget: (budget, 0, GIB))
+            actual = rsc.tl.rank_genes_groups(AnnData(x, obs=obs), "group", **kw)
+            assert max(counts) == limit
+            _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(values, obs=obs), "group", **kw))
 
 
 def test_wilcoxon_replicated_blocks(monkeypatch):
@@ -647,26 +706,64 @@ def test_wilcoxon_releases_failed_reservation(dist_client, monkeypatch, tmp_path
         assert failure.value is not None
 
 
-def test_wilcoxon_rejected_ranges(dist_client, monkeypatch):
-    x = cp.ones((96, 9), dtype=cp.float32)
+@pytest.mark.parametrize(("kind", "width"), [("dense", 1), ("csr", 2), ("csc", 3)])
+def test_wilcoxon_rejected_ranges(dist_client, monkeypatch, kind, width):
+    x = cp.asarray(np.random.default_rng(42).integers(0, 5, (96, 9)), dtype=cp.float32)
     x[0, [1, 5, 6]] = cp.inf
-    lazy = AnnData(da.from_array(x, chunks=(24, -1)), obs={"group": pd.Categorical(["a", "b"] * 48)})
-    rank, widths = _wd._rank_dask_window, []
-
-    def track(window, *args, **kwargs):
-        widths.append(window.shape[1])
-        return rank(window, *args, **kwargs)
-
-    monkeypatch.setattr(_wd, "_rank_dask_window", track)
+    source = x if kind == "dense" else getattr(cpsp, f"{kind}_matrix")(x)
+    obs = {"group": pd.Categorical(["a", "b"] * 48)}
+    lazy = AnnData(da.from_array(source, chunks=(24, -1), asarray=False), obs=obs)
+    rank = Mock(wraps=_wd._rank_dask_window)
+    monkeypatch.setattr(_wd, "_rank_dask_window", rank)
+    kw = dict(method="wilcoxon", use="X", out=True, pts=True, **U_OPTS)
     with (
-        dask.config.set({"array.chunk-size": x.itemsize * len(x)}),
+        dask.config.set({"array.chunk-size": width * len(x) * (4 if kind == "dense" else 8)}),
         pytest.warns(UserWarning, match="Retrying Wilcoxon") as caught,
     ):
-        rsc.tl.rank_genes_groups(lazy, "group", method="wilcoxon", use="X", out=True)
+        actual = rsc.tl.rank_genes_groups(lazy, "group", **kw)
     retries = [w for w in caught if "Retrying Wilcoxon" in str(w.message)]
-    assert widths == [1, 1, 1]
-    assert len(retries) == 2 and all(w.filename == __file__ for w in retries)
-    assert "[1, 2)" in str(retries[0].message) and "[5, 7)" in str(retries[1].message)
+    assert len(retries) == 1 and retries[0].filename == __file__ and "[1, 5, 6]" in str(retries[0].message)
+    assert [c.args[0].shape[1] for c in rank.call_args_list] == [min(width, 3 - i) for i in range(0, 3, width)]
+    _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(x, obs=obs), "group", **kw))
+
+
+def test_wilcoxon_distributed_many_passes(dist_client, monkeypatch):
+    x = da.from_array(np.ones((80, 100), np.float64), chunks=(40, -1))
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
+    # Specify the default in bytes. One eighth of the pool fits one gene.
+    monkeypatch.setattr(_wd, "_rank_budgets", lambda *_: (GIB, 0, 8 * len(x) * x.itemsize))
+    monkeypatch.setattr(_wd, "_rank_dask_window", Mock(side_effect=RuntimeError("stop after warning")))
+    with (
+        dask.config.set({"array.chunk-size": 128 * 2**20}),
+        pytest.warns(UserWarning, match="100 passes"),
+        pytest.raises(RuntimeError, match="stop after warning"),
+    ):
+        rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", use="X", out=True)
+
+
+def test_wilcoxon_idle_worker_retirement(monkeypatch):
+    # A single full-height chunk leaves one worker idle during ranking.
+    with Client(
+        n_workers=2, threads_per_worker=1, processes=False, memory_limit=None, dashboard_address=None
+    ) as client:
+        values = cp.asarray(np.random.default_rng(7).random((96, 4), dtype=np.float32))
+        obs = {"group": pd.Categorical(["a", "b"] * 48)}
+        adata = AnnData(da.from_array(values, chunks=(-1, -1)), obs=obs)
+        checked = _wd._checked
+
+        def retire(client, workers, operation, futures):
+            if isinstance(operation, as_completed):
+                ((_, owner, _),) = futures.values()
+                (idle,) = set(client.nthreads()) - {owner}
+                client.retire_workers(workers=[idle])
+                assert idle not in workers()
+            return checked(client, workers, operation, futures)
+
+        monkeypatch.setattr(_wd, "_checked", retire)
+        kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
+        actual = rsc.tl.rank_genes_groups(adata, "group", **kw)
+        assert len(client.nthreads()) == 1
+        _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(values, obs=obs), "group", **kw))
 
 
 @pytest.mark.parametrize("status", ["paused", "closing_gracefully", None])
@@ -693,12 +790,14 @@ def test_wilcoxon_lost_worker(dist_client, monkeypatch, status):
     assert future.cancelled()
 
 
-@pytest.mark.parametrize(("oom", "on_host"), [(False, False), (True, False), (False, True)])
-def test_wilcoxon_projection_drain(dist_client, monkeypatch, *, oom, on_host):
+@pytest.mark.parametrize(
+    ("oom", "on_host", "wave"), [(False, False, False), (True, False, False), (False, True, False), (False, True, True)]
+)
+def test_wilcoxon_projection_drain(dist_client, monkeypatch, *, oom, on_host, wave):
     """Drain before retrying an OOM. Never cancel intermediate pieces on worker loss."""
     monkeypatch.setattr(_wd, "_WORKER_POLL_SECONDS", 0.02)
     values = cp.ones((96, 4), dtype=cp.float32)
-    x = dist_client.persist(da.from_array(values, chunks=(24, -1)))
+    x = dist_client.persist(da.from_array(cpsp.csr_matrix(values) if wave else values, chunks=(24, -1)))
     wait(x)
     caller_keys = set(dist_client.futures)
     codes = da.zeros((96, 1), dtype=np.uint16, chunks=(24, 1))
@@ -711,7 +810,7 @@ def test_wilcoxon_projection_drain(dist_client, monkeypatch, *, oom, on_host):
         if operation is wait:
             drained.append(True)
             if not oom:
-                # Make the worker disappear specifically during the discard wait.
+                # Lose a worker during the first wave or the final discard wait.
                 workers, futures = [lost], [*futures, blocked]
         elif oom:
             raise MemoryError("packing")
@@ -730,16 +829,17 @@ def test_wilcoxon_projection_drain(dist_client, monkeypatch, *, oom, on_host):
             workers=list(dist_client.nthreads()),
             concurrency=2,
             on_host=on_host,
+            state={"wave": wave},
             budget=2**20 if on_host else 1,
         )
     blocked.release()
     assert drained == [True]
     cancel.assert_not_called()
     if on_host:
-        # All rows fit. Only the final host transfers were pending when a worker left.
+        # A retained traceback must not hold packed data on surviving workers.
         dist_client.who_has([])
         assert failure.value is not None and set(dist_client.futures) == caller_keys
-    cp.testing.assert_array_equal(x.compute(), values)
+    cp.testing.assert_array_equal(x.compute().toarray() if wave else x.compute(), values)
 
 
 def test_wilcoxon_oom_lost_worker(dist_client, monkeypatch):
@@ -851,6 +951,23 @@ def test_wilcoxon_shares_only_selected_chunks(dist_client):
     assert len(futures_of(shared)) == 1
     assert not futures_of(x)
     np.testing.assert_array_equal(shared.compute(), np.ones(x.shape))
+
+
+def test_wilcoxon_closes_batches_on_assembly_error(dist_client, monkeypatch):
+    x = da.from_array(cp.ones((96, 8), dtype=cp.float32), chunks=(24, -1))
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 48)})
+    closed = []
+
+    def batches(*args, **kwargs):
+        try:
+            yield 0, {"scores": np.empty((2, 9))}
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(_wd, "rank_record_windows", batches)
+    with pytest.raises(ValueError, match="broadcast") as failure:
+        rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", use="X", out=True)
+    assert failure.value is not None and closed
 
 
 def test_wilcoxon_releases_rank_futures(dist_client, monkeypatch):

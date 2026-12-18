@@ -12,7 +12,7 @@ from scipy.stats import mannwhitneyu
 
 import rapids_singlecell as rsc
 from rapids_singlecell._cuda import _wilcoxon_cuda as _wc
-from rapids_singlecell.tools._rank_genes_groups import _wilcoxon, _wilcoxon_host
+from rapids_singlecell.tools._rank_genes_groups import _core, _wilcoxon, _wilcoxon_host
 from testing.rapids_singlecell._helper import sc_use
 
 A = pytest.importorskip("anndata.acc").A
@@ -43,6 +43,16 @@ def _to_format(X_dense, fmt):
 def _make_nonnegative(adata):
     adata.X = np.abs(np.asarray(adata.X)).astype(np.float32)
     return adata
+
+
+def test_take_ranked_threaded():
+    # More than one million entries, including a partial final block of 64 groups.
+    rng = np.random.default_rng(42)
+    values = rng.random((129, 10_000), dtype=np.float32)
+    indices = rng.integers(values.shape[1], size=(129, 8192))[:, ::-1]
+    gathered = _core._take_ranked(values, indices)
+    assert gathered.flags.f_contiguous
+    np.testing.assert_array_equal(gathered, np.take_along_axis(values, indices, axis=1))
 
 
 # Signed sparse input ranks like the dense layout (zeros form one tie block).

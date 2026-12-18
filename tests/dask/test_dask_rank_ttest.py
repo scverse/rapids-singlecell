@@ -24,6 +24,45 @@ A = pytest.importorskip("anndata.acc").A
 pytestmark = pytest.mark.filterwarnings("ignore:invalid value encountered in log2:RuntimeWarning")
 
 
+@pytest.mark.parametrize("method", ["t-test", "t-test_overestim_var", "wilcoxon_binned", "wilcoxon"])
+@pytest.mark.parametrize("reference", ["rest", "b"])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_rank_empty_mask(client, method, reference, lazy):
+    values = cp.ones((80, 5), dtype=np.float32)
+    x = da.from_array(values, chunks=(40, -1)) if lazy else values
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
+    result = rsc.tl.rank_genes_groups(
+        adata,
+        "group",
+        method=method,
+        reference=reference,
+        mask=np.zeros(5, bool),
+        return_u_values=method == "wilcoxon",
+        pts=True,
+        out=True,
+    )
+    assert result["scores"]["a"].dtype == (np.float64 if method == "wilcoxon" else np.float32)
+    for field in ("scores", "names", "pvals", "pvals_adj", "logfoldchanges"):
+        assert result[field].shape == (0,)
+        assert result[field].dtype.names == (("a", "b") if reference == "rest" else ("a",))
+    assert result["pts"].shape == (0, 2)
+    assert ("pts_rest" in result) == (reference == "rest")
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("masked", [False, True])
+def test_wilcoxon_empty_selection_vs_rest(client, lazy, masked):
+    values = np.ones((80, 5), dtype=np.float32)
+    x = da.from_array(values, chunks=(40, -1)) if lazy else values
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
+    mask = np.zeros(5, bool) if masked else None
+    result = rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", groups=[], mask=mask, pts=True, out=True)
+    assert set(result) == {"params", "pts", "pts_rest"}
+    for field in ("pts", "pts_rest"):
+        assert result[field].shape == (0 if masked else 5, 0)
+        pd.testing.assert_index_equal(result[field].index, adata.var_names[mask] if masked else adata.var_names)
+
+
 @pytest.mark.parametrize("method", ["t-test", "t-test_overestim_var", "wilcoxon_binned"])
 def test_rank_genes_rejects_tiled_csc(client, method):
     adata = AnnData(da.from_array(sparse.eye(6, format="csc"), chunks=(3, 2)))
