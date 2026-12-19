@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <memory>
-#include <type_traits>
 
 #include "nb_types.h"
 #include "rmm_scratch.h"
@@ -88,6 +87,29 @@ __device__ double minor_summand(Op, double v) {
     return v;
 }
 
+template <int stride, typename Key, typename Op>
+__device__ void reduce_minor_run(const Key* keys, const int* order, int n,
+                                 long long offset, int cols, Op op, Key key,
+                                 int start) {
+    double sum = 0., sq = 0.;
+    int count = 0;
+    for (int p = start; p < n && keys[p] == key; p += stride) {
+        const double v = op.value(offset + order[p], int(key % cols));
+        sum += minor_summand(op, v);
+        if constexpr (Op::squares) sq += __dmul_rn(v, v);
+        if constexpr (Op::counts) count += op.count(v);
+    }
+#pragma unroll
+    for (int delta = stride / 2; delta; delta >>= 1) {
+        sum += __shfl_down_sync(0xffffffff, sum, delta);
+        if constexpr (Op::squares)
+            sq += __shfl_down_sync(0xffffffff, sq, delta);
+        if constexpr (Op::counts)
+            count += __shfl_down_sync(0xffffffff, count, delta);
+    }
+    if (stride == 1 || threadIdx.x % 32 == 0) op.finish(key, sum, sq, count);
+}
+
 // A warp examines 32 sorted keys and owns every run that starts there.
 // Each run has exactly one writer. Lanes consume it in fixed strides and
 // merge their partial sums with a fixed binary tree.
@@ -96,39 +118,18 @@ __global__ void minor_runs_kernel(const Key* keys, const int* order, int n,
                                   long long offset, Key invalid, int cols,
                                   Op op) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const int lane = threadIdx.x % 32;
     const Key k = i < n ? keys[i] : invalid;
     const bool first = k < invalid && (i == 0 || keys[i - 1] != k);
     // Sparse groups often have a single value. Handle short runs in
     // parallel without serializing up to 32 warp reductions.
     const bool short_run = first && (i + 8 >= n || keys[i + 8] != k);
-    const auto reduce = [&](Key key, int start, auto lanes) {
-        constexpr int stride = decltype(lanes)::value;
-        double sum = 0., sq = 0.;
-        int count = 0;
-        for (int p = start; p < n && keys[p] == key; p += stride) {
-            const double v = op.value(offset + order[p], int(key % cols));
-            sum += minor_summand(op, v);
-            if constexpr (Op::squares) sq += __dmul_rn(v, v);
-            if constexpr (Op::counts) count += op.count(v);
-        }
-#pragma unroll
-        for (int delta = stride / 2; delta; delta >>= 1) {
-            sum += __shfl_down_sync(0xffffffff, sum, delta);
-            if constexpr (Op::squares)
-                sq += __shfl_down_sync(0xffffffff, sq, delta);
-            if constexpr (Op::counts)
-                count += __shfl_down_sync(0xffffffff, count, delta);
-        }
-        if (stride == 1 || lane == 0) op.finish(key, sum, sq, count);
-    };
-    if (short_run) reduce(k, i, std::integral_constant<int, 1>{});
+    if (short_run) reduce_minor_run<1>(keys, order, n, offset, cols, op, k, i);
     unsigned heads = __ballot_sync(0xffffffff, first && !short_run);
     while (heads) {
         const int head = __ffs(heads) - 1;
         heads &= heads - 1;
-        reduce(__shfl_sync(0xffffffff, k, head), i + head,
-               std::integral_constant<int, 32>{});
+        reduce_minor_run<32>(keys, order, n, offset, cols, op,
+                             __shfl_sync(0xffffffff, k, head), i + head);
     }
 }
 

@@ -98,6 +98,12 @@ void def_sparse_qc(nb::module_& m) {
         CSC ? "n_genes"_a : "n_cells"_a, "stream"_a = 0);
 
     // The mask always selects genes. Cells are the minor axis only for CSC.
+    auto input = [](nb::arg arg) {
+        if constexpr (CSC)
+            return arg.noconvert();
+        else
+            return arg;
+    };
     constexpr auto name = CSC ? "sparse_qc_csc_sub" : "sparse_qc_csr_sub";
     m.def(
         name,
@@ -127,10 +133,9 @@ void def_sparse_qc(nb::module_& m) {
                                     major, data.size(), s, false, int(genes));
             }
         },
-        "indptr"_a.noconvert(CSC), "index"_a.noconvert(CSC),
-        "data"_a.noconvert(CSC), nb::kw_only(), "sums_cells"_a.noconvert(),
-        "mask"_a.noconvert(CSC), CSC ? "n_genes"_a : "n_cells"_a,
-        "stream"_a = 0);
+        input("indptr"_a), input("index"_a), input("data"_a), nb::kw_only(),
+        "sums_cells"_a.noconvert(), input("mask"_a),
+        CSC ? "n_genes"_a : "n_cells"_a, "stream"_a = 0);
 }
 
 template <typename T, typename Device>
