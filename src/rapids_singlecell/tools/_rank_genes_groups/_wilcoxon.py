@@ -88,9 +88,13 @@ def _finish_wilcoxon(
 
 
 def _validate_wilcoxon_sparse_dtype(X) -> None:
+    is_dask = isinstance(X, DaskArray)
+    if is_dask:
+        X = X._meta
     if not (sp.issparse(X) or cpsp.issparse(X)):
         return
-    if X.format not in {"csr", "csc"}:
+    # Dask may report COO metadata for a mix of dense and compressed sparse arrays.
+    if X.format not in {"csr", "csc"} and not (is_dask and X.format == "coo"):
         raise TypeError(
             f"Wilcoxon sparse input must be CSR or CSC; refusing hidden full-matrix conversion from {X.format!r}."
         )
@@ -146,7 +150,7 @@ def wilcoxon(
 ) -> _WilcoxonResult | _DaskWilcoxonResult | None:
     """Compute Wilcoxon rank-sum test statistics."""
     X = rg.X
-    _validate_wilcoxon_sparse_dtype(X._meta if isinstance(X, DaskArray) else X)
+    _validate_wilcoxon_sparse_dtype(X)
     rg.means = rg.vars = rg.pts = None
     rg.means_rest = rg.vars_rest = rg.pts_rest = None
     if rg.ireference is None:

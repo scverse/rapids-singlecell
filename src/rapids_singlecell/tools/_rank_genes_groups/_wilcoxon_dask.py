@@ -171,11 +171,17 @@ def _lost_workers(missing):
     return RuntimeError(f"Wilcoxon lost Dask workers {sorted(missing)}. Retry on the updated cluster.")
 
 
+def _scheduler_workers(client):
+    # Periodic refreshes can overwrite scheduler_info()'s cache with a
+    # truncated worker list, even when the caller requests all workers.
+    return client.sync(client.scheduler.identity, n_workers=-1)["workers"]
+
+
 def _live_workers(client, workers):
     """Keep the original order and budgets when an adaptive cluster shrinks."""
     # nthreads() includes retiring workers that can no longer accept tasks.
     # A paused worker can resume within the grace period in _checked.
-    info = client.scheduler_info(n_workers=-1)["workers"]
+    info = _scheduler_workers(client)
     available = [w for w in workers if w in info and info[w]["status"] in {"running", "paused"}]
     if not available:
         raise _lost_workers(workers)
@@ -254,14 +260,30 @@ def _gather(client, workers, jobs):
 
 def _rank_on_workers(client, workers, rank, parts, *args):
     """Keep one rank per GPU even when a worker retires during projection."""
-    results = []
-    while len(results) < len(parts):
-        owners = _live_workers(client, workers)
+    original = list(workers)
+    pending = dict(enumerate(parts))
+    results = [None] * len(parts)
+    while pending:
+        live = _live_workers(client, original)
+        # Keep each surviving shard local. Only displaced shards need a new GPU.
+        assigned = {original[i]: i for i in pending if original[i] in live}
+        displaced = [i for i in pending if original[i] not in assigned]
+        if displaced:
+            if rank is _records._rank_columns:
+                # Packed pieces are pinned. A graceful retirement moves them,
+                # but after abrupt loss they can never be recomputed elsewhere.
+                holders = client.who_has([p for i in displaced for p in pending[i]])
+                missing = [original[i] for i in displaced if any(not holders.get(p.key) for p in pending[i])]
+                if missing:
+                    raise _lost_workers(missing)
+            spare = [w for w in live if w not in assigned]
+            assigned.update(zip(spare, displaced, strict=False))
         jobs = []
         try:
-            for part, w in zip(parts[len(results) :], owners, strict=False):
-                jobs.append(client.submit(rank, part, *args, workers=[w], pure=False))
-            results.extend(_gather(client, owners, jobs))
+            for w, i in assigned.items():
+                jobs.append(client.submit(rank, pending.pop(i), *args, workers=[w], pure=False))
+            for i, batch in zip(assigned.values(), _gather(client, assigned, jobs), strict=True):
+                results[i] = batch
         finally:
             for job in jobs:
                 job.release()
@@ -339,6 +361,11 @@ def _rank_dask_gene_chunks(X, template, fmt, options, *, client, workers, comput
         done.clear()
 
 
+def _compressed_format(meta):
+    fmt = getattr(meta, "format", None)
+    return fmt if fmt in ("csr", "csc") else None
+
+
 def _sliceable_block(block, fmt):
     # Older rechunks can leave actual COO blocks under compressed metadata.
     return block.asformat(fmt or "csr") if getattr(block, "format", None) == "coo" else block
@@ -346,12 +373,13 @@ def _sliceable_block(block, fmt):
 
 def _rank_dask_window(window, width, template, options, *, client, workers, compute_kw):
     parts = window.rechunk({1: width}, method="tasks").map_blocks(methodcaller("copy"), meta=window._meta)
-    fmt, tasks = getattr(window._meta, "format", None), parts.to_delayed()
+    fmt, tasks = _compressed_format(window._meta), parts.to_delayed()
     if not workers:
         return [_rank_dask_batch([t.compute(**compute_kw) for t in tasks[:, 0]], template, fmt, options)]
     from distributed import wait
 
     lim, proj_all = min(len(workers), (len(tasks) + 1) // 2), []
+    result = None
     try:
         for s in range(0, len(tasks), lim):
             wave = tasks[s : s + lim]
@@ -360,12 +388,12 @@ def _rank_dask_window(window, width, template, options, *, client, workers, comp
             if any(f.status == "error" for f in proj):
                 _checked(client, (), client.gather, proj)
             wave.flat = proj
-        return _rank_on_workers(client, workers, _rank_dask_batch, tasks.T.tolist(), template, fmt, options)
+        result = _rank_on_workers(client, workers, _rank_dask_batch, tasks.T.tolist(), template, fmt, options)
+        return result
     finally:
-        # Projection keys are deterministic. An asynchronous cancellation
-        # report can otherwise cancel the next window's reuse of those keys.
-        for fut in proj_all:
-            fut.release()
+        # A narrower retry reuses block-read keys. Flush failed projections
+        # first so the scheduler cannot return the cached error.
+        _release(client, proj_all, sync=result is None)
 
 
 def _pack_row(x, codes, *, edges):
@@ -765,7 +793,8 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
                     successes = 0
                     continue
                 if cols:
-                    cap = min(1.5 * win_bud, cap * nxt_w / (stop - start))
+                    if prefix is not None:
+                        cap = min(1.5 * win_bud, cap * nxt_w / (stop - start))
                     batches = _rank_on_workers(client, wlist, _records._rank_columns, cols, ctx, options, budget)
             except MemoryError:
                 # Retrying the first half must never consume the second half's
@@ -874,8 +903,7 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
     multi_gpu = options["multi_gpu"] if options["multi_gpu"] is not None else False
     tgt_b = parse_bytes(dask.config.get("array.chunk-size"))
     if client is not None and hasattr(client, "nthreads"):
-        # Older Distributed releases return only five workers by default.
-        info = client.scheduler_info(n_workers=-1)["workers"]
+        info = _scheduler_workers(client)
         workers = {w: m["nthreads"] for w, m in info.items() if m["status"] == "running"}
         if not workers:
             raise RuntimeError("Wilcoxon requires a running Dask worker. Start or resume GPU workers before ranking.")
@@ -893,7 +921,7 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
     elif multi_gpu is not False:
         parse_device_ids(multi_gpu=multi_gpu)
     options["multi_gpu"] = multi_gpu
-    fmt = getattr(X._meta, "format", None)
+    fmt = _compressed_format(X._meta)
     eb = X.itemsize + (X._meta.indices.itemsize if fmt is not None else 0)
     is_gpu = isinstance(X._meta, cp.ndarray) or (cpsp.issparse(X._meta) and fmt in ("csr", "csc"))
     row_blk = is_gpu and X.numblocks[0] > 1 and X.numblocks[1] == 1
