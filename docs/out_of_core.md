@@ -170,7 +170,7 @@ The functions below support Dask-backed `AnnData` objects with GPU array chunks:
 - {func}`~rapids_singlecell.tl.score_genes_cell_cycle`
 - {func}`~rapids_singlecell.tl.leiden` (`use_dask=True` is deprecated; graphs larger than one GPU's memory can run in RMM managed memory)
 - `tl.louvain` (deprecated; set `use_dask=True` to distribute graph clustering)
-- {func}`~rapids_singlecell.tl.rank_genes_groups` (methods: `logreg`, `t-test`, `t-test_overestim_var`, `wilcoxon_binned`; exact `wilcoxon` is not supported)
+- {func}`~rapids_singlecell.tl.rank_genes_groups` (all methods, including exact `wilcoxon`)
 
 ### Utilities (`get`)
 
@@ -184,6 +184,49 @@ The functions below support Dask-backed `AnnData` objects with GPU array chunks:
 
 - Most functions above support row-chunked dense or CSR `X` as well as gene-chunked CuPy CSC `X`. {func}`~rapids_singlecell.pp.pca`, `logreg` in {func}`~rapids_singlecell.tl.rank_genes_groups`, and the listed decoupler methods require CSR or dense chunks along cells.
 - For row-chunked inputs, cuML logistic regression and dense PCA with `svd_solver="full"` require each worker’s input partitions to fit together in memory. Leiden and Louvain distribute an already constructed graph and require memory for its edge list.
+
+(out-of-core-wilcoxon)=
+## Exact Wilcoxon on log-normalized dense, CSR, or CSC data
+
+For raw dense or CSR counts, start with the sharded Zstd store from **Fast GPU I/O** above.
+Set `kvikio.fetch` before starting the workers so eligible sparse reads also use KvikIO.
+The explicit `target_sum` keeps these row-wise transforms lazy until ranking.
+
+```python
+import zarr
+import rapids_singlecell as rsc
+
+with zarr.config.set({"kvikio.fetch": "kvikio"}):
+    client = rsc.dask.start_cluster(gpu_reads=True, max_pool_size="10 GB")
+    try:
+        adata = rsc.io.read_lazy("data_gpu.zarr", chunks=20_000)
+        rsc.pp.normalize_total(adata, target_sum=10_000)
+        rsc.pp.log1p(adata)
+        result = rsc.tl.rank_genes_groups(
+            adata, "cell_type", method="wilcoxon", use="X", tie_correct=True, pts=True, out=True
+        )
+    finally:
+        client.close()
+        client.cluster.close()
+```
+
+Replace `"cell_type"` with a categorical observation column. For log-normalized data, skip the two preprocessing calls.
+Choose a row count that leaves room for reading, normalization and sorting on one GPU. Some AnnData versions temporarily hold a second copy of a CSR chunk. The KvikIO plugin can use the host for small reads and unsupported layouts.
+
+For CSC stores, open `X` with `anndata.experimental.read_elem_lazy(group["X"], chunks=(-1, 128))` and use {func}`~rapids_singlecell.get.anndata_to_GPU` on the resulting AnnData. CSC normalization first computes row sums across all gene chunks. Ranking then processes each full-height gene chunk once, so choose a width that fits on one worker. With AnnData 0.13 GPU reads, avoid a final chunk of just one gene in CSC or one cell in CSR.
+
+Start at least one GPU worker before ranking. On clusters with multiple workers, choose devices when starting the cluster. Each worker uses its current GPU, including when `multi_gpu=True`. Dask can retire idle workers during ranking. A paused worker can finish a running task. If a worker with pending work stays paused for about ten seconds, check worker memory. If a worker leaves with work pinned to it, retry once the cluster is running.
+
+On distributed row-chunked `float32` GPU inputs, Dask `map_blocks` collects values and group labels for a window of genes. Workers check the packed size before copying records to host RAM. If a window exceeds the budget, workers retry fewer genes. Genes with nonfinite values are retried together in batches so they can share reads. Completed windows stay in the result.
+
+The GPU ranks each gene across all cells in its comparison, including implicit sparse zeros, and assigns ties their average rank. P-values use the two-sided normal approximation. Set `return_u_values=True` to get Mann–Whitney U in `scores` and `pts=True` for expression fractions. The cell labels and group-by-gene results must fit on the client. Inputs must have fewer than `2**31` cells. Float64 U can round half-integers at or above `2**52`.
+
+For packed records, Wilcoxon budgets up to 30% of the RMM pool and 25% of device memory for sorting. It can use up to a quarter of each worker’s host memory allowance for records, subject to available node RAM. CUDA and I/O can allocate outside the pool.
+
+- Set `rapids-singlecell.wilcoxon.batch-size` in Dask to override the GPU sorting budget, capped at the smaller of 25% of device memory and the RMM pool limit.
+- Set `rapids-singlecell.wilcoxon.host-batch-size` for host records (`0` keeps records on the GPU). To avoid an extra read of a sparse store, automatic staging uses the dense size of the input as an estimate. Workers check the actual packed size before transferring records to host memory.
+- For host arrays, other dtypes or two-dimensional chunking, each distributed worker targets up to one eighth of its GPU memory pool for full-height gene batches, capped by the GPU sorting budget. A custom `array.chunk-size` overrides that target up to the sorting budget. Local schedulers always use `array.chunk-size`. If the estimate reaches 100 passes, Wilcoxon warns you. To reduce rereads, use a distributed GPU worker or increase `array.chunk-size` if memory allows.
+- When sparse input would require many passes, Wilcoxon samples up to three blocks to estimate the space for stored values, indices and pointers. Uneven sparsity can make individual batches larger than the target. On a memory error, Wilcoxon retries with fewer genes and gradually increases the batch size after successful passes. For inputs already split only along genes, each worker ranks one chunk at a time and splits it in memory if ranking runs out of space.
 
 ## Troubleshooting
 

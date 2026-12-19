@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import cupy as cp
+import dask
 import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
 from anndata import AnnData
+from distributed import futures_of, wait
 from scanpy.datasets import pbmc3k_processed, pbmc68k_reduced
 from scipy import sparse
 
@@ -22,12 +24,84 @@ A = pytest.importorskip("anndata.acc").A
 pytestmark = pytest.mark.filterwarnings("ignore:invalid value encountered in log2:RuntimeWarning")
 
 
+@pytest.mark.parametrize("method", ["t-test", "t-test_overestim_var", "wilcoxon_binned", "wilcoxon"])
+@pytest.mark.parametrize("reference", ["rest", "b"])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_rank_empty_mask(client, method, reference, lazy):
+    values = cp.ones((80, 5), dtype=np.float32)
+    x = da.from_array(values, chunks=(40, -1)) if lazy else values
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
+    result = rsc.tl.rank_genes_groups(
+        adata,
+        "group",
+        method=method,
+        reference=reference,
+        mask=np.zeros(5, bool),
+        return_u_values=method == "wilcoxon",
+        pts=True,
+        out=True,
+    )
+    assert result["scores"]["a"].dtype == (np.float64 if method == "wilcoxon" else np.float32)
+    for field in ("scores", "names", "pvals", "pvals_adj", "logfoldchanges"):
+        assert result[field].shape == (0,)
+        assert result[field].dtype.names == (("a", "b") if reference == "rest" else ("a",))
+    assert result["pts"].shape == (0, 2)
+    assert ("pts_rest" in result) == (reference == "rest")
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("masked", [False, True])
+def test_wilcoxon_empty_selection_vs_rest(client, lazy, masked):
+    values = np.ones((80, 5), dtype=np.float32)
+    x = da.from_array(values, chunks=(40, -1)) if lazy else values
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
+    mask = np.zeros(5, bool) if masked else None
+    result = rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", groups=[], mask=mask, pts=True, out=True)
+    assert set(result) == {"params", "pts", "pts_rest"}
+    for field in ("pts", "pts_rest"):
+        assert result[field].shape == (0 if masked else 5, 0)
+        pd.testing.assert_index_equal(result[field].index, adata.var_names[mask] if masked else adata.var_names)
+
+
 @pytest.mark.parametrize("method", ["t-test", "t-test_overestim_var", "wilcoxon_binned"])
-def test_rank_genes_rejects_tiled_csc(client, method):
+@pytest.mark.parametrize("lazy", [False, True])
+def test_rank_empty_mask_reference_only(client, method, lazy):
+    values = np.ones((80, 5), np.float32)
+    x = da.from_array(values, chunks=(40, -1)) if lazy else values
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
+    kw = {"method": method, "groups": ["b"], "reference": "b", "pts": True, "out": True}
+    full = rsc.tl.rank_genes_groups(adata, "group", **kw)
+    empty = rsc.tl.rank_genes_groups(adata, "group", mask=np.zeros(5, bool), **kw)
+    assert full.keys() == empty.keys()
+    pd.testing.assert_frame_equal(empty["pts"], full["pts"].iloc[:0])
+
+
+@pytest.mark.parametrize(
+    ("method", "lazy"),
+    [("t-test", False), ("wilcoxon_binned", False), ("wilcoxon", False), ("wilcoxon", True)],
+)
+def test_rank_empty_validates_devices(client, method, lazy):
+    values = np.ones((80, 5), np.float32)
+    x = da.from_array(values, chunks=(40, -1)) if lazy else values
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
+    with pytest.raises(ValueError, match="Invalid GPU device"):
+        rsc.tl.rank_genes_groups(adata, "group", method=method, mask=np.zeros(5, bool), multi_gpu=[-1])
+
+
+def test_wilcoxon_empty_validates_sparse_dtype(client):
+    x = sparse.csr_matrix((80, 5), dtype=np.complex64)
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
+    with pytest.raises(TypeError, match="complex sparse"):
+        rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", mask=np.zeros(5, bool))
+
+
+@pytest.mark.parametrize("method", ["t-test", "t-test_overestim_var", "wilcoxon_binned"])
+@pytest.mark.parametrize("mask", [None, np.zeros(6, bool)])
+def test_rank_genes_rejects_tiled_csc(client, method, mask):
     adata = AnnData(da.from_array(sparse.eye(6, format="csc"), chunks=(3, 2)))
     adata.obs["group"] = ["a", "b"] * 3
     with pytest.raises(ValueError, match="chunked only along variables"):
-        rsc.tl.rank_genes_groups(adata, "group", method=method)
+        rsc.tl.rank_genes_groups(adata, "group", method=method, mask=mask)
 
 
 @pytest.mark.parametrize(("method", "cap"), [("t-test", 256 << 10), ("wilcoxon_binned", 4 << 20)])
@@ -171,23 +245,40 @@ def test_rank_genes_groups_ttest_dask(client, data_kind, dtype, method, mean_in_
             )
 
 
-@pytest.mark.parametrize("data_kind", ["sparse", "dense"])
-def test_rank_genes_groups_wilcoxon_dask_errors(client, data_kind):
-    """Test that wilcoxon raises an error with dask arrays."""
+@pytest.mark.parametrize("data_kind", ["sparse", "dense", "sparse_float64"])
+def test_rank_genes_groups_wilcoxon_persisted_dask(dist_client, data_kind):
+    config = {}
     if data_kind == "dense":
         adata = pbmc68k_reduced()
-        adata.X = as_dense_cupy_dask_array(adata.X).persist()
+        x = as_dense_cupy_dask_array(adata.X)
         groupby = "bulk_labels"
     elif data_kind == "sparse":
         adata = pbmc3k_processed()
-        org_var_names = adata.var_names
-        adata = adata.raw.to_adata()
-        adata = adata[:, org_var_names].copy()
-        adata.X = as_sparse_cupy_dask_array(adata.X).persist()
+        adata = adata.raw.to_adata()[:, adata.var_names].copy()
+        x = as_sparse_cupy_dask_array(adata.X)
         groupby = "louvain"
+    else:
+        # Force more than eight windows so Wilcoxon probes nnz on persisted blocks.
+        config["array.chunk-size"] = "4 KiB"
+        values = np.random.default_rng(42).integers(0, 5, (120, 65)).astype(np.float64)
+        groupby = "group"
+        adata = AnnData(sparse.csr_matrix(values), obs={groupby: pd.Categorical(["a", "b", "c"] * 40)})
+        x = as_sparse_cupy_dask_array(adata.X)
 
-    with pytest.raises(ValueError, match="Wilcoxon test is not supported for Dask"):
-        rsc.tl.rank_genes_groups(adata, groupby=groupby, method="wilcoxon", use=A.X)
+    dask_data = adata.copy()
+    dask_data.X = dist_client.persist(x)
+    assert futures_of(dask_data.X)
+    wait(dask_data.X)
+    rsc.get.anndata_to_GPU(adata)
+    expected = rsc.tl.rank_genes_groups(adata, groupby=groupby, method="wilcoxon", use=A.X, out=True)
+    with dask.config.set(config):
+        result = rsc.tl.rank_genes_groups(dask_data, groupby=groupby, method="wilcoxon", use=A.X, out=True)
+    assert len(result["scores"]) == adata.n_vars
+    for group in expected["scores"].dtype.names:
+        exp_map = dict(zip(expected["names"][group], np.asarray(expected["scores"][group], dtype=float), strict=True))
+        act_map = dict(zip(result["names"][group], np.asarray(result["scores"][group], dtype=float), strict=True))
+        for gene, score in exp_map.items():
+            np.testing.assert_allclose(act_map[gene], score, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

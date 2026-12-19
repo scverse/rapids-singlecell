@@ -43,6 +43,17 @@ def test_csc_mask_and_concatenate(client):
     np.testing.assert_array_equal(result.get().toarray(), values[mask])
 
 
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("fmt", ["csr", "csc"])
+def test_dense_first_sparse_concatenate(client, axis, fmt):
+    values = np.arange(12, dtype=np.float32).reshape(4, 3)
+    dense = as_dense_cupy_dask_array(values)
+    sparse_block = as_csc_cupy_dask_array(-values) if fmt == "csc" else as_sparse_cupy_dask_array(-values)
+    result = da.concatenate([dense, sparse_block], axis=axis).rechunk((-1, -1)).compute()
+    assert result.format == fmt
+    np.testing.assert_array_equal(result.get().toarray(), np.concatenate([values, -values], axis=axis))
+
+
 @pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense"])
 def test_get_anndata(client, data_kind):
     adata = pbmc3k_processed()

@@ -3,6 +3,7 @@
 #include <utility>
 #include <vector>
 
+#include "wilcoxon_panel.cuh"
 #include "wilcoxon_sparse.cuh"
 
 using namespace nb::literals;
@@ -834,6 +835,17 @@ static void def_sparse(nb::module_& m) {
 template <typename Device>
 void register_bindings(nb::module_& m) {
     m.doc() = "CUDA kernels for the Wilcoxon rank-sum test";
+    nb::call_guard<nb::gil_scoped_release> release;
+    m.def("transpose_csr", &wilcoxon_panel_detail::transpose_csr<Device>,
+          "ptr"_a, "indices"_a, "data"_a, "labels"_a, "tiles_per"_a, "prefix"_a,
+          "failed"_a, "first"_a, "stop"_a, "offset"_a, "words"_a, "groups"_a,
+          "table"_a, "bits"_a, "stream"_a = 0, release);
+    m.def("gather_rank_keys", &wilcoxon_panel_detail::gather_rank_keys<Device>,
+          "words"_a, "table"_a, "codes"_a, "bits"_a, "src"_a, "dst"_a, "keys"_a,
+          "invalid"_a, "groups"_a, "stream"_a = 0, release);
+    m.def("rank_panel", &wilcoxon_panel_detail::rank_panel<Device>, "keys"_a,
+          "ptr"_a, "sizes"_a, "sums"_a, "ranks"_a, "ties"_a, "counts"_a, "n"_a,
+          "ref"_a, "correct"_a, "scale"_a, "stream"_a = 0, release);
 
     def_ovr_dense<float, host_dense<const float, nb::c_contig>, true, false,
                   Device>(m);
