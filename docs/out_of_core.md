@@ -213,7 +213,9 @@ with zarr.config.set({"kvikio.fetch": "kvikio"}):
 Replace `"cell_type"` with a categorical observation column. For log-normalized data, skip the two preprocessing calls.
 Choose a row count that leaves room for reading, normalization and sorting on one GPU. Some AnnData versions temporarily hold a second copy of a CSR chunk. The KvikIO plugin can use the host for small reads and unsupported layouts.
 
-For CSC stores, open `X` with `anndata.experimental.read_elem_lazy(group["X"], chunks=(-1, 128))` and use {func}`~rapids_singlecell.get.anndata_to_GPU` on the resulting AnnData. CSC normalization first computes row sums across all gene chunks. Ranking then processes each full-height gene chunk once, so choose a width that fits on one worker. With AnnData 0.13 GPU reads, avoid a final chunk of just one gene in CSC or one cell in CSR.
+For CSC stores, open `X` with `anndata.experimental.read_elem_lazy(group["X"], chunks=(-1, 128))` and use {func}`~rapids_singlecell.get.anndata_to_GPU` on the resulting AnnData. CSC normalization first computes row sums across all gene chunks. With AnnData 0.13 GPU reads, avoid a final chunk of just one gene in CSC or one cell in CSR.
+
+When the store is already chunked by gene, ranking reads each full-height gene chunk once. Choose a width that fits on one worker. For a store chunked by cell, keep the original layout. Calling `.rechunk((-1, width))` can make Dask reread every row block for each gene chunk.
 
 Start at least one GPU worker before ranking. On clusters with multiple workers, choose devices when starting the cluster. Each worker uses its current GPU, including when `multi_gpu=True`. Dask can retire idle workers during ranking. A paused worker can finish a running task. If a worker with pending work stays paused for about ten seconds, check worker memory. If a worker leaves with work pinned to it, retry once the cluster is running.
 

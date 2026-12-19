@@ -188,6 +188,15 @@ def _live_workers(client, workers):
     return available
 
 
+def _free_worker_memory(client, workers):
+    """Collect GPU buffers held by traceback cycles before retrying a window."""
+    # Avoid waiting for a connection timeout on a departed worker.
+    live = _live_workers(client, workers)
+    with suppress(OSError):
+        client.run(_free_gpu, workers=live, on_error="ignore")
+    return live
+
+
 def _checked(client, workers, operation, futures):
     """Stop waiting for pinned tasks if their worker leaves, without timing out healthy ranks."""
     from distributed import as_completed, wait
@@ -529,6 +538,7 @@ def _project_window(
     budget = full_b // max(workers.count(w) for w in workers) if on_host else full_b
     extra = full_b - budget
     res = (None, np.full(len(cols), budget, np.int64)) if on_host else None
+    res_lane = None
     blk = X.map_blocks(partial(_pack_row, edges=edges), codes, chunks=(1, 1), meta=np.empty((0, 0), object))
     packed, rows, active = _row_tasks(blk), range(X.numblocks[0]), min(X.numblocks[0], concurrency)
     # Keep persisted rows local. Assign lazy reads to a free pack slot so
@@ -556,10 +566,10 @@ def _project_window(
     st["peak"] = max(st.get("peak", 0), in_flight)
 
     def pinned():
-        return {*workers[: len(cols)], *(w for _, w, *_ in pending.values())}
+        return {*workers[: len(cols)], *(w for _, deps, *_ in pending.values() for w in deps)}
 
     def submit():
-        nonlocal res
+        nonlocal res, res_lane
         batch, src_p = [], packed_l if drop else packed
         per_worker = (in_flight + len(lanes) - 1) // len(lanes)
         try:
@@ -581,9 +591,12 @@ def _project_window(
             _release(client, batch, sync=False)
             raise
         for w, r, task in batch:
+            # A host reservation depends on the previous lane even after
+            # that row's receipt has left pending.
+            deps = (w, res_lane) if res_lane is not None else (w,)
             row_res = client.submit(_reserve, task, res if on_host else None, workers=[w])
             if on_host:
-                res = row_res
+                res, res_lane = row_res, w
             parts, arrived, drained = [], [], []
             for j, owner in enumerate(workers[: half if drop else len(cols)]):
                 piece = client.submit(_piece, task, j, row_res, half if split else 0, workers=[w])
@@ -598,7 +611,7 @@ def _project_window(
             rec = client.submit(_receipt, row_res, *prev[w], *arrived, workers=[w])
             # Keep the packed row until its initial split reservation is accepted.
             packed_row = task if split and not drop else None
-            pending[rec], prev[w] = (parts, w, prev[w], X.chunks[0][r], packed_row), drained
+            pending[rec], prev[w] = (parts, deps, prev[w], X.chunks[0][r], packed_row), drained
             done.add(rec)
 
     obs = obs_cells = tot_full = 0
@@ -609,7 +622,8 @@ def _project_window(
         submit()
         while pending:
             rec, (sizes, remaining) = _checked(client, pinned, done, pending)
-            parts, lane, markers, height, packed_row = pending[rec]
+            parts, deps, markers, height, packed_row = pending[rec]
+            lane = deps[0]
             if sizes is None:
                 return None, 0
             sz = sizes[:half] if drop else sizes
@@ -625,9 +639,10 @@ def _project_window(
                     and retained[:half].max() * (X.shape[0] / obs_cells) <= 1.15 * full_b
                 ):
                     drop, budget = True, full_b
-                    _release(client, cols[half:], [ps[half:] for ps, *_ in pending.values()])
+                    # Keep no references to packed rows in a retained traceback.
+                    _release(client, cols[half:], [row[0][half:] for row in pending.values()])
                     cols[half:], retained[half:] = [[] for _ in range(len(cols) - half)], 0
-                    for ps, *_ in pending.values():
+                    for ps in (row[0] for row in pending.values()):
                         del ps[half:]
                     res = client.submit(_expand_res, res, half, extra)
                     p_l = X.map_blocks(
@@ -650,6 +665,7 @@ def _project_window(
                     for j, owner in enumerate(workers[:half]):
                         piece = client.submit(_piece, packed_row, j, expanded, workers=[lane])
                         parts[j] = client.submit(_records._host_part, piece, workers=[owner])
+                        del piece
                     _checked(client, pinned, wait, parts)
             if early_abort and obs == ea_rows and not (wave_mode or (is_hsp and pool_bytes)):
                 in_flight = active
@@ -735,8 +751,14 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
     width, max_full, successes = max_w, 0, 0
     recovering = warned = False
     retry = np.zeros(X.shape[1], bool)
+    oversized = deque()
+    max_cap = 1.5 * win_bud
     try:
         while start < X.shape[1]:
+            if oversized and start == oversized[0]:
+                retry[oversized.popleft()] = True
+                start += 1
+                continue
             if len(live := _live_workers(client, wlist)) < len(wlist):
                 # The saved half was partitioned for the previous worker count.
                 _release(client, saved)
@@ -750,6 +772,8 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
             else:
                 lim = int(np.searchsorted(prefix, prefix[start] + cap * len(wlist), side="right")) - 1
                 stop = min(stop, max(start + 1, lim))
+                if oversized:
+                    stop = min(stop, oversized[0])
                 cuts = np.linspace(prefix[start], prefix[stop], min(len(wlist), stop - start) + 1)
                 edges = np.unique(np.searchsorted(prefix, cuts))
                 for i in range(1, len(edges)):
@@ -774,6 +798,10 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
                         state=st,
                         early_abort=ea,
                     )
+                    if cols is None:
+                        # The same unpackable row block would reject subsequent windows.
+                        retry[start:] = True
+                        break
                     wave, max_full = st["wave"], st["full"]
                     if sp and cols:
                         if len(cols) > len(wlist):
@@ -788,23 +816,22 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
                     elif prefix is None:
                         # Sample immediately when even a half-width retry is predicted to overflow.
                         prefix = _sample_gene_sizes(client, X, codes, conc, workers=wlist)
+                        # Each gene must fit on one worker, even in a multi-worker window.
+                        oversized.extend(start + np.flatnonzero(np.diff(prefix[start:]) > max_cap))
                     else:
                         cap, width = cap * min(0.9, nxt_w / (stop - start)), nxt_w
                     successes = 0
                     continue
                 if cols:
                     if prefix is not None:
-                        cap = min(1.5 * win_bud, cap * nxt_w / (stop - start))
+                        cap = min(max_cap, cap * nxt_w / (stop - start))
                     batches = _rank_on_workers(client, wlist, _records._rank_columns, cols, ctx, options, budget)
             except MemoryError:
                 # Retrying the first half must never consume the second half's
                 # records at the first half's offset. Free them for the retry.
                 _release(client, cols, saved)
                 cols = saved = None
-                # Avoid waiting for a connection timeout on a departed worker.
-                wlist = _live_workers(client, wlist)
-                with suppress(OSError):
-                    client.run(_free_gpu, workers=wlist, on_error="ignore")
+                wlist = _free_worker_memory(client, wlist)
                 recovering, successes = True, 0
                 conc = min(conc, st["peak"]) if st["peak"] else conc
                 if conc > len(wlist):
@@ -982,6 +1009,8 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
             except MemoryError:
                 if stop - start <= 1:
                     raise
+                if workers:
+                    _free_worker_memory(client, workers)
                 win_w = (stop - start + 1) // 2
                 successes = 0
                 continue
