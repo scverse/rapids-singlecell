@@ -1,11 +1,11 @@
 #include <cuda_runtime.h>
 #include "../nb_types.h"
-#include "../minor_tiles.cuh"
 
 #include "kernels_ligrec.cuh"
 
 using namespace nb::literals;
 
+constexpr int SPARSE_BLOCK_SIZE = 32;
 constexpr int DENSE_BLOCK_DIM = 32;
 
 template <typename T>
@@ -21,24 +21,17 @@ static inline void launch_sum_count_dense(const T* data, const int* clusters,
     CUDA_CHECK_LAST_ERROR(sum_and_count_dense_kernel);
 }
 
-template <bool Count, typename T, typename IdxT, typename Device>
-static void reduce_clusters(const gpu_array_c<const IdxT, Device>& indptr,
-                            const gpu_array_c<const IdxT, Device>& index,
-                            const gpu_array_c<const T, Device>& data,
-                            const gpu_array_c<const int, Device>& clusters,
-                            const gpu_array_c<T, Device>& sum, int* count,
-                            int rows, int ncls, std::uintptr_t stream) {
-    require_csr_arrays("ligrec", indptr, index, data);
-    nb_require(rows >= 0 && ncls > 0 && indptr.size() == (size_t)rows + 1 &&
-                   clusters.ndim() == 1 && clusters.size() == (size_t)rows &&
-                   sum.size() % ncls == 0 && sum.size() / ncls <= INT_MAX,
-               "ligrec: inconsistent sparse dimensions");
-    require_separate(sum, indptr, index, data, clusters);
-    const int genes = int(sum.size() / ncls);
-    LigrecOp<T, Count> op{data.data(), sum.data(), count, ncls, genes};
-    minor_reduce<IdxT, true>(indptr.data(), index.data(), op, rows, genes,
-                             data.size(), (cudaStream_t)stream,
-                             {clusters.data(), nullptr, ncls});
+template <typename T, typename IdxT>
+static inline void launch_sum_count_sparse(const IdxT* indptr,
+                                           const IdxT* index, const T* data,
+                                           const int* clusters, T* sum,
+                                           int* count, int rows, int ncls,
+                                           cudaStream_t stream) {
+    dim3 block(SPARSE_BLOCK_SIZE);
+    dim3 grid((rows + SPARSE_BLOCK_SIZE - 1) / SPARSE_BLOCK_SIZE);
+    sum_and_count_sparse_kernel<T, IdxT><<<grid, block, 0, stream>>>(
+        indptr, index, data, clusters, sum, count, rows, ncls);
+    CUDA_CHECK_LAST_ERROR(sum_and_count_sparse_kernel);
 }
 
 template <typename T>
@@ -51,6 +44,17 @@ static inline void launch_mean_dense(const T* data, const int* clusters, T* g,
     mean_dense_kernel<T>
         <<<grid, block, 0, stream>>>(data, clusters, g, rows, cols, ncls);
     CUDA_CHECK_LAST_ERROR(mean_dense_kernel);
+}
+
+template <typename T, typename IdxT>
+static inline void launch_mean_sparse(const IdxT* indptr, const IdxT* index,
+                                      const T* data, const int* clusters, T* g,
+                                      int rows, int ncls, cudaStream_t stream) {
+    dim3 block(SPARSE_BLOCK_SIZE);
+    dim3 grid((rows + SPARSE_BLOCK_SIZE - 1) / SPARSE_BLOCK_SIZE);
+    mean_sparse_kernel<T, IdxT><<<grid, block, 0, stream>>>(
+        indptr, index, data, clusters, g, rows, ncls);
+    CUDA_CHECK_LAST_ERROR(mean_sparse_kernel);
 }
 
 template <typename T>
@@ -116,7 +120,7 @@ void def_sum_count_dense(nb::module_& m) {
 }
 
 template <typename T, typename IdxT, typename Device>
-void def_sparse_ligrec(nb::module_& m) {
+void def_sum_count_sparse(nb::module_& m) {
     m.def(
         "sum_count_sparse",
         [](gpu_array_c<const IdxT, Device> indptr,
@@ -125,29 +129,12 @@ void def_sparse_ligrec(nb::module_& m) {
            gpu_array_c<const int, Device> clusters, gpu_array_c<T, Device> sum,
            gpu_array_c<int, Device> count, int rows, int ncls,
            std::uintptr_t stream) {
-            nb_require(sum.size() == count.size(),
-                       "sum_count_sparse: inconsistent output lengths");
-            require_separate(count, sum, indptr, index, data, clusters);
-            reduce_clusters<true>(indptr, index, data, clusters, sum,
-                                  count.data(), rows, ncls, stream);
+            launch_sum_count_sparse<T, IdxT>(
+                indptr.data(), index.data(), data.data(), clusters.data(),
+                sum.data(), count.data(), rows, ncls, (cudaStream_t)stream);
         },
-        "indptr"_a.noconvert(), "index"_a.noconvert(), "data"_a.noconvert(),
-        nb::kw_only(), "clusters"_a.noconvert(), "sum"_a.noconvert(),
-        "count"_a.noconvert(), "rows"_a, "ncls"_a, "stream"_a = 0);
-
-    m.def(
-        "mean_sparse",
-        [](gpu_array_c<const IdxT, Device> indptr,
-           gpu_array_c<const IdxT, Device> index,
-           gpu_array_c<const T, Device> data,
-           gpu_array_c<const int, Device> clusters, gpu_array_c<T, Device> g,
-           int rows, int ncls, std::uintptr_t stream) {
-            reduce_clusters<false>(indptr, index, data, clusters, g, nullptr,
-                                   rows, ncls, stream);
-        },
-        "indptr"_a.noconvert(), "index"_a.noconvert(), "data"_a.noconvert(),
-        nb::kw_only(), "clusters"_a.noconvert(), "g"_a.noconvert(), "rows"_a,
-        "ncls"_a, "stream"_a = 0);
+        "indptr"_a, "index"_a, "data"_a, nb::kw_only(), "clusters"_a, "sum"_a,
+        "count"_a, "rows"_a, "ncls"_a, "stream"_a = 0);
 }
 
 template <typename T, typename Device>
@@ -162,6 +149,23 @@ void def_mean_dense(nb::module_& m) {
         },
         "data"_a, nb::kw_only(), "clusters"_a, "g"_a, "rows"_a, "cols"_a,
         "ncls"_a, "stream"_a = 0);
+}
+
+template <typename T, typename IdxT, typename Device>
+void def_mean_sparse(nb::module_& m) {
+    m.def(
+        "mean_sparse",
+        [](gpu_array_c<const IdxT, Device> indptr,
+           gpu_array_c<const IdxT, Device> index,
+           gpu_array_c<const T, Device> data,
+           gpu_array_c<const int, Device> clusters, gpu_array_c<T, Device> g,
+           int rows, int ncls, std::uintptr_t stream) {
+            launch_mean_sparse<T, IdxT>(indptr.data(), index.data(),
+                                        data.data(), clusters.data(), g.data(),
+                                        rows, ncls, (cudaStream_t)stream);
+        },
+        "indptr"_a, "index"_a, "data"_a, nb::kw_only(), "clusters"_a, "g"_a,
+        "rows"_a, "ncls"_a, "stream"_a = 0);
 }
 
 template <typename T, typename Device>
@@ -219,13 +223,18 @@ void register_bindings(nb::module_& m) {
     def_sum_count_dense<float, Device>(m);
     def_sum_count_dense<double, Device>(m);
 
-    def_sparse_ligrec<float, int, Device>(m);
-    def_sparse_ligrec<float, long long, Device>(m);
-    def_sparse_ligrec<double, int, Device>(m);
-    def_sparse_ligrec<double, long long, Device>(m);
+    def_sum_count_sparse<float, int, Device>(m);
+    def_sum_count_sparse<float, long long, Device>(m);
+    def_sum_count_sparse<double, int, Device>(m);
+    def_sum_count_sparse<double, long long, Device>(m);
 
     def_mean_dense<float, Device>(m);
     def_mean_dense<double, Device>(m);
+
+    def_mean_sparse<float, int, Device>(m);
+    def_mean_sparse<float, long long, Device>(m);
+    def_mean_sparse<double, int, Device>(m);
+    def_mean_sparse<double, long long, Device>(m);
 
     def_elementwise_diff<float, Device>(m);
     def_elementwise_diff<double, Device>(m);
@@ -239,5 +248,4 @@ void register_bindings(nb::module_& m) {
 
 NB_MODULE(_ligrec_cuda, m) {
     REGISTER_GPU_BINDINGS(register_bindings, m);
-    register_scratch_allocator(m);
 }

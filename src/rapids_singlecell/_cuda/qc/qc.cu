@@ -40,7 +40,7 @@ __global__ void __launch_bounds__(1024)
     tiny_qc_kernel(const IdxT* ptr, const IdxT* idx, QcOp<T> op, T* sums,
                    int* counts, int rows, int cols, int nnz, int tiles) {
     if (blockIdx.x < tiles) {
-        tiny_minor<false, TINY_FLAT_COLS>(ptr, idx, op, rows, cols, nnz, {});
+        tiny_minor(idx, op, cols, nnz);
         return;
     }
     const int row = (blockIdx.x - tiles) * 32 + threadIdx.x / 32;
@@ -125,8 +125,7 @@ void def_sparse_qc(nb::module_& m) {
             if constexpr (CSC) {
                 MinorSumOp<T> op{data.data(), sums_cells.data()};
                 minor_reduce<IdxT>(indptr.data(), index.data(), op, major,
-                                   int(cells), data.size(), s,
-                                   {nullptr, mask.data(), 1});
+                                   int(cells), data.size(), s, mask.data());
             } else {
                 row_reduce<T, IdxT>(indptr.data(), index.data(), data.data(),
                                     mask.data(), sums_cells.data(), nullptr,

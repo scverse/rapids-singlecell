@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cuda_runtime.h>
-#include "../minor_tiles.cuh"
 
 template <typename T>
 __global__ void sum_and_count_dense_kernel(const T* __restrict__ data,
@@ -28,6 +27,30 @@ __global__ void sum_and_count_dense_kernel(const T* __restrict__ data,
     }
 }
 
+template <typename T, typename IdxT>
+__global__ void sum_and_count_sparse_kernel(const IdxT* __restrict__ indptr,
+                                            const IdxT* __restrict__ index,
+                                            const T* __restrict__ data,
+                                            const int* __restrict__ clusters,
+                                            T* __restrict__ sum_gt0,
+                                            int* __restrict__ count_gt0,
+                                            int nrows, int n_cls) {
+    int cell = blockDim.x * blockIdx.x + threadIdx.x;
+    if (cell >= nrows) return;
+    IdxT start_idx = indptr[cell];
+    IdxT stop_idx = indptr[cell + 1];
+    int cluster = clusters[cell];
+    for (IdxT gene = start_idx; gene < stop_idx; gene++) {
+        T value = data[gene];
+        IdxT gene_number = index[gene];
+        if (value > (T)0) {
+            long long out_idx = (long long)gene_number * n_cls + cluster;
+            atomicAdd(&sum_gt0[out_idx], value);
+            atomicAdd(&count_gt0[out_idx], 1);
+        }
+    }
+}
+
 template <typename T>
 __global__ void mean_dense_kernel(const T* __restrict__ data,
                                   const int* __restrict__ clusters,
@@ -43,6 +66,28 @@ __global__ void mean_dense_kernel(const T* __restrict__ data,
              j < num_cols; j += col_stride) {
             const size_t out_idx = j * n_cls + static_cast<size_t>(cluster);
             atomicAdd(&g_cluster[out_idx], data[i * num_cols + j]);
+        }
+    }
+}
+
+template <typename T, typename IdxT>
+__global__ void mean_sparse_kernel(const IdxT* __restrict__ indptr,
+                                   const IdxT* __restrict__ index,
+                                   const T* __restrict__ data,
+                                   const int* __restrict__ clusters,
+                                   T* __restrict__ sum_gt0, int nrows,
+                                   int n_cls) {
+    int cell = blockDim.x * blockIdx.x + threadIdx.x;
+    if (cell >= nrows) return;
+    IdxT start_idx = indptr[cell];
+    IdxT stop_idx = indptr[cell + 1];
+    int cluster = clusters[cell];
+    for (IdxT gene = start_idx; gene < stop_idx; gene++) {
+        T value = data[gene];
+        IdxT gene_number = index[gene];
+        if (value > (T)0) {
+            long long out_idx = (long long)gene_number * n_cls + cluster;
+            atomicAdd(&sum_gt0[out_idx], value);
         }
     }
 }
@@ -135,28 +180,3 @@ __global__ void res_mean_kernel(const int* __restrict__ interactions,
         }
     }
 }
-
-/// Per (gene, cluster) sum and optionally count of positive values via the
-/// grouped tile sweep (see minor_tiles.cuh); output is gene-major with the
-/// cluster fastest.
-template <typename T, bool WITH_COUNT>
-struct LigrecOp {
-    const T* data;
-    T* sum;
-    int* count_out;
-    int n_cls;
-    int n_genes;
-    static constexpr bool squares = false, counts = WITH_COUNT;
-    __device__ T value(long long q, int) const {
-        const T v = data[q];
-        return v > 0 ? v : T(0);
-    }
-    __device__ bool count(double v) const {
-        return v > 0.;
-    }
-    __device__ void finish(size_t k, double s, double, int n) const {
-        const size_t idx = (k % n_genes) * n_cls + k / n_genes;
-        sum[idx] += static_cast<T>(s);
-        if constexpr (counts) count_out[idx] += n;
-    }
-};

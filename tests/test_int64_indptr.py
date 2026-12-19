@@ -142,23 +142,12 @@ def test_sparse_reductions_reject_overlapping_outputs():
     data = cp.ones(2, dtype=cp.float32)
     mask = cp.ones(2, dtype=cp.bool_)
     sums = cp.zeros_like(data)
-    clusters = cp.zeros_like(idx)
-    with pytest.raises(ValueError, match="overlap"):
-        _spca.check_zero_genes(idx, out=ptr[1:], nnz=2, num_genes=2, indptr=ptr)
-    with pytest.raises(ValueError, match="overlap"):
-        _spca.check_zero_genes(idx, out=idx, nnz=2, num_genes=2)
     with pytest.raises(ValueError, match="overlap"):
         _qc.sparse_qc_csr_sub(ptr, idx, data, sums_cells=data, mask=mask, n_cells=2)
     with pytest.raises(ValueError, match="overlap"):
         _qc.sparse_qc_csc_sub(ptr, idx, data, sums_cells=data, mask=mask, n_genes=2)
     with pytest.raises(ValueError, match="overlap"):
         _qcd.sparse_qc_csr_cells(ptr, idx, data, sums_cells=sums, cell_ex=idx, n_cells=2)
-    with pytest.raises(ValueError, match="overlap"):
-        _pr.sparse_sum_csc(ptr, idx, data, sums_genes=sums, sums_cells=sums, n_genes=2)
-    with pytest.raises(ValueError, match="overlap"):
-        _lc.mean_sparse(ptr, idx, data, clusters=clusters, g=data, rows=2, ncls=1)
-    with pytest.raises(ValueError, match="overlap"):
-        _lc.sum_count_sparse(ptr, idx, data, clusters=clusters, sum=sums, count=clusters, rows=2, ncls=1)
 
 
 # ----------------------------- _qc_cuda -------------------------------------
@@ -725,14 +714,6 @@ def test_gram_csr_upper(dtype):
         )
         outs[idx_dtype] = out
     _eq(outs[np.int32], outs[np.int64])
-
-
-def test_check_zero_genes_preserves_wide_offsets():
-    # Narrowing the offset would make this invalid CSR look like [0, 1].
-    ptr = cp.array([0, 2**32 + 1], dtype=cp.int64)
-    idx = cp.zeros(1, dtype=cp.int32)
-    with pytest.raises(ValueError, match="indptr"):
-        _spca.check_zero_genes(idx, out=cp.zeros_like(idx), nnz=1, num_genes=1, indptr=ptr)
 
 
 def test_check_zero_genes():

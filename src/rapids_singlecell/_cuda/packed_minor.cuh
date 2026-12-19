@@ -32,22 +32,14 @@ template <typename Op>
 struct PackedMinor {
     Op op;
     PackedSum* sums;
-    unsigned* counts;
     unsigned* negatives;
     PackedSum* remainder;
     size_t size;
     int* invalid;
-    int cols;
-
     int tile_size = 0;
-    size_t base = 0;
     int begin = 0;
-    __device__ void start_tile(int group, int lo) {
-        begin = lo;
-        base = size_t(group) * cols + lo;
-    }
-    static constexpr bool extra = Op::squares && Op::counts;
-    static constexpr int planes = extra ? 3 : 2;
+    static_assert(!(Op::squares && Op::counts));
+    static constexpr int planes = 2;
     static constexpr size_t bytes_per_col = planes * sizeof(unsigned);
     __device__ void reject() const {
         // Out-of-range inputs can invalidate every lane. One
@@ -55,8 +47,8 @@ struct PackedMinor {
         const unsigned lanes = __activemask();
         if (threadIdx.x % 32 == __ffs(lanes) - 1) atomicExch(invalid, 1);
     }
-    __device__ bool convert(long long q, int col, size_t key, unsigned& value,
-                            unsigned& high, bool& nonzero) const {
+    __device__ bool convert(long long q, int col, unsigned& value,
+                            unsigned& high) const {
         const auto v = op.value(q, col);
         const auto x = static_cast<decltype(v)>(minor_summand(op, v));
         // Only a square needs to fit the 32-bit upper lane. QC can accept
@@ -64,7 +56,6 @@ struct PackedMinor {
         constexpr int limit = Op::squares ? 65535 : (1 << 24);
         if (!(x >= -65535 && x <= limit)) return false;
         const int integer = int(x);
-        nonzero = v != 0;
         value = integer;
         if constexpr (Op::squares)
             high = value * value;
@@ -73,14 +64,14 @@ struct PackedMinor {
         else
             high = 0;
         if (x != integer) {
-            if (x < 0 || !minor_fraction(x, remainder + key, value))
+            if (x < 0 || !minor_fraction(x, remainder + col, value))
                 return false;
             if constexpr (Op::squares)
-                return minor_fraction(__dmul_rn(x, x), remainder + size + key,
+                return minor_fraction(__dmul_rn(x, x), remainder + size + col,
                                       high);
         } else if (integer < 0) {
             const unsigned n = -integer;
-            const unsigned old = atomicAdd(negatives + key, n);
+            const unsigned old = atomicAdd(negatives + col, n);
             if (old + n < old) return false;
             value = 0;
         }
@@ -88,51 +79,37 @@ struct PackedMinor {
     }
     __device__ void add(char* pad, long long q, int i) const {
         unsigned v, hi;
-        bool nz;
-        if (!convert(q, begin + i, base + i, v, hi, nz)) {
+        if (!convert(q, begin + i, v, hi)) {
             reject();
             return;
         }
         auto* p = reinterpret_cast<unsigned*>(pad);
-        if (!v && !hi && !(extra && nz)) return;
+        if (!v && !hi) return;
         unsigned a = atomicAdd(p + i, v);
         unsigned b = atomicAdd(p + tile_size + i, hi);
         if (a + v < a || b + hi < b) atomicExch(invalid, 1);
-        if constexpr (extra)
-            if (nz) atomicAdd(p + 2 * tile_size + i, 1u);
     }
-    __device__ void merge(size_t key, unsigned v, unsigned hi,
-                          unsigned count) const {
+    __device__ void merge(int col, unsigned v, unsigned hi) const {
         const PackedSum addend = (PackedSum(hi) << 32) | v;
-        const PackedSum prev = atomicAdd(sums + key, addend);
-        if constexpr (extra)
-            if (count) atomicAdd(counts + key, count);
+        const PackedSum prev = atomicAdd(sums + col, addend);
         const PackedSum next = prev + addend;
         // Count outputs are signed even when the CSR has 64-bit offsets.
-        const bool count_overflow = Op::counts && !Op::squares && (next >> 63);
+        const bool count_overflow = Op::counts && (next >> 63);
         if (count_overflow || next < prev || unsigned(next) < unsigned(prev))
             atomicExch(invalid, 1);
     }
-    __device__ void flush_col(const char* pad, int group, int col,
-                              int i) const {
+    __device__ void flush_col(const char* pad, int col, int i) const {
         auto* p = reinterpret_cast<const unsigned*>(pad);
         const unsigned v = p[i], hi = p[tile_size + i];
-        if (v || hi || (extra && p[2 * tile_size + i]))
-            merge(size_t(group) * cols + col, v, hi,
-                  extra ? p[2 * tile_size + i] : 0);
+        if (v || hi) merge(col, v, hi);
     }
-    __device__ void add_global(long long q, int col, int group) const {
+    __device__ void add_global(long long q, int col) const {
         unsigned v, hi;
-        bool nz;
-        if (!convert(q, col, size_t(group) * cols + col, v, hi, nz)) {
+        if (!convert(q, col, v, hi)) {
             reject();
             return;
         }
-        if (v || hi)
-            merge(size_t(group) * cols + col, v, hi, nz);
-        else if constexpr (extra) {
-            if (nz) atomicAdd(counts + size_t(group) * cols + col, 1u);
-        }
+        if (v || hi) merge(col, v, hi);
     }
 };
 // Round the combined signed whole and 55 fractional bits once. Rounding
@@ -161,8 +138,7 @@ __global__ void finish_packed_kernel(PackedMinor<Op> op, size_t size) {
     if (i >= size) return;
     const PackedSum v = op.sums[i];
     const unsigned high = v >> 32;
-    unsigned count = Op::counts ? high : 0;
-    if constexpr (Op::counts && Op::squares) count = op.counts[i];
+    const unsigned count = Op::counts ? high : 0;
     finish_minor(op.op, i, (long long)unsigned(v) - op.negatives[i], high,
                  count, op.remainder[i],
                  Op::squares ? op.remainder[size + i] : 0);

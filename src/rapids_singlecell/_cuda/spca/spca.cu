@@ -1,13 +1,7 @@
 #include <cuda_runtime.h>
-#include <nanobind/stl/optional.h>
-
-#include <optional>
-
 #include "../cublas_helpers.cuh"
-#include "../minor_tiles.cuh"
 #include "../nb_types.h"
 #include "../rmm_scratch.h"
-#include "../validate_offsets.cuh"
 
 #include "kernels_spca.cuh"
 #include "ordered_gram.cuh"
@@ -18,6 +12,7 @@ using namespace nb::literals;
 
 constexpr int GRAM_BLOCK_SIZE = 128;
 constexpr int MATRIX_BLOCK_DIM = 32;
+constexpr int ELEMENTWISE_BLOCK_SIZE = 32;
 
 template <typename T, typename IdxT>
 static inline void launch_gram_csr_upper(const IdxT* indptr, const IdxT* index,
@@ -51,6 +46,19 @@ static inline void launch_cov_from_gram(T* cov, const T* gram, const T* meanx,
     cov_from_gram_kernel<T>
         <<<grid, block, 0, stream>>>(cov, gram, meanx, meany, ncols);
     CUDA_CHECK_LAST_ERROR(cov_from_gram_kernel);
+}
+
+template <typename IdxT>
+static inline void launch_check_zero_genes(const IdxT* indices, int* genes,
+                                           long long nnz, int num_genes,
+                                           cudaStream_t stream) {
+    if (nnz > 0) {
+        dim3 block(ELEMENTWISE_BLOCK_SIZE);
+        dim3 grid(strided_grid(nnz, ELEMENTWISE_BLOCK_SIZE));
+        check_zero_genes_kernel<IdxT>
+            <<<grid, block, 0, stream>>>(indices, genes, nnz, num_genes);
+        CUDA_CHECK_LAST_ERROR(check_zero_genes_kernel);
+    }
 }
 
 template <typename T, typename IdxT, typename Device>
@@ -95,32 +103,18 @@ void def_cov_from_gram(nb::module_& m) {
         "stream"_a = 0);
 }
 
-// Count stored entries per gene, optionally using the CSR tile sweep.
 template <typename IdxT, typename Device>
 void def_check_zero_genes(nb::module_& m) {
     m.def(
         "check_zero_genes",
         [](gpu_array_c<const IdxT, Device> indices,
            gpu_array_c<int, Device> out, long long nnz, int num_genes,
-           std::optional<gpu_array_c<const IdxT, Device>> indptr,
            std::uintptr_t stream) {
-            nb_require(
-                indices.ndim() == 1 && nnz >= 0 &&
-                    static_cast<size_t>(nnz) == indices.size(),
-                "check_zero_genes: indices must be a vector of length nnz");
-            nb_require(out.ndim() == 1 && num_genes >= 0 &&
-                           out.size() == static_cast<size_t>(num_genes),
-                       "check_zero_genes: out must have num_genes entries");
-            require_separate(out, indices);
-            if (indptr) require_separate(out, *indptr);
-            auto s = reinterpret_cast<cudaStream_t>(stream);
-            MinorCountOp op{out.data(), 0};
-            const int rows = indptr ? validate_offsets(*indptr, nnz, s) : 0;
-            launch_minor<IdxT>(indptr ? indptr->data() : nullptr,
-                               indices.data(), op, rows, num_genes, nnz, s);
+            launch_check_zero_genes<IdxT>(indices.data(), out.data(), nnz,
+                                          num_genes, (cudaStream_t)stream);
         },
-        "indices"_a, nb::kw_only(), "out"_a.noconvert(), "nnz"_a, "num_genes"_a,
-        "indptr"_a.noconvert() = nb::none(), "stream"_a = 0);
+        "indices"_a, nb::kw_only(), "out"_a, "nnz"_a, "num_genes"_a,
+        "stream"_a = 0);
 }
 
 template <typename Device>
@@ -200,5 +194,4 @@ void register_bindings(nb::module_& m) {
 
 NB_MODULE(_spca_cuda, m) {
     REGISTER_GPU_BINDINGS(register_bindings, m);
-    register_scratch_allocator(m);
 }

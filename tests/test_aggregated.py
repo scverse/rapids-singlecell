@@ -7,7 +7,6 @@ import pandas as pd
 import pytest
 import scanpy as sc
 from anndata.tests.helpers import assert_equal
-from cupyx.scipy import sparse as cp_sparse
 from packaging.version import Version
 from scanpy._utils import _resolve_axis
 from scanpy.datasets import pbmc3k_processed
@@ -89,79 +88,6 @@ def test_mask(axis):
     assert_equal(by_name, by_value)
 
     assert np.all(by_name["0"].layers["sum"] == 0)
-
-
-@pytest.mark.parametrize("preset", [rsc.Preset.ScanpyV1, rsc.Preset.ScanpyV2Preview])
-def test_single_key_group_metadata(preset):
-    adata = ad.AnnData(cp.arange(1, 6, dtype=cp.float32).reshape(-1, 1))
-    adata.obs["group"] = pd.Categorical([1, 3, None, 3, 1], categories=[3, 9, 1], ordered=True)
-    adata.obs["keep"] = [True, False, True, True, True]
-    with rsc.settings.override(preset=preset):
-        result = rsc.get.aggregate(adata, by="group", func=["sum", "mean"], mask="keep")
-
-    expected = pd.DataFrame({"group": pd.Categorical([3, 1], categories=[3, 1])}, index=["3", "1"])
-    if preset is rsc.Preset.ScanpyV2Preview:
-        expected["n_obs_aggregated"] = [1, 2]
-    pd.testing.assert_frame_equal(result.obs, expected)
-    cp.testing.assert_array_equal(result.layers["sum"], cp.array([[4], [6]]))
-    cp.testing.assert_array_equal(result.layers["mean"], cp.array([[4], [3]]))
-
-
-@pytest.mark.parametrize("preset", [rsc.Preset.ScanpyV1, rsc.Preset.ScanpyV2Preview])
-def test_multi_key_group_metadata(preset):
-    adata = ad.AnnData(cp.arange(1, 8, dtype=cp.float32).reshape(-1, 1))
-    adata.obs["a"] = pd.Categorical(["x", "y", "x", "y", None, "y", "x"], categories=["y", "z", "x"], ordered=True)
-    adata.obs["b"] = [2, 1, 2, 2, 2, 1, 1]
-    adata.obs["c"] = pd.Categorical(["u", "v", "u", "v", "v", "v", None])
-    adata.obs["keep"] = [True, False, True, False, True, True, True]
-    with rsc.settings.override(preset=preset):
-        result = rsc.get.aggregate(adata, by=["a", "b", "c"], func="sum", mask="keep")
-    expected = pd.DataFrame(
-        {
-            "a": pd.Categorical(["y", "y", "x"], categories=["y", "x"]),
-            "b": pd.Categorical([1, 2, 2]),
-            "c": pd.Categorical(["v", "v", "u"]),
-        },
-        index=["y_1_v", "y_2_v", "x_2_u"],
-    )
-    if preset is rsc.Preset.ScanpyV2Preview:
-        expected["n_obs_aggregated"] = [1, 0, 2]
-    pd.testing.assert_frame_equal(result.obs, expected)
-    cp.testing.assert_array_equal(result.layers["sum"], cp.array([[6], [0], [4]]))
-
-
-def test_nullable_float_group_names():
-    from rapids_singlecell.get._aggregated import _group_labels
-
-    values = pd.array([0.11, 0.22, 0.11], dtype="Float32")
-    _, groups = _group_labels({"value": values, "label": ["a", "b", "a"]})
-    # Scanpy stringifies the category index directly, preserving Float32 precision.
-    assert groups.index.tolist() == [f"{v!s}_{key}" for v, key in zip(pd.Index(values[:2]), "ab", strict=True)]
-
-
-def test_observed_labels_only():
-    # The Cartesian product of these labels would exceed even a 64-bit index.
-    keys = [f"key{i}" for i in range(10)]
-    adata = ad.AnnData(cp.arange(100, dtype=cp.float32).reshape(-1, 1))
-    for key in keys:
-        adata.obs[key] = pd.Categorical(range(100))
-    result = rsc.get.aggregate(adata, by=keys, func="sum")
-    assert result.obs_names.tolist() == ["_".join([str(i)] * len(keys)) for i in range(100)]
-    cp.testing.assert_array_equal(result.layers["sum"], adata.X)
-
-
-@pytest.mark.parametrize("storage", [cp_sparse.csr_matrix, cp_sparse.csc_matrix])
-def test_aggregate_strided_sparse_fp64(storage):
-    # The two values coincide if converting the offsets also downcasts the data.
-    x = storage(cp.array([[2**24], [2**24 + 1]], dtype=cp.float64))
-    x.indptr = cp.repeat(x.indptr, 2)[::2]
-    adata = ad.AnnData(x)
-    adata.obs["group"] = pd.Categorical(["a", "a"])
-
-    result = rsc.get.aggregate(adata, by="group", func=["sum", "mean", "var"])
-    assert result.layers["sum"].item() == 33554433
-    assert result.layers["mean"].item() == 16777216.5
-    assert result.layers["var"].item() == 0.5
 
 
 @pytest.mark.parametrize("array_type", ARRAY_TYPES_MEM)

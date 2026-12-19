@@ -8,7 +8,6 @@
 #include "nb_types.h"
 #include "ordered_minor.cuh"
 #include "packed_minor.cuh"
-#include "grouped_minor.cuh"
 #include "tiny_minor.cuh"
 
 // Minor-axis reductions over CSR (or CSC with the axes exchanged). A block
@@ -83,10 +82,8 @@ inline int minor_rows(const Ptr& indptr, const Index& index, const Data& data,
 // ---- tunables --------------------------------------------------------------
 
 constexpr int WARP = 32;
-// Two 512-thread blocks share an SM for a regular sweep. Grouped
-// reductions use wider tiles to amortize looking up the row permutation.
+// Two 512-thread blocks share an SM for a regular sweep.
 constexpr int SWEEP_THREADS = 512;
-constexpr int GROUPED_THREADS = 1024;
 constexpr int SWEEP_MAX_ROWS_PER_BLOCK = 1024;  // bookmark array size
 // Below this many nonzeros per slice the per-tile bookkeeping dominates and the
 // atomic kernel is faster (measured crossover between 10 and 20).
@@ -117,18 +114,14 @@ __host__ __device__ inline size_t pad_bytes(int tile_size,
 /// by the per-block opt-in limit, so it adapts from a T4 (64 KB per SM) to
 /// datacenter parts without hardcoding either.
 inline TilePlan plan_tiles(long long nnz, int n_rows, int n_cols,
-                           size_t bytes_per_col, int n_groups = 0) {
+                           size_t bytes_per_col) {
     const DeviceSmemLimits& lim = device_smem_limits();
     // Round up to whole warps of rows. Rounding down can leave a final
     // wave of just a few blocks after all other SMs finish their work.
-    const int threads = n_groups ? GROUPED_THREADS : SWEEP_THREADS;
-    const int warps = threads / WARP;
+    constexpr int warps = SWEEP_THREADS / WARP;
     // More blocks balance dense work better. On wide or sparse matrices,
     // limiting the number of blocks avoids flushing mostly empty tiles.
-    const int target =
-        lim.n_sms * (!n_groups && nnz / n_cols >= 8 * lim.n_sms ? 4 : 2);
-    // Allow one partial block per group for the grouped grid.
-    const int blocks = std::max(target / 2, target - n_groups);
+    const int blocks = lim.n_sms * (nnz / n_cols >= 8 * lim.n_sms ? 4 : 2);
     const int rows = (n_rows - 1) / blocks + 1;
     const int rows_per_block =
         std::min(SWEEP_MAX_ROWS_PER_BLOCK, ((rows - 1) / warps + 1) * warps);
@@ -142,8 +135,8 @@ inline TilePlan plan_tiles(long long nnz, int n_rows, int n_cols,
                 pad_bytes(n_cols, bytes_per_col)};
     // For few entries per output, one global atomic is cheaper than
     // initializing and flushing mostly empty shared tiles.
-    if (!n_groups && n_cols >= 32768 && nnz / n_cols < 128) return plan;
-    const size_t budget = lim.per_sm / (1024 / threads);
+    if (n_cols >= 32768 && nnz / n_cols < 128) return plan;
+    const size_t budget = lim.per_sm / (1024 / SWEEP_THREADS);
     if (budget <= lim.reserved_per_block + bookmark_bytes) return plan;
     const size_t available =
         std::min(budget - lim.reserved_per_block, lim.per_block_optin);
@@ -172,36 +165,6 @@ inline void opt_in_dynamic_smem(Kernel kernel, size_t bytes, const char* what) {
 
 // ---- device: one block, one tile -------------------------------------------
 
-struct BlockRows {
-    int first;
-    int last;
-    int group;
-};
-
-__device__ inline BlockRows block_rows(RowGroups groups, int rows_per_block,
-                                       int n_rows) {
-    int group = 0;
-    int first = 0;
-    int end = n_rows;
-    int block = blockIdx.x;
-    if (groups.offsets) {
-        int hi = groups.count;
-        while (group + 1 < hi) {
-            const int mid = group + (hi - group) / 2;
-            if (groups.offsets[mid] / rows_per_block + mid <= block)
-                group = mid;
-            else
-                hi = mid;
-        }
-        first = groups.offsets[group];
-        end = groups.offsets[group + 1];
-        block -= first / rows_per_block + group;
-        if (block > (end - first) / rows_per_block) return {0, 0, group};
-    }
-    first += block * rows_per_block;
-    return {first, first + min(rows_per_block, end - first), group};
-}
-
 // The tile is a set of 32-bit planes, one word per column in each.
 template <typename Op>
 __device__ void zero_tile(const Op& op, char* pad, int width) {
@@ -214,9 +177,9 @@ __device__ void zero_tile(const Op& op, char* pad, int width) {
 
 template <typename Op>
 __device__ inline void flush_tile(const Op& op, const char* pad, int tile_begin,
-                                  int width, int group) {
+                                  int width) {
     for (int tile_col = threadIdx.x; tile_col < width; tile_col += blockDim.x) {
-        op.flush_col(pad, group, tile_begin + tile_col, tile_col);
+        op.flush_col(pad, tile_begin + tile_col, tile_col);
     }
 }
 
@@ -227,7 +190,7 @@ __device__ inline void flush_tile(const Op& op, const char* pad, int tile_begin,
 template <typename IdxT, typename Op>
 __device__ inline long long sweep_slice(const IdxT* indices, long long pos,
                                         long long end, int lo, int hi,
-                                        int group, const Op& op, char* pad) {
+                                        const Op& op, char* pad) {
     const int lane = threadIdx.x % WARP;
     while (pos < end) {
         const long long q = pos + lane;
@@ -238,7 +201,7 @@ __device__ inline long long sweep_slice(const IdxT* indices, long long pos,
             if (col >= lo)
                 op.add(pad, q, static_cast<int>(col) - lo);
             else if (col >= 0)
-                op.add_global(q, static_cast<int>(col), group);
+                op.add_global(q, static_cast<int>(col));
         }
         if (past) return pos + stop;
         pos += WARP;
@@ -246,29 +209,27 @@ __device__ inline long long sweep_slice(const IdxT* indices, long long pos,
     return end;
 }
 
-template <int Threads, typename IdxT, typename Op>
-__global__ void __launch_bounds__(Threads, 1024 / Threads)
+template <typename IdxT, typename Op>
+__global__ void __launch_bounds__(SWEEP_THREADS, 1024 / SWEEP_THREADS)
     tile_sweep_kernel(const IdxT* __restrict__ indptr,
-                      const IdxT* __restrict__ indices, RowGroups groups, Op op,
-                      int n_rows, int n_cols, long long nnz,
-                      int rows_per_block) {
+                      const IdxT* __restrict__ indices, Op op, int n_rows,
+                      int n_cols, long long nnz, int rows_per_block) {
     extern __shared__ __align__(16) char pad[];
     auto* bookmarks = reinterpret_cast<long long*>(
         pad + pad_bytes(op.tile_size, Op::bytes_per_col));
-    const BlockRows rows = block_rows(groups, rows_per_block, n_rows);
-    if (rows.first >= rows.last) return;
+    const int first = blockIdx.x * rows_per_block;
+    const int count = min(rows_per_block, n_rows - first);
     const int lane = threadIdx.x % WARP;
     const int warp = threadIdx.x / WARP;
 
     for (int lo = 0; lo < n_cols;) {
         const int width = min(op.tile_size, n_cols - lo);
         const int hi = lo + width;
-        op.start_tile(rows.group, lo);
+        op.begin = lo;
         zero_tile(op, pad, width);
         __syncthreads();
-        for (int i = warp; i < rows.last - rows.first; i += Threads / WARP) {
-            const int row =
-                groups.order ? groups.order[rows.first + i] : rows.first + i;
+        for (int i = warp; i < count; i += SWEEP_THREADS / WARP) {
+            const int row = first + i;
             const long long end = indptr[row + 1];
             const long long start = lo == 0 ? indptr[row] : bookmarks[i];
             // Check the full interval before adding a lane to a 64-bit offset.
@@ -284,40 +245,36 @@ __global__ void __launch_bounds__(Threads, 1024 / Threads)
                     if (col >= lo && col < hi)
                         op.add(pad, q, static_cast<int>(col) - lo);
                     else if (col >= 0 && col < lo)
-                        op.add_global(q, static_cast<int>(col), rows.group);
+                        op.add_global(q, static_cast<int>(col));
                 }
             } else {
-                const long long next = sweep_slice(indices, start, end, lo, hi,
-                                                   rows.group, op, pad);
+                const long long next =
+                    sweep_slice(indices, start, end, lo, hi, op, pad);
                 if (lane == 0) bookmarks[i] = next;
             }
         }
         __syncthreads();
-        flush_tile(op, pad, lo, width, rows.group);
+        flush_tile(op, pad, lo, width);
         lo = hi;
         if (lo < n_cols) __syncthreads();
     }
 }
 
-template <int Threads, typename IdxT, typename Op>
+template <typename IdxT, typename Op>
 inline void launch_tiles(const IdxT* indptr, const IdxT* indices, Op op,
                          int n_rows, int n_cols, long long nnz,
-                         cudaStream_t stream, const TilePlan& plan,
-                         RowGroups groups = {}) {
+                         cudaStream_t stream, const TilePlan& plan) {
     op.tile_size = plan.tile_size;
-    const int n_blocks = groups.count
-                             ? n_rows / plan.rows_per_block + groups.count
-                             : (n_rows - 1) / plan.rows_per_block + 1;
-    opt_in_dynamic_smem(tile_sweep_kernel<Threads, IdxT, Op>, plan.smem_bytes,
+    const int n_blocks = (n_rows - 1) / plan.rows_per_block + 1;
+    opt_in_dynamic_smem(tile_sweep_kernel<IdxT, Op>, plan.smem_bytes,
                         "cudaFuncSetAttribute(tile_sweep_kernel)");
-    tile_sweep_kernel<Threads, IdxT, Op>
-        <<<n_blocks, Threads, plan.smem_bytes, stream>>>(
-            indptr, indices, groups, op, n_rows, n_cols, nnz,
-            plan.rows_per_block);
+    tile_sweep_kernel<IdxT, Op>
+        <<<n_blocks, SWEEP_THREADS, plan.smem_bytes, stream>>>(
+            indptr, indices, op, n_rows, n_cols, nnz, plan.rows_per_block);
     CUDA_CHECK_LAST_ERROR(tile_sweep_kernel);
 }
 
-// Without row labels, both the single-tile and global paths can split
+// Without a row mask, both the single-tile and global paths can split
 // long rows freely. Only the single-tile kernel needs shared memory.
 template <bool Tiled, typename IdxT, typename Op>
 __global__ void __launch_bounds__(Tiled ? FLAT_TILE_THREADS
@@ -336,29 +293,26 @@ __global__ void __launch_bounds__(Tiled ? FLAT_TILE_THREADS
         if constexpr (Tiled)
             op.add(pad, q, static_cast<int>(col));
         else
-            op.add_global(q, static_cast<int>(col), 0);
+            op.add_global(q, static_cast<int>(col));
     }
     if constexpr (Tiled) {
         __syncthreads();
-        flush_tile(op, pad, 0, cols, 0);
+        flush_tile(op, pad, 0, cols);
     }
 }
 
 template <typename IdxT, typename Op>
 __global__ void atomic_per_row_kernel(const IdxT* indptr, const IdxT* indices,
                                       Op op, int rows, int cols, long long nnz,
-                                      MinorRows labels) {
+                                      const bool* mask) {
     const int row =
         blockIdx.x * (ATOMIC_BLOCK_THREADS / WARP) + threadIdx.x / WARP;
-    if (row >= rows) return;
-    const int group = labels.group(row);
-    if (group < 0 || group >= labels.count) return;
+    if (row >= rows || !mask[row]) return;
     const long long start = indptr[row], end = indptr[row + 1];
     if (start < 0 || start >= end || end > nnz) return;
     for (long long q = start + threadIdx.x % WARP; q < end; q += WARP) {
         const IdxT col = indices[q];
-        if (col >= 0 && col < cols)
-            op.add_global(q, static_cast<int>(col), group);
+        if (col >= 0 && col < cols) op.add_global(q, static_cast<int>(col));
     }
 }
 
@@ -387,58 +341,39 @@ void launch_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
                                                                      nnz, cols);
         CUDA_CHECK_LAST_ERROR(flat_minor_kernel);
     } else {
-        launch_tiles<SWEEP_THREADS>(ptr, idx, op, rows, cols, nnz, stream,
-                                    plan);
+        launch_tiles(ptr, idx, op, rows, cols, nnz, stream, plan);
     }
 }
 
-template <bool Grouped, typename IdxT, typename Op>
+template <typename IdxT, typename Op>
 bool packed_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
-                  long long nnz, cudaStream_t stream, MinorRows labels) {
-    const size_t size = size_t(cols) * labels.count;
-    // Bound workspace for large and mostly empty group-by-gene matrices.
-    // Non-grouped totals use checked unsigned lanes. A 64-bit CSR offset
-    // does not imply a large count in any one column.
-    constexpr long long max_entries = Grouped ? INT_MAX : UINT_MAX;
-    if (size > (1u << 21) || nnz > max_entries || size > 4 * size_t(nnz))
+                  long long nnz, cudaStream_t stream, const bool* mask) {
+    const size_t size = cols;
+    // Bound workspace for wide or mostly empty matrices. A 64-bit CSR
+    // offset does not imply a large count in any one column.
+    if (size > (1u << 21) || nnz > UINT_MAX || size > 4 * size_t(nnz))
         return false;
     RmmScratchPool pool(stream);
     // Two packed whole parts, negative magnitudes, one or two remainders
-    // and an optional detection count. The last word is the status flag.
-    constexpr int words_per_col =
-        3 + 2 * (1 + int(Op::squares)) + int(PackedMinor<Op>::extra);
+    // and a final status flag shared by all columns.
+    constexpr int words_per_col = 3 + 2 * (1 + int(Op::squares));
     const size_t words = size * words_per_col;
     auto* buf = pool.alloc<PackedSum>((words + 2) / 2);
     auto* remainder = buf + size;
-    auto* counters =
+    auto* negatives =
         reinterpret_cast<unsigned*>(remainder + size * (Op::squares ? 2 : 1));
     auto* invalid =
         reinterpret_cast<int*>(reinterpret_cast<unsigned*>(buf) + words);
-    auto* negatives = counters + int(PackedMinor<Op>::extra) * size;
-    PackedMinor<Op> acc{op,        buf,  counters, negatives,
-                        remainder, size, invalid,  cols};
-    // Only a tiled group reduction needs rows permuted by label.
-    TilePlan plan{};
-    if (Grouped && labels.count <= 256 && nnz >= 262144 && rows <= (1 << 24))
-        plan = plan_tiles(nnz, rows, cols, acc.bytes_per_col, labels.count);
-    auto* cursor =
-        plan.use_tiled
-            ? pool.alloc<int>(group_workspace_size(rows, labels.count))
-            : nullptr;
+    PackedMinor<Op> acc{op, buf, negatives, remainder, size, invalid};
     nb::gil_scoped_release release;
     MinorSync guard{stream};
     cuda_check(cudaMemsetAsync(buf, 0, (words + 1) * sizeof(unsigned), stream),
                "clear packed sparse sums");
-    if (plan.use_tiled) {
-        const auto groups = group_rows(labels.groups, labels.mask, rows,
-                                       labels.count, cursor, stream);
-        launch_tiles<GROUPED_THREADS>(ptr, idx, acc, rows, cols, nnz, stream,
-                                      plan, groups);
-    } else if (labels.groups || labels.mask) {
+    if (mask) {
         atomic_per_row_kernel<<<strided_grid((long long)rows * WARP,
                                              ATOMIC_BLOCK_THREADS),
                                 ATOMIC_BLOCK_THREADS, 0, stream>>>(
-            ptr, idx, acc, rows, cols, nnz, labels);
+            ptr, idx, acc, rows, cols, nnz, mask);
         CUDA_CHECK_LAST_ERROR(atomic_per_row_kernel);
     } else {
         launch_minor(ptr, idx, acc, rows, cols, nnz, stream);
@@ -449,29 +384,27 @@ bool packed_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
     return guard.read(invalid) == 0;
 }
 
-template <typename IdxT, bool Grouped = false, typename Op>
+template <typename IdxT, typename Op>
 void minor_reduce(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
-                  long long nnz, cudaStream_t stream, MinorRows labels = {}) {
-    if (!cols || !nnz || !labels.count || (ptr && !rows)) return;
-    if constexpr (!Grouped && (Op::squares || Op::counts)) {
-        if (!labels.groups && !labels.mask && tiny_flat(cols, nnz)) {
-            launch_tiny_minor<false>(ptr, idx, op, rows, cols, int(nnz), labels,
-                                     stream);
+                  long long nnz, cudaStream_t stream,
+                  const bool* mask = nullptr) {
+    if (!cols || !nnz || (ptr && !rows)) return;
+    if constexpr (Op::squares || Op::counts) {
+        if (!mask && tiny_flat(cols, nnz)) {
+            const int tiles = (cols + TINY_FLAT_COLS - 1) / TINY_FLAT_COLS;
+            tiny_minor_kernel<<<tiles, 1024, 0, stream>>>(idx, op, cols,
+                                                          int(nnz));
+            CUDA_CHECK_LAST_ERROR(tiny_minor_kernel);
             return;
         }
     }
     // Packed reductions read a status word on the host. A captured graph
     // must pick one reduction that also handles changed values on replay.
     const bool capture = minor_capturing(stream);
-    if (!capture &&
-        packed_minor<Grouped>(ptr, idx, op, rows, cols, nnz, stream, labels))
+    if (!capture && packed_minor(ptr, idx, op, rows, cols, nnz, stream, mask))
         return;
-    if (size_t(cols) * labels.count <= UINT_MAX)
-        ordered_minor<unsigned>(ptr, idx, op, rows, cols, nnz, stream, labels,
-                                capture);
-    else
-        ordered_minor<unsigned long long>(ptr, idx, op, rows, cols, nnz, stream,
-                                          labels, capture);
+    ordered_minor<unsigned>(ptr, idx, op, rows, cols, nnz, stream, mask,
+                            capture);
 }
 
 // ---- major-axis companion --------------------------------------------------
@@ -553,7 +486,7 @@ inline void row_reduce(const IdxT* indptr, const IdxT* indices, const T* data,
     CUDA_CHECK_LAST_ERROR(row_reduce_kernel);
 }
 
-// ---- Ops shared by several modules -----------------------------------------
+// ---- Subset sum for compressed QC matrices --------------------------------
 
 template <typename T>
 struct MinorSumOp {
@@ -565,26 +498,5 @@ struct MinorSumOp {
     }
     __device__ void finish(size_t k, double sum, double, int) const {
         out[k] += static_cast<T>(sum);
-    }
-};
-
-/// Number of stored entries per column.
-struct MinorCountOp {
-    int* out;
-    int tile_size;
-    __device__ void start_tile(int, int) {
-    }
-    static constexpr int planes = 1;
-    static constexpr size_t bytes_per_col = planes * sizeof(int);
-    __device__ void add(char* pad, long long, int tile_col) const {
-        atomicAdd(&reinterpret_cast<int*>(pad)[tile_col], 1);
-    }
-    __device__ void flush_col(const char* pad, int, int col,
-                              int tile_col) const {
-        const int c = reinterpret_cast<const int*>(pad)[tile_col];
-        if (c != 0) atomicAdd(&out[col], c);
-    }
-    __device__ void add_global(long long, int col, int) const {
-        atomicAdd(&out[col], 1);
     }
 };

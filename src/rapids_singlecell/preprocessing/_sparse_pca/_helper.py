@@ -39,7 +39,6 @@ def _check_matrix_for_zero_genes(X: spmatrix) -> None:
             out=gene_ex,
             nnz=X.nnz,
             num_genes=X.shape[1],
-            indptr=X.indptr if X.indptr.dtype == X.indices.dtype and X.indptr.flags.c_contiguous else None,
             stream=cp.cuda.get_current_stream().ptr,
         )
     if cp.any(gene_ex == 0):

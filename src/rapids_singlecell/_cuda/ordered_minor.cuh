@@ -6,21 +6,12 @@
 #include "nb_types.h"
 #include "rmm_scratch.h"
 
-// Each key is a column (or group * n_cols + column). Always use the input
+// Each key is a column. Always use the input
 // position to break ties, including when a CSR row contains duplicate indices.
 template <class Key>
 cudaError_t minor_sort(void* scratch, size_t& bytes, Key*& keys, Key* other,
                        int*& order, int* alternate, int n, int bits,
                        cudaStream_t stream);
-
-struct MinorRows {
-    const int* groups = nullptr;
-    const bool* mask = nullptr;
-    int count = 1;
-    __device__ int group(int row) const {
-        return mask && !mask[row] ? -1 : groups ? groups[row] : 0;
-    }
-};
 
 // Divide long rows among warps without changing any input positions.
 constexpr int KEYS_PER_WARP = 256;
@@ -41,10 +32,10 @@ __device__ int minor_row_at(const IdxT* indptr, int first, int last,
 template <typename Key, typename IdxT, bool Rows>
 __global__ void minor_keys_kernel(const IdxT* indptr, const IdxT* indices,
                                   int rows, int cols, long long nnz,
-                                  MinorRows labels, long long offset, int n,
+                                  const bool* mask, long long offset, int n,
                                   Key* keys, int* order) {
     const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    const Key invalid = Key(cols) * labels.count;
+    const Key invalid = Key(cols);
     if constexpr (!Rows) {
         if (tid >= n) return;
         auto col = indices[offset + tid];
@@ -67,14 +58,12 @@ __global__ void minor_keys_kernel(const IdxT* indptr, const IdxT* indices,
             }
             if (begin < 0 || begin >= end || end > nnz || end <= start)
                 continue;
-            const int group = labels.group(row);
-            if (group < 0 || group >= labels.count) continue;
-            const Key base = Key(group) * cols;
+            if (!mask[row]) continue;
             for (long long p = max(begin, start) + tid % 32; p < min(end, stop);
                  p += 32) {
                 auto col = indices[p];
                 if (col >= 0 && col < cols) {
-                    keys[p - offset] = base + Key(col);
+                    keys[p - offset] = Key(col);
                     order[p - offset] = int(p - offset);
                 }
             }
@@ -89,12 +78,11 @@ __device__ double minor_summand(Op, double v) {
 
 template <int stride, typename Key, typename Op>
 __device__ void reduce_minor_run(const Key* keys, const int* order, int n,
-                                 long long offset, int cols, Op op, Key key,
-                                 int start) {
+                                 long long offset, Op op, Key key, int start) {
     double sum = 0., sq = 0.;
     int count = 0;
     for (int p = start; p < n && keys[p] == key; p += stride) {
-        const double v = op.value(offset + order[p], int(key % cols));
+        const double v = op.value(offset + order[p], int(key));
         sum += minor_summand(op, v);
         if constexpr (Op::squares) sq += __dmul_rn(v, v);
         if constexpr (Op::counts) count += op.count(v);
@@ -115,20 +103,19 @@ __device__ void reduce_minor_run(const Key* keys, const int* order, int n,
 // merge their partial sums with a fixed binary tree.
 template <typename Key, typename Op>
 __global__ void minor_runs_kernel(const Key* keys, const int* order, int n,
-                                  long long offset, Key invalid, int cols,
-                                  Op op) {
+                                  long long offset, Key invalid, Op op) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const Key k = i < n ? keys[i] : invalid;
     const bool first = k < invalid && (i == 0 || keys[i - 1] != k);
-    // Sparse groups often have a single value. Handle short runs in
+    // Sparse columns often have a single value. Handle short runs in
     // parallel without serializing up to 32 warp reductions.
     const bool short_run = first && (i + 8 >= n || keys[i + 8] != k);
-    if (short_run) reduce_minor_run<1>(keys, order, n, offset, cols, op, k, i);
+    if (short_run) reduce_minor_run<1>(keys, order, n, offset, op, k, i);
     unsigned heads = __ballot_sync(0xffffffff, first && !short_run);
     while (heads) {
         const int head = __ffs(heads) - 1;
         heads &= heads - 1;
-        reduce_minor_run<32>(keys, order, n, offset, cols, op,
+        reduce_minor_run<32>(keys, order, n, offset, op,
                              __shfl_sync(0xffffffff, k, head), i + head);
     }
 }
@@ -165,9 +152,9 @@ struct MinorSync {
 
 template <typename Key, typename IdxT, typename Op>
 void ordered_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
-                   long long nnz, cudaStream_t stream, MinorRows labels,
+                   long long nnz, cudaStream_t stream, const bool* mask,
                    bool capture) {
-    const Key invalid = Key(cols) * labels.count;
+    const Key invalid = Key(cols);
     int bits = 1;
     while (((unsigned long long)invalid >> bits) != 0) ++bits;
     // The chunk size is fixed independently of allocator state and GPU model.
@@ -206,7 +193,7 @@ void ordered_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
         keys = in;
         pos = order;
         const int grid = strided_grid(n, 256);
-        if (labels.groups || labels.mask) {
+        if (mask) {
             cuda_check(cudaMemsetAsync(keys, 0xff, n * sizeof(Key), stream),
                        "clear masked sparse keys");
             cuda_check(cudaMemsetAsync(pos, 0, n * sizeof(int), stream),
@@ -215,10 +202,10 @@ void ordered_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
             const unsigned blocks =
                 strided_grid(n, threads / 32 * KEYS_PER_WARP);
             minor_keys_kernel<Key, IdxT, true><<<blocks, threads, 0, stream>>>(
-                ptr, idx, rows, cols, nnz, labels, base, n, keys, pos);
+                ptr, idx, rows, cols, nnz, mask, base, n, keys, pos);
         } else {
             minor_keys_kernel<Key, IdxT, false><<<grid, 256, 0, stream>>>(
-                ptr, idx, rows, cols, nnz, labels, base, n, keys, pos);
+                ptr, idx, rows, cols, nnz, mask, base, n, keys, pos);
         }
         CUDA_CHECK_LAST_ERROR(minor_keys_kernel);
         size_t available = bytes;
@@ -226,7 +213,7 @@ void ordered_minor(const IdxT* ptr, const IdxT* idx, Op op, int rows, int cols,
                               stream),
                    "sort sparse keys");
         minor_runs_kernel<<<grid, 256, 0, stream>>>(keys, pos, n, base, invalid,
-                                                    cols, op);
+                                                    op);
         CUDA_CHECK_LAST_ERROR(minor_runs_kernel);
     }
     if (capture)

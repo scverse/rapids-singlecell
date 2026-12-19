@@ -1,7 +1,5 @@
 #include <cuda_runtime.h>
-#include "../minor_tiles.cuh"
 #include "../nb_types.h"
-#include "../validate_offsets.cuh"
 
 using namespace nb::literals;
 
@@ -34,109 +32,6 @@ static void launch_expected_zeros(const T* scaled_means, const T* total_counts,
     CUDA_CHECK_LAST_ERROR(expected_zeros_kernel);
 }
 
-/// min(value, clip) that propagates NaN like cupy.minimum on the dense path
-/// (fmin would return the finite operand). Branch-free: a NaN value fails
-/// `value < clip` but passes `value != value`; a NaN clip fails both and is
-/// selected as is.
-__device__ inline double clip_min(double value, double clip) {
-    return (value < clip || value != value) ? value : clip;
-}
-
-template <typename T>
-struct ClipSumOp {
-    const T* data;
-    const double* clip;
-    double* sq_sum;
-    double* sum;
-    static constexpr bool squares = true, counts = false;
-    __device__ double value(long long q, int col) const {
-        return clip_min(data[q], clip[col]);
-    }
-    __device__ void finish(size_t k, double total, double sq, int) const {
-        sum[k] += total;
-        sq_sum[k] += sq;
-    }
-};
-
-// Initialize both CSR output vectors in one pass. Even a gene without stored
-// counts has a NaN sum if its clipping limit is NaN.
-__global__ void init_clip_sums(const double* clip, double* sq_sum, double* sum,
-                               int genes, int cells) {
-    const int gene = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gene >= genes) return;
-    const double limit = clip[gene];
-    sq_sum[gene] = sum[gene] = cells && isnan(limit) ? limit : 0.;
-}
-
-// CSC has one contiguous segment per gene. A warp can read it directly,
-// without expanding the gene indices or scattering to global memory.
-template <typename T, typename IdxT>
-__global__ void clip_csc_kernel(const IdxT* indptr, const T* data,
-                                const double* clip, double* sq_sum, double* sum,
-                                int genes) {
-    const int gene = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    if (gene >= genes) return;
-    const int lane = threadIdx.x % 32;
-    const double limit = clip[gene];
-    const long long end = indptr[gene + 1];
-    double s = 0., sq = 0.;
-    for (long long i = (long long)indptr[gene] + lane; i < end; i += 32) {
-        const double e = clip_min(data[i], limit);
-        s += e;
-        sq += e * e;
-    }
-#pragma unroll
-    for (int step = 16; step > 0; step >>= 1) {
-        s += __shfl_down_sync(0xffffffff, s, step);
-        sq += __shfl_down_sync(0xffffffff, sq, step);
-    }
-    if (lane == 0) {
-        sum[gene] = isnan(limit) ? limit : s;
-        sq_sum[gene] = isnan(limit) ? limit : sq;
-    }
-}
-
-template <typename T, typename IdxT, typename Device>
-void def_clip_square_sum(nb::module_& m) {
-    m.def(
-        "clip_square_sum",
-        [](gpu_array_c<const IdxT, Device> indptr,
-           gpu_array_c<const IdxT, Device> indices,
-           gpu_array_c<const T, Device> data,
-           gpu_array_c<const double, Device> clip_val,
-           gpu_array_c<double, Device> sq_sum, gpu_array_c<double, Device> sum,
-           bool is_csc, std::uintptr_t stream) {
-            require_csr_arrays("clip_square_sum", indptr, indices, data);
-            const int genes =
-                minor_length("clip_square_sum columns", sum, sq_sum, clip_val);
-            nb_require(!is_csc || indptr.size() == sum.size() + 1,
-                       "clip_square_sum: inconsistent column count");
-            require_separate<2>(sum, sq_sum, clip_val, indptr, indices, data);
-            auto s = reinterpret_cast<cudaStream_t>(stream);
-            const int major = validate_offsets(indptr, data.size(), s);
-            if (!genes) return;
-            constexpr int threads = 256;
-            if (is_csc) {
-                clip_csc_kernel<<<strided_grid(genes, threads / 32), threads, 0,
-                                  s>>>(indptr.data(), data.data(),
-                                       clip_val.data(), sq_sum.data(),
-                                       sum.data(), genes);
-                CUDA_CHECK_LAST_ERROR(clip_csc_kernel);
-                return;
-            }
-            init_clip_sums<<<strided_grid(genes, threads), threads, 0, s>>>(
-                clip_val.data(), sq_sum.data(), sum.data(), genes, major);
-            CUDA_CHECK_LAST_ERROR(init_clip_sums);
-            ClipSumOp<T> op{data.data(), clip_val.data(), sq_sum.data(),
-                            sum.data()};
-            minor_reduce<IdxT>(indptr.data(), indices.data(), op, major, genes,
-                               data.size(), s);
-        },
-        "indptr"_a.noconvert(), "indices"_a.noconvert(), "data"_a.noconvert(),
-        nb::kw_only(), "clip_val"_a, "sq_sum"_a.noconvert(),
-        "sum"_a.noconvert(), "is_csc"_a = false, "stream"_a = 0);
-}
-
 template <typename T, typename Device>
 void def_expected_zeros(nb::module_& m) {
     m.def(
@@ -157,14 +52,8 @@ template <typename Device>
 void register_bindings(nb::module_& m) {
     def_expected_zeros<float, Device>(m);
     def_expected_zeros<double, Device>(m);
-
-    def_clip_square_sum<float, int, Device>(m);
-    def_clip_square_sum<float, long long, Device>(m);
-    def_clip_square_sum<double, int, Device>(m);
-    def_clip_square_sum<double, long long, Device>(m);
 }
 
 NB_MODULE(_hvg_cuda, m) {
     REGISTER_GPU_BINDINGS(register_bindings, m);
-    register_scratch_allocator(m);
 }
