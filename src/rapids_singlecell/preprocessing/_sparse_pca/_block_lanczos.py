@@ -17,94 +17,86 @@ from typing import TYPE_CHECKING
 
 import cupy as cp
 import cupyx.scipy.linalg as cpla
-import cupyx.scipy.sparse as cpsparse
+from cupyx.scipy.sparse import issparse
 
 from rapids_singlecell._utils._random import _seed_from_rng
+
+from ._operators import _adjoint_dot, _svd_flip, mean_centered_operator
 
 if TYPE_CHECKING:
     from rapids_singlecell._utils._random import RNGLike, SeedLike
 
-
-def _matvec(A, V):
-    """Matrix-vector/matrix product handling sparse and operators."""
-    if hasattr(A, "dot") and not isinstance(A, cp.ndarray) and not cpsparse.issparse(A):
-        return A.dot(V)
-    return A @ V
-
-
-def _matvec_T(A, V):
-    """Transposed matrix product."""
-    if hasattr(A, "T"):
-        AT = A.T
-        if hasattr(AT, "dot") and not isinstance(AT, cp.ndarray):
-            return AT.dot(V)
-        return AT @ V
-    return A.T @ V
+_valid_pivots = cp.ReductionKernel(
+    "T pivot, T norm2, float64 tol",
+    "bool valid",
+    "isfinite(pivot) && pivot > 0 && norm2 > 0 && double(pivot) * pivot >= tol * norm2",
+    "a && b",
+    "valid = a",
+    "true",
+    "svd_valid_pivots",
+)
 
 
-def _cholesky_qr2(Q: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray]:
-    """
-    CholeskyQR2 orthogonalization (Algorithm 4 from Tomás et al. 2024).
+_QR_TILE_BYTES = 16 << 20
 
-    More numerically stable than single CholeskyQR, and GPU-efficient
-    as it uses GEMM operations (3x faster than standard QR).
 
-    Parameters
-    ----------
-    Q
-        Matrix to orthogonalize of shape (m, k).
+def _householder_qr(Q):
+    """Orthonormalize a tall block in place with a two-level TSQR."""
+    m, n = Q.shape
+    # Use at least n rows per block, even for the short final block. Balance
+    # the number of blocks with the height of the second, stacked QR.
+    blocks = min((Q.nbytes + _QR_TILE_BYTES - 1) // _QR_TILE_BYTES, int((m // n) ** 0.5))
+    if blocks < 2:
+        return cp.linalg.qr(Q, mode="reduced")[0]
 
-    Returns
-    -------
-    Q
-        Orthonormalized matrix of shape (m, k).
-    R
-        Upper triangular factor of shape (k, k).
-    """
-    # Tolerance for detecting near-singular matrices
-    eps = cp.finfo(Q.dtype).eps
-    tol = eps * max(Q.shape) * 100
+    factors = cp.empty((blocks, n, n), dtype=Q.dtype)
+    for i in range(blocks):
+        panel = Q[i * m // blocks : (i + 1) * m // blocks]
+        panel[:], factors[i] = cp.linalg.qr(panel, mode="reduced")
+    weights = cp.linalg.qr(factors.reshape(-1, n), mode="reduced")[0].reshape(blocks, n, n)
+    for i in range(blocks):
+        panel = Q[i * m // blocks : (i + 1) * m // blocks]
+        panel[:] = panel @ weights[i]
+    return Q
 
-    # First pass
-    W = Q.T @ Q  # k x k
-    try:
-        L = cp.linalg.cholesky(W)  # W = L @ L.T
-    except cp.linalg.LinAlgError:
-        # Fallback to QR if Cholesky fails
-        Q, R = cp.linalg.qr(Q, mode="reduced")
-        return Q, R
 
-    # Check for NaN or near-singularity (small diagonal in L)
-    L_diag = cp.diag(L)
-    if cp.any(cp.isnan(L_diag)):
-        Q, R = cp.linalg.qr(Q, mode="reduced")
-        return Q, R
-    min_diag = cp.min(cp.abs(L_diag))
-    if min_diag < tol:
-        Q, R = cp.linalg.qr(Q, mode="reduced")
-        return Q, R
+def _cholesky_qr2(Q: cp.ndarray) -> cp.ndarray:
+    """Orthonormalize a block with two Cholesky passes, falling back to Householder QR."""
+    # Compare each squared pivot to its original column energy. A tolerance
+    # on the absolute pivot would reject even unit columns in tall float32
+    # blocks. Cap the relative threshold for very large row counts.
+    tol = min(cp.finfo(Q.dtype).eps * Q.shape[0], 0.25)
+    for _ in range(2):
+        try:
+            gram = Q.T.conj() @ Q
+            L = cp.linalg.cholesky(gram)
+        except cp.linalg.LinAlgError:
+            return _householder_qr(Q)
+        # The Gram matrix may overflow even when the input block is finite.
+        if not _valid_pivots(L.diagonal().real, gram.diagonal().real, tol):
+            return _householder_qr(Q)
+        Q = cpla.solve_triangular(L.conj(), Q.T, lower=True, overwrite_b=True).T
+    return Q
 
-    Q = cpla.solve_triangular(L, Q.T, lower=True).T  # Q = Q @ L^{-T}
 
-    # Second pass for numerical stability
-    W_bar = Q.T @ Q
-    try:
-        L_bar = cp.linalg.cholesky(W_bar)
-    except cp.linalg.LinAlgError:
-        Q, R = cp.linalg.qr(Q, mode="reduced")
-        return Q, R
+_LEFT_TILE_BYTES = 16 << 20
 
-    # Check for near-singularity in second pass
-    min_diag_bar = cp.min(cp.abs(cp.diag(L_bar)))
-    if min_diag_bar < tol:
-        Q, R = cp.linalg.qr(Q, mode="reduced")
-        return Q, R
 
-    Q = cpla.solve_triangular(L_bar, Q.T, lower=True).T
+def _left_pivots(Q, Uhat):
+    """Keep only the largest entry per column of each row tile of Q @ Uhat."""
+    m, k = Q.shape[0], Uhat.shape[1]
+    step = max(1, _LEFT_TILE_BYTES // (k * Q.itemsize))
+    if m <= step:
+        return Q @ Uhat
 
-    # R = L.T @ L_bar.T
-    R = L.T @ L_bar.T
-    return Q, R
+    pivots = cp.empty(((m + step - 1) // step, k), dtype=Q.dtype)
+    cols = cp.arange(k)
+    for i, start in enumerate(range(0, m, step)):
+        block = Q[start : start + step] @ Uhat
+        # Preserve row order so ties still select the first maximum.
+        pivots[i] = block[cp.argmax(cp.abs(block), axis=0), cols]
+        del block
+    return pivots
 
 
 def randomized_svd(
@@ -114,7 +106,8 @@ def randomized_svd(
     n_oversamples: int = 10,
     n_iter: int = 2,
     rng: SeedLike | RNGLike | None = None,
-) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+    _return_left: bool = True,
+) -> tuple[cp.ndarray | None, cp.ndarray, cp.ndarray]:
     """
     Compute truncated SVD using randomized algorithm with GPU optimizations.
 
@@ -132,10 +125,12 @@ def randomized_svd(
         Number of extra random vectors for better approximation.
         Total subspace dimension is k + n_oversamples.
     n_iter
-        Number of power iterations. More iterations improve accuracy
+        Nonnegative number of power iterations. More iterations improve accuracy
         for matrices with slowly decaying singular values.
     rng
         Random seed or :class:`~numpy.random.Generator` for reproducibility.
+    _return_left
+        If False, return None for U and use its largest entries only to orient Vt.
 
     Returns
     -------
@@ -155,6 +150,18 @@ def randomized_svd(
            https://arxiv.org/abs/2403.06218
     """
     m, n = A.shape
+    if A.dtype.char not in "fdFD":
+        raise ValueError("Randomized SVD requires float32, float64, complex64 or complex128 values.")
+    if not 1 <= k <= min(m, n):
+        raise ValueError("k must be between 1 and the smaller matrix dimension.")
+    if n_oversamples < 0:
+        raise ValueError("n_oversamples must be nonnegative.")
+    if n_iter < 0:
+        raise ValueError("n_iter must be nonnegative.")
+    if issparse(A):
+        A = mean_centered_operator(A)
+    dot = A.dot if hasattr(A, "dot") else A.__matmul__
+    dot_h = _adjoint_dot(A)
     dtype = A.dtype
     # CuPy generators are seeded, so this is where the host generator
     # collapses into an integer.
@@ -163,44 +170,30 @@ def randomized_svd(
     # Block size = k + oversamples, but cannot exceed matrix dimensions
     block_size = min(k + n_oversamples, m, n)
 
-    # Generate random starting matrix
-    Omega = rng.standard_normal(size=(n, block_size)).astype(dtype)
+    Omega = rng.standard_normal(size=(n, block_size)).astype(dtype, copy=False)
+    Q = dot(Omega)
+    del Omega
+    Q = _cholesky_qr2(Q)
 
-    # Build subspace via block power iteration
-    # Y = A @ Omega
-    Y = _matvec(A, Omega)
-    Y, _ = _cholesky_qr2(Y)
-
-    # Power iterations: Y = (A @ A.T)^n_iter @ Y
+    # Release each basis before allocating its replacement or QR workspace.
     for _ in range(n_iter):
-        # Z = A.T @ Y
-        Z = _matvec_T(A, Y)
-        Z, _ = _cholesky_qr2(Z)
-        # Y = A @ Z
-        Y = _matvec(A, Z)
-        Y, _ = _cholesky_qr2(Y)
+        Z = dot_h(Q)
+        del Q
+        Z = _cholesky_qr2(Z)
+        Q = dot(Z)
+        del Z
+        Q = _cholesky_qr2(Q)
 
-    # Y now spans approximate range of A
-    # Compute B = Y.T @ A
-    Q = Y
-    B = _matvec_T(A, Q).T  # B = Q.T @ A = (A.T @ Q).T
+    B = dot_h(Q).T.conj()  # Q.H @ A
 
     # SVD of the small matrix B
     Uhat, s, Vt = cp.linalg.svd(B, full_matrices=False)
+    del B
 
-    # Recover U
-    U = Q @ Uhat
+    # PCA scores are computed from A @ V. Avoid a full, unused U in that case.
+    Uhat, s, Vt = Uhat[:, :k], s[:k], Vt[:k, :]
+    U = Q @ Uhat if _return_left else _left_pivots(Q, Uhat)
+    del Q
+    _svd_flip(U, Vt)
 
-    # Truncate to k components
-    U = U[:, :k]
-    s = s[:k]
-    Vt = Vt[:k, :]
-
-    # Sign correction for deterministic output
-    max_abs_cols = cp.argmax(cp.abs(U), axis=0)
-    signs = cp.sign(U[max_abs_cols, cp.arange(k)])
-    signs[signs == 0] = 1
-    U *= signs
-    Vt *= signs[:, cp.newaxis]
-
-    return U, s, Vt
+    return U if _return_left else None, s, Vt
