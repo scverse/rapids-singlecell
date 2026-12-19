@@ -96,6 +96,15 @@ def _canonical_csr_rows(ptr, cols, data, out_cols, out_data):
     return cp.searchsorted(starts, ptr).astype(ptr.dtype, copy=False), count
 
 
+def _trim_capacity(X, nnz):
+    """CuPy counts allocated slots, but only indptr[-1] entries belong to rows."""
+    if nnz == X.data.size == X.indices.size:
+        return X
+    X = copy(X)
+    X.data, X.indices = X.data[:nnz], X.indices[:nnz]
+    return X
+
+
 def _prepare_csr(X):
     """CuPy column slicing and the PCA kernels use contiguous buffers and a common index type."""
     arrays = X.indices, X.indptr, X.data
@@ -110,7 +119,7 @@ def _prepare_csr(X):
 
 
 def _canonical_csr(X):
-    X = _prepare_csr(X)
+    X = _prepare_csr(_trim_capacity(X, int(X.indptr[-1])))
     if X.has_canonical_format or not X.nnz:
         return X
     return _sort_csr(X)

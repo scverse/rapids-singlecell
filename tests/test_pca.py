@@ -187,9 +187,12 @@ def test_in_memory_sparse_covariance_reproducible(dtype, density, ptr_dtype, ind
 
 @pytest.mark.parametrize(("ptr_dtype", "index_dtype"), _MIXED_INDICES)
 @pytest.mark.parametrize("automatic", [False, True], ids=["array", "anndata"])
-def test_sparse_pca_mixed_indices_with_mask(ptr_dtype, index_dtype, automatic):
+@pytest.mark.parametrize("sparse_type", [cusparse.csr_matrix, cusparse.csc_matrix])
+def test_sparse_pca_mixed_indices_with_mask(ptr_dtype, index_dtype, automatic, sparse_type):
     data = cp.arange(1, 9, dtype=cp.float64).reshape(4, 2)
-    x = _gpu_csr(cp.column_stack((data, data[:, 0])), ptr_dtype, index_dtype)
+    x = sparse_type(cp.column_stack((data, data[:, 0])))
+    x.indptr = x.indptr.astype(ptr_dtype, copy=False)
+    x.indices = x.indices.astype(index_dtype, copy=False)
     mask = np.array([True, True, False])
     if automatic:
         adata = AnnData(x)
@@ -865,6 +868,32 @@ def test_pca_shapes(solver):
         rsc.pp.pca(adata, n_comps=100, svd_solver=solver)
 
 
+@pytest.mark.parametrize("solver", [None, "covariance_eigh", "lanczos", "randomized"])
+@pytest.mark.parametrize("zero_center", [True, False])
+def test_sparse_pca_component_count_after_mask(solver, zero_center):
+    adata = AnnData(sparse.eye(120, 80, format="csr"))
+    adata.var["highly_variable"] = np.arange(adata.n_vars) < 20
+    with pytest.raises(ValueError, match=r"n_comps.*\(20\), got 50"):
+        rsc.pp.pca(adata, n_comps=50, svd_solver=solver, zero_center=zero_center)
+
+
+def test_sparse_covariance_component_count():
+    x = sparse.csr_matrix(np.array(A_list, dtype=np.float64).T)
+    # Covariance PCA can return a full feature basis even for a wide matrix.
+    assert rsc.pp.pca(x, n_comps=6).shape == (5, 6)
+    for k in (0, 7):
+        with pytest.raises(ValueError, match=r"n_comps.*\(6\)"):
+            rsc.pp.pca(x, n_comps=k)
+
+
+def test_dask_sparse_covariance_component_count():
+    from testing.rapids_singlecell._helper import as_sparse_cupy_dask_array, forbid_dask_compute
+
+    x = as_sparse_cupy_dask_array(sparse.eye(12, 8, format="csr"))
+    with forbid_dask_compute(), pytest.raises(ValueError, match=r"n_comps.*\(3\), got 4"):
+        rsc.pp.pca(x, n_comps=4, mask=np.arange(8) < 3)
+
+
 @pytest.mark.parametrize("center", [True, False])
 def test_covariance_empty_column_vs_zero_mean(center):
     x = sparse.csr_matrix([[1.0, 0.0], [-1.0, 2.0], [0.0, 1.0]])
@@ -1003,6 +1032,24 @@ def test_pca_chunked():
         default.uns["pca"]["variance_ratio"],
         rtol=1e-6,
     )
+
+
+@pytest.mark.parametrize("chunk_size", [None, 0, -1])
+def test_pca_chunked_requires_positive_size(chunk_size):
+    with pytest.raises(ValueError, match="chunk_size must be a positive integer"):
+        rsc.pp.pca(np.eye(8), n_comps=2, chunked=True, chunk_size=chunk_size, zero_center=False)
+
+
+@pytest.mark.parametrize("use_sparse", [False, True])
+def test_pca_chunked_always_centers(use_sparse):
+    x = np.array(A_list, dtype=np.float64)
+    adata = AnnData(sparse.csr_matrix(x) if use_sparse else x)
+    expected = rsc.pp.pca(adata.X, n_comps=2, chunked=True, chunk_size=3)
+    rsc.pp.pca(adata, n_comps=2, chunked=True, chunk_size=3, zero_center=False)
+
+    assert adata.uns["pca"]["params"]["zero_center"] is True
+    np.testing.assert_allclose(np.abs(adata.obsm["X_pca"]), np.abs(expected))
+    np.testing.assert_allclose(adata.obsm["X_pca"].mean(axis=0), 0, atol=1e-6)
 
 
 def test_pca_chunked_sparse():
@@ -1203,6 +1250,17 @@ def test_mask_var_default_uses_highly_variable():
     adata = _mask_var_adata()
     rsc.pp.pca(adata, n_comps=2)
     assert adata.uns["pca"]["params"]["mask_var"] == "highly_variable"
+
+
+def test_mask_var_explicit_none_uses_all_genes():
+    adata = _mask_var_adata()
+    adata.X = sparse.csr_matrix(adata.X)
+    expected = rsc.pp.pca(adata, mask=None, out=True)
+    with pytest.warns(FutureWarning, match="mask_var"):
+        rsc.pp.pca(adata, mask_var=None)
+    assert adata.uns["pca"]["params"]["mask_var"] is None
+    np.testing.assert_array_equal(adata.obsm["X_pca"], expected.embedding)
+    np.testing.assert_array_equal(adata.varm["PCs"], expected.loadings)
 
 
 def test_mask_var_ndarray():
@@ -1768,8 +1826,9 @@ class TestSVDSolvers:
 
     def test_csr_column_index_memory_fallback(self):
         x = sparse.random(200, 4096, density=0.01, format="csr", random_state=42)
-        with patch.object(_csr_column_index._ColumnIndex, "build", side_effect=MemoryError):
+        with patch.object(_csr_column_index._ColumnIndex, "build", side_effect=MemoryError) as build:
             _check_csr_adjoint(x, widths=(1, 3))
+        build.assert_called_once()
 
     def test_centering_screen_is_column_wide(self):
         # One exact match per column is common on quantized inputs. These
@@ -1935,6 +1994,7 @@ def _largest_principal_angle(V_ref, V):
     return float(np.arccos(np.clip(s.min(), -1.0, 1.0)))
 
 
+@pytest.mark.filterwarnings("error:.*max_iter:RuntimeWarning")
 @pytest.mark.parametrize("max_iter", [1, 2])
 @pytest.mark.parametrize("refine_results", [False, True])
 def test_lanczos_unconverged_leading_pair(monkeypatch, max_iter, *, refine_results):
@@ -1998,7 +2058,10 @@ def test_lanczos_multilock_restart(dtype, *, tol, sv_rtol, angle_tol, resid_tol,
             first_unlocked = start - n_locked_seq[-1]
             wanted = ritz[first_unlocked : k - n_locked_seq[-1]]
             alignment = np.abs(wanted @ kwargs["v_start"].get())
-            if dtype == np.float64:
+            if start == k - 1:
+                # The last slot checks for a missing copy from an independent start.
+                assert alignment[0] < 0.9
+            elif dtype == np.float64:
                 np.testing.assert_allclose(alignment, 1 / np.sqrt(k - start), atol=orth_tol, rtol=0)
             else:
                 np.testing.assert_allclose(alignment[0], 1, atol=orth_tol, rtol=0)

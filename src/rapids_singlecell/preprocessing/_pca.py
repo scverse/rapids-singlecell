@@ -82,14 +82,14 @@ def pca(
     mask: NDArray[np.bool] | AdRef | str | Default | None = _empty,
     dtype: str | Default | None = Default(),
     chunked: bool = False,
-    chunk_size: int = None,
+    chunk_size: int | None = None,
     return_info: bool = False,
     out: MultiAcc | str | PcaOut | bool = False,
     # deprecated
     key_added: str | None = None,
     layer: str | None = None,
     copy: bool = False,
-    mask_var: NDArray[np.bool] | str | None = None,
+    mask_var: NDArray[np.bool] | str | Default | None = _empty,
     **kwargs,
 ) -> None | AnnData | PcaResult | ArrayTypesDask:
     r"""Principal component analysis using GPU acceleration :cite:p:`Halko2009,Tomas2024`.
@@ -135,6 +135,7 @@ def pca(
     n_comps
         Number of principal components to compute. Defaults to `settings.N_PCS`
         (50), capped at one less than the smaller dimension and at least one.
+        Covariance PCA accepts 1 through the number of selected features.
         Sparse Lanczos and randomized SVD accept values from 1 through the
         smaller dimension of the selected representation, inclusive.
 
@@ -180,15 +181,19 @@ def pca(
         seed on each call (e.g. `rng=42`). Reusing a generator advances its state.
         For bitwise repeatability, use the same input, GPU and software versions,
         run on a single stream, and keep enough memory for the same solver path.
+        Skipping the optional column index under memory pressure can change
+        the floating-point summation order.
         The superseded `random_state` argument is still accepted.
 
     mask
         To run only on a certain set of genes, given by a boolean array or a reference like
         `A.var['selected']`. Strings are resolved by :meth:`anndata.acc.AdAcc.resolve`, e.g. `'var.selected'`.
         By default, uses `.var['highly_variable']` if available, else everything.
+        Pass `mask=None` to use all genes.
 
     mask_var
         Boolean gene mask or name of a column in `.var`, e.g. `mask_var='selected'` is `mask=A.var['selected']`.
+        Passing `mask_var=None` is equivalent to `mask=None`.
 
     dtype
         Data type of the scores. Defaults to `"float32"` for real data.
@@ -198,8 +203,8 @@ def pca(
 
     chunked
         If `True`, perform an incremental PCA on segments of `chunk_size`.
-        The incremental PCA automatically zero centers and ignores settings of
-        `rng` and `svd_solver`. If `False`, perform a full PCA.
+        Incremental PCA always centers the data and ignores `zero_center`,
+        `rng`, and `svd_solver`. If `False`, perform a full PCA.
 
     chunk_size
         Number of observations to include in each chunk.
@@ -253,6 +258,14 @@ def pca(
     if "use_highly_variable" in kwargs:
         raise TypeError("pca() got an unexpected keyword argument 'use_highly_variable'")
 
+    # Only omission of both arguments should trigger automatic highly variable gene selection.
+    if isinstance(mask_var, Default):
+        mask_var = None
+    elif mask_var is None and isinstance(mask, Default):
+        mask = None
+
+    if chunked:
+        zero_center = True
     rng = np.random.default_rng(rng)
 
     def compute(X, mask):
@@ -366,10 +379,18 @@ def _pca_compute(
                 "PCA requires Dask arrays with CSR or dense chunks along cells and all genes in each chunk."
             )
         _check_gpu_X(X, allow_dask=True)
+        if svd_solver in ("lanczos", "randomized"):
+            raise NotImplementedError(
+                f"'{svd_solver}' SVD solver does not support Dask arrays. Use svd_solver='covariance_eigh' instead."
+            )
+        if math.isnan(X.shape[0]):
+            # Lazy row filters hide the count needed for both n_comps and variance.
+            # compute_chunk_sizes updates its array in place.
+            X = X.copy().compute_chunk_sizes()
     if mask is not None:
         if (cpissparse(X) or issparse(X)) and X.format == "coo":
             X = _mask_coo(X, mask)
-        elif isspmatrix_csr(X):
+        elif isspmatrix_csr(X) or isspmatrix_csc(X):
             from ._sparse_pca._helper import _prepare_csr
 
             X = _prepare_csr(X)[:, mask]
@@ -390,10 +411,6 @@ def _pca_compute(
             svd_solver = "covariance_eigh"
 
     if isinstance(X, DaskArray):
-        if svd_solver in ("lanczos", "randomized"):
-            raise NotImplementedError(
-                f"'{svd_solver}' SVD solver does not support Dask arrays. Use svd_solver='covariance_eigh' instead."
-            )
         if svd_solver is None:
             svd_solver = "covariance_eigh"
         if isinstance(X._meta, cp.ndarray) and svd_solver != "covariance_eigh" and zero_center:
@@ -456,6 +473,12 @@ def _as_numpy(X):
 def _run_covariance_pca(X, n_comps, zero_center):
     from ._sparse_pca._sparse_pca import CovariancePCA
 
+    # CovariancePCA checks the feature count only for in-memory dense inputs.
+    if (issparse(X) or cpissparse(X) or isinstance(X, DaskArray)) and not 1 <= n_comps <= X.shape[1]:
+        raise ValueError(
+            f"n_comps must be between 1 and the number of selected features ({X.shape[1]}), got {n_comps}."
+        )
+
     model = CovariancePCA(n_components=n_comps, zero_center=zero_center)
     if isinstance(X, DaskArray):
         return model, model.fit_transform(X)
@@ -505,6 +528,9 @@ def _run_sparse_svd_pca(
 
 
 def _run_chunked_pca(X, n_comps, chunk_size):
+    if not isinstance(chunk_size, (int, np.integer)) or chunk_size < 1:
+        raise ValueError("chunk_size must be a positive integer when chunked=True.")
+
     from cuml.decomposition import IncrementalPCA
 
     X_pca = np.zeros((X.shape[0], n_comps), X.dtype)

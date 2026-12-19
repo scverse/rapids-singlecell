@@ -15,12 +15,24 @@ from . import _helper
 
 
 @contextmanager
-def _ignore_oom():
-    """Skip optional workspace when either the memory pool or cudaMalloc runs out."""
+def _ignore_oom(*, when=None):
+    """Skip optional workspace on allocation failures from the pool or CUDA libraries."""
     try:
         yield
-    except (MemoryError, cp.cuda.runtime.CUDARuntimeError) as error:
-        if isinstance(error, cp.cuda.runtime.CUDARuntimeError) and error.status != 2:  # cudaErrorMemoryAllocation
+    except (
+        MemoryError,
+        cp.cuda.runtime.CUDARuntimeError,
+        cp.cuda.driver.CUDADriverError,
+        cp.cuda.cublas.CUBLASError,
+        cp.cuda.cusolver.CUSOLVERError,
+        cp.cuda.cusparse.CuSparseError,
+    ) as error:
+        if not isinstance(error, MemoryError):
+            # CUBLAS_STATUS_ALLOC_FAILED is 3. The other APIs use 2.
+            allocation_failure = 3 if isinstance(error, cp.cuda.cublas.CUBLASError) else 2
+            if error.status != allocation_failure:
+                raise
+        if when is not None and not when():
             raise
         # Older CPython versions can keep the generator's traceback in a
         # cycle with contextlib.__exit__. Release GPU buffers before retrying.
@@ -115,22 +127,13 @@ def _compact_csr(X):
     return X
 
 
-def _trim_capacity(X, nnz):
-    """CuPy counts allocated slots, but only indptr[-1] entries belong to rows."""
-    if nnz == X.data.size == X.indices.size:
-        return X
-    X = copy(X)
-    X.data, X.indices = X.data[:nnz], X.indices[:nnz]
-    return X
-
-
 def _upload_csr(X):
     """Transfer SciPy CSR, narrowing column indices before they reach the GPU."""
     from rapids_singlecell.get import X_to_GPU
 
     dtype = _compact_dtype(X)
     if dtype is None:
-        return X_to_GPU(_trim_capacity(X, X.nnz))
+        return X_to_GPU(_helper._trim_capacity(X, X.nnz))
 
     def upload(array, dtype):
         # Bound host staging too, even when the file uses 64-bit indices.
@@ -236,7 +239,7 @@ def _prepare_svd_csr(X):
     elif X.format != "csr":
         # cuSPARSE requires contiguous CSC arrays with matching index types.
         if X.format == "csc":
-            X = _helper._prepare_csr(_trim_capacity(X, int(X.indptr[-1])))
+            X = _helper._prepare_csr(_helper._trim_capacity(X, int(X.indptr[-1])))
         X = X.tocsr()
     # Byte-sized IDs are reserved for the tile encoding in the matvec kernel.
     if X.indices.itemsize == 1:
@@ -245,14 +248,14 @@ def _prepare_svd_csr(X):
     # CuPy invalidates its cached canonical flag lazily when callers
     # clear has_sorted_indices. Respect both without changing the source.
     if not X.nnz or (getattr(X, "_has_canonical_format", False) and getattr(X, "_has_sorted_indices", True)):
-        return _trim_capacity(X, int(X.indptr[-1])), False
+        return _helper._trim_capacity(X, int(X.indptr[-1])), False
     # Check both directions together. A single equal pair rules out both
     # fast paths because coalescing must preserve the order of duplicates.
     order = cp.empty((2, X.shape[0]), dtype=cp.bool_)
     _row_order(X.indptr, X.indices, order[0], order[1], size=X.shape[0] * 32)
     # Read the logical length with the order flags in a single synchronization.
     nnz, ascending, descending = cp.concatenate((X.indptr[-1:], order.all(axis=1))).get()
-    X = _trim_capacity(X, nnz)
+    X = _helper._trim_capacity(X, nnz)
     if not ascending and not descending:
         return _sort_svd_rows(X, order), False
 

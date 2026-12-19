@@ -87,6 +87,14 @@ def test_centered_opposite_signs(solver, values):
     np.testing.assert_allclose((model.transform(zero) @ model.components_).get(), [[-0.5]])
 
 
+def test_constant_columns_overflowing_cancellation_bound():
+    # The first two sums overflow. For the last column only the bound overflows.
+    x = cp.asarray([[1e308, -1e308, 4e307]] * 3)
+    mean, energy = _CSRAdjoint(cusparse.csr_matrix(x)).centered_stats()
+    cp.testing.assert_array_equal(mean, x[0])
+    assert energy == 0
+
+
 @pytest.mark.parametrize("index", ["direct", "single", "grouped", "compact"])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_indexed_centered_cancellation(monkeypatch, index, dtype):
@@ -186,6 +194,28 @@ def test_transform_center_independent_of_batch(solver):
         single = model.transform(values[:1])
         cp.testing.assert_array_equal(single, model.transform(values)[:1])
         cp.testing.assert_allclose(single @ model.components_, [[-4.0]], rtol=1e-6)
+
+
+@pytest.mark.parametrize(("dtype", "value"), [(cp.float32, 2**24), (cp.bool_, True), (cp.int8, 127), (cp.uint8, 255)])
+def test_adjoint_preserves_double_precision_mean_term(dtype, value):
+    x = cp.asarray([[2.0, 1.0], [2.0, 3.0], [2.0, 5.0]])
+    mean = x.mean(axis=0)
+    op = _operators.mean_centered_operator(cusparse.csr_matrix(x), mean)
+    # The exact sum is not representable in the operand dtype.
+    rhs = cp.asarray([value, 1, 0], dtype=dtype)
+    for v in (rhs, rhs[:, None]):
+        cp.testing.assert_array_equal(op.H @ v, (x - mean).T @ v.astype(cp.float64))
+
+
+@pytest.mark.parametrize("capacity", [1, 16])
+def test_precise_columns_without_global_mean(monkeypatch, capacity):
+    monkeypatch.setattr(_operators, "_PANEL_CAPACITY", capacity)
+    x = cp.asarray([[3.0, 4.0], [1.0, 5.0]])
+    center = cp.asarray([0]), cp.asarray([2.0]), cp.zeros(1)
+    op = _operators.mean_centered_operator(cusparse.csr_matrix(x), precise_center=center)
+    expected = x - cp.asarray([2.0, 0.0])
+    cp.testing.assert_array_equal(op @ cp.eye(2), expected)
+    cp.testing.assert_array_equal(op.H @ cp.eye(2), expected.T)
 
 
 def test_tiled_centered_adjoint_accumulates_in_double(monkeypatch):

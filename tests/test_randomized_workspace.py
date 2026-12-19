@@ -34,7 +34,7 @@ def test_randomized_sparse_workspace():
         with patch.object(model, "_fit_prepared", wraps=model._fit_prepared) as fit:
             scores = model.fit_transform(X)
         fit.assert_called_once()
-        assert fit.call_args.args[0].indices.dtype == cp.uint16
+        assert fit.call_args.args[0].X.indices.dtype == cp.uint16
         return scores, model.components_, model.explained_variance_, model.explained_variance_ratio_
 
     expected = run()

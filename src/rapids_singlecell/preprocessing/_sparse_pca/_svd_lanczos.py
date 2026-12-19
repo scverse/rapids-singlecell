@@ -43,7 +43,9 @@ def _projected_svd(alphas, betas, *, extra_right=False):
 
 
 def _work_array(product, basis):
-    """Keep in-place updates off basis vectors returned as views by an operator."""
+    """Match the basis precision and protect basis views from in-place deflation."""
+    if product.dtype != basis.dtype:
+        return product.astype(basis.dtype)
     return product.copy() if cp.may_share_memory(product, basis) else product
 
 
@@ -267,7 +269,7 @@ def _block_sweep(A, k, rng, width, tol, *, locked=None):
             block = _orthogonalize_block(
                 _work_array(A.matmat(right[:, col:stop]), right), *left, segment[:, : col - offset]
             )
-            panel = A.rmatmat(block)
+            panel = _work_array(A.rmatmat(block), block)
             # Save the unmodified adjoint before reorthogonalizing the next panel.
             adjoints[:, col:stop] = panel
             if stop < columns:
@@ -289,17 +291,22 @@ def _block_projection(right, adjoints, k):
     vectors = widened @ q[:, :k]
     del widened
     residual = cp.linalg.norm(adjoints.astype(cp.float64) @ pt[:k].T - vectors * s[:k], axis=0)
-    return vectors.astype(right.dtype), s, residual
+    # Match the column-major loadings used by transform so both calls
+    # reduce the centering term in the same order.
+    return vectors.astype(right.dtype, order="F"), s, residual
 
 
 def _lock_count(values, residuals, tol, *, last_locked, tie_tol, exhausted):
     """Lock a converged prefix and decide if a tie warrants an independent start."""
-    converged = residuals <= tol * values[0]
+    if exhausted:
+        # Even the final recurrence is below the noise floor. A relative
+        # residual test on the null space would restart on roundoff.
+        return values.size, False
+
+    # As in the block solver, a dominant first value must not hide a
+    # large relative residual on the trailing components.
+    converged = residuals <= np.minimum(tol * values[0], 1e-3 * values)
     count = values.size if converged.all() else int(converged.argmin())
-    if exhausted and count == values.size:
-        # The sweep already exhausted the range. Restarting on roundoff
-        # can turn noise in the null space into spurious Ritz pairs.
-        return count, False
 
     # A single start can miss copies of a repeated singular value. Lock
     # through the first tie and probe its complement independently before
@@ -324,6 +331,7 @@ def lanczos_svd(
     refine_results: bool = True,
     _return_scores: bool = False,
     _block: bool = False,
+    _mean: cp.ndarray | None = None,
 ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
     """
     Compute the largest k singular values and vectors for a sparse matrix.
@@ -340,7 +348,8 @@ def lanczos_svd(
         Number of singular values and vectors to compute.
     ncv
         Number of Lanczos vectors generated. Must be greater than k.
-        Defaults to at least 50 vectors when the matrix dimensions permit.
+        Defaults to at least 50 vectors when the matrix dimensions permit,
+        with a shorter first sweep for small requests.
     tol
         Tolerance for convergence.
     max_iter
@@ -353,6 +362,8 @@ def lanczos_svd(
         Return the projected scores in place of normalized left singular vectors for PCA.
     _block
         Try a block sweep for PCA on tall, long-row float32 CSR inputs.
+    _mean
+        Column means subtracted by the PCA operator, used to estimate cancellation noise.
 
     Returns
     -------
@@ -374,7 +385,8 @@ def lanczos_svd(
     if max_iter < 1:
         raise ValueError("max_iter must be at least 1.")
 
-    defer_growth = ncv is None and m > _LARGE_MATRIX_ROWS
+    default_basis = ncv is None
+    defer_growth = default_basis and m > _LARGE_MATRIX_ROWS
     if ncv is None:
         # On tall inputs, increase the basis for larger k to avoid repeated sweeps.
         factor = (2.5 if k < 75 else 3.9) if defer_growth else 3
@@ -403,26 +415,31 @@ def lanczos_svd(
     # A restart can have at most k - 1 locked pairs. On large problems defer
     # reserving that space until the first sweep that actually locks a subset.
     capacity = min(m, n, ncv + k - 1)
-    U_full, V_full = allocate_basis(ncv if defer_growth or max_iter == 1 else capacity)
+    initial_columns = ncv if defer_growth or max_iter == 1 else capacity
+    # For small requests, split the usual 50 steps between independent
+    # starts. On tall inputs start especially small to limit basis storage.
+    probe_size = 11 if defer_growth else 20
+    if default_basis and (k == 1 or 3 * k < ncv < min(m, n)) and max_iter > 2:
+        initial_columns = min(ncv, max(probe_size, k + 10, 3 * k))
+    U_full, V_full = allocate_basis(initial_columns)
     locked_S = cp.empty(k, dtype=U_full.real.dtype)
     ortho_buf = cp.empty(capacity, dtype=dtype)
 
     # Ritz value errors scale with residual². Use the same tolerance for
     # ties within a sweep and for detecting a missed value across sweeps.
-    roundoff = 32 * float(np.finfo(dtype).eps)
+    eps = float(np.finfo(dtype).eps)
+    roundoff = 32 * eps
     tie_tol = max(roundoff, min(tol**2, 1e-6))
     largest = 0.0
-    # With a short request the 50-vector floor can converge every wanted
-    # pair from one start. Keep a slot for an independent probe on small inputs.
-    probe = 1 < k and 3 * k < ncv < min(m, n) and max(m, n) <= _LARGE_MATRIX_ROWS
     n_locked = 0
     last_locked = np.inf
     v_start = rng.standard_normal(n).astype(dtype)
 
+    sweep_size = ncv
     for sweep in range(1, max_iter + 1):
         alphas, betas = _lanczos_bidiag(
             A,
-            ncv=min(ncv, m - n_locked, n - n_locked),
+            ncv=min(sweep_size, U_full.shape[1] - n_locked),
             v_start=v_start,
             U_full=U_full,
             V_full=V_full,
@@ -447,17 +464,34 @@ def lanczos_svd(
         null_tail = values[-1] <= roundoff * largest
         # A short basis may contain null directions while still finding
         # repeated nonzero values. Check that both recurrences have stopped.
-        exhausted = null_tail and max(checks[-2:]) <= roundoff * largest
-        if n_locked + steps == min(m, n):
+        tail = max(values[-1], *checks[-2:])
+        exhausted = tail <= roundoff * largest
+        if _mean is not None and not exhausted and tail <= np.sqrt(eps) * largest:
+            # Subtracting the rank-one mean can leave a residual on the
+            # scale of eps * ||1 mean.T||. Only measure it near breakdown.
+            exhausted = tail <= eps * np.sqrt(m) * float(cp.linalg.norm(_mean))
+        full_basis = n_locked + steps == min(m, n)
+        if full_basis:
             n_keep, fresh_start = remaining, False
         else:
+            # A shortened first sweep can give accurate values before the
+            # corresponding vectors stabilize. Leave those pairs unlocked
+            # for the full sweep unless their squared residual is at roundoff.
+            lock_tol = min(tol, np.sqrt(eps)) if sweep == 1 and steps < ncv else tol
             n_keep, fresh_start = _lock_count(
-                values, residuals, tol, last_locked=last_locked, tie_tol=tie_tol, exhausted=exhausted
+                values, residuals, lock_tol, last_locked=last_locked, tie_tol=tie_tol, exhausted=exhausted
             )
 
         cutoff = values[0] * (1 - tie_tol)
-        if probe and sweep == 1 and n_keep and not exhausted and cutoff > values[-1]:
-            n_keep, fresh_start = min(n_keep, k - 1), True
+        # Grow an inconclusive final probe gradually on clustered spectra.
+        sweep_size = min(ncv, 2 * steps) if n_locked and remaining == 1 else ncv
+        # Even tiny residuals can hide a repeated value. Reserve the final
+        # slot for an independent start, including after a partial lock.
+        verify = remaining > 1 and n_keep >= remaining - 1 and cutoff > values[-1]
+        if verify and not (full_basis or exhausted) and (sweep == 1 or sweep < max_iter):
+            n_keep, fresh_start = remaining - 1, True
+            if sweep + 1 < max_iter:
+                sweep_size = min(ncv, probe_size)
 
         if sweep == max_iter:
             # Small residuals alone do not rule out a missing repeated value.
@@ -481,16 +515,19 @@ def lanczos_svd(
             n_locked = int(cp.count_nonzero(locked_S[:n_locked] >= cutoff))
             remaining = k - n_locked
             n_keep, fresh_start = 1, True
+            sweep_size = ncv
 
         if n_keep < remaining:
             # Compute the restart before overwriting any of the current basis.
             if fresh_start:
                 v_start = rng.standard_normal(n).astype(dtype)
-            elif tol >= np.sqrt(np.finfo(float).eps):
+            elif not n_keep or tol >= np.sqrt(np.finfo(float).eps):
+                # If no pair converged, mixing the same Ritz vectors again
+                # can stall or lose a leading direction.
                 v_start = right_basis @ qt[n_keep]
             else:
-                # At strict tolerances the first unlocked Ritz vector can
-                # be nearly exact and lose all other wanted directions.
+                # After locking at strict tolerance, retain a contribution
+                # from each wanted direction in the remaining subspace.
                 weights = cp.ones(remaining - n_keep, dtype=dtype)
                 v_start = right_basis @ (qt[n_keep:remaining].T @ weights)
 
@@ -505,9 +542,10 @@ def lanczos_svd(
             left = cp.dot(left_basis, p[:, :n_keep]) if end < k or not refine_results else None
             right = cp.dot(qt[:n_keep, :], right_basis.T).T
             del left_basis, right_basis
-            if end < k and U_full.shape[1] < capacity:
-                # First nonempty lock. The Ritz vectors and restart seed own
-                # their data, so release both old bases before growing them.
+            # A final probe fits alongside k - 1 locked pairs in the usual
+            # basis. Grow only on the first lock so earlier pairs stay intact.
+            need_space = end < k - 1 or initial_columns < ncv
+            if not start and end < k and need_space and U_full.shape[1] < capacity:
                 del U_full, V_full
                 U_full, V_full = allocate_basis(capacity)
             if left is not None:
@@ -520,6 +558,9 @@ def lanczos_svd(
             if n_locked >= k:
                 break
             last_locked = values[n_keep - 1]
+        elif U_full.shape[1] < ncv:
+            del left_basis, right_basis, U_full, V_full
+            U_full, V_full = allocate_basis(ncv)
 
         v_start /= cp.linalg.norm(v_start)
 

@@ -38,6 +38,29 @@ def test_pca_dask_gene_chunks_raise(client, use_csc):
             rsc.pp.pca(adata, n_comps=1)
 
 
+@pytest.mark.usefixtures("client")
+@pytest.mark.parametrize("as_dask", [as_dense_cupy_dask_array, as_sparse_cupy_dask_array], ids=["dense", "csr"])
+@pytest.mark.parametrize("zero_center", [True, False])
+@pytest.mark.parametrize(("stride", "n_comps", "expected"), [(2, None, 50), (3, None, 39), (3, 5, 5)])
+def test_pca_dask_unknown_rows(as_dask, zero_center, stride, n_comps, expected):
+    values = np.random.default_rng(42).poisson(1.0, size=(120, 64)).astype(np.float64)
+    keep = np.arange(len(values)) % stride == 0
+    X = as_dask(values)
+    filtered = X[da.from_array(cp.asarray(keep), chunks=X.chunks[0])]
+    assert np.isnan(filtered.shape[0])
+
+    kwargs = {"n_comps": n_comps, "zero_center": zero_center, "return_info": True, "dtype": "float64"}
+    scores, components, ratio, variance = rsc.pp.pca(filtered, **kwargs)
+    ref_scores, _, ref_ratio, ref_variance = rsc.pp.pca(as_dask(values[keep]), **kwargs)
+
+    assert np.isnan(filtered.chunks[0]).all()
+    assert scores.shape == (keep.sum(), expected)
+    assert components.shape == (expected, values.shape[1])
+    cp.testing.assert_allclose(cp.abs(scores.compute()), cp.abs(ref_scores.compute()), atol=1e-10)
+    np.testing.assert_allclose(ratio, ref_ratio)
+    np.testing.assert_allclose(variance, ref_variance)
+
+
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])
 @pytest.mark.parametrize("zero_center", [True, False])
 @pytest.mark.flaky(reruns=2, reruns_delay=5)

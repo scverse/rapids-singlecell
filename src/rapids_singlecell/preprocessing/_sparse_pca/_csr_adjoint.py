@@ -87,7 +87,8 @@ _column_mean = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
     // Shifting a column with opposite signs can erase a small net sum.
     // Only rescan columns with severe cancellation, using Neumaier summation.
     const double bound = magnitudes[col] + fabs(reference) * count;
-    const bool cancelled = bound > 0 && fabs(total) <= 0x1p-26 * bound;
+    // An overflowing bound can flag even a constant column, whose shifted sum is exact.
+    const bool cancelled = isfinite(bound) && bound > 0 && fabs(total) <= 0x1p-26 * bound;
     if (cancelled) {
         double sum = 0, correction = 0;
         if (groups) {
@@ -314,8 +315,8 @@ class _CSRAdjoint:
             return
         # With few entries per tile, indexing only occupied positions avoids
         # searching every row for every feature tile on each iteration.
-        # Select the same reduction order if the optional byte index could
-        # not be allocated or the fit retried with the original column IDs.
+        # Indexed and tiled reductions each have a fixed summation order,
+        # but switching between them on a memory retry can change rounding.
         self.index = None
         if use_index and not _use_tile_bounds(X):
             with _ignore_oom():
@@ -336,6 +337,11 @@ class _CSRAdjoint:
         self.bounds = cp.empty((n_bounds, nrows), dtype=offset_dtype)
         if self.bounds.size:
             _bounds_kernel(X.indptr, X.indices, nrows, self.interval, self.bounds)
+
+    @property
+    def has_optional_index(self):
+        """Whether disabling indexing would release a column index or cached byte IDs."""
+        return self.index is not None or (self._vector_cache is not None and self._vector_cache[1] is not self.columns)
 
     def _vector_workspace(self, shape, dtype):
         """Reuse Lanczos partial sums on the same stream to avoid synchronizing allocators."""
@@ -371,7 +377,8 @@ class _CSRAdjoint:
             return self.index.product(X, rhs, out, moments=moments)
         # Limit partial sums to half the size of the values buffer (1 MiB
         # minimum budget) or a single group. Choose both block width and row
-        # splits from the input so free memory cannot change summation order.
+        # splits from the input to keep the tiled reduction independent of
+        # whether column IDs were encoded as bytes.
         budget = min(_PARTIAL_BYTES, max(1 << 20, X.data.nbytes // 2))
         max_width = budget // (ncols * acc_dtype.itemsize)
         row_tiles = nrows * ((ncols + _TILE - 1) // _TILE)

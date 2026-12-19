@@ -313,11 +313,11 @@ def mean_centered_operator(
         result = adjoint.dot(physical)
         if adjoint_mean is not None:
             offset = adjoint_mean[:, None] if V.ndim == 2 else adjoint_mean
-            sum_dtype = cp.float64 if V.dtype == cp.float32 else V.dtype
-            sums = V.sum(axis=0, dtype=sum_dtype).astype(V.dtype, copy=False)
+            sum_dtype = cp.float64 if V.dtype == cp.float32 else None
+            sums = V.sum(axis=0, dtype=sum_dtype).astype(result.dtype, copy=False)
             result = result - offset * sums
-            if precise_center is not None:
-                _add_centered_columns(X, physical, result, precise_center, adjoint=True, cached=cached)
+        if precise_center is not None:
+            _add_centered_columns(X, physical, result, precise_center, adjoint=True, cached=cached)
         return result
 
     return LinearOperator(

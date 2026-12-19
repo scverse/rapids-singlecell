@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import weakref
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cupy as cp
 import numpy as np
@@ -66,6 +66,20 @@ def test_svd_ignores_spare_csr_capacity(device, ncols, canonical):
     assert not reversed_rows and view.nnz == 3
     np.testing.assert_array_equal(view.data.get(), [1.0, 2.0, 3.0])
     np.testing.assert_array_equal(view.indices.get(), cols)
+    assert x.data.size == x.indices.size == 7
+
+
+@pytest.mark.parametrize("zero_center", [False, True])
+@pytest.mark.parametrize("canonical", [False, True])
+def test_covariance_ignores_spare_csr_capacity(zero_center, canonical):
+    # Column zero appears only in unused storage after the last row.
+    cols = [1, 2, 1] if canonical else [2, 1, 1]
+    x = sparse.csr_matrix(scipy_sparse.csr_matrix(([1.0, 2.0, 3.0], cols, [0, 2, 3]), shape=(2, 3)))
+    x.data = cp.pad(x.data, (0, 4), constant_values=42)
+    x.indices = cp.pad(x.indices, (0, 4))
+    x.has_canonical_format = canonical
+    with pytest.raises(ValueError, match="genes with zero expression"):
+        rsc.pp.pca(x, n_comps=1, svd_solver="covariance_eigh", zero_center=zero_center)
     assert x.data.size == x.indices.size == 7
 
 
@@ -163,24 +177,37 @@ def test_compact_device_allocation_failure(pooled):
         assert _csr_canonical._compact_csr(x) is x
 
 
-@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize(
+    ("error_type", "status"),
+    [
+        (MemoryError, "solver workspace exhausted"),
+        (cp.cuda.runtime.CUDARuntimeError, 2),
+        (cp.cuda.driver.CUDADriverError, 2),
+        (cp.cuda.cublas.CUBLASError, 3),
+        (cp.cuda.cusolver.CUSOLVERError, 2),
+        (cp.cuda.cusparse.CuSparseError, 2),
+    ],
+)
 @pytest.mark.parametrize(("solver", "zero_center"), [("lanczos", False), ("randomized", True)])
 @pytest.mark.parametrize("keyword", ["rng", "random_state"])
-def test_compact_retry_after_solver_allocation_failure(solver, zero_center, keyword, pooled, monkeypatch):
+def test_compact_retry_after_solver_allocation_failure(
+    monkeypatch, *, solver, zero_center, keyword, error_type, status
+):
     # Fail after the solver has consumed its seed, independently of GPU workspace sizes.
     x = sparse.csr_matrix(cp.random.default_rng(42).standard_normal((73, 769), dtype=cp.float32))
     make_rng = np.random.RandomState if keyword == "random_state" else np.random.default_rng
     rng, reference_rng = make_rng(42), make_rng(42)
     kwargs = {"n_comps": 4, "svd_solver": solver, "zero_center": zero_center, "return_info": True}
     variance = _sparse_svd_pca._explained_variance
+    # Keep the error alive so garbage collection cannot release the failed fit.
+    error = error_type(status)
     buffers = []
 
     def fail_once(*args):
         if not buffers:
             buffers.append(weakref.ref(args[-1]))
-            if pooled:
-                raise MemoryError("solver workspace exhausted")
-            raise cp.cuda.runtime.CUDARuntimeError(2)
+            raise error
+        assert error.__traceback__ is None
         # Neither the traceback nor a partially fitted model may retain the failed attempt.
         assert buffers[0]() is None
         return variance(*args)
@@ -195,6 +222,45 @@ def test_compact_retry_after_solver_allocation_failure(solver, zero_center, keyw
     np.testing.assert_array_equal(rng.random(8), reference_rng.random(8))
 
 
+@pytest.mark.parametrize("solver", ["lanczos", "randomized"])
+def test_retry_without_column_index(monkeypatch, solver):
+    # A compact upload has no second set of column IDs to drop. Only the
+    # optional column index can release memory on this input.
+    x = scipy_sparse.random(257, 256, density=0.08, format="csr", random_state=42)
+    compact = _csr_canonical._upload_csr(x)
+    rng, reference = np.random.default_rng(42), np.random.default_rng(42)
+    model = PCA_sparse_svd(4, svd_solver=solver, rng=rng)
+    fit = model._fit_prepared
+    indexed = []
+
+    def fail_once(adjoint, *args, **kwargs):
+        indexed.append(adjoint.index is not None)
+        result = fit(adjoint, *args, **kwargs)
+        if len(indexed) == 1:
+            raise MemoryError
+        return result
+
+    def outputs(model):
+        return (
+            model.fit_transform(compact),
+            model.components_,
+            model.explained_variance_,
+            model.explained_variance_ratio_,
+        )
+
+    expected = outputs(PCA_sparse_svd(4, svd_solver=solver, rng=42))
+    monkeypatch.setattr(model, "_fit_prepared", fail_once)
+    actual = outputs(model)
+    assert indexed == [True, False]
+    cp.testing.assert_array_equal(model.transform(compact), actual[0])
+    monkeypatch.setattr(_csr_column_index, "_INDEX_BYTES", 0)
+    direct = outputs(PCA_sparse_svd(4, svd_solver=solver, rng=reference))
+    for result, tiled, original in zip(actual, direct, expected, strict=True):
+        cp.testing.assert_array_equal(result, tiled)
+        cp.testing.assert_allclose(result, original, rtol=1e-10, atol=1e-11)
+    np.testing.assert_array_equal(rng.random(8), reference.random(8))
+
+
 def test_large_randomized_oom_does_not_repeat_fit(monkeypatch):
     x = sparse.csr_matrix(cp.ones((64, 512), dtype=cp.float32))
     monkeypatch.setattr(_sparse_svd_pca, "_LARGE_MATRIX_ROWS", x.shape[0])
@@ -204,10 +270,45 @@ def test_large_randomized_oom_does_not_repeat_fit(monkeypatch):
     fit.assert_called_once()
 
 
-def test_non_allocation_cuda_error_propagates():
+@pytest.mark.parametrize("index_unavailable", ["dense", "oom"])
+def test_no_retry_without_optional_buffers(monkeypatch, index_unavailable):
+    if index_unavailable == "dense":
+        x = scipy_sparse.csr_matrix(np.ones((64, 256), dtype=np.float32))
+    else:
+        x = scipy_sparse.eye(256, format="csr", dtype=np.float32)
+        monkeypatch.setattr(_csr_column_index._ColumnIndex, "build", Mock(side_effect=MemoryError))
+    error = MemoryError("solver workspace exhausted")
+    with patch.object(PCA_sparse_svd, "_run_svd", side_effect=error) as solve, pytest.raises(MemoryError) as exc:
+        rsc.pp.pca(x, n_comps=20, svd_solver="lanczos", zero_center=False, rng=42)
+    solve.assert_called_once()
+    assert exc.value is error
+
+
+@pytest.mark.parametrize("solver", ["lanczos", "randomized"])
+@pytest.mark.parametrize(("ncols", "attempts"), [(128, 1), (255, 1), (256, 2)])
+def test_compact_host_oom_retries_only_with_optional_index(solver, ncols, attempts):
+    # SciPy uploads already have uint16 IDs. At 256 columns the adjoint
+    # can also build a column index, which a second attempt can omit.
+    x = scipy_sparse.eye(100_000, ncols, format="csr", dtype=np.float32)
+    with patch.object(PCA_sparse_svd, "_run_svd", side_effect=MemoryError) as solve, pytest.raises(MemoryError):
+        rsc.pp.pca(x, n_comps=20, svd_solver=solver, zero_center=False, rng=42)
+    assert solve.call_count == attempts
+
+
+@pytest.mark.parametrize(
+    ("error_type", "status"),
+    [
+        (cp.cuda.runtime.CUDARuntimeError, 1),
+        (cp.cuda.driver.CUDADriverError, 1),
+        (cp.cuda.cublas.CUBLASError, 7),
+        (cp.cuda.cusolver.CUSOLVERError, 3),
+        (cp.cuda.cusparse.CuSparseError, 3),
+    ],
+)
+def test_non_allocation_cuda_error_propagates(error_type, status):
     x = sparse.csr_matrix(cp.eye(32, dtype=cp.float32))
     model = PCA_sparse_svd(4, svd_solver="randomized", rng=42)
-    error = cp.cuda.runtime.CUDARuntimeError(1)  # cudaErrorInvalidValue
+    error = error_type(status)
     with patch.object(model, "_fit_prepared", side_effect=error) as fit, pytest.raises(type(error)) as exc:
         model.fit(x)
     assert exc.value is error
@@ -416,27 +517,40 @@ def test_large_block_pca_reuses_csr(monkeypatch, solver, descending, index_dtype
     # block method converges without a scalar restart.
     dense = np.random.default_rng(42).standard_normal((768, 1024)).astype(np.float32)
     dense[:, :40] *= np.linspace(80, 8, 40)
-    x = sparse.csr_matrix(cp.asarray(dense))
-    if descending:
-        x.indices = x.indices.reshape(dense.shape)[:, ::-1].copy().ravel()
-        x.data = x.data.reshape(dense.shape)[:, ::-1].copy().ravel()
-        x.has_sorted_indices = False
-        x.has_canonical_format = False
-    if index_dtype == cp.uint16:
-        # The SciPy upload has already narrowed the column IDs before solver selection.
-        x = x.get()
-    else:
-        x.indices = x.indices.astype(index_dtype)
-        x.indptr = x.indptr.astype(index_dtype)
+    # Set the order explicitly, independent of CuPy's dense-to-CSR conversion.
+    rows, width = dense.shape
+    step = -1 if descending else 1
+    cols = np.tile(np.arange(width, dtype=np.int32)[::step], rows)
+    ptr = np.arange(rows + 1, dtype=np.int32) * width
+    x = scipy_sparse.csr_matrix((dense[:, ::step].ravel(), cols, ptr), shape=dense.shape)
+    # SciPy inputs get uint16 column IDs on upload.
+    if index_dtype != cp.uint16:
+        x = sparse.csr_matrix(x)
+        x.indices = x.indices.astype(index_dtype, copy=False)
+        x.indptr = x.indptr.astype(index_dtype, copy=False)
     buffers = x.data, x.indices, x.indptr
     before = [a.copy() if isinstance(a, np.ndarray) else a.get() for a in buffers]
     kwargs = {"n_comps": 32, "svd_solver": solver, "rng": 42, "return_info": True}
-    with monkeypatch.context() as patch:
-        patch.setattr(_sparse_svd_pca, "_LARGE_MATRIX_ROWS", 512)
-        patch.setattr(_sparse_svd_pca, "_compact_csr", reject)
-        patch.setattr(_svd_lanczos, "_lanczos_bidiag", reject)
+    with (
+        monkeypatch.context() as patches,
+        patch.object(_sparse_svd_pca, "_prepare_svd_csr", wraps=_prepare_svd_csr) as prepare,
+        patch.object(_sparse_svd_pca, "mean_centered_operator", wraps=mean_centered_operator) as operator,
+    ):
+        patches.setattr(_sparse_svd_pca, "_LARGE_MATRIX_ROWS", 512)
+        patches.setattr(_sparse_svd_pca, "_compact_csr", reject)
+        patches.setattr(_svd_lanczos, "_lanczos_bidiag", reject)
         actual = rsc.pp.pca(x, **kwargs)
         repeated = rsc.pp.pca(x, **kwargs)
+
+    assert prepare.call_count == operator.call_count == 2
+    for source, call in zip(prepare.call_args_list, operator.call_args_list, strict=True):
+        gpu, view = source.args[0], call.args[0]
+        if index_dtype != cp.uint16:
+            assert gpu is x
+        assert view.indices.dtype == index_dtype
+        assert call.kwargs["rows_reversed"] == descending
+        assert view.data[::step].data.ptr == gpu.data.data.ptr
+        assert view.indices[::step].data.ptr == gpu.indices.data.ptr
 
     for current, original, values in zip((x.data, x.indices, x.indptr), buffers, before, strict=True):
         assert current is original
@@ -449,10 +563,21 @@ def test_large_block_pca_reuses_csr(monkeypatch, solver, descending, index_dtype
     else:
         scores, components, _, variance = (a.get() for a in actual)
         centered = dense.astype(np.float64) - dense.mean(axis=0, dtype=np.float64)
-        reference = np.linalg.svd(centered, compute_uv=False)[:32]
+        reference = cp.linalg.svd(cp.asarray(centered), compute_uv=False)[:32].get()
         np.testing.assert_allclose(variance, reference**2 / (len(dense) - 1), rtol=2e-5)
         np.testing.assert_allclose(components @ components.T, np.eye(32), atol=2e-5)
         np.testing.assert_allclose(scores, centered @ components.T, rtol=1e-5, atol=1e-4)
+
+
+def test_block_scores_match_transform(monkeypatch):
+    x = np.random.default_rng(42).standard_normal((768, 1024)).astype(np.float32)
+    x[:, :40] *= np.linspace(80, 8, 40)
+    matrix = sparse.csr_matrix(scipy_sparse.csr_matrix(x))
+    monkeypatch.setattr(_sparse_svd_pca, "_LARGE_MATRIX_ROWS", 512)
+    model = PCA_sparse_svd(32, rng=42)
+    with patch.object(_sparse_svd_pca, "_compact_csr", side_effect=AssertionError):
+        scores = model.fit_transform(matrix)
+    cp.testing.assert_array_equal(scores, model.transform(matrix))
 
 
 def test_wide_vector_cache_preserves_full_column_ids(monkeypatch):
@@ -468,10 +593,21 @@ def test_wide_vector_cache_preserves_full_column_ids(monkeypatch):
     for dtype in (cp.float32, cp.float64, cp.float32):
         rhs = cp.arange(rows, dtype=dtype)
         cp.testing.assert_array_equal(cached.dot(rhs), direct.dot(rhs))
-    assert cached._vector_cache[1].dtype == cp.uint8
+    assert cached.has_optional_index
+    assert not direct.has_optional_index
+    _, byte_ids, workspace = cached._vector_cache
+    assert byte_ids.dtype == cp.uint8
     assert x.indices.dtype == cp.int32
+    # Both float32 and float64 products use double-precision scratch.
+    # A different stream forces a cache miss even with the same dtype.
+    with cp.cuda.Stream():
+        columns, scratch = cached._vector_workspace(workspace.shape, workspace.dtype)
+        assert columns is x.indices
+        assert scratch is not workspace
+        cp.testing.assert_array_equal(cached.dot(rhs), direct.dot(rhs))
 
     monkeypatch.setattr(_csr_column_index, "_INDEX_BYTES", 0)
     limited = _CSRAdjoint(x)
     cp.testing.assert_array_equal(limited.dot(rhs), direct.dot(rhs))
+    assert not limited.has_optional_index
     assert limited._vector_cache[1] is x.indices

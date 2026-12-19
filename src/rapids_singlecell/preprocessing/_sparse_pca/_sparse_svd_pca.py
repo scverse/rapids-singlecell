@@ -17,7 +17,7 @@ from rapids_singlecell._utils._random import _LegacyRng
 
 from ._block_lanczos import randomized_svd
 from ._csr_adjoint import _CSRAdjoint
-from ._csr_canonical import _compact_csr, _ignore_oom, _prepare_svd_csr, _use_tile_bounds
+from ._csr_canonical import _compact_csr, _CompactCSR, _ignore_oom, _prepare_svd_csr, _use_tile_bounds
 from ._operators import _centered_dot, _sum_squares, mean_centered_operator
 from ._svd_lanczos import _LARGE_MATRIX_ROWS, _BlockNotConverged, lanczos_svd
 
@@ -117,9 +117,8 @@ class PCA_sparse_svd:
         rng = np.random.default_rng(self.rng)
         block = self._use_block_products(prepared, k)
         if block and self.svd_solver == "randomized":
-            # Wide randomized products already use the original CSR without
-            # an optional index. Retrying would require the same workspace.
-            return self._fit_prepared(prepared, rows_reversed, rng, k, return_scores=return_scores)
+            # Wide randomized products already run without an optional index.
+            return self._fit_prepared(_CSRAdjoint(prepared), rows_reversed, rng, k, return_scores=return_scores)
 
         state = rng.state.get_state(legacy=False) if isinstance(rng, _LegacyRng) else rng.bit_generator.state
 
@@ -129,22 +128,37 @@ class PCA_sparse_svd:
             else:
                 rng.bit_generator.state = state
 
-        with _ignore_oom():
+        adjoint = None
+        extra_workspace = block
+
+        def can_retry():
+            # Index construction can decline an input or run out of memory
+            # itself. Only retry if the second attempt can use less space.
+            return extra_workspace or (adjoint is not None and adjoint.has_optional_index)
+
+        with _ignore_oom(when=can_retry):
             if block:
                 try:
-                    return self._fit_prepared(prepared, rows_reversed, rng, k, return_scores=return_scores, block=True)
+                    return self._fit_prepared(
+                        _CSRAdjoint(prepared), rows_reversed, rng, k, return_scores=return_scores, block=True
+                    )
                 except _BlockNotConverged:
                     # Retry the same seed on the compact scalar path.
                     restore_rng()
-            prepared = _compact_csr(prepared)
-            return self._fit_prepared(prepared, rows_reversed, rng, k, return_scores=return_scores)
+            original = prepared
+            prepared = _compact_csr(original)
+            extra_workspace = prepared is not original
+            del original
+            adjoint = _CSRAdjoint(prepared)
+            return self._fit_prepared(adjoint, rows_reversed, rng, k, return_scores=return_scores)
 
-        # A temporary index can fit but leave too little room for the solver.
-        # Release the traceback and any sorted copy before retrying without it.
+        # Release the optional buffers and any sorted copy before retrying.
+        adjoint = None
         del prepared
         restore_rng()
         prepared, rows_reversed = _prepare_svd_csr(X)
-        return self._fit_prepared(prepared, rows_reversed, rng, k, return_scores=return_scores, use_index=False)
+        adjoint = _CSRAdjoint(prepared, use_index=False)
+        return self._fit_prepared(adjoint, rows_reversed, rng, k, return_scores=return_scores)
 
     def _use_block_products(self, X, k):
         # Wide products share each existing CSR index across a warp. Keep
@@ -158,8 +172,8 @@ class PCA_sparse_svd:
         # including SciPy inputs uploaded with compact feature IDs.
         return self.svd_solver == "lanczos" and X.dtype == cp.float32 and 32 <= k <= 64 and X.nnz >= 1024 * nrows
 
-    def _fit_prepared(self, X, rows_reversed, rng, k, *, return_scores, block=False, use_index=True):
-        adjoint = _CSRAdjoint(X, use_index=use_index)
+    def _fit_prepared(self, adjoint, rows_reversed, rng, k, *, return_scores, block=False):
+        X = adjoint.X
         precise_center = None
         # Normalize before summing so a finite variance can survive an overflowing sum of squares.
         dof = X.shape[0] - 1
@@ -184,10 +198,16 @@ class PCA_sparse_svd:
             mean = mean.astype(X.dtype, copy=False)
             precise_center = adjoint.precise_center
 
+        # Directly centered columns do not participate in the rank-one
+        # subtraction. A large constant column must not inflate its noise estimate.
+        offset = mean
+        if precise_center is not None:
+            offset = mean.copy()
+            offset[precise_center[0]] = 0
         X_op = mean_centered_operator(
-            X, mean, adjoint=adjoint, precise_center=precise_center, rows_reversed=rows_reversed
+            X, offset, adjoint=adjoint, precise_center=precise_center, rows_reversed=rows_reversed
         )
-        left, S, Vt = self._run_svd(X_op, rng, k, block=block)
+        left, S, Vt = self._run_svd(X_op, rng, k, block=block, mean=offset)
         variance = cp.empty_like(S)
         ratio = cp.empty_like(S, dtype=cp.float64 if self.zero_center else S.dtype)
         _explained_variance(S, dof, factor, total_variance, variance, ratio)
@@ -207,7 +227,7 @@ class PCA_sparse_svd:
         self.explained_variance_ratio_ = ratio
         return scores
 
-    def _run_svd(self, X_op, rng, k, *, block):
+    def _run_svd(self, X_op, rng, k, *, block, mean):
         """Run the selected SVD solver."""
         if self.svd_solver == "lanczos":
             return lanczos_svd(
@@ -216,6 +236,7 @@ class PCA_sparse_svd:
                 rng=rng,
                 _return_scores=True,
                 _block=block,
+                _mean=mean,
             )
         elif self.svd_solver == "randomized":
             n_iter = self.n_iter if self.n_iter is not None else 2
@@ -244,7 +265,10 @@ class PCA_sparse_svd:
         X_new
             Transformed data of shape (n_samples, n_components), or one vector of scores.
         """
-        X, rows_reversed = _prepare_svd_csr(X) if issparse(X) else (cp.asarray(X), False)
+        if issparse(X) or isinstance(X, _CompactCSR):
+            X, rows_reversed = _prepare_svd_csr(X)
+        else:
+            X, rows_reversed = cp.asarray(X), False
         if X.ndim == 1:
             return self.transform(X[None, :])[0]
         V = self.components_.T.conj()
