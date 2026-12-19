@@ -1,62 +1,8 @@
 #pragma once
 
 #include <cuda_runtime.h>
-
-template <typename T, typename IdxT>
-__global__ void qc_csc_kernel(const IdxT* __restrict__ indptr,
-                              const IdxT* __restrict__ index,
-                              const T* __restrict__ data,
-                              T* __restrict__ sums_cells,
-                              T* __restrict__ sums_genes,
-                              int* __restrict__ cell_ex,
-                              int* __restrict__ gene_ex, int n_genes) {
-    int gene = blockDim.x * blockIdx.x + threadIdx.x;
-    if (gene >= n_genes) return;
-    IdxT start_idx = indptr[gene];
-    IdxT stop_idx = indptr[gene + 1];
-    T sums_genes_i = T(0);
-    int gene_ex_i = 0;
-    for (IdxT p = start_idx; p < stop_idx; ++p) {
-        T v = data[p];
-        IdxT cell = index[p];
-        sums_genes_i += v;
-        atomicAdd(&sums_cells[cell], v);
-        if (v != T(0)) {
-            ++gene_ex_i;
-            atomicAdd(&cell_ex[cell], 1);
-        }
-    }
-    sums_genes[gene] = sums_genes_i;
-    gene_ex[gene] = gene_ex_i;
-}
-
-template <typename T, typename IdxT>
-__global__ void qc_csr_kernel(const IdxT* __restrict__ indptr,
-                              const IdxT* __restrict__ index,
-                              const T* __restrict__ data,
-                              T* __restrict__ sums_cells,
-                              T* __restrict__ sums_genes,
-                              int* __restrict__ cell_ex,
-                              int* __restrict__ gene_ex, int n_cells) {
-    int cell = blockDim.x * blockIdx.x + threadIdx.x;
-    if (cell >= n_cells) return;
-    IdxT start_idx = indptr[cell];
-    IdxT stop_idx = indptr[cell + 1];
-    T sums_cells_i = T(0);
-    int cell_ex_i = 0;
-    for (IdxT p = start_idx; p < stop_idx; ++p) {
-        T v = data[p];
-        IdxT gene = index[p];
-        atomicAdd(&sums_genes[gene], v);
-        sums_cells_i += v;
-        if (v != T(0)) {
-            atomicAdd(&gene_ex[gene], 1);
-            ++cell_ex_i;
-        }
-    }
-    sums_cells[cell] = sums_cells_i;
-    cell_ex[cell] = cell_ex_i;
-}
+#include <climits>
+#include "../minor_tiles.cuh"
 
 template <typename T>
 __global__ void qc_dense_kernel(const T* __restrict__ data,
@@ -78,41 +24,6 @@ __global__ void qc_dense_kernel(const T* __restrict__ data,
     }
 }
 
-template <typename T, typename IdxT>
-__global__ void qc_csc_sub_kernel(const IdxT* __restrict__ indptr,
-                                  const IdxT* __restrict__ index,
-                                  const T* __restrict__ data,
-                                  T* __restrict__ sums_cells,
-                                  const bool* __restrict__ mask, int n_genes) {
-    int gene = blockDim.x * blockIdx.x + threadIdx.x;
-    if (gene >= n_genes) return;
-    if (!mask[gene]) return;
-    IdxT start_idx = indptr[gene];
-    IdxT stop_idx = indptr[gene + 1];
-    for (IdxT p = start_idx; p < stop_idx; ++p) {
-        IdxT cell = index[p];
-        atomicAdd(&sums_cells[cell], data[p]);
-    }
-}
-
-template <typename T, typename IdxT>
-__global__ void qc_csr_sub_kernel(const IdxT* __restrict__ indptr,
-                                  const IdxT* __restrict__ index,
-                                  const T* __restrict__ data,
-                                  T* __restrict__ sums_cells,
-                                  const bool* __restrict__ mask, int n_cells) {
-    int cell = blockDim.x * blockIdx.x + threadIdx.x;
-    if (cell >= n_cells) return;
-    IdxT start_idx = indptr[cell];
-    IdxT stop_idx = indptr[cell + 1];
-    T sums_cells_i = T(0);
-    for (IdxT p = start_idx; p < stop_idx; ++p) {
-        IdxT gene = index[p];
-        if (mask[gene]) sums_cells_i += data[p];
-    }
-    sums_cells[cell] = sums_cells_i;
-}
-
 template <typename T>
 __global__ void qc_dense_sub_kernel(const T* __restrict__ data,
                                     T* __restrict__ sums_cells,
@@ -125,3 +36,24 @@ __global__ void qc_dense_sub_kernel(const T* __restrict__ data,
     long long idx = (long long)cell * n_genes + gene;
     atomicAdd(&sums_cells[cell], data[idx]);
 }
+
+/// Minor-axis totals and detection counts. Filters count positive values,
+/// while QC metrics count all nonzero values, including negative values.
+template <typename T>
+struct QcOp {
+    const T* data;
+    T* sums;
+    int* detected;
+    bool positive_only;
+    static constexpr bool squares = false, counts = true;
+    __device__ T value(long long q, int) const {
+        return data[q];
+    }
+    __device__ bool count(double v) const {
+        return positive_only ? v > 0 : v != 0;
+    }
+    __device__ void finish(size_t k, double sum, double, int n) const {
+        sums[k] += static_cast<T>(sum);
+        detected[k] += n;
+    }
+};
