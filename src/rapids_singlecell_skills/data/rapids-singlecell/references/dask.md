@@ -55,7 +55,7 @@ For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocess
 ## Execute
 
 - For raw counts, call `rsc.pp.normalize_total(adata, target_sum=10_000)` and `rsc.pp.log1p(adata)`. Dense and CSR row chunks stay lazy. CSC normalization computes row sums first.
-- For exact ranks on log-normalized data, call `rsc.tl.rank_genes_groups(adata, groupby, method="wilcoxon", use="X")`. See the [out-of-core Wilcoxon guide](https://rapids-singlecell.readthedocs.io/en/latest/out_of_core.html#out-of-core-wilcoxon) for KvikIO reads and memory budgets.
+- For exact ranks on log-normalized data, call `rsc.tl.rank_genes_groups(adata, groupby, method="wilcoxon", use="X")`. See the [KvikIO example](https://rapids-singlecell.readthedocs.io/en/latest/out_of_core.html#out-of-core-wilcoxon).
 - `persist()` after filtering only if the result fits across workers, and call `adata.X.compute_chunk_sizes()` after row filtering.
 - `compute()` only reduced results, because it gathers everything onto the client GPU.
 - On OOM, shrink chunks and task concurrency before adding workers.
