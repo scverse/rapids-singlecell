@@ -118,6 +118,8 @@ def rank_genes_groups(
         chunks along cells (see :ref:`out-of-core-wilcoxon`).
         The t-tests, exact `'wilcoxon'`, and binned Wilcoxon also accept CSC
         chunks along genes.
+        For exact Wilcoxon, rechunking from cells to genes can make Dask
+        reread every row block for each gene chunk.
 
     .. note::
         **Wilcoxon ranking precision:** `'wilcoxon'` and `'wilcoxon_binned'`
