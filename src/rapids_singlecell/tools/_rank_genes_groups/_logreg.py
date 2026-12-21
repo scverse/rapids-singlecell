@@ -19,9 +19,11 @@ if TYPE_CHECKING:
 
 def logreg(rg: _RankGenes, **kwds) -> list[tuple[int, NDArray, None]]:
     """Compute logistic regression scores."""
-    if len(rg.groups_order) == 1:
-        msg = "Cannot perform logistic regression on a single cluster."
-        raise ValueError(msg)
+    n_groups = len(rg.groups_order)
+    if n_groups < 2:
+        raise ValueError("Logistic regression requires at least two groups.")
+    if rg.X.shape[1] == 0:
+        raise ValueError("Logistic regression requires at least one gene.")
 
     if isinstance(rg.X, DaskArray) and (getattr(rg.X._meta, "format", None) == "csc" or rg.X.numblocks[1] != 1):
         # cuML fits on partitions that hold all genes of their cells.
@@ -30,7 +32,6 @@ def logreg(rg: _RankGenes, **kwds) -> list[tuple[int, NDArray, None]]:
             "and all genes in each chunk; CSC chunks are not supported."
         )
 
-    n_groups = len(rg.groups_order)
     selected = rg.group_codes < n_groups
     device = cp.cuda.Device().id
     with _data_device(rg.X):

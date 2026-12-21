@@ -9,6 +9,7 @@ import cupyx.scipy.special as cupyx_special
 import numpy as np
 import scipy.sparse as sp
 
+from rapids_singlecell._compat import DaskArray
 from rapids_singlecell._cuda import _wilcoxon_cuda as _wc
 
 from ._utils import EPS, MIN_GROUP_SIZE_WARNING
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from ._core import _RankGenes
+    from ._wilcoxon_dask import _DaskWilcoxonResult
 
 # Default genes per column batch by (layout, OVR); rows x width sizes the sort
 # and slab scratch, and sparse batches are additionally capped by nnz.
@@ -55,6 +57,14 @@ def _logfoldchanges_from_means(
     return cp.log2((group_expr + EPS) / (reference_expr + EPS))
 
 
+def _wilcoxon_z_p(diff, variance, *, use_continuity):
+    if use_continuity:
+        diff = cp.sign(diff) * cp.maximum(cp.abs(diff) - 0.5, 0.0)
+    z = diff / cp.sqrt(variance)
+    cp.nan_to_num(z, copy=False)
+    return z, cupyx_special.erfc(cp.abs(z) * cp.float64(cp.sqrt(0.5)))
+
+
 def _finish_wilcoxon(
     rank_sums: cp.ndarray,
     expected: cp.ndarray,
@@ -67,12 +77,7 @@ def _finish_wilcoxon(
     logfoldchanges_gpu: cp.ndarray | None,
 ) -> _WilcoxonResult:
     """Compute the shared normal approximation and return its GPU result."""
-    diff = rank_sums - expected
-    if use_continuity:
-        diff = cp.sign(diff) * cp.maximum(cp.abs(diff) - 0.5, 0.0)
-    z = diff / cp.sqrt(variance)
-    cp.nan_to_num(z, copy=False)
-    p_values = cupyx_special.erfc(cp.abs(z) * cp.float64(cp.sqrt(0.5)))
+    z, p_values = _wilcoxon_z_p(rank_sums - expected, variance, use_continuity=use_continuity)
     scores = rank_sums - sizes[:, None] * (sizes[:, None] + 1.0) / 2.0 if return_u_values else z
     return (
         group_indices,
@@ -83,9 +88,13 @@ def _finish_wilcoxon(
 
 
 def _validate_wilcoxon_sparse_dtype(X) -> None:
+    is_dask = isinstance(X, DaskArray)
+    if is_dask:
+        X = X._meta
     if not (sp.issparse(X) or cpsp.issparse(X)):
         return
-    if X.format not in {"csr", "csc"}:
+    # Dask may report COO metadata for a mix of dense and compressed sparse arrays.
+    if X.format not in {"csr", "csc"} and not (is_dask and X.format == "coo"):
         raise TypeError(
             f"Wilcoxon sparse input must be CSR or CSC; refusing hidden full-matrix conversion from {X.format!r}."
         )
@@ -138,7 +147,7 @@ def wilcoxon(
     use_continuity: bool = False,
     multi_gpu: bool | list[int] | str | None = None,
     return_u_values: bool = False,
-) -> _WilcoxonResult | None:
+) -> _WilcoxonResult | _DaskWilcoxonResult | None:
     """Compute Wilcoxon rank-sum test statistics."""
     X = rg.X
     _validate_wilcoxon_sparse_dtype(X)
@@ -149,6 +158,16 @@ def wilcoxon(
     else:
         _warn_small_ovo_groups(rg, rg.group_sizes)
 
+    if isinstance(X, DaskArray):
+        from ._wilcoxon_dask import _run_dask_wilcoxon
+
+        return _run_dask_wilcoxon(
+            rg,
+            tie_correct=tie_correct,
+            use_continuity=use_continuity,
+            multi_gpu=multi_gpu,
+            return_u_values=return_u_values,
+        )
     return _run_sharded_wilcoxon(
         rg,
         tie_correct=tie_correct,
@@ -202,7 +221,12 @@ def _run_wilcoxon_shard(
         kw["csc"] = X.format == "csc"
         if sparse_row_spans is None:  # whole rows; only host CSR reads them
             sparse_row_spans = (X.indptr[:-1], X.indptr[1:])
-        args = (X.data, X.indices, X.indptr, *sparse_row_spans)
+        data, indices = X.data, X.indices
+        if isinstance(data, cp.ndarray) and data.size == indices.size == 0:
+            # Empty CuPy allocations lose the managed memory type of the CSR/CSC.
+            indices = X.indptr[:0]
+            data = indices.view(data.dtype)
+        args = (data, indices, X.indptr, *sparse_row_spans)
     codes = cp.asarray(rg.group_codes, dtype=cp.int32)
 
     if ovr:
@@ -261,7 +285,7 @@ def _run_wilcoxon_shard(
         _wc.ovo_dense(*args, *rows, codes, rank_sums, tie_corr, group_sums, group_nnz, rows=dense_rows, **kw)
     else:
         # CSC batches map rows to slab positions; CSR batches read the row lists.
-        empty = cp.empty(0, dtype=cp.int32)
+        empty = offsets[:0]  # Match managed memory for the unused maps or row lists.
         if kw["csc"]:
             ref_map = np.full(n_cells, -1, dtype=np.int32)
             ref_map[ctx.ref_row_ids] = np.arange(ctx.n_ref, dtype=np.int32)

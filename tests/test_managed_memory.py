@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 import rmm
 from anndata import AnnData
-from cupyx.scipy.sparse import csr_matrix
+from cupyx.scipy.sparse import csc_matrix, csr_matrix
 from rmm.allocators.cupy import rmm_cupy_allocator
 
 import rapids_singlecell as rsc
@@ -87,6 +87,46 @@ def test_harmony_integrate(managed_memory, dtype):
     rsc.pp.harmony_integrate(adata, "batch", dtype=dtype)
     assert adata.obsm["X_pca_harmony"].shape == (300, 10)
     assert adata.obsm["X_pca_harmony"].dtype == dtype
+
+
+@pytest.mark.parametrize("kind", ["dense", "csr", "csc", "empty_csr"])
+def test_wilcoxon(managed_memory, kind):
+    """Eager sparse and packed Dask kernels must accept unused and empty managed buffers."""
+    import dask.array as da
+    from distributed import Client
+
+    values = np.random.default_rng(42).integers(0, 5, (120, 8)).astype(np.float32)
+    if kind == "empty_csr":
+        values.fill(0)
+    dense = cp.asarray(values)
+    matrix = dense
+    if kind != "dense":
+        matrix = csc_matrix(dense) if kind == "csc" else csr_matrix(dense)
+
+    def rank(x, *, reference="b", **kwargs):
+        adata = AnnData(x, obs={"group": pd.Categorical(["a", "b", "c"] * 40)})
+        return rsc.tl.rank_genes_groups(
+            adata, "group", method="wilcoxon", reference=reference, return_u_values=True, out=True, **kwargs
+        )
+
+    expected = rank(dense)
+    if kind != "dense":
+        np.testing.assert_array_equal(rank(matrix)["scores"], expected["scores"])
+    with Client(processes=False, n_workers=1, threads_per_worker=1, memory_limit=None, dashboard_address=None):
+        lazy = da.from_array(matrix, chunks=(30, -1), asarray=False)
+        actual = rank(lazy)
+        mask = np.zeros(values.shape[1], dtype=bool)
+        for x in (matrix, lazy):
+            for reference, groups in (("rest", ("a", "b", "c")), ("b", ("a", "c"))):
+                empty = rank(x, reference=reference, mask=mask, pts=True)
+                for field in ("scores", "names", "pvals", "pvals_adj", "logfoldchanges"):
+                    assert empty[field].shape == (0,)
+                    assert empty[field].dtype.names == groups
+                assert empty["pts"].shape == (0, 3)
+                if reference == "rest":
+                    assert empty["pts_rest"].shape == (0, 3)
+    for field in ("scores", "names"):
+        np.testing.assert_array_equal(actual[field], expected[field])
 
 
 def test_wnn(managed_memory):

@@ -41,12 +41,12 @@ adata = ad.AnnData(
 rsc.get.anndata_to_GPU(adata)
 ```
 
-For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocessing, gene and cell-cycle scoring, grouped aggregation, t-tests and binned Wilcoxon accept this layout. Binned Wilcoxon requires nonnegative sparse data. PCA, logistic regression and Dask-enabled decoupler methods accept CSR or dense chunks along cells.
+For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocessing, gene and cell-cycle scoring, grouped aggregation, t-tests, exact Wilcoxon and binned Wilcoxon accept this layout. Binned Wilcoxon requires nonnegative sparse data. PCA, logistic regression and Dask-enabled decoupler methods accept CSR or dense chunks along cells.
 
 ## Supported steps
 
 - Preprocess with `calculate_qc_metrics`, `filter_cells`, `filter_genes`, `normalize_total` (`exclude_highly_expressed=False`), `normalize_shifted_clr`, `log1p`, `sqrt`, `scale`, `regress_out` and `pca` (default solver `covariance_eigh`). Supported HVG flavors are `seurat`, `cell_ranger`, `seurat_v3`, `seurat_v3_paper` and `poisson_gene_selection`.
-- Use `score_genes`, `score_genes_cell_cycle` and `rsc.get.aggregate` on Dask input. For `rank_genes_groups`, choose `t-test`, `t-test_overestim_var` or `wilcoxon_binned` for out-of-core ranking. Distributed `logreg` requires each worker's input partitions to fit together in memory. GSVA rejects Dask arrays. Use in-memory input or backed AnnData for GSVA.
+- Use `score_genes`, `score_genes_cell_cycle` and `rsc.get.aggregate` on Dask input. For `rank_genes_groups`, choose `wilcoxon` (exact), `t-test`, `t-test_overestim_var` or the deprecated `wilcoxon_binned` for out-of-core ranking. Distributed `logreg` requires each worker's input partitions to fit together in memory. GSVA rejects Dask arrays. Use in-memory input or backed AnnData for GSVA.
 - `rsc.tl.leiden(..., use_dask=True)` selects the deprecated cuGraph backend. Native Leiden runs on one GPU and supports RMM managed memory for larger graphs.
 - Keep a large PCA embedding chunked. Call `.compute()` on `obsm["X_pca"]` only when the full cell-by-component result fits on the client GPU.
 - Stop and reduce the data for steps without Dask support.
@@ -54,6 +54,8 @@ For CSC-encoded `X`, use gene chunks such as `chunks=(-1, 128)`. Dask preprocess
 
 ## Execute
 
+- For raw counts, call `rsc.pp.normalize_total(adata, target_sum=10_000)` and `rsc.pp.log1p(adata)`. Dense and CSR row chunks stay lazy. CSC normalization computes row sums first.
+- For exact ranks on log-normalized data, call `rsc.tl.rank_genes_groups(adata, groupby, method="wilcoxon", use="X")`. See the [KvikIO example](https://rapids-singlecell.readthedocs.io/en/latest/out_of_core.html#out-of-core-wilcoxon).
 - `persist()` after filtering only if the result fits across workers, and call `adata.X.compute_chunk_sizes()` after row filtering.
 - `compute()` only reduced results, because it gathers everything onto the client GPU.
 - On OOM, shrink chunks and task concurrency before adding workers.
