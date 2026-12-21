@@ -688,6 +688,11 @@ class Distance:
             float32 for other supported input dtypes, including when the
             ground costs are computed with ``precision="float64"``.
 
+        See Also
+        --------
+        rapids_singlecell.ptg.DistanceTest.contrast_distances
+            Test the same table with cell-label permutations within each contrast.
+
         Examples
         --------
         >>> distance = Distance(metric="edistance")
