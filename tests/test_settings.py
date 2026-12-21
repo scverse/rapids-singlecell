@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+from unittest.mock import patch
 
 import cupy as cp
 import numpy as np
@@ -153,6 +154,39 @@ def test_n_pcs_setting_controls_pca_and_representation_selection():
 
     assert adata.obsm["X_pca"].shape == (10, 3)
     assert representation.uns["neighbors"]["params"].get("n_pcs") is None
+
+
+@pytest.mark.parametrize("method", ["neighbors", "kmeans"])
+def test_automatic_pca_fewer_cells_than_default(method):
+    # Cover every gene, with enough features to select Lanczos automatically.
+    n_obs, n_vars = 40, 20_000
+    rng = np.random.default_rng(42)
+    rows = rng.integers(n_obs, size=n_vars)
+    x = sparse.csr_matrix((rng.random(n_vars, dtype=np.float32), (rows, np.arange(n_vars))), shape=(n_obs, n_vars))
+    adata = AnnData(x)
+    if method == "neighbors":
+        rsc.pp.neighbors(adata)
+        assert np.isfinite(adata.obsp["distances"].data).all()
+    else:
+        rsc.tl.kmeans(adata)
+        assert not adata.obs["kmeans"].isna().any()
+        rsc.tl.kmeans(adata)  # Reuse the same, shorter embedding.
+    scores = cp.asnumpy(adata.obsm["X_pca"])
+    assert scores.shape == (n_obs, n_obs - 1)
+    assert np.isfinite(scores).all()
+    with pytest.raises(ValueError, match="not have enough PCs"):
+        rsc.pp.neighbors(adata, n_pcs=50)
+
+
+def test_kmeans_default_dimensions_with_cached_pca():
+    adata = AnnData(np.random.default_rng(42).standard_normal((64, 80)).astype(np.float32))
+    with rsc.settings.override(N_PCS=54), patch("cuml.cluster.KMeans") as kmeans:
+        fit = kmeans.return_value.fit
+        fit.return_value.labels_ = np.zeros(adata.n_obs, dtype=int)
+        rsc.tl.kmeans(adata)
+        rsc.tl.kmeans(adata)
+        rsc.tl.kmeans(adata, n_pcs=None)
+    assert [call.args[0].shape[1] for call in fit.call_args_list] == [50, 50, 54]
 
 
 def test_scanpy_v2_automatic_representation_uses_preview_pca_key():

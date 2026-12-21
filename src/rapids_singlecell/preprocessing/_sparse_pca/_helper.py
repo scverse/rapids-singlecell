@@ -31,17 +31,29 @@ def _compute_cov(cov_result: cp.ndarray, gram_matrix: cp.ndarray, mean_x: cp.nda
     return cov_result
 
 
+_mark_genes = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
+    "I gene", "raw int32 genes", "if (gene >= 0 && gene < genes.size()) atomicExch(&genes[gene], 1);", "svd_mark_genes"
+)
+
+
 def _check_matrix_for_zero_genes(X: spmatrix) -> None:
     gene_ex = cp.zeros(X.shape[1], dtype=cp.int32)
-    if X.nnz > 0:
+    indices = X.indices[::-1] if X.indices.strides[0] < 0 else X.indices
+    if indices.dtype == cp.uint16 or not indices.flags.c_contiguous:
+        _mark_genes(indices, gene_ex)
+    elif X.nnz > 0:
         _spca.check_zero_genes(
-            X.indices,
+            indices,
             out=gene_ex,
             nnz=X.nnz,
             num_genes=X.shape[1],
             stream=cp.cuda.get_current_stream().ptr,
         )
-    if cp.any(gene_ex == 0):
+    _check_gene_counts(gene_ex)
+
+
+def _check_gene_counts(counts: cp.ndarray) -> None:
+    if cp.any(counts == 0):
         raise ValueError("There are genes with zero expression. Please remove them before running PCA.")
 
 
@@ -49,11 +61,16 @@ _sum_csr_duplicates = cp.ElementwiseKernel(  # type: ignore[attr-defined]
     "int64 start, int64 stop, raw int64 order, raw T data",
     "T total",
     """
-    double sum = 0;
-    for (long long j = start; j < stop; ++j) sum += data[order[j]];
+    using Acc = typename PcaAccumulator<T>::type;
+    Acc sum = 0;
+    for (long long j = start; j < stop; ++j) sum += Acc(data[order[j]]);
     total = sum;
     """,
     "pca_sum_csr_duplicates",
+    preamble="""
+    template <typename T> struct PcaAccumulator { using type = double; };
+    template <typename T> struct PcaAccumulator<complex<T>> { using type = complex<double>; };
+    """,
 )
 
 _CSR_SORT_BATCH_NNZ = 1 << 20
@@ -79,6 +96,15 @@ def _canonical_csr_rows(ptr, cols, data, out_cols, out_data):
     return cp.searchsorted(starts, ptr).astype(ptr.dtype, copy=False), count
 
 
+def _trim_capacity(X, nnz):
+    """CuPy counts allocated slots, but only indptr[-1] entries belong to rows."""
+    if nnz == X.data.size == X.indices.size:
+        return X
+    X = copy(X)
+    X.data, X.indices = X.data[:nnz], X.indices[:nnz]
+    return X
+
+
 def _prepare_csr(X):
     """CuPy column slicing and the PCA kernels use contiguous buffers and a common index type."""
     arrays = X.indices, X.indptr, X.data
@@ -93,9 +119,14 @@ def _prepare_csr(X):
 
 
 def _canonical_csr(X):
-    X = _prepare_csr(X)
+    X = _prepare_csr(_trim_capacity(X, int(X.indptr[-1])))
     if X.has_canonical_format or not X.nnz:
         return X
+    return _sort_csr(X)
+
+
+def _sort_csr(X):
+    """Stable sort and coalesce CSR rows, including SVD's compact column indices."""
     # Bound sort scratch by processing whole rows, including any oversized row.
     nnz = X.nnz
     batch = min(_CSR_SORT_BATCH_NNZ, max(1 << 14, nnz // 8))
