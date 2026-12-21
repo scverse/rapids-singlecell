@@ -136,6 +136,20 @@ def _close(a, b):
         cp.testing.assert_allclose(a, b, rtol=1e-13, atol=1e-12)
 
 
+def test_sparse_reductions_reject_overlapping_outputs():
+    ptr = cp.arange(3, dtype=cp.int32)
+    idx = cp.arange(2, dtype=cp.int32)
+    data = cp.ones(2, dtype=cp.float32)
+    mask = cp.ones(2, dtype=cp.bool_)
+    sums = cp.zeros_like(data)
+    with pytest.raises(ValueError, match="overlap"):
+        _qc.sparse_qc_csr_sub(ptr, idx, data, sums_cells=data, mask=mask, n_cells=2)
+    with pytest.raises(ValueError, match="overlap"):
+        _qc.sparse_qc_csc_sub(ptr, idx, data, sums_cells=data, mask=mask, n_genes=2)
+    with pytest.raises(ValueError, match="overlap"):
+        _qcd.sparse_qc_csr_cells(ptr, idx, data, sums_cells=sums, cell_ex=idx, n_cells=2)
+
+
 # ----------------------------- _qc_cuda -------------------------------------
 
 

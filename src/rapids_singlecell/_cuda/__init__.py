@@ -71,11 +71,30 @@ def _preload_rapids_runtime_libs() -> None:
 
 _preload_rapids_runtime_libs()
 
-# Modules whose CUDA kernels use device scratch. They allocate through a
-# CuPy-backed allocator injected here, so temporaries land on the caller's
-# current device resource (RMM pool / UVM aware) without linking librmm.
-_SCRATCH_MODULES = frozenset({"_wilcoxon_cuda", "_rank_stream_cuda"})
 _scratch_allocator = None
+
+
+class _StreamHandle:
+    def __init__(self, ptr: int):
+        self.ptr = ptr
+
+    def __cuda_stream__(self):
+        return 0, self.ptr
+
+
+def _allocate_on_stream(alloc, nbytes: int, stream: int) -> int:
+    # A pool can immediately reuse memory with work still pending on
+    # its allocation stream. Run even custom allocators on the launch stream.
+    import cupy as cp
+
+    if stream in (0, 1):  # null and cudaStreamLegacy
+        target = cp.cuda.Stream.null
+    elif stream == 2:  # cudaStreamPerThread
+        target = cp.cuda.Stream.ptds
+    else:
+        target = cp.cuda.Stream.from_external(_StreamHandle(stream))
+    with target:
+        return alloc(nbytes)
 
 
 def _get_scratch_allocator():
@@ -113,7 +132,7 @@ def __getattr__(name: str):
                 "installed for your CUDA version."
             )
             raise ImportError(msg) from exc
-        if name in _SCRATCH_MODULES:
+        if hasattr(mod, "_set_scratch_allocator"):
             mod._set_scratch_allocator(*_get_scratch_allocator())
         return mod
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

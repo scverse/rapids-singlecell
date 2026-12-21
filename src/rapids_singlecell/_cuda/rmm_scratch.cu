@@ -18,6 +18,8 @@ namespace {
 // Read and replaced under the GIL. Never destroyed: static destructors run
 // after Py_Finalize, when releasing a Python object crashes.
 nb::object& g_alloc = *new nb::object();
+nb::object& g_current_stream = *new nb::object();
+nb::object& g_on_stream = *new nb::object();
 nb::object& g_dealloc = *new nb::object();
 
 void set_scratch_allocator(nb::callable alloc, nb::callable dealloc) {
@@ -31,7 +33,7 @@ void register_scratch_allocator(nb::module_& m) {
           "dealloc"_a);
 }
 
-void* rmm_allocate(size_t bytes) {
+void* rmm_allocate(size_t bytes, std::optional<cudaStream_t> stream) {
     nb::gil_scoped_acquire gil;
     if (!g_alloc) {
         nb::tuple callbacks =
@@ -44,12 +46,26 @@ void* rmm_allocate(size_t bytes) {
                                   nb::borrow<nb::callable>(callbacks[1]));
     }
     nb::object alloc = g_alloc;  // alive should Python replace it meanwhile
-    return reinterpret_cast<void*>(nb::cast<std::uintptr_t>(alloc(bytes)));
+    // A caller can inject its own allocator without importing RAPIDS.
+    // Avoid changing that allocator by importing the whole package just
+    // to allocate on the already current stream.
+    if (stream && !g_current_stream)
+        g_current_stream =
+            nb::module_::import_("cupy.cuda").attr("get_current_stream");
+    const auto target =
+        reinterpret_cast<std::uintptr_t>(stream.value_or(nullptr));
+    const bool change = stream && target != nb::cast<std::uintptr_t>(
+                                                g_current_stream().attr("ptr"));
+    if (change && !g_on_stream)
+        g_on_stream = nb::module_::import_("rapids_singlecell._cuda")
+                          .attr("_allocate_on_stream");
+    auto ptr = change ? g_on_stream(alloc, bytes, target) : alloc(bytes);
+    return reinterpret_cast<void*>(nb::cast<std::uintptr_t>(ptr));
 }
 
-void* rmm_try_allocate(size_t bytes) {
+void* rmm_try_allocate(size_t bytes, std::optional<cudaStream_t> stream) {
     try {
-        return rmm_allocate(bytes);
+        return rmm_allocate(bytes, stream);
     } catch (nb::python_error& e) {
         nb::gil_scoped_acquire gil;
         if (!e.matches(PyExc_MemoryError)) throw;
