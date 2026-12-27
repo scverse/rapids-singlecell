@@ -453,9 +453,18 @@ class _RankGenes:
     @staticmethod
     def _fdr_bh_matrix(pvals: np.ndarray, *, gpu: bool = False) -> np.ndarray:
         if gpu and pvals.dtype == np.float64:
-            with suppress(MemoryError, cp.cuda.runtime.CUDARuntimeError):
+            from ._wilcoxon_records import _translate_oom
+
+            with suppress(MemoryError, cp.cuda.runtime.CUDARuntimeError), _translate_oom():
                 if cp.cuda.runtime.memGetInfo()[0] >= 8 * pvals.nbytes:
-                    return _RankGenes._fdr_bh_matrix_gpu(cp.asarray(pvals)).get()
+                    # Keep one-off correction buffers out of the client's
+                    # global cache. Respect RMM, custom allocators and limits.
+                    allocator = cp.cuda.get_allocator()
+                    pool = cp.get_default_memory_pool()
+                    if allocator == pool.malloc and not pool.get_limit():
+                        allocator = cp.cuda.MemoryPool().malloc
+                    with cp.cuda.using_allocator(allocator):
+                        return _RankGenes._fdr_bh_matrix_gpu(cp.asarray(pvals)).get()
         pvals_clean = np.array(pvals, copy=True)
         pvals_clean[np.isnan(pvals_clean)] = 1.0
         order = np.argsort(pvals_clean, axis=1)

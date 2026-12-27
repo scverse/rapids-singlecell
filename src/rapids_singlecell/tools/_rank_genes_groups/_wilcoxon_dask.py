@@ -141,6 +141,8 @@ def _share_array_data(X, client, *, owned=None):
             for key, value in layer.items():
                 if (
                     type(value) is np.ndarray
+                    # from_array copies memmaps into RAM but keeps their subclass.
+                    or (isinstance(value, np.memmap) and value.flags.owndata)
                     or isinstance(value, cp.ndarray)
                     or sp.issparse(value)
                     or cpsp.issparse(value)
@@ -197,6 +199,49 @@ def _free_worker_memory(client, workers):
     return live
 
 
+async def _check_transfers(client, info, futures):
+    """Detect failed dependency transfers that Distributed leaves waiting (dask/distributed#6705)."""
+    from distributed import futures_of
+
+    def blocked_tasks(dask_worker):
+        return {
+            task.key: dep.exception_text
+            for task in dask_worker.state.waiting
+            for dep in task.waiting_for_data
+            if dep.state == "error"
+        }
+
+    def blocked_input(keys, blocked, dask_scheduler):
+        # A receipt can be several tasks downstream of the failed transfer.
+        pending = [dask_scheduler.tasks[k] for k in keys if k in dask_scheduler.tasks]
+        seen = set()
+        while pending:
+            task = pending.pop()
+            if task.key in blocked:
+                return blocked[task.key]
+            if task not in seen:
+                seen.add(task)
+                pending.extend(task.waiting_on or ())
+        return None
+
+    # Keep direct GPU transfers on healthy workers. Inspect only workers
+    # reporting both a failed task and a task waiting for data.
+    suspects = []
+    for w, worker in info.items():
+        counts = worker.get("metrics", {}).get("task_counts", {})
+        if counts.get("error") and counts.get("waiting"):
+            suspects.append(w)
+    if not suspects:
+        return
+    reports = await client.run(blocked_tasks, workers=suspects, on_error="ignore")
+    blocked = {k: msg for report in reports.values() for k, msg in report.items()}
+    if blocked:
+        keys = [f.key for f in futures_of(list(futures))]
+        error = await client.run_on_scheduler(blocked_input, keys, blocked)
+        if error is not None:
+            raise RuntimeError(f"Wilcoxon worker transfer failed. Check worker memory and chunk size. {error}")
+
+
 def _checked(client, workers, operation, futures):
     """Stop waiting for pinned tasks if their worker leaves, without timing out healthy ranks."""
     from distributed import as_completed, wait
@@ -206,7 +251,7 @@ def _checked(client, workers, operation, futures):
     async def run():
         with client.as_current():
             task = asyncio.ensure_future(anext(operation) if completed else operation(futures))
-        stalled = Counter()
+        stalled, last_seen = Counter(), {}
         try:
             while not task.done():
                 done, _ = await asyncio.wait({task}, timeout=_WORKER_POLL_SECONDS)
@@ -227,7 +272,11 @@ def _checked(client, workers, operation, futures):
                     and info[w]["status"] != "running"
                     and not info[w].get("metrics", {}).get("task_counts", {}).get("executing")
                 }
-                stalled = Counter({w: stalled[w] + 1 for w in inactive})
+                # Spilling to disk can block a paused worker's heartbeat. Count
+                # fresh reports of inactivity, even when we poll more often.
+                seen = {w: info[w].get("last_seen") for w in inactive}
+                stalled = Counter({w: stalled[w] + (t is None or t != last_seen.get(w)) for w, t in seen.items()})
+                last_seen = seen
                 missing = pinned.difference(info)
                 stuck = {w: inactive[w] for w, n in stalled.items() if n >= 5}
                 if missing or stuck:
@@ -241,6 +290,7 @@ def _checked(client, workers, operation, futures):
                         raise _lost_workers(missing)
                     hint = "Check worker memory." if "paused" in stuck.values() else "Retry on the updated cluster."
                     raise RuntimeError(f"Wilcoxon stalled on Dask workers {stuck}. {hint}")
+                await _check_transfers(client, info, futures)
             return task.result()
         finally:
             task.cancel()
@@ -412,6 +462,11 @@ def _pack_row(x, codes, *, edges):
     return blk
 
 
+def _selected_rows(x, keep):
+    with _data_device(x):
+        return _sliceable_block(x, None)[keep[:, 0], :]
+
+
 def _reserve(parts, prev):
     sz = None if parts is None else [sum(a.nbytes for a in p[:3]) for p in parts]
     rem = None if prev is None else prev[1].copy()
@@ -453,13 +508,24 @@ def _gene_bytes(x, labels):
 
 
 def _block_locations(client, X, workers):
+    from dask.highlevelgraph import MaterializedLayer
+
     # Adaptive clusters can add owners after we captured the workers monitored by _checked.
     active = set(workers)
-    return {
-        key: [w for w in owners if w in active]
-        for key, owners in client.who_has(X).items()
-        if isinstance(key, tuple) and key[0] == X.name
+    persisted = {
+        key: [w for w in owners if w in active] for key, owners in client.who_has(X).items() if isinstance(key, tuple)
     }
+    locations = {key: owners for key, owners in persisted.items() if key[0] == X.name}
+    # A gene mask creates new keys. Reuse each row's placement when its
+    # output task directly consumes a single persisted block.
+    layer = X.dask.layers.get(X.name)
+    if persisted and not locations and isinstance(layer, MaterializedLayer):
+        for key in layer:
+            if isinstance(key, tuple) and key[0] == X.name:
+                deps = layer.get_dependencies(key, persisted)
+                if len(deps) == 1:
+                    locations[key] = persisted[deps.pop()]
+    return locations
 
 
 def _row_tasks(blocks):
@@ -568,6 +634,15 @@ def _project_window(
     def pinned():
         return {*workers[: len(cols)], *(w for _, deps, *_ in pending.values() for w in deps)}
 
+    def place(piece, lane, owner):
+        # Stage on the sender so a host-bound piece never needs GPU memory
+        # on the receiving worker during deserialization.
+        if on_host:
+            piece = client.submit(_records._host_part, piece, workers=[lane])
+        if lane != owner:
+            piece = client.submit(identity, piece, workers=[owner], pure=False)
+        return piece
+
     def submit():
         nonlocal res, res_lane
         batch, src_p = [], packed_l if drop else packed
@@ -600,13 +675,11 @@ def _project_window(
             parts, arrived, drained = [], [], []
             for j, owner in enumerate(workers[: half if drop else len(cols)]):
                 piece = client.submit(_piece, task, j, row_res, half if split else 0, workers=[w])
-                if remote := w != owner:
-                    piece = client.submit(identity, piece, workers=[owner], pure=False)
-                if remote and not drain_host:
+                piece = place(piece, w, owner)
+                if w != owner or drain_host:
                     arrived.append(client.submit(bool, piece, workers=[owner]))
-                if on_host:
-                    piece = client.submit(_records._host_part, piece, workers=[owner])
-                    (arrived if drain_host else drained).append(client.submit(bool, piece, workers=[owner]))
+                elif on_host:
+                    drained.append(client.submit(bool, piece, workers=[owner]))
                 parts.append(piece)
             rec = client.submit(_receipt, row_res, *prev[w], *arrived, workers=[w])
             # Keep the packed row until its initial split reservation is accepted.
@@ -664,7 +737,7 @@ def _project_window(
                     expanded = (None, left + extra)
                     for j, owner in enumerate(workers[:half]):
                         piece = client.submit(_piece, packed_row, j, expanded, workers=[lane])
-                        parts[j] = client.submit(_records._host_part, piece, workers=[owner])
+                        parts[j] = place(piece, lane, owner)
                         del piece
                     _checked(client, pinned, wait, parts)
             if early_abort and obs == ea_rows and not (wave_mode or (is_hsp and pool_bytes)):
@@ -731,7 +804,18 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
     conc = max_conc = min(sum(limits.values()), (X.numblocks[0] + 1) // 2)
     wlist, wave = list(workers), False
     can_wave = bool(host_budget) and getattr(X._meta, "format", None) in ("csr", "csc")
-    codes = da.from_array(rg.group_codes.astype(np.uint16)[:, None], chunks=(X.chunks[0], 1))
+    locations = _block_locations(client, X, workers)
+    labels = rg.group_codes
+    if rg.ireference is not None and rg.group_sizes.sum() < len(labels):
+        # A named reference excludes omitted groups. Filter within each block
+        # so selecting cells doesn't combine row chunks or move persisted data.
+        keep = labels < len(rg.group_sizes)
+        mask = da.from_array(keep[:, None], chunks=(X.chunks[0], 1))
+        heights = tuple(np.count_nonzero(m) for m in np.split(keep, np.cumsum(X.chunks[0][:-1])))
+        X = X.map_blocks(_selected_rows, mask, chunks=(heights, X.chunks[1]), meta=X._meta)
+        locations = {(X.name, i, j): owners for (_, i, j), owners in locations.items()}
+        labels = labels[keep]
+    codes = da.from_array(labels.astype(np.uint16)[:, None], chunks=(X.chunks[0], 1))
     proj = partial(
         _project_window,
         X,
@@ -739,7 +823,7 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
         client=client,
         pool_bytes=pool_bytes,
         on_host=bool(host_budget),
-        locations=_block_locations(client, X, workers),
+        locations=locations,
         pack_limits=limits,
     )
     flds = ("group_sizes", "ireference", "mean_in_log_space", "_log1p_base", "comp_pts")
@@ -849,18 +933,22 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
                         )
                         warned = True
                     continue
+                # Reading a row block can itself exceed device memory. Avoid
+                # repeating that failure once for every remaining gene.
+                retry[start:] = True
+                break
             except BaseException:
                 # A retained traceback must not keep the surviving workers' columns alive.
                 _release(client, cols, sync=False)
                 raise
             _release(client, cols)
             del cols
-            successes += 1
+            # A nonfinite gene can need fallback even when the window fit.
+            successes = successes + 1 if batches else 0
             for lo, (arrays, failed) in zip(edges, batches or [(None, np.ones(stop - start, bool))], strict=False):
                 if arrays:
                     yield lo, _records._record_stats(arrays, ctx)
                 if failed.any():
-                    successes = 0
                     retry[lo : lo + len(failed)] = failed
             start = stop
             if not recovering:
@@ -930,6 +1018,15 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
     multi_gpu = options["multi_gpu"] if options["multi_gpu"] is not None else False
     tgt_b = parse_bytes(dask.config.get("array.chunk-size"))
     if client is not None and hasattr(client, "nthreads"):
+        from distributed import get_worker
+
+        # A rank pinned to the calling worker can wait for its own thread.
+        try:
+            get_worker()
+        except ValueError:
+            pass
+        else:
+            raise ValueError("Cannot run Wilcoxon inside a Dask task. Call rank_genes_groups from the client.")
         info = _scheduler_workers(client)
         workers = {w: m["nthreads"] for w, m in info.items() if m["status"] == "running"}
         if not workers:
@@ -1009,8 +1106,14 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
             except MemoryError:
                 if stop - start <= 1:
                     raise
+                batches = None
+            if batches is None:
+                # Leave the exception handler before collecting GPU buffers
+                # referenced by the failed window's traceback.
                 if workers:
                     _free_worker_memory(client, workers)
+                else:
+                    _free_gpu()
                 win_w = (stop - start + 1) // 2
                 successes = 0
                 continue

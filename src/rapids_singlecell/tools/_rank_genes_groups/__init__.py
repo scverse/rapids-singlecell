@@ -119,7 +119,8 @@ def rank_genes_groups(
         The t-tests, exact `'wilcoxon'`, and binned Wilcoxon also accept CSC
         chunks along genes.
         For exact Wilcoxon, rechunking from cells to genes can make Dask
-        reread every row block for each gene chunk.
+        reread every row block for each gene chunk. Keep block transforms
+        free of in-place changes because ranking can reuse input blocks.
 
     .. note::
         **Wilcoxon ranking precision:** `'wilcoxon'` and `'wilcoxon_binned'`
@@ -205,7 +206,7 @@ def rank_genes_groups(
         sharding overhead can make multi-GPU slower than a single GPU.
         For exact Wilcoxon on Dask, each worker uses its current GPU by
         default. With multiple workers, ``True`` also uses one GPU per worker.
-        Choose devices when starting the cluster. With one worker or a local
+        Prefer one Dask worker per GPU. With one worker or a local
         scheduler, ``True`` or a device list selects GPUs within that process.
     n_bins
         Number of histogram bins for `'wilcoxon_binned'`. Higher values give

@@ -1790,6 +1790,34 @@ def test_wilcoxon_host_csr_signed_ovr_matches_scanpy(monkeypatch):
             )
 
 
+def test_wilcoxon_fdr_client_pool(monkeypatch):
+    pool = cp.cuda.MemoryPool()
+    monkeypatch.setattr(cp, "get_default_memory_pool", lambda: pool)
+    pvals = np.random.default_rng(42).random((16, 512))
+    fdr = _core._RankGenes._fdr_bh_matrix
+    with cp.cuda.using_allocator(pool.malloc):
+        np.testing.assert_allclose(fdr(pvals, gpu=True), fdr(pvals))
+    assert pool.total_bytes() == 0
+
+
+def test_wilcoxon_fdr_launch_oom(monkeypatch):
+    from rapids_singlecell._cuda import _rank_stats_cuda
+
+    pvals = np.array([[0.05, 0.1, 0.01, np.nan, 0.01]])
+    fdr = _core._RankGenes._fdr_bh_matrix
+    expected = fdr(pvals)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(f"fdr_bh_reverse_cummin_kernel launch failed: {reason}")
+
+    monkeypatch.setattr(_rank_stats_cuda, "fdr_bh_reverse_cummin", fail)
+    reason = "out of memory"
+    np.testing.assert_array_equal(fdr(pvals, gpu=True), expected)
+    reason = "invalid argument"
+    with pytest.raises(RuntimeError, match="invalid argument"):
+        fdr(pvals, gpu=True)
+
+
 @pytest.mark.filterwarnings("ignore:invalid value encountered in divide:RuntimeWarning")
 def test_wilcoxon_fdr_ties_nan_match_scanpy():
     """BH FDR must match scanpy on tied, constant, and all-zero genes."""
