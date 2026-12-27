@@ -51,8 +51,7 @@ def logreg(rg: _RankGenes, **kwds) -> list[tuple[int, NDArray, None]]:
     canon_label = np.empty(n_groups, dtype=np.int64)
     canon_label[np.argsort(canon_key, kind="stable")] = np.arange(n_groups)
     relabel = cp.asarray(canon_label) if isinstance(codes, cp.ndarray) else canon_label
-    # Boolean and small integer matrices cannot represent every class label.
-    grouping_logreg = relabel[codes].astype(np.float64 if X.dtype == np.float64 else np.float32)
+    grouping_logreg = relabel[codes].astype(X.dtype)
 
     if isinstance(X, DaskArray):
         import dask.array as da
@@ -69,6 +68,8 @@ def logreg(rg: _RankGenes, **kwds) -> list[tuple[int, NDArray, None]]:
     clf = LogisticRegression(**kwds)
     clf.fit(X, grouping_logreg)
     scores_all = cp.array(clf.coef_)
+    if n_groups == scores_all.shape[1]:
+        scores_all = scores_all.T
 
     results: list[tuple[int, NDArray, None]] = []
     for igroup in range(n_groups):
