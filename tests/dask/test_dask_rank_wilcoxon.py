@@ -777,28 +777,75 @@ def test_wilcoxon_replicated_blocks(monkeypatch):
             assert sorted(client.gather(parts)) == sorted(workers)
 
 
-def test_wilcoxon_host_reservation_dependency(monkeypatch):
-    # Three rows run on workers 0, 1, 0. Only worker 0 owns a gene shard.
-    # Consume receipts in submission order so the final row is still pending
-    # when worker 1 finishes. Worker 2 has no work and may retire.
-    checked, pinned = _wd._checked, []
+@pytest.mark.parametrize("on_host", [False, True])
+def test_wilcoxon_retire_finished_pack_worker(monkeypatch, on_host):
+    # One shard, two packing workers. Consume the second receipt first,
+    # then retire that worker while the first receipt is still pending.
+    checked = _wd._checked
 
-    def in_order(client, workers, operation, futures):
+    def finish_last(client, pinned, operation, futures):
         if isinstance(operation, as_completed):
-            pinned.append(workers())
+            if len(futures) == 1:
+                client.retire_workers(workers=workers[1:])
+                assert pinned() == {workers[0]}
+            rec = next(reversed(futures))
+            return rec, rec.result()
+        return checked(client, pinned, operation, futures)
+
+    monkeypatch.setattr(_wd, "_checked", finish_last)
+    with Client(
+        n_workers=2, threads_per_worker=1, processes=False, memory_limit=None, dashboard_address=None
+    ) as client:
+        workers = list(client.nthreads())
+        x = da.from_array(cp.ones((24, 1), dtype=cp.float32), chunks=(12, -1))
+        codes = da.zeros_like(x, dtype=np.uint16)
+        cols, _ = _wd._project_window(
+            x, codes, [0, 1], client=client, workers=workers, concurrency=2, budget=2**20, on_host=on_host
+        )
+        assert [p[0][-1] for p in client.gather(cols[0])] == [12, 12]
+
+
+def test_wilcoxon_host_reservation_dependency(monkeypatch):
+    from distributed import Event
+
+    # Three rows run on workers 0, 1, 0. Only worker 0 owns a gene shard.
+    # Worker 1 must stay until worker 0 consumes its reservation.
+    checked, reservations = _wd._checked, []
+
+    def reserve_after(event, *args):
+        assert event.wait(timeout=10)
+        return _wd._reserve(*args)
+
+    def submit(func, *args, **kwargs):
+        if func is not _wd._reserve:
+            return original(func, *args, **kwargs)
+        if len(reservations) == 2:
+            func, args = reserve_after, (gate, *args)
+        reservations.append(original(func, *args, **kwargs))
+        return reservations[-1]
+
+    def in_order(client, pinned, operation, futures):
+        if isinstance(operation, as_completed):
+            if len(futures) == 1:
+                assert pinned() == set(workers[:2])
+                gate.set()
+                reservations[-1].result()
+                assert pinned() == {workers[0]}
             rec = next(iter(futures))
             return rec, rec.result()
-        return checked(client, workers, operation, futures)
+        return checked(client, pinned, operation, futures)
 
     monkeypatch.setattr(_wd, "_checked", in_order)
     with Client(
-        n_workers=3, threads_per_worker=1, processes=False, memory_limit=None, dashboard_address=None
+        n_workers=3, threads_per_worker=2, processes=False, memory_limit=None, dashboard_address=None
     ) as client:
+        gate, original = Event(client=client), client.submit
+        monkeypatch.setattr(client, "submit", submit)
         workers = list(client.nthreads())
         x = da.from_array(cp.ones((36, 1), dtype=cp.float32), chunks=(12, -1))
         codes = da.zeros_like(x, dtype=np.uint16)
         _wd._project_window(x, codes, [0, 1], client=client, workers=workers, concurrency=2, budget=2**20, on_host=True)
-        assert pinned[-1] == set(workers[:2])
+        assert gate.is_set()
 
 
 @pytest.mark.parametrize("dense_left", [False, True])
@@ -1429,3 +1476,27 @@ def test_wilcoxon_interrupt_during_receipt_submission(dist_client, monkeypatch):
         )
     dist_client.who_has([])
     assert failure.value is not None and set(dist_client.futures) == before
+
+
+@pytest.mark.parametrize("fuse", [False, True])
+def test_wilcoxon_gene_chunk_read_placement(monkeypatch, fuse):
+    from distributed import get_worker
+
+    @dask.delayed(pure=False)
+    def read(_shared):
+        return cp.full((96, 4), get_worker().name, dtype=cp.float32)
+
+    def rank(block, *_):
+        return int(block[0, 0]), get_worker().name
+
+    monkeypatch.setattr(_wd, "_rank_gene_chunk", rank)
+    with (
+        Client(n_workers=2, threads_per_worker=1, processes=False, memory_limit=None, dashboard_address=None) as client,
+        dask.config.set({"optimization.fuse.active": fuse}),
+    ):
+        workers = list(client.nthreads())
+        # A shared dependency otherwise attracts both full-height reads to one GPU.
+        shared = client.scatter(np.ones(10000), workers=workers[:1])
+        x = da.concatenate([da.from_delayed(read(shared), (96, 4), np.float32) for _ in workers], axis=1)
+        jobs = _wd._rank_dask_gene_chunks(x, None, None, {}, client=client, workers=workers, compute_kw={})
+        assert sorted(pair for _, pair in jobs) == [(0, 0), (1, 1)]

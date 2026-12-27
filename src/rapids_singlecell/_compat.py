@@ -16,13 +16,14 @@ take_lookup.register_lazy("cupyx", register_cupyx)
 
 @concatenate_lookup.register((csr_matrix, csc_matrix))
 def _concatenate_sparse(blocks, axis=0):
-    # Dask slices concatenated blocks when masking or rechunking. CuPy's
-    # default hstack of CSR and vstack of CSC yield non-sliceable COO.
-    # Dask also uses this result as metadata without converting the input
-    # chunks. Mixed sparse formats or host blocks cannot share a GPU layout.
-    formats = {block.format for block in blocks if cpsp.issparse(block)}
-    gpu_only = all(isinstance(block, cp.ndarray) or cpsp.issparse(block) for block in blocks)
-    fmt = formats.pop() if gpu_only and len(formats) == 1 else "coo"
+    # Dask slices real joins during shuffles, so keep them compressed.
+    # Its empty metadata join leaves the original blocks unchanged. Only
+    # advertise a GPU layout if every input actually has that layout.
+    fmt = next(block.format for block in blocks if cpsp.issparse(block))
+    if all(block.shape == (0, 0) for block in blocks) and not all(
+        cpsp.issparse(block) and block.format == fmt for block in blocks
+    ):
+        fmt = "coo"
     if axis == 0:
         return vstack(blocks, format=fmt)
     if axis == 1:

@@ -55,17 +55,32 @@ def test_dense_first_sparse_concatenate(client, axis, fmt):
     np.testing.assert_array_equal(result.get().toarray(), np.concatenate([values, -values], axis=axis))
 
 
-@pytest.mark.parametrize("other", ["gpu-csc", "host-csr"])
+@pytest.mark.parametrize("other", ["gpu-csc", "host-csr", "gpu-dense"])
 def test_mixed_sparse_concatenate(client, other):
     values = np.arange(1, 10, dtype=np.float32).reshape(3, 3)
     csr = as_sparse_cupy_dask_array(values)
-    block = gpu_csc_matrix(cp.asarray(values)) if other == "gpu-csc" else sparse.csr_matrix(values)
+    if other == "gpu-dense":
+        block = cp.asarray(values)
+    else:
+        block = gpu_csc_matrix(cp.asarray(values)) if other == "gpu-csc" else sparse.csr_matrix(values)
     x = da.concatenate([csr, da.from_array(block, chunks=(-1, -1), asarray=False)])
     # Dask keeps the original chunks. Treating every chunk as CSR silently
     # normalizes CSC columns instead of rows.
     with pytest.raises(TypeError, match="CuPy"):
         rsc.pp.normalize_total(AnnData(x), target_sum=1)
     np.testing.assert_array_equal(x.compute().get().toarray(), np.vstack([values, values]))
+
+
+@pytest.mark.parametrize("csc_first", [False, True])
+def test_mixed_sparse_shuffle(client, csc_first):
+    values = np.arange(24, dtype=np.float32).reshape(8, 3)
+    blocks = [as_sparse_cupy_dask_array(values[:4]), as_csc_cupy_dask_array(values[4:], chunks=(-1, -1))]
+    if csc_first:
+        blocks.reverse()
+        values = np.roll(values, 4, axis=0)
+    x = da.concatenate(blocks)
+    for rows in (np.array([4, 1, 7, 0]), np.arange(8) % 3 == 0):
+        np.testing.assert_array_equal(x[rows].compute().get().toarray(), values[rows])
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense"])
