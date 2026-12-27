@@ -119,7 +119,9 @@ def rank_genes_groups(
         The t-tests, exact `'wilcoxon'`, and binned Wilcoxon also accept CSC
         chunks along genes.
         For exact Wilcoxon, rechunking from cells to genes can make Dask
-        reread every row block for each gene chunk. Keep block transforms
+        reread every row block for each gene chunk. Lazily reordered cells also
+        reread source blocks. Sort the selected positions first, for example
+        ``adata[np.sort(idx)]``. Keep block transforms
         free of in-place changes because ranking can reuse input blocks.
         For distributed Wilcoxon, set ``rapids-singlecell.wilcoxon.batch-size``
         for GPU sorting and ``rapids-singlecell.wilcoxon.host-batch-size``

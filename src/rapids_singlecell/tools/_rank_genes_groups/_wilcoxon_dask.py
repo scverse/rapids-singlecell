@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import gc
 from collections import Counter, deque
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from copy import copy
 from functools import partial
 from operator import methodcaller
 from types import SimpleNamespace
-from warnings import warn
+from warnings import catch_warnings, filterwarnings, warn
 
 import cupy as cp
 import cupyx.scipy.sparse as cpsp
@@ -27,7 +27,7 @@ from rapids_singlecell._utils._multi_gpu import parse_device_ids
 from . import _wilcoxon_records as _records
 from ._utils import _canonicalize_sparse, _data_device
 from ._wilcoxon import _run_wilcoxon_shard, _validate_wilcoxon_sparse_dtype
-from ._wilcoxon_host import _run_sharded_wilcoxon
+from ._wilcoxon_host import _csc_column_shard, _run_sharded_wilcoxon
 
 _WORKER_POLL_SECONDS = 2
 _DaskWilcoxonResult = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]
@@ -37,6 +37,28 @@ _HALF_INTEGER_LIMIT, _MAX_RECORD_GROUPS, _DENSE_CSC_MAX_ENTRIES = 2**52, 2**16 -
 def _free_gpu() -> None:
     gc.collect()
     cp.get_default_memory_pool().free_all_blocks()  # type: ignore[attr-defined]
+
+
+def _reset_worker(dask_worker):
+    _free_gpu()
+    # A receive that failed mid-handshake leaves its connection out of step,
+    # and Distributed would reuse it for the next transfer.
+    dask_worker.rpc.collect()
+
+
+def _stored_gpu_bytes(data):
+    """Bytes of the GPU arrays a worker stores, such as persisted input."""
+    # Dask-CUDA and Distributed spill buffers keep unspilled values here.
+    # Reading through the outer mapping would load spilled blocks again.
+    data = getattr(data, "device", None) or getattr(data, "fast", None) or data
+    total = 0
+    for value in list(data.values()):
+        if cpsp.issparse(value):
+            arrays = [getattr(value, name, None) for name in ("data", "indices", "indptr", "row", "col")]
+        else:
+            arrays = [value]
+        total += sum(a.nbytes for a in arrays if isinstance(a, cp.ndarray))
+    return total
 
 
 def _worker_rank_memory(dask_worker, *, multi_gpu=False, shared=False):
@@ -61,7 +83,11 @@ def _worker_rank_memory(dask_worker, *, multi_gpu=False, shared=False):
     host, avail = get_address_host(dask_worker.address), min(MEMORY_LIMIT, psutil.virtual_memory().available)
     # MIG instances share a PCI bus ID, but have independent memory budgets.
     gpu = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)["uuid"]
-    memory = cp.cuda.runtime.memGetInfo()[1], pool, host, min(lim // 4, rem), avail, gpu
+    # Free device memory excludes unused space in the worker's pool. Subtract
+    # stored blocks from the capacity instead, but always leave some budget.
+    total, stored = cp.cuda.runtime.memGetInfo()[1], _stored_gpu_bytes(dask_worker.data)
+    total, pool = (None if cap is None else max(cap - stored, cap // 8) for cap in (total, pool))
+    memory = total, pool, host, min(lim // 4, rem), avail, gpu
     return memory, current_only
 
 
@@ -201,15 +227,15 @@ def _free_worker_memory(client, workers):
     # Avoid waiting for a connection timeout on a departed worker.
     live = _live_workers(client, workers)
     with suppress(OSError):
-        client.run(_free_gpu, workers=live, on_error="ignore")
+        client.run(_reset_worker, workers=live, on_error="ignore")
     return live
 
 
-async def _check_transfers(client, info, futures):
-    """Detect failed dependency transfers that Distributed leaves waiting (dask/distributed#6705)."""
+async def _check_dependencies(client, info, futures):
+    """Return the workers that `futures` still wait for, including departed ones."""
     from distributed import futures_of
 
-    def blocked_tasks(dask_worker):
+    def failed_transfers(dask_worker):
         return {
             task.key: dep.exception_text
             for task in dask_worker.state.waiting
@@ -217,18 +243,23 @@ async def _check_transfers(client, info, futures):
             if dep.state == "error"
         }
 
-    def blocked_input(keys, blocked, dask_scheduler):
-        # A receipt can be several tasks downstream of the failed transfer.
+    def unfinished(keys, failed, dask_scheduler):
+        # A receipt can be several tasks downstream of the blocked one.
         pending = [dask_scheduler.tasks[k] for k in keys if k in dask_scheduler.tasks]
-        seen = set()
+        seen, errors, owners, lost = set(), [], set(), set()
         while pending:
             task = pending.pop()
-            if task.key in blocked:
-                return blocked[task.key]
-            if task not in seen:
-                seen.add(task)
-                pending.extend(task.waiting_on or ())
-        return None
+            if task in seen:
+                continue
+            seen.add(task)
+            if task.key in failed:
+                errors.append(failed[task.key])
+            if task.processing_on is not None:
+                owners.add(task.processing_on.address)
+            elif task.state == "no-worker" and task.worker_restrictions:
+                lost.update(task.worker_restrictions)
+            pending.extend(task.waiting_on or ())
+        return errors, owners, lost
 
     # Keep direct GPU transfers on healthy workers. Inspect only workers
     # reporting both a failed task and a task waiting for data.
@@ -237,15 +268,18 @@ async def _check_transfers(client, info, futures):
         counts = worker.get("metrics", {}).get("task_counts", {})
         if counts.get("error") and counts.get("waiting"):
             suspects.append(w)
-    if not suspects:
-        return
-    reports = await client.run(blocked_tasks, workers=suspects, on_error="ignore")
-    blocked = {k: msg for report in reports.values() for k, msg in report.items()}
-    if blocked:
-        keys = [f.key for f in futures_of(list(futures))]
-        error = await client.run_on_scheduler(blocked_input, keys, blocked)
-        if error is not None:
-            raise RuntimeError(f"Wilcoxon worker transfer failed. Check worker memory and chunk size. {error}")
+    failed = {}
+    if suspects:
+        # Distributed leaves these tasks waiting forever (dask/distributed#6705).
+        reports = await client.run(failed_transfers, workers=suspects, on_error="ignore")
+        failed = {k: msg for report in reports.values() for k, msg in report.items()}
+    keys = [f.key for f in futures_of(list(futures))]
+    errors, owners, lost = await client.run_on_scheduler(unfinished, keys, failed)
+    if errors:
+        # Pieces are plain arrays, so receiving one fails for lack of memory.
+        # A later transfer on the same connection can report another error.
+        raise MemoryError(f"Wilcoxon worker transfer failed. Check worker memory and chunk size. {errors[0]}")
+    return owners.intersection(info) | lost
 
 
 def _checked(client, workers, operation, futures):
@@ -278,6 +312,8 @@ def _checked(client, workers, operation, futures):
                     if not info:
                         raise RuntimeError("Wilcoxon lost Dask workers. Retry on the updated cluster.")
                     pinned = set(info)
+                # Unpinned work can also be queued on a worker that has paused.
+                pinned |= await _check_dependencies(client, info, futures)
                 inactive = {
                     w: info[w]["status"]
                     for w in pinned
@@ -303,7 +339,6 @@ def _checked(client, workers, operation, futures):
                         raise _lost_workers(missing)
                     hint = "Check worker memory." if "paused" in stuck.values() else "Retry on the updated cluster."
                     raise RuntimeError(f"Wilcoxon stalled on Dask workers {stuck}. {hint}")
-                await _check_transfers(client, info, futures)
             return task.result()
         finally:
             task.cancel()
@@ -361,19 +396,34 @@ def _rank_on_workers(client, workers, rank, parts, *args):
 
 def _rank_gene_chunk(block, template, fmt, options):
     """Retry a full-height block in place without rereading its source."""
-    try:
-        with _records._translate_oom():
-            return _rank_dask_batch([block], template, fmt, options)
-    except MemoryError:
-        if block.shape[1] <= 1:
-            raise
-    _free_gpu()
-    if getattr(block, "format", None) == "coo":
-        block = block.asformat(fmt or "csc")
-    mid = block.shape[1] // 2
-    left = _rank_gene_chunk(block[:, :mid], template, fmt, options)
-    right = _rank_gene_chunk(block[:, mid:], template, fmt, options)
-    return {k: np.concatenate((v, right[k]), axis=1) for k, v in left.items()}
+    n_genes = width = block.shape[1]
+    start, results = 0, []
+    while start < n_genes or not results:
+        stop = min(start + width, n_genes)
+        try:
+            with _records._translate_oom():
+                if getattr(block, "format", None) == "coo" and width < n_genes:
+                    block = block.asformat(fmt or "csc")
+                # Cut from the original block. CuPy copies sparse slices, so
+                # splitting a slice again would keep every parent in memory.
+                if stop - start == n_genes:
+                    part = block
+                elif getattr(block, "format", None) == "csc":
+                    with _data_device(block):
+                        part = _csc_column_shard(block, start, stop)
+                else:
+                    part = block[:, start:stop]
+                results.append(_rank_dask_batch([part], template, fmt, options))
+            start = stop
+        except MemoryError:
+            if stop - start <= 1:
+                raise
+            width = (stop - start) // 2
+        else:
+            continue
+        part = None
+        _free_gpu()
+    return {k: np.concatenate([batch[k] for batch in results], axis=1) for k in results[0]}
 
 
 def _rank_dask_gene_chunks(X, template, fmt, options, *, client, workers, compute_kw):
@@ -383,9 +433,9 @@ def _rank_dask_gene_chunks(X, template, fmt, options, *, client, workers, comput
     if not workers:
         yield from ((c, _rank_gene_chunk(t.compute(**compute_kw), template, fmt, options)) for c, t in items)
         return
-    from distributed import as_completed
+    from distributed import as_completed, wait
 
-    done, pending = as_completed(loop=client.loop), {}
+    done, pending, deferred = as_completed(loop=client.loop), {}, []
     locations = _block_locations(client, X, workers)
     remaining = dict(enumerate(items))
     local = {w: [] for w in workers}
@@ -393,16 +443,18 @@ def _rank_dask_gene_chunks(X, template, fmt, options, *, client, workers, comput
         for w in locations.get(task.key, ()):
             local[w].append(i)
 
+    def submit(item, w):
+        # Keep each full-height read on the GPU that will rank it.
+        part = _submit_block(client, dask.optimize(item[1])[0], w)
+        job = client.submit(_rank_gene_chunk, part, template, fmt, options, workers=[w], pure=False)
+        pending[job] = (item, w, part)
+        done.add(job)
+
     def push(w):
         if remaining:
             while local[w] and local[w][-1] not in remaining:
                 local[w].pop()
-            item = remaining.pop(local[w].pop() if local[w] else next(iter(remaining)))
-            # Keep each full-height read on the GPU that will rank it.
-            part = _submit_block(client, dask.optimize(item[1])[0], w)
-            job = client.submit(_rank_gene_chunk, part, template, fmt, options, workers=[w], pure=False)
-            pending[job] = (item[0], w, part)
-            done.add(job)
+            submit(remaining.pop(local[w].pop() if local[w] else next(iter(remaining))), w)
 
     def pinned():
         return [w for job, (_, w, _) in pending.items() if not job.done()]
@@ -411,8 +463,29 @@ def _rank_dask_gene_chunks(X, template, fmt, options, *, client, workers, comput
         for w in _live_workers(client, workers):
             push(w)
         while pending:
-            job, batch = _checked(client, pinned, done, pending)
-            col_start, w, part = pending.pop(job)
+            try:
+                job, batch = _checked(client, pinned, done, pending)
+            except MemoryError:
+                # A read can run beside another rank. Finish the healthy
+                # chunks, then give each failed one the whole GPU.
+                _checked(client, pinned, wait, pending)
+                failed = [job for job in pending if job.status == "error"]
+                if not failed or not all(isinstance(job.exception(), MemoryError) for job in failed):
+                    raise
+                idle = []
+                for job in failed:
+                    item, w, part = pending.pop(job)
+                    deferred.append(item)
+                    idle.append(w)
+                    _release(client, job, part)
+                done.clear()
+                done = as_completed(pending, loop=client.loop)
+                failed = job = part = None
+                live = _free_worker_memory(client, workers)
+                for w in [w for w in idle if w in live] or live[: not pending]:
+                    push(w)
+                continue
+            (col_start, _), w, part = pending.pop(job)
             part.release()
             job.release()
             yield col_start, batch
@@ -423,6 +496,11 @@ def _rank_dask_gene_chunks(X, template, fmt, options, *, client, workers, comput
                         continue
                     w = live[0]
                 push(w)
+        for item in deferred:
+            submit(item, _free_worker_memory(client, workers)[0])
+            job, batch = _checked(client, pinned, done, pending)
+            _release(client, job, pending.pop(job)[2])
+            yield item[0], batch
     finally:
         for job, (_, _, part) in pending.items():
             job.release()
@@ -520,23 +598,43 @@ def _gene_bytes(x, labels):
 
 
 def _block_locations(client, X, workers):
+    """Map each block of X to the workers that store at least 3/4 of its persisted input."""
     from graphlib import TopologicalSorter
 
+    from distributed import futures_of, wait
+
+    # A block has no owner until it is computed. Every rank needs them all.
+    if stored := futures_of(X):
+        _checked(client, (), wait, stored)
     # Adaptive clusters can add owners after we captured the workers monitored by _checked.
     active = set(workers)
-    persisted = {
-        key: [w for w in owners if w in active] for key, owners in client.who_has(X).items() if isinstance(key, tuple)
-    }
-    # Follow the same persisted block through elementwise transforms and masks.
-    if persisted and not any(k[0] == X.name for k in persisted):
-        for name in TopologicalSorter(X.dask.dependencies).static_order():
-            layer = X.dask.layers[name]
-            for key in layer:
-                if isinstance(key, tuple) and key not in persisted:
-                    deps = layer.get_dependencies(key, persisted)
-                    if len(deps) == 1:
-                        persisted[key] = persisted[deps.pop()]
-    return {key: owners for key, owners in persisted.items() if key[0] == X.name}
+    persisted = {key: owners for key, owners in client.who_has(X).items() if isinstance(key, tuple) and owners}
+    if any(key[0] == X.name for key in persisted):
+        return {k: [w for w in owners if w in active] for k, owners in persisted.items() if k[0] == X.name}
+    if not persisted:
+        return {}
+
+    # Follow persisted bytes through transforms, masks and shuffles.
+    sizes = client.nbytes(list(persisted), summary=False)
+    held = {key: (sizes[key], dict.fromkeys(owners, sizes[key])) for key, owners in persisted.items()}
+    # A persisted key can alias itself in the graph.
+    graph = {k: () if k in held else deps for k, deps in X.dask.get_all_dependencies().items()}
+    for key in TopologicalSorter(graph).static_order():
+        if key not in held and (inputs := [held[dep] for dep in graph.get(key, ()) if dep in held]):
+            stored = Counter()
+            for _, share in inputs:
+                stored.update(share)
+            held[key] = sum(size for size, _ in inputs), stored
+    locations = {}
+    for i, j in np.ndindex(X.numblocks):
+        size, share = held.get(key := (X.name, i, j), (0, {}))
+        # Small inputs shared by many blocks, such as gene means, say nothing
+        # about where a block should run. Sparse blocks can be far below dense size.
+        if size * 200 < X.chunks[0][i] * X.chunks[1][j] * X.itemsize:
+            continue
+        if owners := [w for w, n in share.items() if w in active and n >= 0.75 * size]:
+            locations[key] = owners
+    return locations
 
 
 def _row_tasks(blocks):
@@ -636,7 +734,9 @@ def _project_window(
     res = (None, np.full(len(cols), budget, np.int64)) if on_host else None
     res_lane = None
     blk = X.map_blocks(partial(_pack_row, edges=edges), codes, chunks=(1, 1), meta=np.empty((0, 0), object))
-    packed, rows, active = _row_tasks(blk), range(X.numblocks[0]), min(X.numblocks[0], concurrency)
+    # Selecting groups can leave row blocks without cells. Don't read those.
+    packed, rows = _row_tasks(blk), np.flatnonzero(X.chunks[0]).tolist() or range(X.numblocks[0])
+    active = min(len(rows), concurrency)
     # Keep persisted rows local. Assign lazy reads to a free pack slot so
     # one GPU cannot consume the entire cluster's allocation for packing.
     lanes, unread = {w: deque() for w in workers}, deque()
@@ -817,7 +917,8 @@ def _project_window(
                 _checked(client, pinned, wait, [discard, cols] if pending or interrupted else discard)
         except BaseException:
             # The last host transfer can fail even after every row was accepted.
-            _release(client, discard, cols, res, sync=False)
+            # A retry reuses these keys, so flush them after a memory error.
+            _release(client, discard, cols, res, sync=drain)
             raise
         if pending or interrupted:
             _release(client, discard, cols, res, sync=drain)
@@ -872,7 +973,7 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
     start, prefix, cap, saved = 0, None, 0.93 * win_bud, None
     full_w = min(X.shape[1], len(wlist) * shard_lim)
     half_w = min((X.shape[1] + 1) // 2, full_w)
-    max_w = full_w if no_cfg and (host_budget or budget >= 16 * 2**30) else half_w
+    max_w = full_w if host_budget or (no_cfg and budget >= 16 * 2**30) else half_w
     width, max_full, successes = max_w, 0, 0
     recovering = warned = False
     retry = np.zeros(X.shape[1], bool)
@@ -1044,6 +1145,14 @@ def _sparse_batch_width(X, budget, entry_bytes, compute_kw, *, client, workers):
     return max(1, (budget - fixed) // per_gene)
 
 
+@contextmanager
+def _quiet_large_graph():
+    # The template stores a group code per cell, so its size is expected.
+    with catch_warnings():
+        filterwarnings("ignore", message="Sending large graph")
+        yield
+
+
 def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
     from dask import threaded
     from dask.base import get_scheduler
@@ -1109,7 +1218,8 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
         del tmpl.X, tmpl.labels, tmpl.var_names
         if workers:
             # Dask can reconstruct this dependency if its last replica is lost.
-            tmpl = client.submit(identity, tmpl, pure=False)
+            with _quiet_large_graph():
+                tmpl = client.submit(identity, tmpl, pure=False)
             owned.append(tmpl)
         return tmpl
 

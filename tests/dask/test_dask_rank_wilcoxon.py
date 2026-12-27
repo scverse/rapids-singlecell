@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import warnings
 from contextlib import nullcontext
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import cupy as cp
 import cupyx.scipy.sparse as cpsp
@@ -73,7 +75,7 @@ def test_rank_budgets_and_worker_memory(monkeypatch):
     monkeypatch.setattr("psutil.virtual_memory", lambda: SimpleNamespace(available=40 * GIB))
     gid, w = b"instance-a", Mock(plugins={"rmm": type("RMMSetup", (), {})()})
     monkeypatch.setattr(cp.cuda.runtime, "getDeviceProperties", lambda _: {"uuid": gid})
-    w.monitor.get_process_memory.return_value = GIB
+    w.monitor.get_process_memory.return_value, w.data = GIB, {}
     for addr, host, lim, hd in [(new_address(), global_manager.ip, None, 16 * GIB), ("tcp://node:1", "node", GIB, 0)]:
         w.address, w.memory_manager.memory_limit = addr, lim
         assert _wd._worker_rank_memory(w) == ((8 * GIB, None, host, hd, 40 * GIB, gid), True)
@@ -563,7 +565,7 @@ def test_wilcoxon_window_oom_cleanup(dist_client, monkeypatch):
     monkeypatch.setattr(dist_client, "run", run)
     monkeypatch.setattr(_wd, "_rank_dask_batch", limited)
     actual = rsc.tl.rank_genes_groups(adata, "group", **kw)
-    run.assert_any_call(_wd._free_gpu, workers=list(dist_client.nthreads()), on_error="ignore")
+    run.assert_any_call(_wd._reset_worker, workers=list(dist_client.nthreads()), on_error="ignore")
     _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(values, obs=obs), "group", **kw))
 
 
@@ -994,36 +996,6 @@ def test_wilcoxon_packs_only_selected_groups(dist_client, monkeypatch, cls):
     _assert_eq(actual, expected)
 
 
-def test_wilcoxon_failed_transfer(monkeypatch):
-    """A transfer failure upstream of a receipt can leave it waiting indefinitely."""
-    import distributed.worker as worker
-
-    read = worker.get_data_from_worker
-
-    async def fail_gpu_transfer(*args, **kwargs):
-        if any(str(key).startswith("_piece-") for key in kwargs.get("keys", ())):
-            raise MemoryError("injected receive OOM")
-        return await read(*args, **kwargs)
-
-    monkeypatch.setattr(worker, "get_data_from_worker", fail_gpu_transfer)
-    monkeypatch.setattr(_wd, "_WORKER_POLL_SECONDS", 0.05)
-    values = cp.asarray(np.random.default_rng(42).integers(0, 5, (96, 8)), dtype=cp.float32)
-    obs = {"group": pd.Categorical(["a", "b"] * 48)}
-    adata = AnnData(da.from_array(values, chunks=(12, -1)), obs=obs)
-    kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
-    expected = rsc.tl.rank_genes_groups(AnnData(values, obs=obs), "group", **kw)
-    with Client(
-        n_workers=2, threads_per_worker=1, protocol="tcp", processes=False, memory_limit=None, dashboard_address=None
-    ):
-        key = "rapids-singlecell.wilcoxon.host-batch-size"
-        with dask.config.set({key: 0}), pytest.raises(RuntimeError, match="transfer failed.*injected receive OOM"):
-            rsc.tl.rank_genes_groups(adata, "group", **kw)
-
-        # Host staging copies the pieces on the sender before any transfer.
-        with dask.config.set({key: 2**20}):
-            _assert_eq(rsc.tl.rank_genes_groups(adata, "group", **kw), expected)
-
-
 def test_wilcoxon_projected_worker_loss(monkeypatch):
     from distributed import get_worker
 
@@ -1239,7 +1211,7 @@ def test_wilcoxon_oom_lost_worker(dist_client, monkeypatch):
     monkeypatch.setattr(_wd, "_project_window", lose_worker)
     with pytest.raises(RuntimeError, match="Wilcoxon lost Dask workers"):
         rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", use="X", out=True)
-    assert all(c.args[0] is not _wd._free_gpu for c in run.call_args_list)
+    assert all(c.args[0] is not _wd._reset_worker for c in run.call_args_list)
 
 
 def test_wilcoxon_single_gpu_records(dist_client, monkeypatch):
@@ -1500,3 +1472,223 @@ def test_wilcoxon_gene_chunk_read_placement(monkeypatch, fuse):
         x = da.concatenate([da.from_delayed(read(shared), (96, 4), np.float32) for _ in workers], axis=1)
         jobs = _wd._rank_dask_gene_chunks(x, None, None, {}, client=client, workers=workers, compute_kw={})
         assert sorted(pair for _, pair in jobs) == [(0, 0), (1, 1)]
+
+
+def test_wilcoxon_budget_excludes_stored_blocks(dist_client):
+    # Persisted input occupies the pool that the rank would otherwise claim.
+    def store_and_measure(dask_worker):
+        before = _wd._worker_rank_memory(dask_worker)[0][0]
+        dask_worker.data["rank-budget"] = cpsp.csr_matrix(cp.ones((256, 1024), dtype=cp.float32))
+        try:
+            return before - _wd._worker_rank_memory(dask_worker)[0][0]
+        finally:
+            del dask_worker.data["rank-budget"]
+
+    (held,) = dist_client.run(store_and_measure).values()
+    assert held == 256 * 1024 * 8 + 257 * 4
+
+
+@pytest.mark.parametrize("failures", [1, 10**6])
+def test_wilcoxon_retries_failed_transfer(monkeypatch, failures):
+    """An allocation failure while receiving a piece must not discard the rank."""
+    import distributed.comm.tcp as tcp
+
+    read, failed = tcp.from_frames, []
+
+    async def fail_piece(*args, **kwargs):
+        msg = await read(*args, **kwargs)
+        data = msg.get("data") if isinstance(msg, dict) else None
+        if isinstance(data, dict) and any(str(k).startswith("_piece-") for k in data) and len(failed) < failures:
+            failed.append(True)
+            raise MemoryError("injected receive OOM")
+        return msg
+
+    monkeypatch.setattr(tcp, "from_frames", fail_piece)
+    monkeypatch.setattr(_wd, "_WORKER_POLL_SECONDS", 0.05)
+    values = cp.asarray(np.random.default_rng(42).integers(0, 5, (96, 8)), dtype=cp.float32)
+    obs = {"group": pd.Categorical(["a", "b"] * 48)}
+    adata = AnnData(da.from_array(values, chunks=(12, -1)), obs=obs)
+    kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
+    expected = rsc.tl.rank_genes_groups(AnnData(values, obs=obs), "group", **kw)
+    with (
+        Client(
+            n_workers=2,
+            threads_per_worker=1,
+            protocol="tcp",
+            processes=False,
+            memory_limit=None,
+            dashboard_address=None,
+        ),
+        dask.config.set({"rapids-singlecell.wilcoxon.host-batch-size": 0, "distributed.worker.heartbeat": "50ms"}),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("ignore")
+        _assert_eq(rsc.tl.rank_genes_groups(adata, "group", **kw), expected)
+    assert failed
+
+
+@pytest.mark.parametrize("kind", ["running", "row_scaled", "masked", "shared_only", "shuffled"])
+def test_wilcoxon_block_locations_follow_rows(kind):
+    from threading import Timer
+
+    from distributed import Event
+
+    def slow(block, event):
+        assert event.wait(timeout=5)
+        return block
+
+    with Client(
+        n_workers=2, threads_per_worker=1, processes=False, memory_limit=None, dashboard_address=None
+    ) as client:
+        workers = list(client.nthreads())
+        lazy = da.from_array(np.ones((8000, 8), dtype=np.float32), chunks=(1000, -1))
+        if kind == "shared_only":
+            scale = client.persist(da.ones(8, chunks=-1, dtype=np.float32) * 2)
+            assert not _wd._block_locations(client, lazy / scale, workers)
+            return
+        gate = Event(client=client)
+        x = client.persist(lazy.map_blocks(slow, gate, meta=lazy._meta))
+        if kind == "running":
+            Timer(0.3, gate.set).start()
+        else:
+            gate.set()
+            wait(x)
+        y = {
+            "running": x,
+            "row_scaled": x / x.sum(axis=1, keepdims=True),
+            "masked": x[np.arange(8000) % 1000 != 0],
+            "shuffled": x[np.random.default_rng(0).permutation(8000)],
+        }[kind]
+        locations = _wd._block_locations(client, y, workers)
+        if kind == "shuffled":
+            # Every row block needs both workers. Pinning would overload one.
+            assert not locations
+            return
+        owners = {key[1]: list(who) for key, who in client.who_has(x).items()}
+        if kind == "masked":
+            # A shifted row block can straddle two persisted blocks.
+            assert locations and all(w in owners[i] + owners[min(i + 1, 7)] for (_, i, _), (w,) in locations.items())
+        else:
+            assert {i: who for (_, i, _), who in locations.items()} == owners
+
+
+@pytest.mark.parametrize("state", ["paused", "no-worker"])
+def test_wilcoxon_blocked_dependency(monkeypatch, state):
+    """A healthy worker must not hide work that is stuck on another one."""
+    from distributed import Event
+    from distributed.core import Status
+
+    monkeypatch.setattr(_wd, "_WORKER_POLL_SECONDS", 0.02)
+    with (
+        dask.config.set({"distributed.worker.heartbeat": "20ms"}),
+        Client(n_workers=2, threads_per_worker=1, processes=False, memory_limit=None, dashboard_address=None) as client,
+    ):
+        stuck, healthy = client.cluster.workers.values()
+        gate = Event(client=client)
+        if state == "paused":
+            client.submit(gate.wait, workers=[stuck.address], pure=False)
+            job = client.submit(int, 1, workers=[stuck.address], pure=False)
+            client.sync(asyncio.sleep, 0.2)
+            stuck.status = Status.paused
+            gate.set()
+            pinned, message = (), "stalled"
+        else:
+            piece = client.submit(int, 1, workers=["tcp://127.0.0.1:1"], pure=False)
+            job = client.submit(int, piece, workers=[healthy.address], pure=False)
+            pinned, message = [healthy.address], "lost Dask workers"
+        with pytest.raises(RuntimeError, match=message):
+            _wd._checked(client, pinned, client.gather, [job])
+
+
+@pytest.mark.parametrize("cls", [cp.asarray, cpsp.csc_matrix, cpsp.csr_matrix, cpsp.coo_matrix])
+def test_wilcoxon_gene_chunk_slice_oom(monkeypatch, cls):
+    # Free memory only fits two genes. A rejected slice must not stay allocated.
+    values = cp.asarray(np.random.default_rng(3).integers(0, 4, (64, 9)), dtype=cp.float32)
+    from weakref import ref
+
+    block, seen, rejected = cls(values), [], []
+
+    def rank(rows, *_):
+        (part,) = rows
+        assert all(r() is None for r in rejected)
+        if part.shape[1] > 2:
+            if part.shape[1] < 9:
+                rejected.append(ref(part))
+            raise MemoryError("injected rank OOM")
+        dense = part.toarray() if cpsp.issparse(part) else part
+        seen.append(part.shape[1])
+        return {"scores": dense.sum(axis=0, keepdims=True).get()}
+
+    monkeypatch.setattr(_wd, "_rank_dask_batch", rank)
+    result = _wd._rank_gene_chunk(block, None, None, {})
+    np.testing.assert_array_equal(result["scores"], values.sum(axis=0, keepdims=True).get())
+    assert sum(seen) == 9
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+def test_wilcoxon_gene_chunk_read_oom(tmp_path, permanent):
+    values = cp.asarray(np.random.default_rng(5).integers(0, 4, (96, 8)), dtype=cp.float32)
+
+    def read(block, block_info=None):
+        if block_info[0]["chunk-location"][1] == 1:
+            first = not any(tmp_path.iterdir())
+            (tmp_path / uuid4().hex).touch()
+            if permanent or first:
+                raise MemoryError("injected read OOM")
+        return cp.asarray(block)
+
+    x = da.from_array(values.get(), chunks=(-1, 2)).map_blocks(read, meta=cp.empty((0, 0), cp.float32))
+    obs = {"group": pd.Categorical(["a", "b"] * 48)}
+    kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
+    with Client(n_workers=2, threads_per_worker=1, processes=False, memory_limit=None, dashboard_address=None):
+        if permanent:
+            with pytest.raises(MemoryError, match="injected read OOM"):
+                rsc.tl.rank_genes_groups(AnnData(x, obs=obs), "group", **kw)
+        else:
+            actual = rsc.tl.rank_genes_groups(AnnData(x, obs=obs), "group", **kw)
+            _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(values, obs=obs), "group", **kw))
+    assert len(list(tmp_path.iterdir())) == 2
+
+
+def test_wilcoxon_skips_unselected_rows(dist_client, monkeypatch):
+    values = cp.asarray(np.random.default_rng(1).integers(0, 5, (96, 8)), dtype=cp.float32)
+    obs = {"group": pd.Categorical(np.repeat(["a", "b", "c", "d"], 24))}
+    submit, packed = _wd._submit_block, []
+
+    def trace(client, block, worker, *, pack=False):
+        if pack:
+            packed.append(block.key[1])
+        return submit(client, block, worker, pack=pack)
+
+    monkeypatch.setattr(_wd, "_submit_block", trace)
+    kw = dict(method="wilcoxon", use="X", out=True, groups=["a"], reference="c", **U_OPTS)
+    x = da.from_array(values, chunks=(24, -1))
+    actual = rsc.tl.rank_genes_groups(AnnData(x, obs=obs), "group", **kw)
+    assert set(packed) == {0, 2}
+    _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(values, obs=obs), "group", **kw))
+
+
+def test_wilcoxon_explicit_budget_keeps_full_window(dist_client, monkeypatch):
+    values = cp.asarray(np.random.default_rng(1).integers(0, 5, (96, 8)), dtype=cp.float32)
+    adata = AnnData(da.from_array(values, chunks=(24, -1)), obs={"group": pd.Categorical(["a", "b"] * 48)})
+    project = Mock(wraps=_wd._project_window)
+    monkeypatch.setattr(_wd, "_project_window", project)
+    cfg = {"rapids-singlecell.wilcoxon.batch-size": 2**20, "rapids-singlecell.wilcoxon.host-batch-size": 2**20}
+    with dask.config.set(cfg):
+        rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", use="X", out=True)
+    assert project.call_count == 1
+
+
+def test_wilcoxon_template_size_warning(dist_client):
+    # The template holds one code per cell, which can exceed Dask's graph limit.
+    x = da.from_array(np.ones((96, 4), dtype=np.float32), chunks=(24, -1))
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 48)})
+    with (
+        dask.config.set({"distributed.admin.large-graph-warning-threshold": "3kB"}),
+        warnings.catch_warnings(record=True) as caught,
+    ):
+        warnings.simplefilter("always")
+        with _wd._quiet_large_graph():
+            dist_client.submit(len, bytes(10_000), pure=False).result()
+        assert not [w for w in caught if "large graph" in str(w.message)]
+        rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", use="X", out=True)
