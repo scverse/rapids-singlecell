@@ -4,6 +4,7 @@ import cupy as cp
 import dask.array as da
 import numpy as np
 import pytest
+from anndata import AnnData
 from cupyx.scipy.sparse import csc_matrix as gpu_csc_matrix
 from scanpy.datasets import pbmc3k_processed
 from scipy import sparse
@@ -52,6 +53,19 @@ def test_dense_first_sparse_concatenate(client, axis, fmt):
     result = da.concatenate([dense, sparse_block], axis=axis).rechunk((-1, -1)).compute()
     assert result.format == fmt
     np.testing.assert_array_equal(result.get().toarray(), np.concatenate([values, -values], axis=axis))
+
+
+@pytest.mark.parametrize("other", ["gpu-csc", "host-csr"])
+def test_mixed_sparse_concatenate(client, other):
+    values = np.arange(1, 10, dtype=np.float32).reshape(3, 3)
+    csr = as_sparse_cupy_dask_array(values)
+    block = gpu_csc_matrix(cp.asarray(values)) if other == "gpu-csc" else sparse.csr_matrix(values)
+    x = da.concatenate([csr, da.from_array(block, chunks=(-1, -1), asarray=False)])
+    # Dask keeps the original chunks. Treating every chunk as CSR silently
+    # normalizes CSC columns instead of rows.
+    with pytest.raises(TypeError, match="CuPy"):
+        rsc.pp.normalize_total(AnnData(x), target_sum=1)
+    np.testing.assert_array_equal(x.compute().get().toarray(), np.vstack([values, values]))
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense"])

@@ -359,7 +359,12 @@ __global__ void gather_keys(const unsigned* words, const unsigned* table,
         }
         unsigned value = word;
         if (bits) value = slots == 1 ? table[0] + index : table[index];
-        if (!isfinite(__uint_as_float(value))) atomicExch(invalid, 1);
+        // Slot zero rejects malformed buffers. Flag nonfinite genes
+        // individually so their neighbors can still be ranked together.
+        if (!isfinite(__uint_as_float(value))) {
+            atomicExch(invalid + 1 + col, 1);
+            value = 0;
+        }
         if (!(value << 1)) value = 0;
         unsigned order = value ^ (value >> 31 ? ~0u : 0x80000000u);
         keys[dest + (i - start)] =
@@ -381,8 +386,8 @@ void gather_rank_keys(Array<const unsigned, Device> words,
         src.size() == dst.size() + 1 && dst.size() && dst.size() <= 65535 &&
             key_bits(dst.size()) + group_bits <= 32 &&
             words.size() <= keys.size() && keys.size() <= INT_MAX &&
-            invalid.size() == 1 && groups > 0 && groups <= 65536 && bits >= 0 &&
-            bits <= 16 &&
+            invalid.size() == dst.size() + 1 && groups > 0 && groups <= 65536 &&
+            bits >= 0 && bits <= 16 &&
             (bits ? table.size() > 0 && table.size() <= (1ULL << (32 - bits))
                   : codes.size() == words.size()),
         "invalid Wilcoxon gather buffers");

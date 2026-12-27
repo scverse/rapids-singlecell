@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import cupy as cp
 import cupyx.scipy.sparse as cpsp
@@ -35,6 +36,8 @@ def test_wilcoxon_row_tasks():
         cp.cuda.driver.CUDADriverError(2),
         cp.cuda.cusparse.CuSparseError(2),
         RuntimeError("Wilcoxon sort failed: out of memory"),
+        RuntimeError("CUDA error at: kvikio/bounce_buffer.cpp:78: CUDA_ERROR_OUT_OF_MEMORY(out of memory)"),
+        RuntimeError("radix_sort: failed on 2nd step: cudaErrorMemoryAllocation: out of memory"),
         RuntimeError("std::bad_alloc: out_of_memory: RMM failure"),
     ],
 )
@@ -42,7 +45,7 @@ def test_wilcoxon_row_tasks():
 def test_retry_rank_columns(monkeypatch, error, recover_oom):
     seen = []
 
-    def rank(_blocks, lo, hi, *_args):
+    def rank(_blocks, lo, hi, *_args, **_kwargs):
         seen.append((lo, hi))
         if hi - lo > 1:
             raise error
@@ -64,6 +67,8 @@ def test_retry_rank_columns(monkeypatch, error, recover_oom):
         cp.cuda.driver.CUDADriverError(1),  # CUDA_ERROR_INVALID_VALUE
         cp.cuda.cusparse.CuSparseError(3),  # CUSPARSE_STATUS_INVALID_VALUE
         RuntimeError("Wilcoxon sort failed: invalid argument"),
+        RuntimeError("CUDA error at: kvikio/bounce_buffer.cpp:78: CUDA_ERROR_INVALID_VALUE(invalid argument)"),
+        RuntimeError("radix_sort: failed on 2nd step: cudaErrorInvalidValue: invalid argument"),
         RuntimeError("worker exited: out of memory"),
     ],
 )
@@ -74,7 +79,7 @@ def test_translate_oom_propagates_other_errors(error):
 
 
 def test_single_gene_oom_propagates_for_large_groups(monkeypatch):
-    def rank(*_args):
+    def rank(*_args, **_kwargs):
         raise cp.cuda.runtime.CUDARuntimeError(2)
 
     monkeypatch.setattr(records, "rank_records", rank)
@@ -83,6 +88,23 @@ def test_single_gene_oom_propagates_for_large_groups(monkeypatch):
     with pytest.raises(MemoryError) as exc:
         records._rank_columns([block], ctx, {}, budget=1024, recover_oom=False)
     assert isinstance(exc.value.__cause__, cp.cuda.runtime.CUDARuntimeError)
+
+
+def test_nonfinite_genes_do_not_split_panels(monkeypatch):
+    values = cp.ones((4, 32), cp.float32)
+    values[:2] = 2
+    values[0, ::2], values[3, 1:16:2] = cp.nan, cp.inf
+    blocks = [records.csc_records(values[i : i + 2], cp.full(2, i // 2, cp.uint16)) for i in (0, 2)]
+    ctx = SimpleNamespace(
+        n_obs=4, group_sizes=np.array([2, 2]), ireference=None, mean_in_log_space=True, _log1p_base=None, comp_pts=False
+    )
+    opts = {"tie_correct": True, "use_continuity": False, "return_u_values": True}
+    gather = Mock(wraps=records._gather_keys)
+    monkeypatch.setattr(records, "_gather_keys", gather)
+    arrays, failed = records._rank_columns(blocks, ctx, opts, budget=4096)
+    np.testing.assert_array_equal(failed, ~cp.isfinite(values).all(axis=0).get())
+    np.testing.assert_array_equal(arrays[0][0, ~failed], 4)
+    assert gather.call_count == 2  # One fully rejected panel and one partially rejected panel.
 
 
 @pytest.mark.parametrize("cls", [cpsp.csr_matrix, cpsp.csc_matrix])

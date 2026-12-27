@@ -59,7 +59,9 @@ def _worker_rank_memory(dask_worker, *, multi_gpu=False, shared=False):
     lim = dask_worker.memory_manager.memory_limit or MEMORY_LIMIT
     rem = max(0, lim // 2 - dask_worker.monitor.get_process_memory())
     host, avail = get_address_host(dask_worker.address), min(MEMORY_LIMIT, psutil.virtual_memory().available)
-    memory = cp.cuda.runtime.memGetInfo()[1], pool, host, min(lim // 4, rem), avail, cp.cuda.Device().pci_bus_id
+    # MIG instances share a PCI bus ID, but have independent memory budgets.
+    gpu = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)["uuid"]
+    memory = cp.cuda.runtime.memGetInfo()[1], pool, host, min(lim // 4, rem), avail, gpu
     return memory, current_only
 
 
@@ -83,15 +85,19 @@ def _rank_budgets(memory, input_bytes):
 def _rank_dask_batch(rows, template, fmt, options, *, rejected: bool = False):
     from dask.array.dispatch import concatenate_lookup
 
-    rg, first = copy(template), rows[0]
-    with _data_device(first):
+    rg = copy(template)
+    gpu = next((r for r in rows if isinstance(r, cp.ndarray) or cpsp.issparse(r)), None)
+    with _data_device(gpu):
+        if gpu is not None and any(isinstance(r, np.ndarray) or sp.issparse(r) for r in rows):
+            rows = [rsc.get.X_to_GPU(_sliceable_block(r, fmt)) for r in rows]
+        first = rows[0]
         # A mixed array can have dense metadata even when later blocks are sparse.
         fmt = fmt or next((r.format for r in rows if hasattr(r, "format")), None)
         if fmt is not None:
             # Rechunking may produce COO, which the large-group path cannot slice.
             if fmt == "coo":
                 fmt = "csr"
-            sparse = cpsp if isinstance(first, cp.ndarray) or cpsp.issparse(first) else sp
+            sparse = cpsp if gpu is not None else sp
             matrix = sparse.csc_matrix if fmt == "csc" else sparse.csr_matrix
             rows = [r.asformat(fmt) if hasattr(r, "asformat") else matrix(r) for r in rows]
             first = rows[0]
@@ -246,11 +252,18 @@ def _checked(client, workers, operation, futures):
     """Stop waiting for pinned tasks if their worker leaves, without timing out healthy ranks."""
     from distributed import as_completed, wait
 
-    completed = isinstance(operation, as_completed)
+    async def fetch():
+        if isinstance(operation, as_completed):
+            # with_results=True fetches in a background callback. A failed
+            # transfer there leaves the completion queue empty indefinitely.
+            job = await anext(operation)
+            (result,) = await client.gather([job])
+            return job, result
+        return await operation(futures)
 
     async def run():
         with client.as_current():
-            task = asyncio.ensure_future(anext(operation) if completed else operation(futures))
+            task = asyncio.create_task(fetch())
         stalled, last_seen = Counter(), {}
         try:
             while not task.done():
@@ -296,10 +309,7 @@ def _checked(client, workers, operation, futures):
             task.cancel()
 
     with _records._translate_oom():
-        result = next(operation) if completed and operation.has_ready() else client.sync(run)
-        if completed and result[0].cancelled():
-            result[0].result()  # Propagate the cancellation with its original reason.
-        return result
+        return client.sync(run)
 
 
 def _gather(client, workers, jobs):
@@ -375,7 +385,7 @@ def _rank_dask_gene_chunks(X, template, fmt, options, *, client, workers, comput
         return
     from distributed import as_completed
 
-    done, pending = as_completed(loop=client.loop, with_results=True), {}
+    done, pending = as_completed(loop=client.loop), {}
     locations = _block_locations(client, X, workers)
     remaining = dict(enumerate(items))
     local = {w: [] for w in workers}
@@ -496,6 +506,8 @@ def _receipt(res, *_drained):
 
 def _gene_bytes(x, labels):
     with _data_device(x):
+        if isinstance(x, np.ndarray) or sp.issparse(x):
+            x = rsc.get.X_to_GPU(_sliceable_block(x, None))
         if isinstance(x, cp.ndarray):
             return cp.count_nonzero(x, axis=0).get()[None, :] * 6
         if not x.nnz:
@@ -508,24 +520,23 @@ def _gene_bytes(x, labels):
 
 
 def _block_locations(client, X, workers):
-    from dask.highlevelgraph import MaterializedLayer
+    from graphlib import TopologicalSorter
 
     # Adaptive clusters can add owners after we captured the workers monitored by _checked.
     active = set(workers)
     persisted = {
         key: [w for w in owners if w in active] for key, owners in client.who_has(X).items() if isinstance(key, tuple)
     }
-    locations = {key: owners for key, owners in persisted.items() if key[0] == X.name}
-    # A gene mask creates new keys. Reuse each row's placement when its
-    # output task directly consumes a single persisted block.
-    layer = X.dask.layers.get(X.name)
-    if persisted and not locations and isinstance(layer, MaterializedLayer):
-        for key in layer:
-            if isinstance(key, tuple) and key[0] == X.name:
-                deps = layer.get_dependencies(key, persisted)
-                if len(deps) == 1:
-                    locations[key] = persisted[deps.pop()]
-    return locations
+    # Follow the same persisted block through elementwise transforms and masks.
+    if persisted and not any(k[0] == X.name for k in persisted):
+        for name in TopologicalSorter(X.dask.dependencies).static_order():
+            layer = X.dask.layers[name]
+            for key in layer:
+                if isinstance(key, tuple) and key not in persisted:
+                    deps = layer.get_dependencies(key, persisted)
+                    if len(deps) == 1:
+                        persisted[key] = persisted[deps.pop()]
+    return {key: owners for key, owners in persisted.items() if key[0] == X.name}
 
 
 def _row_tasks(blocks):
@@ -545,6 +556,17 @@ def _row_tasks(blocks):
     return row
 
 
+def _submit_row(client, row, worker, *, pack=False):
+    # client.compute(workers=...) would also pin shared shuffle/rechunk inputs.
+    # A fused map_blocks row can be an alias for the actual packing task.
+    result = row[0, 0] if pack else row
+    if not worker:
+        return client.compute(result)
+    keys = {row.key, getattr(row.dask[row.key], "target", row.key), result.key}
+    with dask.annotate(workers=lambda k: [worker] if k in keys else []):
+        return client.compute(result, optimize_graph=False)
+
+
 def _sample_gene_sizes(client, X, codes, concurrency, *, workers=None):
     hs, ne = np.asarray(X.chunks[0]), np.flatnonzero(X.chunks[0])
     smp = ne[(2 * np.arange(n := min(len(ne), concurrency)) + 1) * len(ne) // (2 * n)]
@@ -559,7 +581,7 @@ def _sample_gene_sizes(client, X, codes, concurrency, *, workers=None):
             for r in smp[i : i + width]:
                 src = locations.get((X.name, r, 0))
                 pinned.append(src[0] if src else None)
-                futs.append(client.compute(row_task(r), workers=src[:1] if src else None))
+                futs.append(_submit_row(client, row_task(r), pinned[-1]))
             tot = tot + sum(_gather(client, pinned, futs))
         finally:
             _release(client, futs, sync=False)
@@ -604,7 +626,6 @@ def _project_window(
     budget = full_b // max(workers.count(w) for w in workers) if on_host else full_b
     extra = full_b - budget
     res = (None, np.full(len(cols), budget, np.int64)) if on_host else None
-    res_lane = None
     blk = X.map_blocks(partial(_pack_row, edges=edges), codes, chunks=(1, 1), meta=np.empty((0, 0), object))
     packed, rows, active = _row_tasks(blk), range(X.numblocks[0]), min(X.numblocks[0], concurrency)
     # Keep persisted rows local. Assign lazy reads to a free pack slot so
@@ -617,7 +638,7 @@ def _project_window(
         else:
             unread.append(r)
     busy = Counter()
-    done, pending, prev = as_completed(loop=client.loop, with_results=True), {}, {w: [] for w in lanes}
+    done, pending, prev = as_completed(loop=client.loop), {}, {w: [] for w in lanes}
     is_hsp, st = on_host and getattr(X._meta, "format", None) in ("csr", "csc"), ({} if state is None else state)
     wave_mode = drain_host = bool(st.get("wave")) and is_hsp
     pool_b = pool_bytes if is_hsp else 0
@@ -632,60 +653,64 @@ def _project_window(
     st["peak"] = max(st.get("peak", 0), in_flight)
 
     def pinned():
-        return {*workers[: len(cols)], *(w for _, deps, *_ in pending.values() for w in deps)}
+        # A previous pack can still be needed by the host reservation chain.
+        # Counter retains the lanes that have completed their own rows.
+        return {*workers[: len(cols)], *busy}
+
+    # An interrupt before registering the receipt must release the unfinished
+    # batch as well, even when the caller keeps the exception traceback.
+    submitting = []
+
+    def send(*args, **kwargs):
+        future = client.submit(*args, **kwargs)
+        submitting.append(future)
+        return future
 
     def place(piece, lane, owner):
         # Stage on the sender so a host-bound piece never needs GPU memory
         # on the receiving worker during deserialization.
         if on_host:
-            piece = client.submit(_records._host_part, piece, workers=[lane])
+            piece = send(_records._host_part, piece, workers=[lane])
         if lane != owner:
-            piece = client.submit(identity, piece, workers=[owner], pure=False)
+            piece = send(identity, piece, workers=[owner], pure=False)
         return piece
 
     def submit():
-        nonlocal res, res_lane
+        nonlocal res
         batch, src_p = [], packed_l if drop else packed
+        submitting.append(batch)
         per_worker = (in_flight + len(lanes) - 1) // len(lanes)
-        try:
-            for slot in range(per_worker):
-                for w, local in lanes.items():
-                    if len(batch) + len(pending) >= in_flight:
-                        break
-                    if busy[w] > slot or (pack_limits and slot >= pack_limits[w]):
-                        continue
-                    if queue := local or unread:
-                        r = queue.popleft()
-                        batch.append((w, r, client.compute(src_p(r)[0, 0], workers=[w])))
-                        busy[w] += 1
-            if wave_mode and batch:
-                _checked(client, lambda: [w for w, _, t in batch if not t.done()], wait, [t for _, _, t in batch])
-        except BaseException:
-            # The pack futures have no receipt yet. A retained traceback
-            # must not keep a successful sibling's GPU buffers alive.
-            _release(client, batch, sync=False)
-            raise
+        for slot in range(per_worker):
+            for w, local in lanes.items():
+                if len(batch) + len(pending) >= in_flight:
+                    break
+                if busy[w] > slot or (pack_limits and slot >= pack_limits[w]):
+                    continue
+                if queue := local or unread:
+                    r = queue.popleft()
+                    batch.append((w, r, _submit_row(client, src_p(r), w, pack=True)))
+                    busy[w] += 1
+        if wave_mode and batch:
+            _checked(client, pinned, wait, [t for _, _, t in batch])
         for w, r, task in batch:
-            # A host reservation depends on the previous lane even after
-            # that row's receipt has left pending.
-            deps = (w, res_lane) if res_lane is not None else (w,)
-            row_res = client.submit(_reserve, task, res if on_host else None, workers=[w])
+            row_res = send(_reserve, task, res if on_host else None, workers=[w])
             if on_host:
-                res, res_lane = row_res, w
+                res = row_res
             parts, arrived, drained = [], [], []
             for j, owner in enumerate(workers[: half if drop else len(cols)]):
-                piece = client.submit(_piece, task, j, row_res, half if split else 0, workers=[w])
+                piece = send(_piece, task, j, row_res, half if split else 0, workers=[w])
                 piece = place(piece, w, owner)
                 if w != owner or drain_host:
-                    arrived.append(client.submit(bool, piece, workers=[owner]))
+                    arrived.append(send(bool, piece, workers=[owner]))
                 elif on_host:
-                    drained.append(client.submit(bool, piece, workers=[owner]))
+                    drained.append(send(bool, piece, workers=[owner]))
                 parts.append(piece)
-            rec = client.submit(_receipt, row_res, *prev[w], *arrived, workers=[w])
+            rec = send(_receipt, row_res, *prev[w], *arrived, workers=[w])
             # Keep the packed row until its initial split reservation is accepted.
             packed_row = task if split and not drop else None
-            pending[rec], prev[w] = (parts, deps, prev[w], X.chunks[0][r], packed_row), drained
+            pending[rec], prev[w] = (parts, w, prev[w], X.chunks[0][r], packed_row), drained
             done.add(rec)
+        submitting.clear()
 
     obs = obs_cells = tot_full = 0
     pk_full = st.get("full", 0)
@@ -695,8 +720,7 @@ def _project_window(
         submit()
         while pending:
             rec, (sizes, remaining) = _checked(client, pinned, done, pending)
-            parts, deps, markers, height, packed_row = pending[rec]
-            lane = deps[0]
+            parts, lane, markers, height, packed_row = pending[rec]
             if sizes is None:
                 return None, 0
             sz = sizes[:half] if drop else sizes
@@ -736,9 +760,10 @@ def _project_window(
                     _release(client, parts, sync=False)
                     expanded = (None, left + extra)
                     for j, owner in enumerate(workers[:half]):
-                        piece = client.submit(_piece, packed_row, j, expanded, workers=[lane])
+                        piece = send(_piece, packed_row, j, expanded, workers=[lane])
                         parts[j] = place(piece, lane, owner)
                         del piece
+                    submitting.clear()
                     _checked(client, pinned, wait, parts)
             if early_abort and obs == ea_rows and not (wave_mode or (is_hsp and pool_bytes)):
                 in_flight = active
@@ -769,7 +794,7 @@ def _project_window(
         interrupted, drain = True, isinstance(exc, MemoryError)
         raise
     finally:
-        discard = [*pending, *pending.values(), *prev.values()]
+        discard = [*pending, *pending.values(), *prev.values(), *submitting]
         done.clear()
         try:
             if drain:
@@ -1067,7 +1092,8 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
         tmpl = copy(rg)
         del tmpl.X, tmpl.labels, tmpl.var_names
         if workers:
-            tmpl = client.scatter(tmpl, workers=_live_workers(client, workers), broadcast=True, hash=False)
+            # Dask can reconstruct this dependency if its last replica is lost.
+            tmpl = client.submit(identity, tmpl, pure=False)
             owned.append(tmpl)
         return tmpl
 
@@ -1090,9 +1116,13 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
                 batch_width = _sparse_batch_width(X, tgt_b, eb, ckw, client=client, workers=workers)
         win_w = limit = min(batch_width * n_w, hi - lo)
         if (passes := (hi - lo + win_w - 1) // win_w) >= 100:
+            advice = (
+                f"The GPU sorting budget caps each batch at {tgt_b} bytes."
+                if workers and tgt_b == gpu_b
+                else f"Set Dask's array.chunk-size above {tgt_b} bytes if memory permits."
+            )
             warn(
-                f"Wilcoxon will need about {passes} passes over the input. "
-                "Use more GPU workers or increase Dask's array.chunk-size if memory permits.",
+                f"Wilcoxon will need about {passes} passes over the input. Use more GPU workers. {advice}",
                 skip_file_prefixes=(*rsc.__path__, *scverse_misc.__path__),
             )
         successes = 0

@@ -38,7 +38,9 @@ def _translate_oom():
         ):
             if err.status != 2:  # cudaErrorMemoryAllocation or CUSPARSE_STATUS_ALLOC_FAILED
                 raise
-        elif not str(err).startswith("std::bad_alloc"):
+        elif not str(err).startswith("std::bad_alloc") and not str(err).endswith(
+            ("CUDA_ERROR_OUT_OF_MEMORY(out of memory)", "cudaErrorMemoryAllocation: out of memory")
+        ):
             # The C++ CUDA checks append cudaGetErrorString to the operation name.
             op, _, reason = str(err).rpartition(": ")
             if reason != "out of memory" or not (
@@ -210,9 +212,9 @@ def _host_part(part):
         return ptr, _copy_to_host(words), _copy_to_host(aux), bits
 
 
-def _gather_keys(blocks, lo, hi, group_count):
+def _gather_keys(blocks, lo, hi, group_count, failed=None):
     with _blocks_device(blocks):
-        st, invalid = cp.cuda.get_current_stream(), cp.zeros(1, cp.int32)
+        st, invalid = cp.cuda.get_current_stream(), cp.zeros(hi - lo + 1, cp.int32)
         no_t, no_c = invalid[:0].view(cp.uint32), invalid[:0].view(cp.uint16)
         src = np.stack([b[0][lo : hi + 1] for b in blocks])
         cnt = np.diff(src)
@@ -234,11 +236,17 @@ def _gather_keys(blocks, lo, hi, group_count):
             # All work is on this stream. Release temporary dictionary uploads
             # between blocks so cache eviction also reduces peak memory.
             del words, labels, tbl
-        bad = bool(invalid.get(stream=st).item())
-        return (None, None) if bad else (indptr, keys)
+        bad = invalid.get(stream=st)
+        if bad[0] or (failed is None and bad[1:].any()):
+            return None, None
+        if failed is not None:
+            failed[:] = bad[1:]
+            if failed.all():
+                return None, None
+        return indptr, keys
 
 
-def rank_records(blocks, lo, hi, rg, options):
+def rank_records(blocks, lo, hi, rg, options, *, failed=None):
     sizes = np.asarray(rg.group_sizes)
     out = rg.n_obs - int(sizes.sum(dtype=np.int64))
     all_s, sh = (np.append(sizes, out) if out else sizes), (hi - lo, len(sizes) + bool(out))
@@ -246,7 +254,7 @@ def rank_records(blocks, lo, hi, rg, options):
     if _wc is None or out < 0 or not 1 <= sh[0] <= 65535 or kb > 32:
         return None
     with _blocks_device(blocks):
-        indptr, keys = _gather_keys(blocks, lo, hi, sh[1])
+        indptr, keys = _gather_keys(blocks, lo, hi, sh[1], failed)
         if keys is None:
             return None
         ref, corr = rg.ireference, options["tie_correct"]
@@ -303,7 +311,7 @@ def _rank_columns(blocks, context, options, budget, *, recover_oom: bool = True)
                 end = pending[-1]
                 try:
                     with _translate_oom():
-                        ranked = rank_records(cached or blocks, start, end, context, options)
+                        ranked = rank_records(cached or blocks, start, end, context, options, failed=failed[start:end])
                 except MemoryError:
                     if cached is not None:
                         cached = None
@@ -312,10 +320,10 @@ def _rank_columns(blocks, context, options, budget, *, recover_oom: bool = True)
                         raise
                     ranked = None
                 if ranked is None:
-                    if end - start > 1:
+                    if end - start > 1 and not failed[start:end].all():
                         pending.append((start + end) // 2)
                     else:
-                        failed[start], start = True, pending.pop()
+                        failed[start:end], start = True, pending.pop()
                     continue
                 if not results:
                     results = [np.zeros((a.shape[0], n_cols), dtype=a.dtype, order="F") for a in ranked]

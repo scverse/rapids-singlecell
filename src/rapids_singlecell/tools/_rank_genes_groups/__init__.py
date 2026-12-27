@@ -121,6 +121,9 @@ def rank_genes_groups(
         For exact Wilcoxon, rechunking from cells to genes can make Dask
         reread every row block for each gene chunk. Keep block transforms
         free of in-place changes because ranking can reuse input blocks.
+        For distributed Wilcoxon, set ``rapids-singlecell.wilcoxon.batch-size``
+        for GPU sorting and ``rapids-singlecell.wilcoxon.host-batch-size``
+        for host staging (``0`` disables staging) in Dask's configuration.
 
     .. note::
         **Wilcoxon ranking precision:** `'wilcoxon'` and `'wilcoxon_binned'`
