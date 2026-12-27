@@ -165,6 +165,51 @@ def test_dominant_singular_value_preserves_trailing_variance():
     np.testing.assert_allclose(variance.get(), spectrum[:20] ** 2 / (len(spectrum) - 1), rtol=1e-4)
 
 
+@pytest.mark.parametrize(("second", "bulk"), [(0.98, 0.94), (0.999, 0.999 * 0.993)])
+def test_single_component_keeps_leading_direction(second, bulk):
+    # With little overlap in the starting direction, accepting the short
+    # sweep misses PC1 in the first case, and skipping it misses PC1 in the second.
+    spectrum = cp.linspace(bulk, 0.01, 2000, dtype=cp.float32)
+    spectrum[:2] = cp.asarray([1.0, second])
+    indices = cp.arange(spectrum.size, dtype=cp.int32)
+    matrix = csr_matrix((spectrum, indices, cp.arange(spectrum.size + 1, dtype=cp.int32)), shape=(2000, 2000))
+    _, s, vt = lanczos.lanczos_svd(matrix, 1, rng=937)
+    cp.testing.assert_allclose(s, spectrum[:1], rtol=2e-6)
+    assert abs(vt[0, 0]) > 0.999
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_lanczos_rejects_nonfinite_products(value, monkeypatch):
+    x = cp.eye(80, dtype=cp.float32)
+    x[3, 5] = value
+    sweep = Mock(wraps=lanczos._lanczos_bidiag)
+    monkeypatch.setattr(lanczos, "_lanczos_bidiag", sweep)
+    with pytest.raises(ValueError, match="non-finite"):
+        rsc.pp.pca(csr_matrix(x), n_comps=3, svd_solver="lanczos", rng=0)
+    assert sweep.call_count == 1
+
+
+def test_probe_cannot_replace_kth_value_with_smaller_pair(large_lanczos, monkeypatch):
+    k = 30
+    spectrum = np.r_[np.linspace(4, 2, k - 1), 1, 0.999, np.linspace(0.8, 0.01, 512 - k - 1)]
+    matrix = cp.diag(cp.asarray(spectrum, dtype=cp.float32))
+    bidiag = lanczos._lanczos_bidiag
+    starts = []
+
+    def omit_last_wanted(A, **kwargs):
+        starts.append(kwargs["n_locked"])
+        if len(starts) == 2:
+            # The first probe sees a converged k+1 but misses k.
+            kwargs["v_start"][k - 1] = 0
+        return bidiag(A, **kwargs)
+
+    monkeypatch.setattr(lanczos, "_lanczos_bidiag", omit_last_wanted)
+    _, s, vt = large_lanczos(matrix, k=k, rng=2)
+    assert starts[:3] == [0, k - 1, k - 1]
+    np.testing.assert_allclose(s.get(), spectrum[:k], rtol=2e-5)
+    assert abs(vt[-1, k - 1]) > 0.999
+
+
 @pytest.mark.parametrize("clustered", [False, True])
 def test_tall_single_component_basis(large_lanczos, monkeypatch, clustered):
     spectrum = cp.linspace(1, 0.8, 512)
@@ -350,6 +395,14 @@ def test_lanczos_unconverged_warning(large_lanczos, monkeypatch):
     assert bidiag.call_args.kwargs["ncv"] == 50
 
 
+def test_unverified_last_sweep_warns():
+    # The final sweep can converge a full set of pairs without ever
+    # checking for missing copies in the orthogonal complement.
+    spectrum = cp.repeat(cp.linspace(1, 0.1, 90), 2)[:90]
+    with pytest.warns(RuntimeWarning, match="max_iter=4"):
+        lanczos.lanczos_svd(cp.diag(spectrum), k=10, ncv=40, max_iter=4, rng=0)
+
+
 def test_pca_missing_probe_warning(monkeypatch):
     # One sweep can converge four Ritz pairs yet miss a second copy of 1.
     spectrum = np.r_[1, 1, 0.995, 0.99, 0.985, np.linspace(0.94, 0.01, 507)]
@@ -390,6 +443,19 @@ def test_block_sweep_continues(monkeypatch):
     _, values, _ = lanczos.lanczos_svd(operator, 50, rng=42, _block=True)
     assert product.call_count == 12
     cp.testing.assert_allclose(values, d[:50], rtol=2e-5)
+
+
+def test_block_sweep_stops_early_on_flat_tail(monkeypatch):
+    # The first 49 pairs separate from a dense band around the cutoff.
+    d = cp.linspace(1, 0.1, 4096, dtype=cp.float32)
+    d[:49] = cp.linspace(6, 1.5, 49)
+    matrix = csr_matrix(cp.eye(d.size, dtype=d.dtype))
+    matrix.data[:] = d
+    projection = Mock(wraps=lanczos._block_projection)
+    monkeypatch.setattr(lanczos, "_block_projection", projection)
+    with pytest.raises(lanczos._BlockNotConverged):
+        lanczos.lanczos_svd(matrix, 50, rng=0, _block=True)
+    projection.assert_called_once()
 
 
 @pytest.mark.parametrize("failure", ["rank", "residual", "memory"])

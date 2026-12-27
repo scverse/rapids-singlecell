@@ -30,7 +30,7 @@ def _validate_init_pos(init_coords):
     return arr
 
 
-def _choose_representation(adata, use_rep=None, n_pcs=None, *, use=None):
+def _choose_representation(adata, use_rep=None, n_pcs=None, *, use=None, force_pca=False):
     """Get the representation `use` (an accessor) or the deprecated `use_rep` (`'X'` or an `.obsm` key) points to."""
     if use is not None:
         if use_rep is not None:
@@ -41,10 +41,14 @@ def _choose_representation(adata, use_rep=None, n_pcs=None, *, use=None):
         use_rep = use.k
         if use_rep not in adata.obsm:  # unlike `use_rep='X'`, `A.obsm['X']` never means `.X`
             raise KeyError(use_rep)
-    if use_rep is None and n_pcs == 0:  # backwards compat for specifying `.X`
-        use_rep = "X"
+    if n_pcs == 0:
+        if use is not None or use_rep not in (None, "X"):
+            raise ValueError("`n_pcs=0` selects `.X` and cannot be combined with an explicit `.obsm` representation.")
+        if (X := adata.X) is None:
+            raise ValueError("`n_pcs=0` requires `adata.X`.")
+        return X
     if use_rep is None:
-        if adata.n_vars > settings.N_PCS or adata.X is None:
+        if force_pca or adata.n_vars > settings.N_PCS or adata.X is None:
             pca_keys = _existing_preset_keys(adata, "pca")
             if pca_keys is not None:
                 pca_key = pca_keys.obsm
@@ -53,6 +57,11 @@ def _choose_representation(adata, use_rep=None, n_pcs=None, *, use=None):
                         f"`{pca_key}` does not have enough PCs. Rerun `rsc.pp.pca` with adjusted `n_comps`."
                     )
                 X = adata.obsm[pca_key][:, :n_pcs]
+            elif adata.X is None:
+                raise ValueError(
+                    "`adata.X` is missing and no PCA embedding was found in `.obsm`. "
+                    "Provide `adata.X` or select an existing representation with `use`."
+                )
             else:
                 # PCA sizes its default to the observations and the selected features.
                 pca(adata, n_comps=n_pcs)

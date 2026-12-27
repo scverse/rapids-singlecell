@@ -8,6 +8,7 @@ using Lanczos bidiagonalization with Classical Gram-Schmidt (CGS2) orthogonaliza
 from __future__ import annotations
 
 import warnings
+from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -139,7 +140,12 @@ def _lanczos_bidiag(
         finally:
             if mode != cublas.CUBLAS_POINTER_MODE_HOST:
                 cublas.setPointerMode(handle, mode)
-        return target, norm_out[()]
+        # Norms are already on the host. Stop before a non-finite value
+        # contaminates the whole basis and every subsequent restart.
+        norm = norm_out[()]
+        if not isfinite(norm):
+            raise ValueError("Lanczos encountered a non-finite norm. Check the input for NaN, infinity or overflow.")
+        return target, norm
 
     # Scale breakdown checks to the largest bidiagonal entry seen so far.
     scale = 0.0
@@ -280,6 +286,11 @@ def _block_sweep(A, k, rng, width, tol, *, locked=None):
         vectors, s, residual = _block_projection(right, adjoints, k)
         if cp.all(residual < cp.minimum(tol * s[0], 1e-3 * s[:k])):
             return vectors, s
+        # If the uncertainty around the cutoff spans a whole block of
+        # Ritz values, extending this basis is unlikely to resolve the
+        # tail in the remaining steps. Switch to scalar restarts early.
+        if blocks == 9 and k + width <= columns and 2 * residual[-1] > s[k - 1] - s[k + width - 1]:
+            break
     raise _BlockNotConverged
 
 
@@ -431,12 +442,17 @@ def lanczos_svd(
     roundoff = 32 * eps
     tie_tol = max(roundoff, min(tol**2, 1e-6))
     largest = 0.0
+    probe_floor = 0.0
     n_locked = 0
     last_locked = np.inf
     v_start = rng.standard_normal(n).astype(dtype)
 
     sweep_size = ncv
     for sweep in range(1, max_iter + 1):
+        # On the last restart, use any space already reserved to complete
+        # a full basis if possible. No independent probe can follow.
+        if sweep == max_iter and U_full.shape[1] == min(m, n):
+            sweep_size = min(m, n) - n_locked
         alphas, betas = _lanczos_bidiag(
             A,
             ncv=min(sweep_size, U_full.shape[1] - n_locked),
@@ -474,21 +490,30 @@ def lanczos_svd(
         if full_basis:
             n_keep, fresh_start = remaining, False
         else:
-            # A shortened first sweep can give accurate values before the
-            # corresponding vectors stabilize. Leave those pairs unlocked
-            # for the full sweep unless their squared residual is at roundoff.
-            lock_tol = min(tol, np.sqrt(eps)) if sweep == 1 and steps < ncv else tol
+            # A short sweep can find PC2 first. For k=1 there is no
+            # independent probe, so require a tighter residual here or
+            # restart from the leading Ritz vector for a full sweep.
+            lock_tol = tol
+            if sweep == 1 and steps < ncv:
+                lock_tol = min(tol, tie_tol if k == 1 else np.sqrt(eps))
             n_keep, fresh_start = _lock_count(
                 values, residuals, lock_tol, last_locked=last_locked, tie_tol=tie_tol, exhausted=exhausted
             )
 
+        # A probe can converge to component k+1 despite finding k in
+        # the previous sweep. Restart independently if it lost that value.
+        if remaining == 1 and n_keep and not full_basis and values[0] < probe_floor:
+            n_keep, fresh_start = 0, True
         cutoff = values[0] * (1 - tie_tol)
         # Grow an inconclusive final probe gradually on clustered spectra.
         sweep_size = min(ncv, 2 * steps) if n_locked and remaining == 1 else ncv
         # Even tiny residuals can hide a repeated value. Reserve the final
         # slot for an independent start, including after a partial lock.
         verify = remaining > 1 and n_keep >= remaining - 1 and cutoff > values[-1]
-        if verify and not (full_basis or exhausted) and (sweep == 1 or sweep < max_iter):
+        if verify and not (full_basis or exhausted):
+            # The k-th Ritz value is a lower bound up to roundoff. Keep
+            # just the scalar so the check needs no extra basis vectors.
+            probe_floor = values[-1] * (1 - tie_tol) - roundoff * largest
             n_keep, fresh_start = remaining - 1, True
             if sweep + 1 < max_iter:
                 sweep_size = min(ncv, probe_size)

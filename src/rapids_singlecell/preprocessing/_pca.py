@@ -79,7 +79,7 @@ def pca(
     zero_center: bool = True,
     svd_solver: str | None = None,
     rng: SeedLike | RNGLike | None = None,
-    mask: NDArray[np.bool] | AdRef | str | Default | None = _empty,
+    mask: NDArray[np.bool] | cp.ndarray | DaskArray | AdRef | str | Default | None = _empty,
     dtype: str | Default | None = Default(),
     chunked: bool = False,
     chunk_size: int | None = None,
@@ -89,7 +89,7 @@ def pca(
     key_added: str | None = None,
     layer: str | None = None,
     copy: bool = False,
-    mask_var: NDArray[np.bool] | str | Default | None = _empty,
+    mask_var: NDArray[np.bool] | cp.ndarray | DaskArray | str | Default | None = _empty,
     **kwargs,
 ) -> None | AnnData | PcaResult | ArrayTypesDask:
     r"""Principal component analysis using GPU acceleration :cite:p:`Halko2009,Tomas2024`.
@@ -122,9 +122,10 @@ def pca(
         The (annotated) data matrix of shape `n_obs` × `n_vars`. Rows correspond
         to cells and columns to genes. If a matrix is passed instead of an
         :class:`~anndata.AnnData` object, the PCA representation is returned.
-        Sparse Lanczos and randomized SVD leave the input unchanged. They sum
-        duplicate COO entries in input order with double precision for both
-        SciPy and CuPy matrices. On large CuPy CSR matrices with long rows,
+        For SciPy and CuPy COO matrices, covariance, Lanczos and randomized
+        PCA sum duplicate entries in input order with double precision.
+        Sparse Lanczos and randomized SVD leave the input unchanged.
+        On large CuPy CSR matrices with long rows,
         block products can reuse the original column indices with a small
         table of row offsets. When compacting indices, the solvers choose
         their width independently of row offsets.
@@ -320,16 +321,15 @@ def pca(
     if isinstance(mask, Default):
         hvg = not multi and "highly_variable" in adata.var.columns
         mask = _mask_arg(None, "highly_variable", dim="var") if hvg else None
-    mask_param, mask_var = _ref_to_json(mask), _check_mask(adata, mask, "var")
-
-    pca_func, X_pca, n_comps = compute(X, mask_var)
+    mask_param = _ref_to_json(mask)
+    pca_func, X_pca, mask_var = compute(X, _check_mask(adata, mask, "var"))
 
     loadings = _as_numpy(pca_func.components_.T)
     if loadings.dtype.kind == "c":
         loadings = loadings.conj()
     if mask_var is not None:
-        padded = np.zeros((adata.n_vars, n_comps), dtype=np.result_type(loadings.dtype, np.float64))
-        padded[mask_var] = loadings
+        padded = np.zeros((adata.n_vars, loadings.shape[1]), dtype=np.result_type(loadings.dtype, np.float64))
+        padded[_as_numpy(mask_var)] = loadings
         loadings = padded
     vals = PcaResult(X_pca, loadings)
     if dests is True:
@@ -362,7 +362,7 @@ def _pca_compute(
     X,
     n_comps,
     *,
-    mask: np.ndarray | None,
+    mask: np.ndarray | cp.ndarray | DaskArray | None,
     zero_center: bool,
     svd_solver: str | None,
     rng: np.random.Generator,
@@ -383,11 +383,12 @@ def _pca_compute(
             raise NotImplementedError(
                 f"'{svd_solver}' SVD solver does not support Dask arrays. Use svd_solver='covariance_eigh' instead."
             )
-        if math.isnan(X.shape[0]):
-            # Lazy row filters hide the count needed for both n_comps and variance.
-            # compute_chunk_sizes updates its array in place.
-            X = X.copy().compute_chunk_sizes()
     if mask is not None:
+        # Use the same selection for fitting and padding AnnData loadings.
+        if isinstance(mask, DaskArray):
+            mask = mask.compute()
+        if not (cpissparse(X) or isinstance(X, cp.ndarray)):
+            mask = _as_numpy(mask)
         if (cpissparse(X) or issparse(X)) and X.format == "coo":
             X = _mask_coo(X, mask)
         elif isspmatrix_csr(X) or isspmatrix_csc(X):
@@ -396,6 +397,11 @@ def _pca_compute(
             X = _prepare_csr(X)[:, mask]
         else:
             X = X[:, mask]
+
+    if isinstance(X, DaskArray) and any(math.isnan(size) for size in X.shape):
+        # Lazy row or gene filters can hide either dimension. Resolve them on a copy
+        # because compute_chunk_sizes updates its array in place.
+        X = X.copy().compute_chunk_sizes()
 
     if n_comps is None:
         n_comps = min(settings.N_PCS, max(1, min(X.shape) - 1))
@@ -460,7 +466,7 @@ def _pca_compute(
     if X_pca.dtype != score_dtype:
         X_pca = X_pca.astype(score_dtype)
 
-    return pca_func, X_pca, n_comps
+    return pca_func, X_pca, mask
 
 
 def _as_numpy(X):
@@ -471,6 +477,7 @@ def _as_numpy(X):
 
 
 def _run_covariance_pca(X, n_comps, zero_center):
+    from ._sparse_pca._helper import _to_csr
     from ._sparse_pca._sparse_pca import CovariancePCA
 
     # CovariancePCA checks the feature count only for in-memory dense inputs.
@@ -483,11 +490,12 @@ def _run_covariance_pca(X, n_comps, zero_center):
     if isinstance(X, DaskArray):
         return model, model.fit_transform(X)
     if issparse(X):
-        X = X_to_GPU(X.tocsr())
+        # Keep COO duplicates separate until the stable, double-precision CSR sum.
+        X = coo_matrix(X) if X.format == "coo" else X_to_GPU(X.tocsr())
     elif not (cpissparse(X) or isinstance(X, cp.ndarray)):
         X = cp.asarray(X)
     with X.data.device:
-        return model, model.fit_transform(X.tocsr() if cpissparse(X) else X)
+        return model, model.fit_transform(_to_csr(X) if cpissparse(X) else X)
 
 
 def _run_sparse_svd_pca(
@@ -533,11 +541,10 @@ def _run_chunked_pca(X, n_comps, chunk_size):
 
     from cuml.decomposition import IncrementalPCA
 
-    X_pca = np.zeros((X.shape[0], n_comps), X.dtype)
-
     pca_func = IncrementalPCA(n_components=n_comps, output_type="numpy", batch_size=chunk_size)
     pca_func.fit(X)
 
+    X_pca = np.empty((X.shape[0], n_comps), dtype=pca_func.components_.dtype)
     n_batches = math.ceil(X.shape[0] / chunk_size)
     for batch in range(n_batches):
         start_idx = batch * chunk_size

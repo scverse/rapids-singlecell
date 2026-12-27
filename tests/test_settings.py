@@ -178,6 +178,19 @@ def test_automatic_pca_fewer_cells_than_default(method):
         rsc.pp.neighbors(adata, n_pcs=50)
 
 
+@pytest.mark.parametrize("method", [rsc.tl.kmeans, rsc.pp.neighbors, rsc.tl.tsne])
+def test_automatic_representation_without_x(method):
+    adata = AnnData(shape=(100, 8))
+    with pytest.raises(ValueError, match=r"adata\.X.*PCA.*use"):
+        method(adata)
+
+    adata.obsm["pca"] = np.random.default_rng(42).standard_normal((100, 5)).astype(np.float32)
+    assert method(adata, out=True) is not None
+    assert adata.X is None
+    with pytest.raises(ValueError, match=r"n_pcs=0.*adata\.X"):
+        method(adata, n_pcs=0)
+
+
 def test_kmeans_default_dimensions_with_cached_pca():
     adata = AnnData(np.random.default_rng(42).standard_normal((64, 80)).astype(np.float32))
     with rsc.settings.override(N_PCS=54), patch("cuml.cluster.KMeans") as kmeans:

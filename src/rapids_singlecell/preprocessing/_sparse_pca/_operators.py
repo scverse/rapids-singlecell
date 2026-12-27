@@ -8,7 +8,7 @@ import cupy as cp
 from cupyx.scipy.sparse import issparse
 from cupyx.scipy.sparse.linalg import LinearOperator
 
-from ._csr_adjoint import _centered_panel, _CSRAdjoint
+from ._csr_adjoint import _centered_panel, _CSRAdjoint, _shift_entry
 from ._csr_canonical import _CompactCSR, _long_rows, _prepare_svd_csr
 
 _accumulator = """
@@ -90,12 +90,23 @@ def _svd_flip(U, Vh):
 # Short rows share a warp. Long rows use a full block. For byte IDs the
 # row offsets identify which 256-feature tile each entry belongs to.
 _csr_matvec = cp.ElementwiseKernel(
-    "raw I rows, raw J cols, raw B bounds, raw X data, raw V rhs, int32 threads",
+    "raw I rows, raw J cols, raw B bounds, raw X data, raw V rhs, int32 threads, raw S shifts, raw O offset",
     "raw T out",
     """
     const ptrdiff_t row = i / threads, start = rows[row], stop = rows[row + 1];
     const int lane = threadIdx.x % 32;
-    double sum = 0;
+    // Keep the small shifted terms separate until the rank-one offset
+    // has been subtracted, even when the ordinary dot product is huge.
+    double sum = 0, centered = 0;
+    auto add = [&](ptrdiff_t j, ptrdiff_t col) {
+        if (shifts.ndim == 2 && shifts[2*col] != 0)
+            centered += shift_entry(double(data[j]), col, shifts) * double(rhs[col]);
+        else
+            sum += double(data[j]) * double(rhs[col]);
+    };
+    auto write = [&]() {
+        out[row] = shifts.ndim == 2 ? (T(sum) - T(offset[0])) + centered : sum;
+    };
     if (sizeof(J) == 1) {
         const int tid = threadIdx.x;
         __shared__ int ends[256];
@@ -108,31 +119,39 @@ _csr_matvec = cp.ElementwiseKernel(
             #pragma unroll
             for (int step = 128; step; step /= 2)
                 if (k >= ends[tile + step - 1]) tile += step;
-            sum += double(data[start + k]) * double(rhs[256 * tile + cols[start + k]]);
+            add(start + k, 256 * tile + cols[start + k]);
         }
     } else {
-        for (ptrdiff_t j = start + i % threads; j < stop; j += threads)
-            sum += double(data[j]) * double(rhs[cols[j]]);
+        for (ptrdiff_t j = start + i % threads; j < stop; j += threads) add(j, cols[j]);
     }
     const int width = min(threads, 32);
     const unsigned mask = width == 8 ? 0xffu << (lane / 8 * 8) : 0xffffffffu;
-    for (int delta = width / 2; delta; delta /= 2)
+    for (int delta = width / 2; delta; delta /= 2) {
         sum += __shfl_down_sync(mask, sum, delta, width);
+        if (shifts.ndim == 2) centered += __shfl_down_sync(mask, centered, delta, width);
+    }
     if (threads <= 32) {
-        if (lane % threads == 0) out[row] = sum;
+        if (lane % threads == 0) write();
     } else {
-        __shared__ double partial[8];
-        if (!lane) partial[threadIdx.x / 32] = sum;
+        __shared__ double partial[8], shifted[8];
+        if (!lane) {
+            partial[threadIdx.x / 32] = sum;
+            if (shifts.ndim == 2) shifted[threadIdx.x / 32] = centered;
+        }
         __syncthreads();
         if (!threadIdx.x) {
-            double total = 0;
-            for (int w = 0; w < 8; ++w) total += partial[w];
-            out[row] = total;
+            sum = centered = 0;
+            for (int w = 0; w < 8; ++w) {
+                sum += partial[w];
+                if (shifts.ndim == 2) centered += shifted[w];
+            }
+            write();
         }
         __syncthreads();
     }
     """,
     "svd_csr_matvec",
+    preamble=_shift_entry,
 )
 
 
@@ -205,7 +224,7 @@ def _csr_matmat(columns_per_lane, *, shuffle):
     )
 
 
-def _csr_dot(X, V, *, reverse_output=False):
+def _csr_dot(X, V, *, reverse_output=False, shifts=None, offset=None):
     """Compute a bitwise reproducible CSR vector or block product."""
     if V.ndim not in (1, 2) or V.shape[0] != X.shape[1]:
         raise ValueError("dimension mismatch")
@@ -222,7 +241,11 @@ def _csr_dot(X, V, *, reverse_output=False):
         threads = 256 if long_rows else (8 if X.nnz <= 16 * X.shape[0] else 32)
         # Full-width IDs need no lookup. Pass an existing array for the unused argument.
         cols, bounds = (X.low, X.bounds) if isinstance(X, _CompactCSR) and X.low is not None else (X.indices, X.indptr)
-        _csr_matvec(X.indptr, cols, bounds, X.data, V, threads, out, size=X.shape[0] * threads, block_size=256)
+        if shifts is None:
+            shifts = offset = X.indptr
+        _csr_matvec(
+            X.indptr, cols, bounds, X.data, V, threads, shifts, offset, out, size=X.shape[0] * threads, block_size=256
+        )
     else:
         columns_per_lane = 2 if width > 32 else 1
         tile_width = 32 * columns_per_lane
@@ -274,11 +297,13 @@ def _add_centered_columns(X, V, out, precise_center, *, adjoint, cached=None):
             out[sel] = total
 
 
-def _centered_dot(X, V, mean, precise_center, *, cached=None, rows_reversed=False):
+def _centered_dot(X, V, mean, precise_center, *, excluded=None, cached=None, rows_reversed=False):
     rhs = V
-    if precise_center is not None:
+    if excluded is None and precise_center is not None:
+        excluded = precise_center[0]
+    if excluded is not None:
         rhs = V.copy()
-        rhs[precise_center[0]] = 0
+        rhs[excluded] = 0
     out = _csr_dot(X, rhs, reverse_output=rows_reversed) if issparse(X) or isinstance(X, _CompactCSR) else X.dot(rhs)
     if mean is not None:
         offset = mean @ rhs
@@ -292,30 +317,57 @@ def _centered_dot(X, V, mean, precise_center, *, cached=None, rows_reversed=Fals
 
 
 def mean_centered_operator(
-    X, mean: cp.ndarray | None = None, *, adjoint=None, precise_center=None, rows_reversed=False
+    X, mean: cp.ndarray | None = None, *, adjoint=None, precise_center=None, training_center=None, rows_reversed=False
 ) -> LinearOperator:
-    """Apply X and its adjoint from the same CSR data, optionally subtracting the column means."""
+    """Apply X and its adjoint from the same CSR data, optionally subtracting the column means.
+
+    Exclude both constants and precisely centered columns from the sparse
+    product. Only the latter need a separate panel to restore their values.
+    """
     if adjoint is None:
         X, rows_reversed = _prepare_svd_csr(X)
         adjoint = _CSRAdjoint(X)
     adjoint_mean = mean.conj() if mean is not None else None
-    cached = None
+    excluded = training_center[0] if training_center is not None else None
+    cached = shifts = None
     # Both directions reuse the same panel throughout the fit if it fits
     # in the existing tile budget. Held-out rows are never cached.
     if precise_center is not None and X.shape[0] * precise_center[0].size <= _PANEL_CAPACITY:
         cached = _centered_tile(X, *precise_center, start=0, stop=X.shape[0])
+    elif (
+        precise_center is not None
+        and training_center is not None
+        and mean is not None
+        and X.shape[1] > 1
+        and adjoint.index is None
+    ):
+        # Multi-feature training columns selected for precise centering
+        # are fully stored. Center each entry in the Lanczos vector kernels
+        # instead of rebuilding a large panel on every iteration.
+        columns, hi, lo = training_center
+        shifts = cp.zeros((X.shape[1], 2), dtype=cp.float64)
+        shifts[columns, 0] = hi
+        shifts[columns, 1] = lo
 
     def matmat(V):
-        return _centered_dot(X, V, mean, precise_center, cached=cached, rows_reversed=rows_reversed)
+        if shifts is not None and V.ndim == 1 and V.dtype.kind != "c":
+            out = _csr_dot(X, V, reverse_output=rows_reversed, shifts=shifts, offset=mean @ V)
+            return out[::-1] if rows_reversed else out
+        return _centered_dot(X, V, mean, precise_center, excluded=excluded, cached=cached, rows_reversed=rows_reversed)
 
     def rmatmat(V):
         physical = V[::-1] if rows_reversed else V
-        result = adjoint.dot(physical)
+        vector_shifts = shifts if V.ndim == 1 else None
+        result = adjoint.dot(physical, shifts=vector_shifts)
         if adjoint_mean is not None:
             offset = adjoint_mean[:, None] if V.ndim == 2 else adjoint_mean
             sum_dtype = cp.float64 if V.dtype == cp.float32 else None
             sums = V.sum(axis=0, dtype=sum_dtype).astype(result.dtype, copy=False)
             result = result - offset * sums
+        if vector_shifts is not None:
+            return result
+        if excluded is not None:
+            result[excluded] = 0
         if precise_center is not None:
             _add_centered_columns(X, physical, result, precise_center, adjoint=True, cached=cached)
         return result

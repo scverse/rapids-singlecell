@@ -1052,6 +1052,22 @@ def test_pca_chunked_always_centers(use_sparse):
     np.testing.assert_allclose(adata.obsm["X_pca"].mean(axis=0), 0, atol=1e-6)
 
 
+@pytest.mark.parametrize("use_sparse", [False, True])
+@pytest.mark.parametrize("zero_center", [False, True])
+def test_pca_chunked_integer_scores(use_sparse, zero_center):
+    x = np.array(A_list, dtype=np.int32)
+    scores, components, _, _ = rsc.pp.pca(
+        sparse.csr_matrix(x) if use_sparse else x,
+        n_comps=2,
+        chunked=True,
+        zero_center=zero_center,
+        chunk_size=3,
+        return_info=True,
+    )
+    assert scores.dtype == np.float32
+    np.testing.assert_allclose(scores, (x - x.mean(axis=0)) @ components.T, rtol=1e-5, atol=1e-6)
+
+
 def test_pca_chunked_sparse():
     """Test chunked PCA works with sparse input (densifies per chunk)."""
     adata = sc.datasets.blobs(n_variables=50, n_centers=3, n_observations=200)
@@ -1165,6 +1181,19 @@ def test_mask_var_argument_equivalence(float_dtype, array_type):
         adata.X.toarray() if cusparse.issparse(adata.X) else adata.X,
         adata_w_mask.X.toarray() if cusparse.issparse(adata_w_mask.X) else adata_w_mask.X,
     )
+
+
+@pytest.mark.parametrize("matrix", [sparse.csr_matrix, cusparse.csr_matrix], ids=["scipy", "cupy"])
+def test_pca_cupy_mask(matrix):
+    x = sparse.csr_matrix(A_list, dtype=np.float64)
+    adata = AnnData(matrix(x))
+    mask = np.array([True, False, True, False, True])
+    scores, components, _, _ = rsc.pp.pca(x[:, mask], n_comps=2, return_info=True)
+    rsc.pp.pca(adata, mask=cp.asarray(mask), n_comps=2)
+
+    np.testing.assert_allclose(adata.obsm["X_pca"], scores)
+    np.testing.assert_allclose(adata.varm["PCs"][mask], components.T)
+    np.testing.assert_array_equal(adata.varm["PCs"][~mask], 0)
 
 
 def test_mask_correctness():

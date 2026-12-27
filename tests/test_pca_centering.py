@@ -8,7 +8,68 @@ from scipy import sparse
 
 from rapids_singlecell.preprocessing._sparse_pca import _csr_column_index, _operators
 from rapids_singlecell.preprocessing._sparse_pca._csr_adjoint import _CSRAdjoint
+from rapids_singlecell.preprocessing._sparse_pca._csr_canonical import _compact_csr, _prepare_svd_csr
 from rapids_singlecell.preprocessing._sparse_pca._sparse_svd_pca import PCA_sparse_svd
+
+
+@pytest.mark.parametrize(("dtype", "base", "step"), [(cp.float32, 1e8, 8), (cp.float64, 1e16, 2)])
+@pytest.mark.parametrize("width", [4, 520])
+def test_large_panel_vector_products(monkeypatch, dtype, base, step, width):
+    # The last column's mean falls between representable values. Its
+    # residual must survive cancellation of a much larger ordinary term.
+    x = cp.full((8, width), base, dtype=dtype)
+    x[:, 0] = cp.asarray([0, 2, 1, 1] * 2) * 2.0**60
+    x[::2, -1] += step
+    x[::4, 1] -= step
+    csr, reverse = _prepare_svd_csr(cusparse.csr_matrix(x))
+    csr = _compact_csr(csr)  # Long rows use byte IDs and multiple feature tiles.
+    adjoint = _CSRAdjoint(csr)
+    mean, _ = adjoint.centered_stats()
+    offset = mean.astype(dtype)
+    offset[adjoint.precise_center[0]] = 0
+
+    def reject_panel(*args, **kwargs):
+        pytest.fail("Lanczos vector products should center the stored entries directly")
+
+    monkeypatch.setattr(_operators, "_PANEL_CAPACITY", 4)
+    monkeypatch.setattr(_operators, "_centered_tile", reject_panel)
+    op = _operators.mean_centered_operator(
+        csr,
+        offset,
+        adjoint=adjoint,
+        precise_center=adjoint.fit_center,
+        training_center=adjoint.precise_center,
+        rows_reversed=reverse,
+    )
+    shifted = x.astype(cp.float64) - x[0]
+    centered = shifted - shifted.mean(axis=0)
+    v = cp.ones(width, dtype=dtype)
+    u = cp.arange(len(x), dtype=dtype)
+    cp.testing.assert_array_equal(op @ v, (centered @ v).astype(dtype))
+    cp.testing.assert_array_equal(op.H @ u, (centered.T @ u).astype(dtype))
+
+
+@pytest.mark.parametrize("solver", ["lanczos", "randomized"])
+def test_fit_skips_constant_columns(solver, monkeypatch):
+    x = cp.asarray([[1e16, -1.0, -1e16], [1e16, 1.0, -1e16]] * 3)
+    model = PCA_sparse_svd(3, svd_solver=solver, rng=42)
+
+    def reject_panel(*args, **kwargs):
+        pytest.fail("Constant columns should not need a dense panel during fit")
+
+    with monkeypatch.context() as patches:
+        patches.setattr(_operators, "_centered_tile", reject_panel)
+        scores = model.fit_transform(cusparse.csr_matrix(x))
+    mean = x.mean(axis=0)
+    cp.testing.assert_array_equal(scores, (x - mean) @ model.components_.T)
+
+    # Keep the null components so changes to the training constants are observable.
+    holdout = x[:2].copy()
+    holdout[0, 0] += 2
+    holdout[1, 2] = 0
+    expected = (holdout - mean) @ model.components_.T
+    for values in (holdout, cusparse.csr_matrix(holdout)):
+        cp.testing.assert_allclose(model.transform(values), expected, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize("solver", ["lanczos", "randomized"])
@@ -90,9 +151,17 @@ def test_centered_opposite_signs(solver, values):
 def test_constant_columns_overflowing_cancellation_bound():
     # The first two sums overflow. For the last column only the bound overflows.
     x = cp.asarray([[1e308, -1e308, 4e307]] * 3)
-    mean, energy = _CSRAdjoint(cusparse.csr_matrix(x)).centered_stats()
+    adjoint = _CSRAdjoint(cusparse.csr_matrix(x))
+    mean, energy = adjoint.centered_stats()
     cp.testing.assert_array_equal(mean, x[0])
     assert energy == 0
+    assert adjoint.fit_center is None
+
+    # These products would overflow before subtracting the mean.
+    op = _operators.mean_centered_operator(adjoint.X, adjoint=adjoint, training_center=adjoint.precise_center)
+    for rhs in (cp.full(3, 2.0), cp.full((3, 2), 2.0)):
+        cp.testing.assert_array_equal(op @ rhs, cp.zeros_like(rhs))
+        cp.testing.assert_array_equal(op.H @ rhs, cp.zeros_like(rhs))
 
 
 @pytest.mark.parametrize("index", ["direct", "single", "grouped", "compact"])

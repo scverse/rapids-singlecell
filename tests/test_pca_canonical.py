@@ -83,6 +83,62 @@ def test_covariance_ignores_spare_csr_capacity(zero_center, canonical):
     assert x.data.size == x.indices.size == 7
 
 
+@pytest.mark.parametrize("zero_center", [False, True])
+@pytest.mark.parametrize("storage", ["stale_csr", "padded_csc", "csc_wide_indptr", "csc_wide_indices"])
+def test_covariance_checks_compressed_storage(zero_center, storage):
+    dense = cp.asarray([[1.0, 0.0, 4.0], [0.0, 2.0, 0.0], [3.0, 0.0, 5.0], [0.0, 6.0, 0.0]])
+    canonical = sparse.csr_matrix(dense)
+    if storage == "stale_csr":
+        x = sparse.csr_matrix(dense[:, ::-1])
+        assert x.has_canonical_format
+        x.indices = 2 - x.indices
+    else:
+        x = sparse.csc_matrix(dense)
+        if storage == "padded_csc":
+            x.data = cp.pad(x.data, (0, 4), constant_values=42)
+            x.indices = cp.pad(x.indices, (0, 4))
+        elif storage == "csc_wide_indptr":
+            # Zarr stores row indices and column offsets independently.
+            x.indptr = x.indptr.astype(cp.int64)
+        else:
+            x.indices = x.indices.astype(cp.int64)
+    buffers = x.data, x.indices, x.indptr
+    before = [a.get() for a in buffers]
+    kwargs = {"n_comps": 2, "zero_center": zero_center, "return_info": True}
+    if storage == "stale_csr":
+        cp.testing.assert_array_equal(_helper._canonical_csr(x).indices, canonical.indices)
+    expected = rsc.pp.pca(canonical, **kwargs)
+    actual = rsc.pp.pca(x, **kwargs)
+    for result, reference in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(result, reference)
+    for current, original, values in zip((x.data, x.indices, x.indptr), buffers, before, strict=True):
+        assert current is original
+        np.testing.assert_array_equal(current.get(), values)
+
+
+@pytest.mark.parametrize("device", [False, True])
+@pytest.mark.parametrize("zero_center", [False, True])
+def test_covariance_coo_duplicates(device, zero_center):
+    # The repeated triples at (2, 1) span many warps. Summing them with
+    # float32 atomics loses the 3s and can vary from one fit to the next.
+    repeats = 2048
+    values = np.tile(np.array([2**30, 7, 2, 3, 4, -(2**30)], dtype=np.float32), repeats)
+    rows = np.tile([2, 0, 1, 2, 3, 2], repeats)
+    cols = np.tile([1, 0, 0, 1, 0, 1], repeats)
+    x = scipy_sparse.coo_matrix((values, (rows, cols)), shape=(4, 2), copy=True)
+    if device:
+        x = sparse.coo_matrix(x)
+    dense = np.array([[7, 0], [2, 0], [0, 3], [4, 0]], dtype=np.float32) * repeats
+    kwargs = {"n_comps": 2, "zero_center": zero_center, "return_info": True}
+    expected = rsc.pp.pca(scipy_sparse.csr_matrix(dense), **kwargs)
+    for _ in range(2):
+        actual = rsc.pp.pca(x, **kwargs)
+        for result, reference in zip(actual, expected, strict=True):
+            np.testing.assert_array_equal(result, reference)
+    for current, original in zip((x.data, x.row, x.col), (values, rows, cols), strict=True):
+        np.testing.assert_array_equal(cp.asnumpy(current), original)
+
+
 @pytest.mark.parametrize("dtype", [cp.int8, cp.uint8])
 def test_svd_byte_indices_are_plain_column_ids(dtype):
     dense = cp.arange(1, 21, dtype=cp.float64).reshape(5, 4)
@@ -428,8 +484,12 @@ def test_descending_pca_projections(solver, zero_center):
     if zero_center:
         dense[:, 0] = 1e16 + 2 * (np.arange(len(dense)) % 2)
     x = sparse.csr_matrix(cp.asarray(dense[:, ::-1]))
+    # Replacing indices can leave both CuPy ordering flags set.
+    assert x.has_canonical_format
     x.indices = 7 - x.indices
-    x.has_sorted_indices = False
+    view, reversed_rows = _prepare_svd_csr(x)
+    assert reversed_rows
+    cp.testing.assert_array_equal(view.indices, cp.tile(cp.arange(8), len(dense)))
     model = PCA_sparse_svd(4, svd_solver=solver, zero_center=zero_center, rng=42)
     scores = model.fit_transform(x)
     centered = dense - dense[0] if zero_center else dense
@@ -447,6 +507,7 @@ def test_unsorted_row_workspace(cupy_pool):
     cols = cp.tile(cp.roll(cp.arange(width, dtype=cp.int32), 1), rows)
     ptr = cp.arange(rows + 1, dtype=cp.int32) * width
     x = sparse.csr_matrix((cols.astype(cp.float32), cols, ptr), shape=(rows, width))
+    x.has_canonical_format = True  # Simulate a stale flag on rows spanning multiple tiles.
     before = cupy_pool.total_bytes()
     result, _ = _prepare_svd_csr(x)
     assert cupy_pool.total_bytes() - before <= x.data.nbytes + cols.nbytes + (1 << 20)

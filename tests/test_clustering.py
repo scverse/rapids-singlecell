@@ -1,13 +1,24 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 import pytest
+from anndata import AnnData
+from cupyx.scipy import sparse as cp_sparse
 from scanpy.datasets import pbmc68k_reduced
+from scipy import sparse
 
 import rapids_singlecell as rsc
 from rapids_singlecell.tools._clustering import _create_graph
+from testing.rapids_singlecell._helper import (
+    as_dense_cupy_dask_array,
+    as_dense_dask_array,
+    as_sparse_cupy_dask_array,
+    as_sparse_dask_array,
+)
 
 A = pytest.importorskip("anndata.acc").A
 
@@ -106,6 +117,69 @@ def test_clustering_resolution(adata_neighbors, clustering_function, resolution)
 def test_kmeans_basic(adata_neighbors):
     rsc.tl.kmeans(adata_neighbors)
     assert adata_neighbors.obs["kmeans"].nunique() == 8
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    [
+        sparse.csr_matrix,
+        cp_sparse.csr_matrix,
+        as_dense_dask_array,
+        as_sparse_dask_array,
+        as_dense_cupy_dask_array,
+        as_sparse_cupy_dask_array,
+    ],
+    ids=["scipy", "cupyx", "dask-numpy", "dask-scipy", "dask-cupy", "dask-cupyx"],
+)
+def test_kmeans_small_panel(matrix):
+    values = np.repeat([[0, 0, 1], [0, 20, 1]], 10, axis=0).astype(np.float32)
+    x = matrix(sparse.csr_matrix(values))
+    adata = AnnData(x)
+    labels = rsc.tl.kmeans(adata, n_clusters=2, out=True)
+
+    np.testing.assert_array_equal(labels == labels[0], np.arange(adata.n_obs) < 10)
+    assert adata.X is x
+    assert "X_pca" not in adata.obsm
+
+
+@pytest.mark.parametrize("matrix", [sparse.csr_matrix, as_dense_cupy_dask_array, as_sparse_cupy_dask_array])
+def test_kmeans_explicit_pcs_on_small_panel(matrix):
+    values = np.random.default_rng(42).poisson(1.0, size=(40, 6)).astype(np.float32)
+    adata = AnnData(matrix(values))
+    rsc.tl.kmeans(adata, n_pcs=2)
+    scores = adata.obsm["X_pca"]
+    assert scores.shape == (40, 2)
+    rsc.tl.kmeans(adata, n_pcs=1)
+    assert adata.obsm["X_pca"] is scores
+
+
+def test_kmeans_sparse_representation_selection():
+    raw = np.arange(60, dtype=np.float32).reshape(20, 3)
+    embedding = np.arange(1080, dtype=np.float32).reshape(20, 54)
+    adata = AnnData(sparse.csr_matrix(raw))
+    with patch("cuml.cluster.KMeans") as kmeans:
+        fit = kmeans.return_value.fit
+        fit.return_value.labels_ = np.zeros(adata.n_obs, dtype=int)
+        adata.layers["counts"] = sparse.csr_matrix(raw + 1)
+        rsc.tl.kmeans(adata, n_pcs=None)
+        rsc.tl.kmeans(adata, use=A.X, n_pcs=1)
+        rsc.tl.kmeans(adata, use=A.layers["counts"], n_pcs=1)
+        assert "X_pca" not in adata.obsm
+        adata.obsm["X_pca"] = sparse.csr_matrix(embedding)
+        rsc.tl.kmeans(adata)
+        rsc.tl.kmeans(adata, use=A.obsm["X_pca"], n_pcs=2)
+        rsc.tl.kmeans(adata, n_pcs=0)
+    inputs = [raw, raw, raw + 1, embedding[:, :50], embedding[:, :2], raw]
+    for call, expected in zip(fit.call_args_list, inputs, strict=True):
+        np.testing.assert_array_equal(call.args[0], expected)
+    assert sparse.issparse(adata.obsm["X_pca"])
+
+
+def test_kmeans_zero_pcs_with_explicit_embedding():
+    adata = AnnData(np.eye(10, dtype=np.float32))
+    adata.obsm["custom"] = adata.X[:, :3]
+    with pytest.raises(ValueError, match=r"n_pcs=0.*obsm"):
+        rsc.tl.kmeans(adata, use=A.obsm["custom"], n_pcs=0)
 
 
 def test_kmeans_use_out(adata_neighbors):

@@ -637,19 +637,6 @@ def _leiden_cluster(
     """KNN graph + leiden over the embedding; one ``<base_colname>_res=<res>`` per resolution."""
     res_list = list(resolutions)
     result_columns = [f"{base_colname}_res={res}" for res in res_list]
-    if adata.n_obs == 1:
-        if n_neighbors > 1:
-            _warn_size_adaptation(
-                parameter="n_neighbors",
-                requested=n_neighbors,
-                effective=1,
-                n_obs=adata.n_obs,
-                library_id=library_id,
-            )
-        for out_key in result_columns:
-            adata.obs[out_key] = pd.Categorical(["0"])
-        return result_columns
-
     effective_n_neighbors = n_neighbors
     if n_neighbors > adata.n_obs:
         effective_n_neighbors = 1 + int(0.5 * adata.n_obs)
@@ -660,6 +647,13 @@ def _leiden_cluster(
             n_obs=adata.n_obs,
             library_id=library_id,
         )
+
+    # A zero embedding has no distances with which to distinguish niches.
+    # Breaking nearest-neighbor ties by row position can split identical cells.
+    if embedding is None or not cp.any(embedding):
+        for out_key in result_columns:
+            adata.obs[out_key] = pd.Categorical(["0"] * adata.n_obs)
+        return result_columns
 
     inner = AnnData(X=embedding, obs=pd.DataFrame(index=adata.obs_names.copy()))
     base = "_niche_leiden"
@@ -753,6 +747,17 @@ def _nhood_embedding(
 def _utag_embedding(adata: AnnData, *, key: str) -> cp.ndarray:
     """UTAG-smoothed expression, PCA-reduced."""
     adj, X = _utag_operands(adata, key)
+    n = X.shape[0]
+    k = min(rsc.settings.N_PCS, max(1, min(X.shape) - 1))
+    # Identical normalized rows have exactly zero centered expression.
+    # Sparse reductions can otherwise introduce differences between cells.
+    degree, remainder = divmod(adj.nnz, n)
+    if not remainder and cp.all(cp.diff(adj.indptr) == degree):
+        adj.sort_indices()  # _utag_operands made a private copy
+        indices = adj.indices.reshape(n, degree)
+        weights = adj.data.reshape(n, degree)
+        if cp.all(indices == indices[0]) and cp.all(weights == weights[0]):
+            return cp.zeros((n, k), dtype=X.dtype)
     if not sparse_gpu.issparse(X):
         inner = AnnData(X=adj @ X, obs=pd.DataFrame(index=adata.obs_names.copy()))
         return cp.asarray(rsc.pp.pca(inner, out=True).embedding)
@@ -763,7 +768,6 @@ def _utag_embedding(adata: AnnData, *, key: str) -> cp.ndarray:
 
     from rapids_singlecell.preprocessing._sparse_pca._svd_lanczos import lanczos_svd
 
-    n = X.shape[0]
     adj_t, X_t = adj.T, X.T  # CSC views, no copies
     mean = X_t @ (adj_t @ cp.ones(n, dtype=X.dtype)) / n
     op = LinearOperator(
@@ -774,8 +778,9 @@ def _utag_embedding(adata: AnnData, *, key: str) -> cp.ndarray:
         rmatmat=lambda U: X_t @ (adj_t @ U) - cp.outer(mean, U.sum(axis=0)),
         dtype=X.dtype,
     )
-    U, S, _ = lanczos_svd(op, k=min(rsc.settings.N_PCS, min(X.shape) - 1), rng=0)
-    return U * S
+    # Project directly so null directions never need to be normalized.
+    scores, _, _ = lanczos_svd(op, k=k, rng=0, _return_scores=True, _mean=mean)
+    return scores
 
 
 def _cellcharter_embedding(

@@ -4,6 +4,7 @@ from copy import copy
 from typing import TYPE_CHECKING
 
 import cupy as cp
+from cupyx.scipy.sparse import csr_matrix
 
 if TYPE_CHECKING:
     from cupyx.scipy.sparse import spmatrix
@@ -118,11 +119,64 @@ def _prepare_csr(X):
     return X
 
 
+def _to_csr(X):
+    """Convert CuPy sparse input without coalescing duplicates or reading unused slots."""
+    if X.format == "coo" and X.nnz:
+        # Keep equal coordinates in input order until the shared CSR sort.
+        # CuPy's direct conversion would already sum duplicates.
+        order = cp.argsort(X.row)
+        ptr = cp.searchsorted(X.row[order], cp.arange(X.shape[0] + 1))
+        return csr_matrix((X.data[order], X.col[order], ptr), shape=X.shape)
+    # cuSPARSE reads the allocated length as nnz, including unused CSC slots.
+    if X.format == "csc":
+        X = _prepare_csr(_trim_capacity(X, int(X.indptr[-1])))
+    return X.tocsr()
+
+
+_row_order = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
+    "raw I ptr, raw J cols",
+    "raw bool asc, raw bool desc",
+    """
+    const ptrdiff_t row = i / 32, lane = i % 32;
+    bool ascending = true, descending = true;
+    for (ptrdiff_t j = ptrdiff_t(ptr[row]) + lane + 1; j < ptr[row + 1]; j += 32) {
+        ascending &= cols[j-1] < cols[j];
+        descending &= cols[j-1] > cols[j];
+    }
+    ascending = __all_sync(0xffffffff, ascending);
+    descending = __all_sync(0xffffffff, descending);
+    if (!lane) {
+        asc[row] = ascending;
+        desc[row] = descending;
+    }
+    """,
+    "svd_row_order",
+)
+
+
+def _csr_order(X):
+    """Trim unused slots and check row order, retaining the workspace for SVD sorting."""
+    # CuPy can retain both ordering flags after indices are replaced.
+    # The Gram and SVD kernels require strictly increasing columns in every row.
+    if not X.nnz:
+        return _trim_capacity(X, int(X.indptr[-1])), None, True, True
+    # Check both directions together. A single equal pair rules out both
+    # fast paths because coalescing must preserve the order of duplicates.
+    order = cp.empty((2, X.shape[0]), dtype=cp.bool_)
+    _row_order(X.indptr, X.indices, order[0], order[1], size=X.shape[0] * 32)
+    # Read the logical length with the order flags in a single synchronization.
+    nnz, ascending, descending = cp.concatenate((X.indptr[-1:], order.all(axis=1))).get()
+    return _trim_capacity(X, nnz), order, ascending, descending
+
+
 def _canonical_csr(X):
-    X = _prepare_csr(_trim_capacity(X, int(X.indptr[-1])))
-    if X.has_canonical_format or not X.nnz:
-        return X
-    return _sort_csr(X)
+    X, _, ascending, _ = _csr_order(X)
+    X = _prepare_csr(X)
+    if not ascending:
+        return _sort_csr(X)
+    view = copy(X)
+    view.has_canonical_format = True
+    return view
 
 
 def _sort_csr(X):

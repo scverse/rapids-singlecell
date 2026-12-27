@@ -36,6 +36,8 @@ def test_pca_dask_gene_chunks_raise(client, use_csc):
             rsc.pp.pca(X, mask=mask, n_comps=1)
         with pytest.raises(ValueError, match="CSR or dense chunks along cells"):
             rsc.pp.pca(adata, n_comps=1)
+        with pytest.raises(ValueError, match="CSR or dense chunks along cells"):
+            rsc.pp.pca(adata, mask=da.from_array(mask), n_comps=1)
 
 
 @pytest.mark.usefixtures("client")
@@ -59,6 +61,29 @@ def test_pca_dask_unknown_rows(as_dask, zero_center, stride, n_comps, expected):
     cp.testing.assert_allclose(cp.abs(scores.compute()), cp.abs(ref_scores.compute()), atol=1e-10)
     np.testing.assert_allclose(ratio, ref_ratio)
     np.testing.assert_allclose(variance, ref_variance)
+
+
+@pytest.mark.usefixtures("client")
+@pytest.mark.parametrize("as_mask", [False, True])
+def test_pca_dask_unknown_genes(as_mask):
+    values = np.random.default_rng(42).normal(size=(24, 12))
+    keep = np.arange(values.shape[1]) % 2 == 0
+    X = as_dense_cupy_dask_array(values)
+    mask = da.from_array(cp.asarray(keep), chunks=X.chunks[1])
+    if as_mask:
+        adata = AnnData(X)
+        rsc.pp.pca(adata, mask=mask)
+        scores = adata.obsm["X_pca"]
+        np.testing.assert_array_equal(adata.varm["PCs"][~keep], 0)
+    else:
+        filtered = X[:, mask]
+        assert np.isnan(filtered.shape[1])
+        scores = rsc.pp.pca(filtered)
+        assert np.isnan(filtered.shape[1])
+
+    expected = rsc.pp.pca(as_dense_cupy_dask_array(values[:, keep]))
+    assert scores.shape == (len(values), keep.sum() - 1)
+    cp.testing.assert_allclose(cp.abs(scores.compute()), cp.abs(expected.compute()))
 
 
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])

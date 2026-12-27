@@ -201,11 +201,18 @@ class PCA_sparse_svd:
         # Directly centered columns do not participate in the rank-one
         # subtraction. A large constant column must not inflate its noise estimate.
         offset = mean
+        fit_center = None
         if precise_center is not None:
+            fit_center = adjoint.fit_center
             offset = mean.copy()
             offset[precise_center[0]] = 0
         X_op = mean_centered_operator(
-            X, offset, adjoint=adjoint, precise_center=precise_center, rows_reversed=rows_reversed
+            X,
+            offset,
+            adjoint=adjoint,
+            precise_center=fit_center,
+            training_center=precise_center,
+            rows_reversed=rows_reversed,
         )
         left, S, Vt = self._run_svd(X_op, rng, k, block=block, mean=offset)
         variance = cp.empty_like(S)

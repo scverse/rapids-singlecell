@@ -9,7 +9,6 @@ from functools import cache
 
 import cupy as cp
 import numpy as np
-from cupyx.scipy.sparse import csr_matrix
 
 from . import _helper
 
@@ -187,27 +186,6 @@ def _sort_rows(items):
     )
 
 
-_row_order = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
-    "raw I ptr, raw J cols",
-    "raw bool asc, raw bool desc",
-    """
-    const ptrdiff_t row = i / 32, lane = i % 32;
-    bool ascending = true, descending = true;
-    for (ptrdiff_t j = ptrdiff_t(ptr[row]) + lane + 1; j < ptr[row + 1]; j += 32) {
-        ascending &= cols[j-1] < cols[j];
-        descending &= cols[j-1] > cols[j];
-    }
-    ascending = __all_sync(0xffffffff, ascending);
-    descending = __all_sync(0xffffffff, descending);
-    if (!lane) {
-        asc[row] = ascending;
-        desc[row] = descending;
-    }
-    """,
-    "svd_row_order",
-)
-
-
 def _sort_svd_rows(X, order):
     """Sort short rows on chip. Share PCA's stable sort for oversized rows or duplicates."""
     longest = int(cp.diff(X.indptr).max())
@@ -217,7 +195,7 @@ def _sort_svd_rows(X, order):
         items = max(1, (1 << (longest - 1).bit_length()) // 128)
         bits, size = int(X.shape[1]).bit_length(), X.shape[0] * 128
         _sort_rows(items)(X.indptr, X.indices, X.data, bits, out.indices, out.data, size=size, block_size=128)
-        _row_order(out.indptr, out.indices, order[0], order[1], size=X.shape[0] * 32)
+        _helper._row_order(out.indptr, out.indices, order[0], order[1], size=X.shape[0] * 32)
         if order[0].all():
             out.has_canonical_format = True
             return out
@@ -229,33 +207,13 @@ def _prepare_svd_csr(X):
     """Return canonical CSR and whether its physical rows are in reverse order."""
     if X.dtype.char not in "fdFD":
         raise ValueError("Sparse SVD requires float32, float64, complex64 or complex128 values.")
-    if X.format == "coo" and X.nnz:
-        # Keep equal coordinates in input order until the shared CSR sort.
-        # CuPy's direct conversion would already sum duplicates.
-        order = cp.argsort(X.row)
-        ptr = cp.searchsorted(X.row[order], cp.arange(X.shape[0] + 1))
-        X = csr_matrix((X.data[order], X.col[order], ptr), shape=X.shape)
-        del order
-    elif X.format != "csr":
-        # cuSPARSE requires contiguous CSC arrays with matching index types.
-        if X.format == "csc":
-            X = _helper._prepare_csr(_helper._trim_capacity(X, int(X.indptr[-1])))
-        X = X.tocsr()
+    if X.format != "csr":
+        X = _helper._to_csr(X)
     # Byte-sized IDs are reserved for the tile encoding in the matvec kernel.
     if X.indices.itemsize == 1:
         X = copy(X)
         X.indices = X.indices.astype(cp.uint16)
-    # CuPy invalidates its cached canonical flag lazily when callers
-    # clear has_sorted_indices. Respect both without changing the source.
-    if not X.nnz or (getattr(X, "_has_canonical_format", False) and getattr(X, "_has_sorted_indices", True)):
-        return _helper._trim_capacity(X, int(X.indptr[-1])), False
-    # Check both directions together. A single equal pair rules out both
-    # fast paths because coalescing must preserve the order of duplicates.
-    order = cp.empty((2, X.shape[0]), dtype=cp.bool_)
-    _row_order(X.indptr, X.indices, order[0], order[1], size=X.shape[0] * 32)
-    # Read the logical length with the order flags in a single synchronization.
-    nnz, ascending, descending = cp.concatenate((X.indptr[-1:], order.all(axis=1))).get()
-    X = _helper._trim_capacity(X, nnz)
+    X, order, ascending, descending = _helper._csr_order(X)
     if not ascending and not descending:
         return _sort_svd_rows(X, order), False
 

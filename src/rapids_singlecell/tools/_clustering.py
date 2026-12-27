@@ -8,9 +8,12 @@ import cudf
 import cupy as cp
 import numpy as np
 import pandas as pd
+from cupyx.scipy import sparse as cp_sparse
 from natsort import natsorted
+from scipy import sparse
 from scverse_misc import Deprecation, deprecated, deprecated_arg
 
+from rapids_singlecell._compat import DaskArray
 from rapids_singlecell._keys import _resolve_obsm_key
 from rapids_singlecell._settings import Default
 from rapids_singlecell._utils._random import (
@@ -35,7 +38,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from anndata import AnnData
-    from scipy import sparse
 
     from rapids_singlecell.get._utils import AdRef, GraphAcc, LayerAcc
 
@@ -351,8 +353,7 @@ def kmeans(
     copy: bool = False,
     **kwargs,
 ) -> AnnData | pd.Categorical | None:
-    """
-    KMeans is a basic but powerful clustering method which is optimized via Expectation Maximization. It randomly selects K data points in X, and computes which samples are close to these points. For every cluster of points, a mean is computed (hence the name), and this becomes the new centroid.
+    """Cluster observations using cuML's K-means algorithm.
 
     Parameters
     ----------
@@ -361,8 +362,11 @@ def kmeans(
         n_clusters
             Number of clusters to compute
         n_pcs
-            Use this many PCs. By default, use up to 50 available PCs.
-            Pass `None` to use the entire embedding or `0` to use `.X`.
+            Number of leading dimensions to use from an embedding. By default,
+            use up to 50. Pass `None` for all dimensions. With `use=None`,
+            a positive value requests that many PCs even for small panels,
+            and `0` selects `.X`. An explicit `.obsm` selection is incompatible
+            with `0`. Explicitly selecting `.X` or a layer uses all variables.
         n_init
             Number of initializations to run the KMeans algorithm
         rng
@@ -370,9 +374,14 @@ def kmeans(
             results to be the same when you restart Python. Default is 42.
             The superseded `random_state` argument is still accepted.
         use
-            The representation to cluster, e.g. `A.obsm['pca']` or `A.X`.
+            The representation to cluster, e.g. `A.obsm['pca']`, `A.X` or `A.layers['counts']`.
             Strings are resolved by :meth:`anndata.acc.AdAcc.resolve`, e.g. `'obsm.pca'`.
-            If `None`, the PCA embedding, under whichever key the data uses.
+            By default, reuse the stored PCA embedding. If it is missing, compute
+            and store PCA when `adata.n_vars > settings.N_PCS` or `n_pcs` is
+            explicitly positive. Otherwise, use `.X`. Computing PCA on Dask
+            arrays requires CuPy dense or CSR blocks chunked along observations.
+            After selecting dimensions, K-means computes Dask arrays and
+            densifies sparse inputs. The selected matrix must fit in memory.
         out
             Where to write the cluster labels, e.g. `A.obs['clusters']`.
             If `True`, the labels are returned instead. If `False`, they are written to `.obs['kmeans']`.
@@ -394,12 +403,19 @@ def kmeans(
     use = _resolve_obs(use)
     if use is None and n_pcs != 0:
         use_rep = _resolve_obsm_key(adata, use_rep)
-    X = _choose_representation(adata, use_rep=use_rep, n_pcs=None if isinstance(n_pcs, Default) else n_pcs, use=use)
+    requested = None if isinstance(n_pcs, Default) else n_pcs
+    X = _choose_representation(
+        adata, use_rep=use_rep, n_pcs=requested, use=use, force_pca=requested is not None and requested > 0
+    )
     # Apply the default cap after PCA so new and cached embeddings agree.
     if isinstance(n_pcs, Default) and (
         isinstance(use, MultiAcc) or (use is None and _resolve_obsm_key(adata, use_rep) in adata.obsm)
     ):
         X = X[:, :50]
+    if isinstance(X, DaskArray):
+        X = X.compute()
+    if sparse.issparse(X) or cp_sparse.issparse(X):
+        X = X.toarray()
 
     kmeans_out = KMeans(
         # cuML's KMeans is seeded, so draw the seed right here

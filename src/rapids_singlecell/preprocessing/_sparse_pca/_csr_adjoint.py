@@ -143,7 +143,10 @@ _column_mean = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
     zeros[col] = (missing * scale * mean) * mean;
     // A missing zero is a full-scale deviation. With a single feature,
     // centering directly also preserves residuals below one ulp of its mean.
-    sensitive[col] = ncols == 1 || (missing == 0 && mean != 0);
+    // Start candidates at 2 (constant). Any deviation lowers this to 1
+    // (center directly) or 0 (ordinary projection) in the energy pass.
+    sensitive[col] = missing == 0 && mean != 0 ? 2 : 0;
+    if (ncols == 1) sensitive[col] = missing && mean != 0 ? 1 : 2;
     """,
     "svd_csr_column_mean",
     preamble=_lower_bound
@@ -170,8 +173,8 @@ _centered_energy = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-s
         // row order. Use a panel when projection would lose over a third of
         // the significand. Sparse columns have already been ruled out above.
         constexpr double tol = sizeof(X) == 4 ? 0x1p-8 : 0x1p-18;
-        if (ncols > 1 && zeros[col] == 0 && mean[col] != 0 && fabs(delta) > tol * fabs(mean[col]))
-            atomicExch(&sensitive[col], 0);
+        if (delta != 0 && (ncols == 1 || (zeros[col] == 0 && mean[col] != 0)))
+            atomicMin(&sensitive[col], ncols > 1 && fabs(delta) > tol * fabs(mean[col]) ? 0 : 1);
         energy += (delta * scale) * delta;
     }
     partial = energy;
@@ -196,9 +199,26 @@ _centered_panel = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-st
 
 def _select_center(sensitive, mean, low):
     selected = cp.flatnonzero(sensitive)
-    if selected.size:
-        return selected, mean[selected], low[selected]
-    return None
+    if not selected.size:
+        return None, None
+    # Training constants may vary in held-out rows. Keep their precise
+    # centers for transform, but never materialize them in a fit panel.
+    center = selected, mean[selected], low[selected]
+    varying = cp.flatnonzero(sensitive[selected] == 1)
+    if varying.size == selected.size:
+        return center, center
+    return center, tuple(values[varying] for values in center) if varying.size else None
+
+
+# CuPy specializes raw arguments by rank. A 1-D placeholder (indptr)
+# compiles out the shifts entirely for ordinary sparse products.
+_shift_entry = """
+template <typename Acc, typename Shifts>
+__device__ Acc shift_entry(Acc x, ptrdiff_t col, const Shifts& shifts) {
+    if (Shifts::ndim == 2) return (x - Acc(shifts[2*col])) - Acc(shifts[2*col+1]);
+    return x;
+}
+"""
 
 
 # Each warp owns its counters and resolves write conflicts in lane order.
@@ -206,7 +226,7 @@ def _select_center(sensitive, mean, low):
 def _adjoint_kernel(width, lanes, *, moments, wide_block, tile):
     return cp.ElementwiseKernel(
         "raw I rows, raw J cols, raw X data, raw B bounds, raw V rhs, int64 nrows, int64 ncols, "
-        "int64 ntiles, int64 interval, int64 groups, int64 rhs_width, int64 rhs_start",
+        "int64 ntiles, int64 interval, int64 groups, int64 rhs_width, int64 rhs_start, raw S shifts",
         "raw A out",
         _block_adjoint
         if wide_block
@@ -254,6 +274,7 @@ def _adjoint_kernel(width, lanes, *, moments, wide_block, tile):
                     sums[warp][f][1] += A(1);
                     sums[warp][f][2] += abs(value);
                     #else
+                    value = shift_entry(value, col0 + f, shifts);
                     #pragma unroll
                     for (int k = 0; k < WIDTH; ++k)
                         if (rhs_start+k < rhs_width)
@@ -293,6 +314,7 @@ def _adjoint_kernel(width, lanes, *, moments, wide_block, tile):
         """,
         f"svd_csr_adjoint_{tile}_{width}_{lanes}_{int(moments)}_{int(wide_block)}",
         preamble=_span_lookup
+        + _shift_entry
         + f"#define TILE {tile}\n#define WIDTH {width}\n#define LANES {lanes}\n"
         + f"#define WARPS {_THREADS // 32}\n#define MOMENTS {int(moments)}",
     )
@@ -363,7 +385,7 @@ class _CSRAdjoint:
         self._vector_cache = stream, columns, parts
         return columns, parts
 
-    def _run(self, rhs, *, moments):
+    def _run(self, rhs, *, moments, shifts=None):
         X = self.X
         nrows, ncols = X.shape
         cols = 3 if moments else (1 if rhs.ndim == 1 else rhs.shape[1])
@@ -434,6 +456,7 @@ class _CSRAdjoint:
                 groups,
                 cols,
                 start,
+                X.indptr if shifts is None else shifts,
                 parts,
                 size=groups * ntiles * threads,
                 block_size=threads,
@@ -447,20 +470,20 @@ class _CSRAdjoint:
                 out[:, start : start + count] = parts.sum(axis=0)[:, :count]
         return out
 
-    def dot(self, V):
+    def dot(self, V, *, shifts=None):
         if V.ndim not in (1, 2) or V.shape[0] != self.X.shape[0]:
             raise ValueError("dimension mismatch")
         if self.X.dtype.kind == "c":
             out = self._run(V.conj(), moments=False).conj()
         else:
-            out = self._run(V, moments=False)
+            out = self._run(V, moments=False, shifts=shifts)
         return out[:, 0] if V.ndim == 1 else out
 
     def centered_stats(self, *, scale=1.0, reference_row=0, check_genes=False):
         """Return column means and the centered sum of squares scaled before reduction."""
         X = self.X
         nrows, ncols = X.shape
-        self.precise_center = None
+        self.precise_center = self.fit_center = None
         if not nrows:
             return cp.full(ncols, cp.nan, dtype=cp.float64), cp.asarray(0, dtype=cp.float64)
         # Center relative to an observed row to retain small differences even
@@ -515,5 +538,5 @@ class _CSRAdjoint:
         if data.strides[0] < 0:
             data, indices = data[::-1], indices[::-1]
         _centered_energy(data, indices, mean, low, zeros, X.nnz, ncols, stride, scale, energy, sensitive)
-        self.precise_center = _select_center(sensitive, mean, low)
+        self.precise_center, self.fit_center = _select_center(sensitive, mean, low)
         return mean, energy.sum()

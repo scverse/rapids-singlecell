@@ -19,6 +19,7 @@ from rapids_singlecell.gr import (
 )
 from rapids_singlecell.squidpy_gpu._niche import (
     _neighborhood_profile,
+    _utag_embedding,
     _utag_features,
 )
 
@@ -129,6 +130,60 @@ def test_niche_calc_utag(adata):
 
 
 # -- additional rsc-specific tests --
+
+
+def test_utag_identical_neighborhoods_per_library():
+    sizes = [4, 16, 31]
+    rng = np.random.default_rng(42)
+    a = AnnData(sparse.csr_matrix(np.log1p(rng.poisson(2, (sum(sizes), 60))).astype("f")))
+    libs = np.repeat(["a", "b", "c"], sizes)
+    a.obs["lib"] = pd.Categorical(libs)
+    graphs = [np.ones((n, n), dtype="f") for n in sizes]
+    # All cells can share just a subset of the library, or list the same
+    # neighbors in different orders.
+    graphs[1][:, 1::2] = 0
+    graph = sparse.block_diag(list(map(sparse.csr_matrix, graphs)), format="csr")
+    n = sizes[-1]
+    for row in graph.indices[-n * n :].reshape(n, n):
+        rng.shuffle(row)
+    graph.has_sorted_indices = False
+    a.obsp[SPATIAL_CONNECTIVITIES_KEY] = graph
+    calculate_niche_utag(a, library_key="lib", n_neighbors=3, resolutions=[0.5, 2.0])
+    for res in [0.5, 2.0]:
+        labels = a.obs[f"utag_niche_res={res}"]
+        np.testing.assert_array_equal(labels, [f"lib={lib}_0" for lib in libs])
+
+
+def test_utag_large_mean_respects_rank():
+    # A large offset can leave enough centering noise for Lanczos to
+    # restart in the null space and count a leading direction twice.
+    n = 600
+    x = np.zeros((n, 180), dtype=np.float32)
+    x[:, :49] = np.random.default_rng(42).normal(100, 1, (n, 49))
+    a = AnnData(sparse.csr_matrix(x))
+    cols = (np.arange(n)[:, None] + np.arange(15)) % n
+    a.obsp[SPATIAL_CONNECTIVITIES_KEY] = sparse.csr_matrix(
+        (np.ones(cols.size, dtype="f"), (np.repeat(np.arange(n), 15), cols.ravel())), shape=(n, n)
+    )
+    scores = _utag_embedding(a, key=SPATIAL_CONNECTIVITIES_KEY)
+    norms = cp.linalg.norm(scores, axis=0)
+    assert norms.shape == (50,)
+    assert norms[-2] > 1
+    assert norms[-1] < 1e-3
+
+
+@pytest.mark.parametrize("n_genes", [1, 8])
+def test_utag_rank_one_scores(n_genes):
+    # The implicit operator has just one nonzero singular value.
+    x = np.arange(16, dtype="f")[:, None] * np.arange(1, n_genes + 1, dtype="f")
+    a = AnnData(sparse.csr_matrix(x))
+    # A complete graph still carries signal if its weights differ by row.
+    graph = np.ones((len(x), len(x)), dtype="f") + len(x) * np.eye(len(x), dtype="f")
+    a.obsp[SPATIAL_CONNECTIVITIES_KEY] = sparse.csr_matrix(graph)
+    scores = _utag_embedding(a, key=SPATIAL_CONNECTIVITIES_KEY).get()
+    assert scores.shape == (len(x), max(1, n_genes - 1))
+    np.testing.assert_allclose(np.abs(scores[:, 0]), np.linalg.norm(x - x.mean(axis=0), axis=1) / 2, rtol=2e-5)
+    np.testing.assert_allclose(scores[:, 1:], 0, atol=5e-5)
 
 
 @pytest.mark.parametrize("flavor", ["neighborhood", "utag"])
