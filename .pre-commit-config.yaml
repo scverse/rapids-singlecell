@@ -13,18 +13,18 @@ repos:
         exclude: ^\.cruft\.json$ # inconsistent indentation with cruft - file never to be modified manually.
         groups: [format]
   - repo: https://github.com/jolars/panache-pre-commit
-    rev: v3.20.1
+    rev: v3.21.0
     hooks:
       - id: panache-format
         groups: [format]
   - repo: https://github.com/tox-dev/pyproject-fmt
-    rev: v2.31.4
+    rev: v2.31.6
     hooks:
       - id: pyproject-fmt
         groups: [format]
   # pyproject.toml is formatted by pyproject-fmt, the remaining TOML files by tombi
   - repo: https://github.com/tombi-toml/tombi-pre-commit
-    rev: v1.12.0
+    rev: v1.12.1
     hooks:
       - id: tombi-format
         # our files don't need SchemaStore schemas, so skip fetching them
@@ -32,14 +32,14 @@ repos:
         exclude: ^pyproject\.toml$
         groups: [format]
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.7
+    rev: v0.17.8
     hooks:
       - id: ruff-check
         args: [--fix, --exit-non-zero-on-fix]
       - id: ruff-format
         groups: [format]
   - repo: https://github.com/pre-commit/mirrors-clang-format
-    rev: v23.1.5
+    rev: v23.1.8
     hooks:
       - id: clang-format
         args: [--style=file, -i]
