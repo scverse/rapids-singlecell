@@ -16,7 +16,6 @@ import cupyx.scipy.sparse as cpsp
 import dask
 import dask.array as da
 import numpy as np
-import scipy.sparse as sp
 import scverse_misc
 from dask.local import identity
 
@@ -140,46 +139,6 @@ def _rank_dask_batch(rows, template, fmt, options, *, rejected: bool = False):
                     for field in ("scores", "pvals"):
                         stats[field][pos, ~failed] = pair[field][0, ~failed]
         return stats | {k: v for k in ("pts", "pts_rest") if (v := getattr(rg, k)) is not None}
-
-
-def _share_array_data(X, client, *, owned=None):
-    """Send in-memory array literals once. Keep file-backed sources and transforms lazy."""
-    from dask.delayed import Delayed
-    from dask.highlevelgraph import HighLevelGraph, MaterializedLayer
-
-    graph = X.__dask_graph__()
-    sources = {}
-    for name, layer in graph.layers.items():
-        if isinstance(layer, MaterializedLayer):
-            for key, value in layer.items():
-                if (
-                    type(value) is np.ndarray
-                    # from_array copies memmaps into RAM but keeps their subclass.
-                    or (isinstance(value, np.memmap) and value.flags.owndata)
-                    or isinstance(value, cp.ndarray)
-                    or sp.issparse(value)
-                    or cpsp.issparse(value)
-                ):
-                    sources[key] = name
-    if not sources:
-        return X
-
-    # A sliced from_array can still contain all the original NumPy chunks.
-    needed = graph.cull(X.__dask_keys__()).get_all_external_keys()
-    tasks = [Delayed(k, {k: graph.layers[name][k]}) for k, name in sources.items() if k in needed]
-    # Keep Dask's keys and submit through the same stream as releases from an
-    # earlier rank. An out-of-band scatter can race those releases.
-    layers = graph.layers.copy()
-    futures = client.compute(tasks, optimize_graph=False)
-    if owned is not None:
-        owned.extend(futures)
-    for task, future in zip(tasks, futures, strict=True):
-        name = sources[task.key]
-        if layers[name] is graph.layers[name]:
-            layers[name] = copy(layers[name])
-            layers[name].mapping = dict(layers[name])
-        layers[name].mapping[task.key] = future
-    return da.Array(HighLevelGraph(layers, graph.dependencies), X.name, chunks=X.chunks, meta=X._meta, dtype=X.dtype)
 
 
 def _free_worker_memory(client, workers):
@@ -959,9 +918,8 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
         return None
     ckw = {"num_workers": 1} if sched is threaded.get else {}
 
-    # A retained traceback holds the graph alive. Release only futures created
-    # by this rank, preserving any persisted blocks owned by the caller.
-    owned = []
+    # Released explicitly, since a retained traceback keeps the futures alive.
+    templates = []
 
     def make_tmpl():
         tmpl = copy(rg)
@@ -969,7 +927,7 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
         if workers:
             with _quiet_large_graph():
                 tmpl = client.submit(identity, tmpl, pure=False)
-            owned.append(tmpl)
+            templates.append(tmpl)
         return tmpl
 
     def fallback(genes=None):
@@ -1034,8 +992,6 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
                 successes = 0
 
     try:
-        if workers:
-            X = _share_array_data(X, client, owned=owned)
         if use_rec:
             kw = {"host_budget": host_b, "pool_bytes": pool_b, "fallback": fallback}
             record_input = copy(rg)
@@ -1056,7 +1012,7 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
                     cols = slice(start, start + vals.shape[1]) if np.isscalar(start) else start
                     stats[name][:, cols] = vals
     finally:
-        for future in owned:
-            future.release()
+        for tmpl in templates:
+            tmpl.release()
     rg.pts, rg.pts_rest = stats.get("pts"), stats.get("pts_rest")
     return groups, stats["scores"], stats["pvals"], stats["logfoldchanges"]

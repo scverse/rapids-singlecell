@@ -875,25 +875,6 @@ def test_wilcoxon_requires_running_gpu_worker(dist_client, monkeypatch):
         _wd._worker_rank_memory(SimpleNamespace(address="w"))
 
 
-@pytest.mark.parametrize("path", ["packed", "window", "genes"])
-def test_wilcoxon_submits_source_once(dist_client, path):
-    values = np.random.default_rng(42).integers(0, 5, (900, 90)).astype(np.float32)
-    if path == "window":
-        values = values.astype(np.float64)
-    matrix = csc_matrix(values) if path == "genes" else csr_matrix(values)
-    x = rsc.get.X_to_GPU(da.from_array(matrix, chunks=(-1, 15) if path == "genes" else (150, -1)))
-    obs = {"group": pd.Categorical(["a", "b", "c"] * 300)}
-    kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
-    expected = rsc.tl.rank_genes_groups(AnnData(cp.asarray(values), obs=obs), "group", **kw)
-    cfg = {"distributed.admin.large-graph-warning-threshold": "128 KiB", "array.chunk-size": "240 KiB"}
-    for _ in range(2):
-        with dask.config.set(cfg), warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            result = rsc.tl.rank_genes_groups(AnnData(x, obs=obs), "group", **kw)
-        assert sum("Sending large graph" in str(w.message) for w in caught) <= 1
-        _assert_eq(result, expected)
-
-
 @pytest.mark.parametrize("chunks", [(-1, 9), (24, -1)])
 def test_wilcoxon_retry_gpu_allocation(client, monkeypatch, chunks):
     from weakref import ref
@@ -924,21 +905,6 @@ def test_wilcoxon_retry_gpu_allocation(client, monkeypatch, chunks):
     _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(cp.asarray(values), obs=obs), "group", **kw))
 
 
-def test_wilcoxon_shares_memmap_copy(dist_client, tmp_path):
-    from distributed import futures_of
-
-    data = np.memmap(tmp_path / "data.bin", dtype=np.float32, mode="w+", shape=(32, 8))
-    data[:] = np.arange(8)
-    mapped = da.Array({("mapped", 0, 0): data}, "mapped", chunks=((32,), (8,)), dtype=data.dtype)
-    assert _wd._share_array_data(mapped, dist_client) is mapped
-
-    # from_array has already copied the whole mapping into a single literal.
-    x = da.from_array(data, chunks=(8, -1))
-    shared = _wd._share_array_data(x, dist_client)
-    assert len(futures_of(shared)) == 1
-    np.testing.assert_array_equal(shared.compute(), data)
-
-
 def test_wilcoxon_masked_block_locations():
     with Client(
         n_workers=2, threads_per_worker=1, processes=False, memory_limit=None, dashboard_address=None
@@ -948,16 +914,6 @@ def test_wilcoxon_masked_block_locations():
         masked = x[:, np.arange(8) % 2 == 0]
         locations = _wd._block_locations(client, masked, client.nthreads())
         assert locations == {(masked.name, i, j): owners for (_, i, j), owners in client.who_has(x).items()}
-
-
-def test_wilcoxon_shares_only_selected_chunks(dist_client):
-    from distributed import futures_of
-
-    x = da.from_array(np.ones((100, 8), np.float32), chunks=(10, -1))[:10]
-    shared = _wd._share_array_data(x, dist_client)
-    assert len(futures_of(shared)) == 1
-    assert not futures_of(x)
-    np.testing.assert_array_equal(shared.compute(), np.ones(x.shape))
 
 
 def test_wilcoxon_closes_batches_on_assembly_error(dist_client, monkeypatch):
