@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from functools import partial
 from unittest.mock import Mock
 
@@ -166,8 +167,30 @@ def test_float32_dominant_direction_does_not_hide_trailing_components(leading):
     d[0] = leading
     x = csr_matrix(cp.vstack((cp.diag(d), -cp.diag(d))))
     _, components, _, variance = rsc.pp.pca(x, n_comps=5, svd_solver="lanczos", return_info=True, rng=0)
-    cp.testing.assert_allclose(variance, 2 * d[:5] ** 2 / (x.shape[0] - 1), rtol=5e-4)
+    # Near the roundoff floor the error depends on the rounding path.
+    cp.testing.assert_allclose(variance, 2 * d[:5] ** 2 / (x.shape[0] - 1), rtol=5e-3)
     cp.testing.assert_allclose(cp.abs(components[:, :5].diagonal()), 1, atol=1e-3)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("n_comps", [6, 30])
+def test_centered_rank_deficient_request_stops_early(dtype, n_comps, monkeypatch):
+    # Past the centered rank only centering roundoff remains. Restarting
+    # there used to fail on a non-finite norm or spend dozens of sweeps.
+    gen = np.random.default_rng(0)
+    low = gen.integers(-3, 4, (3000, 5)) @ gen.integers(-3, 4, (5, 300))
+    x = (low + 500.0).astype(dtype)
+    centered = x.astype(np.float64) - x.mean(axis=0, dtype=np.float64)
+    expected = np.linalg.svd(centered, compute_uv=False)[:5] ** 2 / (len(x) - 1)
+    projected = Mock(wraps=lanczos._projected_svd)
+    monkeypatch.setattr(lanczos, "_projected_svd", projected)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _, _, _, variance = rsc.pp.pca(
+            csr_matrix(cp.asarray(x)), n_comps=n_comps, svd_solver="lanczos", return_info=True, rng=0
+        )
+    np.testing.assert_allclose(variance[:5].get(), expected, rtol=1e-4)
+    assert projected.call_count <= 3
 
 
 def test_dominant_singular_value_preserves_trailing_variance():

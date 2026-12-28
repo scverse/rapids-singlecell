@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import cupy as cp
 import numpy as np
+import pandas as pd
 import pytest
 import scanpy as sc
 from anndata import AnnData
@@ -1196,6 +1197,15 @@ def test_mask_var_non_boolean_error():
     adata = AnnData(np.array(A_list).astype("float32"))
     with pytest.raises(ValueError, match="boolean"):
         rsc.pp.pca(adata, mask=np.arange(adata.shape[1]))
+
+
+def test_mask_with_missing_values_error():
+    # Coercing to bool would select the genes whose flag is missing.
+    adata = AnnData(np.array(A_list).astype("float32"))
+    flags = [True, None] + [True] * (adata.n_vars - 2)
+    mask = pd.Series(pd.Categorical(flags, categories=[False, True]))
+    with pytest.raises(ValueError, match="boolean"):
+        rsc.pp.pca(adata, mask=mask)
 
 
 @pytest.mark.parametrize("float_dtype", [np.float32, np.float64])

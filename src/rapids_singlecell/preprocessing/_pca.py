@@ -175,9 +175,9 @@ def pca(
             (Tomás et al. 2024). Faster than Lanczos but approximate.
             Does not support Dask arrays.
         `'full'`
-            cuML: Full eigendecomposition of covariance matrix. For dense arrays only.
+            cuML: Full eigendecomposition of covariance matrix. Sparse input runs `'covariance_eigh'` instead.
         `'jacobi'`
-            cuML: Jacobi iterative solver. Faster but less accurate. For dense arrays only.
+            cuML: Jacobi iterative solver. Faster but less accurate. Sparse input runs `'covariance_eigh'` instead.
 
     rng
         Random seed or :class:`~numpy.random.Generator` for initialization.
@@ -380,6 +380,9 @@ def _pca_compute(
         matrix = X._meta if isinstance(X, DaskArray) else X
         if cpissparse(matrix) or issparse(matrix):
             raise ValueError(f"Unknown svd_solver={svd_solver!r} for sparse PCA.")
+        # Uncentered dense Dask input always runs the covariance solver.
+        if isinstance(X, DaskArray) and not zero_center:
+            raise ValueError(f"Unknown svd_solver={svd_solver!r} for Dask PCA.")
 
     if isinstance(X, DaskArray):
         if chunked:
@@ -404,7 +407,11 @@ def _pca_compute(
             mask = mask.compute()
         mask = _check_mask(adata if adata is not None else X, mask, "var")
         if not isinstance(mask, cp.ndarray):
-            mask = np.asarray(mask, dtype=bool)
+            mask = np.asarray(mask)
+            if mask.dtype != bool:
+                # Coercing would turn missing values into selected genes.
+                msg = "Mask array must be boolean."
+                raise ValueError(msg)
         elif not (cpissparse(X) or isinstance(X, cp.ndarray)):
             mask = mask.get()
         if (cpissparse(X) or issparse(X)) and X.format == "coo":

@@ -27,6 +27,12 @@ def test_unknown_sparse_dask_solver():
         rsc.pp.pca(x, svd_solver="lanzcos")
 
 
+def test_unknown_dense_dask_solver_without_centering():
+    x = as_dense_cupy_dask_array(np.eye(6))
+    with pytest.raises(ValueError, match="svd_solver.*lanzcos"):
+        rsc.pp.pca(x, svd_solver="lanzcos", zero_center=False)
+
+
 @pytest.mark.parametrize("use_csc", [True, False], ids=["csc", "dense"])
 def test_pca_dask_gene_chunks_raise(client, use_csc):
     X = (

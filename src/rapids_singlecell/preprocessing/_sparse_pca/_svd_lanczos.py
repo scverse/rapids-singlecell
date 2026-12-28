@@ -445,6 +445,7 @@ def lanczos_svd(
     tie_tol = max(roundoff, min(tol**2, 1e-6))
     largest = 0.0
     probe_floor = 0.0
+    probe_rejections = 0
     n_locked = 0
     last_locked = np.inf
     v_start = rng.standard_normal(n).astype(dtype)
@@ -507,13 +508,18 @@ def lanczos_svd(
             # A dominant direction can zero the recurrence residual even
             # while the last diagonal entry still carries signal. Deflate
             # the resolved pairs and restart at the smaller scale.
-            if null_tail and values[0] > roundoff * largest and alpha > 0.5 * eps * largest:
+            if not exhausted and null_tail and values[0] > roundoff * largest and alpha > 0.5 * eps * largest:
                 n_keep = min(n_keep, int(np.count_nonzero(values > roundoff * largest)))
 
         # A probe can converge to component k+1 despite finding k in
         # the previous sweep. Restart independently if it lost that value.
-        if remaining == 1 and n_keep and not full_basis and values[0] < probe_floor:
+        if remaining == 1 and n_keep and not (full_basis or exhausted) and values[0] < probe_floor:
             n_keep, fresh_start = 0, True
+            # A floor taken from centering noise rejects every later probe.
+            # Allow one more independent start, then trust the probe.
+            probe_rejections += 1
+            if probe_rejections > 1:
+                probe_floor = 0.0
         cutoff = values[0] * (1 - tie_tol)
         # Grow an inconclusive final probe gradually on clustered spectra.
         sweep_size = min(ncv, 2 * steps) if n_locked and remaining == 1 else ncv
@@ -524,6 +530,7 @@ def lanczos_svd(
             # The k-th Ritz value is a lower bound up to roundoff. Keep
             # just the scalar so the check needs no extra basis vectors.
             probe_floor = values[-1] * (1 - tie_tol) - roundoff * largest
+            probe_rejections = 0
             n_keep, fresh_start = remaining - 1, True
             if sweep + 1 < max_iter:
                 sweep_size = min(ncv, probe_size)
