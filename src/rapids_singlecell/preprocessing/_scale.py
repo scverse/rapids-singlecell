@@ -226,26 +226,34 @@ def _scale_dispatch(X, *, mask_obs, zero_center, inplace, max_value):
         raise TypeError(f"Unsupported array type for scaling: {type(X)}")
 
 
-def _scale_array(X, *, mask_obs=None, zero_center=True, inplace=True, max_value=None):
+def _scale_array(
+    X,
+    *,
+    mask_obs=None,
+    zero_center=True,
+    inplace=True,
+    max_value=None,
+    mean=None,
+    std=None,
+):
     if not inplace:
         X = X.copy()
-    if mask_obs is None:
-        mean, var = _get_mean_var(X)
-        mask_array = cp.ones(X.shape[0], dtype=cp.int32)
-
-    else:
-        mean, var = _get_mean_var(X[mask_obs, :])
-        mask_array = cp.array(mask_obs).astype(cp.int32)
+    if mean is None or std is None:
+        if mask_obs is None:
+            mean, var = _get_mean_var(X)
+        else:
+            mean, var = _get_mean_var(X[mask_obs, :])
+        std = cp.sqrt(var)
+        std[std == 0] = 1
+    mask_array = None if mask_obs is None else cp.asarray(mask_obs, dtype=cp.int32)
     X = cp.ascontiguousarray(X)
 
-    std = cp.sqrt(var)
-    std[std == 0] = 1
     max_value = _get_max_value(max_value, X.dtype)
-    mean = mean.astype(X.dtype)
-    std = std.astype(X.dtype)
-    if zero_center:
-        from rapids_singlecell._cuda import _scale_cuda as _sc
+    mean = mean.astype(X.dtype, copy=False)
+    std = std.astype(X.dtype, copy=False)
+    from rapids_singlecell._cuda import _scale_cuda as _sc
 
+    if zero_center:
         _sc.dense_scale_center_diff(
             X,
             mean,
@@ -257,8 +265,6 @@ def _scale_array(X, *, mask_obs=None, zero_center=True, inplace=True, max_value=
             stream=cp.cuda.get_current_stream().ptr,
         )
     else:
-        from rapids_singlecell._cuda import _scale_cuda as _sc
-
         _sc.dense_scale_diff(
             X,
             std,
@@ -272,17 +278,52 @@ def _scale_array(X, *, mask_obs=None, zero_center=True, inplace=True, max_value=
     return X, mean, std
 
 
+def _scale_sparse_zero_center(X, *, mask_obs=None, max_value=None):
+    """Compute mean/var on sparse X before densifying, fusing fill+scatter when possible."""
+    if mask_obs is None:
+        mean, var = _get_mean_var(X)
+    else:
+        mean, var = _get_mean_var(X[mask_obs, :])
+    std = cp.sqrt(var)
+    std[std == 0] = 1
+    mean = cp.ascontiguousarray(mean, dtype=X.dtype)
+    std = cp.ascontiguousarray(std, dtype=X.dtype)
+    max_val = _get_max_value(max_value, X.dtype)
+
+    if mask_obs is None and X.has_canonical_format:
+        from rapids_singlecell._cuda import _scale_cuda as _sc
+
+        out = cp.empty(X.shape, dtype=X.dtype, order="C")
+        _sc.sparse_scale_center_dense(
+            X.indptr,
+            X.indices,
+            X.data,
+            mean,
+            std,
+            out,
+            clipper=float(max_val),
+            nrows=int(X.shape[0]),
+            ncols=int(X.shape[1]),
+            is_csr=sparse.isspmatrix_csr(X),
+            stream=cp.cuda.get_current_stream().ptr,
+        )
+        return out, mean, std
+
+    dense = _sparse_to_dense(X, order="C")
+    return _scale_array(
+        dense,
+        mask_obs=mask_obs,
+        zero_center=True,
+        inplace=True,
+        max_value=max_value,
+        mean=mean,
+        std=std,
+    )
+
+
 def _scale_sparse_csc(X, *, mask_obs=None, zero_center=True, inplace=True, max_value=None):
     if zero_center:
-        X = _sparse_to_dense(X, order="C")
-        # inplace is True because we copied with `toarray`
-        return _scale_array(
-            X,
-            mask_obs=mask_obs,
-            zero_center=zero_center,
-            inplace=True,
-            max_value=max_value,
-        )
+        return _scale_sparse_zero_center(X, mask_obs=mask_obs, max_value=max_value)
     elif mask_obs is not None:
         X = X.tocsr()
         return _scale_sparse_csr(
@@ -299,48 +340,39 @@ def _scale_sparse_csc(X, *, mask_obs=None, zero_center=True, inplace=True, max_v
         mean, var = _get_mean_var(X)
         std = cp.sqrt(var)
         std[std == 0] = 1
-        std = std.astype(X.dtype)
+        max_val = _get_max_value(max_value, X.dtype)
+        std = std.astype(X.dtype, copy=False)
         from rapids_singlecell._cuda import _scale_cuda as _sc
 
         _sc.csc_scale_diff(
             X.indptr,
             X.data,
             std,
+            clipper=float(max_val),
             ncols=X.shape[1],
             stream=cp.cuda.get_current_stream().ptr,
         )
-        if max_value is not None:
-            X.data = cp.clip(X.data, a_min=None, a_max=max_value)
 
         return X, mean, std
 
 
 def _scale_sparse_csr(X, *, mask_obs=None, zero_center=True, inplace=True, max_value=None):
     if zero_center:
-        X = _sparse_to_dense(X, order="C")
-        # inplace is True because we copied with `toarray`
-        return _scale_array(
-            X,
-            mask_obs=mask_obs,
-            zero_center=zero_center,
-            inplace=True,
-            max_value=max_value,
-        )
+        return _scale_sparse_zero_center(X, mask_obs=mask_obs, max_value=max_value)
     else:
         if not inplace:
             X = X.copy()
         if mask_obs is None:
             mean, var = _get_mean_var(X)
-            mask_array = cp.ones(X.shape[0], dtype=cp.int32)
-
+            mask_array = None
         else:
             mean, var = _get_mean_var(X[mask_obs, :])
-            mask_array = cp.array(mask_obs).astype(cp.int32)
+            mask_array = cp.asarray(mask_obs, dtype=cp.int32)
         std = cp.sqrt(var)
         std[std == 0] = 1
 
         max_value = _get_max_value(max_value, X.dtype)
-        std = std.astype(X.dtype)
+        std = std.astype(X.dtype, copy=False)
         from rapids_singlecell._cuda import _scale_cuda as _sc
 
         _sc.csr_scale_diff(
@@ -387,15 +419,30 @@ def _scale_block(block, mask, mean, std, *, zero_center, masked, max_value):
     from rapids_singlecell._cuda import _scale_cuda as _sc
 
     stream = cp.cuda.get_current_stream().ptr
+    mask_arg = mask if masked else None
     if zero_center and sparse.issparse(block):
+        if not masked and block.has_canonical_format:
+            out = cp.empty(block.shape, dtype=block.dtype, order="C")
+            _sc.sparse_scale_center_dense(
+                block.indptr,
+                block.indices,
+                block.data,
+                mean,
+                std,
+                out,
+                clipper=max_value,
+                nrows=int(block.shape[0]),
+                ncols=int(block.shape[1]),
+                is_csr=sparse.isspmatrix_csr(block),
+                stream=stream,
+            )
+            return out
         block = _sparse_to_dense(block, order="C")
     elif sparse.isspmatrix_csc(block):
         result = block.copy()
         if result.nnz == 0:
             return result
-        _sc.csc_scale_diff(result.indptr, result.data, std, ncols=result.shape[1], stream=stream)
-        if max_value != np.inf:
-            cp.minimum(result.data, max_value, out=result.data)
+        _sc.csc_scale_diff(result.indptr, result.data, std, clipper=max_value, ncols=result.shape[1], stream=stream)
         if masked:
             cp.copyto(result.data, block.data, where=mask[result.indices] == 0)
         return result
@@ -406,7 +453,7 @@ def _scale_block(block, mask, mean, std, *, zero_center, masked, max_value):
             result.indices,
             result.data,
             std,
-            mask,
+            mask_arg,
             clipper=max_value,
             nrows=result.shape[0],
             stream=stream,
@@ -417,7 +464,7 @@ def _scale_block(block, mask, mean, std, *, zero_center, masked, max_value):
 
     kernel = _sc.dense_scale_center_diff if zero_center else _sc.dense_scale_diff
     params = (mean, std) if zero_center else (std,)
-    kernel(block, *params, mask, clipper=max_value, nrows=block.shape[0], ncols=block.shape[1], stream=stream)
+    kernel(block, *params, mask_arg, clipper=max_value, nrows=block.shape[0], ncols=block.shape[1], stream=stream)
     return block
 
 

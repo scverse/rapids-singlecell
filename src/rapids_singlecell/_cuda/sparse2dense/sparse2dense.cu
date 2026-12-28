@@ -5,45 +5,50 @@
 
 using namespace nb::literals;
 
-// Fully templated kernel launch - no runtime branches
-template <typename T, typename IdxT, bool C_ORDER>
+template <typename T, typename IdxT, bool C_ORDER, bool CANONICAL>
 static inline void launch_sparse2dense(const IdxT* indptr, const IdxT* index,
                                        const T* data, T* out, long long major,
-                                       long long minor, long long max_nnz,
+                                       long long minor, long long nnz,
                                        cudaStream_t stream) {
-    if (max_nnz == 0 || major == 0) return;  // nothing to scatter
+    if (nnz <= 0 || major <= 0 || minor <= 0) return;
 
-    constexpr int BLOCK_DIM = 32;
-    dim3 block(BLOCK_DIM, BLOCK_DIM);
-    unsigned grid_x = (unsigned)((major + BLOCK_DIM - 1) / BLOCK_DIM);
-    // Cap grid Y via shared helper (y-axis has lower limit than x);
-    // the kernel grid-strides internally to cover any remaining work.
-    unsigned grid_y = strided_grid_y(max_nnz, BLOCK_DIM);
-    dim3 grid(grid_x, grid_y);
-    sparse2dense_kernel<T, IdxT, C_ORDER>
-        <<<grid, block, 0, stream>>>(indptr, index, data, out, major, minor);
+    using namespace sparse2dense_detail;
+    unsigned int grid = strided_grid(nnz, TILE_NNZ);
+    sparse2dense_kernel<T, IdxT, C_ORDER, CANONICAL>
+        <<<grid, BLOCK_THREADS, 0, stream>>>(indptr, index, data, out, major,
+                                             minor);
     CUDA_CHECK_LAST_ERROR(sparse2dense_kernel);
 }
 
-// Runtime dispatch wrapper - c_switch depends on both sparse format and output
-// order
+template <typename T, typename IdxT, bool C_ORDER>
+static inline void dispatch_canonical(const IdxT* indptr, const IdxT* index,
+                                      const T* data, T* out, long long major,
+                                      long long minor, long long nnz,
+                                      bool canonical, cudaStream_t stream) {
+    if (canonical) {
+        launch_sparse2dense<T, IdxT, C_ORDER, true>(indptr, index, data, out,
+                                                    major, minor, nnz, stream);
+    } else {
+        launch_sparse2dense<T, IdxT, C_ORDER, false>(indptr, index, data, out,
+                                                     major, minor, nnz, stream);
+    }
+}
+
 template <typename T, typename IdxT>
 static inline void dispatch_sparse2dense(const IdxT* indptr, const IdxT* index,
                                          const T* data, T* out, long long major,
                                          long long minor, bool c_switch,
-                                         long long max_nnz,
+                                         long long nnz, bool canonical,
                                          cudaStream_t stream) {
     if (c_switch) {
-        launch_sparse2dense<T, IdxT, true>(indptr, index, data, out, major,
-                                           minor, max_nnz, stream);
+        dispatch_canonical<T, IdxT, true>(indptr, index, data, out, major,
+                                          minor, nnz, canonical, stream);
     } else {
-        launch_sparse2dense<T, IdxT, false>(indptr, index, data, out, major,
-                                            minor, max_nnz, stream);
+        dispatch_canonical<T, IdxT, false>(indptr, index, data, out, major,
+                                           minor, nnz, canonical, stream);
     }
 }
 
-// Helper to define sparse2dense for a given dtype, index type and output
-// contiguity
 template <typename T, typename IdxT, typename OutContig, typename Device>
 void def_sparse2dense(nb::module_& m) {
     m.def(
@@ -52,14 +57,17 @@ void def_sparse2dense(nb::module_& m) {
            gpu_array_contig<const IdxT, Device, nb::c_contig> index,
            gpu_array_contig<const T, Device, nb::c_contig> data,
            gpu_array_contig<T, Device, OutContig> out, long long major,
-           long long minor, bool c_switch, long long max_nnz,
+           long long minor, bool c_switch, long long max_nnz, bool canonical,
            std::uintptr_t stream) {
+            if (max_nnz == 0) return;
+            const long long nnz = static_cast<long long>(data.shape(0));
             dispatch_sparse2dense<T, IdxT>(
                 indptr.data(), index.data(), data.data(), out.data(), major,
-                minor, c_switch, max_nnz, (cudaStream_t)stream);
+                minor, c_switch, nnz, canonical, (cudaStream_t)stream);
         },
         "indptr"_a, "index"_a, "data"_a, nb::kw_only(), "out"_a, "major"_a,
-        "minor"_a, "c_switch"_a, "max_nnz"_a, "stream"_a = 0);
+        "minor"_a, "c_switch"_a, "max_nnz"_a = -1, "canonical"_a = false,
+        "stream"_a = 0);
 }
 
 template <typename Device>

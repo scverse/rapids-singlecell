@@ -293,3 +293,25 @@ def test_normalize_total_max_fraction_validation():
 
     with pytest.raises(ValueError, match="`max_fraction` must be between 0 and 1"):
         rsc.pp.normalize_total(cudata, exclude_highly_expressed=True, max_fraction=-0.1)
+
+
+@pytest.mark.parametrize("sparse_format", ["csr", "csc"])
+def test_normalize_pearson_residuals_non_canonical_sparse(sparse_format):
+    from cupyx.scipy import sparse as cupy_sparse
+
+    rng = np.random.default_rng(11)
+    rows = rng.integers(0, 40, size=200)
+    cols = rng.integers(0, 16, size=200)
+    vals = rng.integers(1, 6, size=200).astype(np.float32)
+    rows = np.concatenate([rows, rows[:20]])
+    cols = np.concatenate([cols, cols[:20]])
+    vals = np.concatenate([vals, vals[:20]])
+
+    X_coo = cupy_sparse.coo_matrix((cp.asarray(vals), (cp.asarray(rows), cp.asarray(cols))), shape=(40, 16))
+    X_sp = X_coo.tocsr() if sparse_format == "csr" else X_coo.tocsc()
+    X_sp.has_canonical_format = False
+    X_dense = X_sp.toarray()
+
+    res_sp = rsc.pp.normalize_pearson_residuals(AnnData(X_sp), out=True)
+    res_dn = rsc.pp.normalize_pearson_residuals(AnnData(X_dense), out=True)
+    cp.testing.assert_allclose(res_sp, res_dn, rtol=1e-4, atol=1e-4)

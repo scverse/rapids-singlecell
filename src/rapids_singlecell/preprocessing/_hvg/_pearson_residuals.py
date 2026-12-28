@@ -60,19 +60,21 @@ def _highly_variable_pearson_residuals(
     else:
         batch_info = adata.obs[batch_key].values
 
-    n_batches = len(np.unique(batch_info))
+    unique_batches = np.unique(batch_info)
+    n_batches = len(unique_batches)
     residual_gene_vars = []
     dtype = X.dtype
 
-    for b in np.unique(batch_info):
-        if issparse(X):
+    for b in unique_batches:
+        if n_batches == 1:
+            if issparse(X):
+                X_batch = X if X.format == "csc" else X.tocsc()
+            else:
+                X_batch = X
+        elif issparse(X):
             X_batch = X[batch_info == b].tocsc()
-            nnz_per_gene = cp.diff(X_batch.indptr).ravel()
         else:
-            X_batch = cp.array(X[batch_info == b], dtype=dtype)
-            nnz_per_gene = cp.sum(X_batch != 0, axis=0).ravel()
-        nonzero_genes = cp.array(nnz_per_gene >= 1)
-        X_batch = X_batch[:, nonzero_genes]
+            X_batch = cp.asarray(X[batch_info == b], dtype=dtype)
         if clip is None:
             n = X_batch.shape[0]
             clip_batch = cp.sqrt(n, dtype=dtype)
@@ -89,6 +91,9 @@ def _highly_variable_pearson_residuals(
         stream = cp.cuda.get_current_stream().ptr
 
         if issparse(X_batch):
+            if not X_batch.has_canonical_format:
+                X_batch = X_batch.copy()
+                X_batch.sum_duplicates()
             # Compute sums using custom kernel (single pass, no CSC->CSR conversion)
             sums_genes = cp.zeros(n_genes, dtype=dtype)
             sums_cells = cp.zeros(n_cells, dtype=dtype)
@@ -102,54 +107,50 @@ def _highly_variable_pearson_residuals(
                 stream=stream,
             )
             sum_total = float(sums_genes.sum())
-            inv_sum_total = 1.0 / sum_total
-
-            _pr_cuda.csc_hvg_res(
-                X_batch.indptr,
-                X_batch.indices,
-                X_batch.data,
-                sums_genes=sums_genes,
-                sums_cells=sums_cells,
-                residuals=residual_gene_var,
-                inv_sum_total=inv_sum_total,
-                clip=clip_val,
-                inv_theta=inv_theta,
-                n_genes=n_genes,
-                n_cells=n_cells,
-                stream=stream,
-            )
+            if sum_total > 0.0:
+                inv_sum_total = 1.0 / sum_total
+                _pr_cuda.csc_hvg_res(
+                    X_batch.indptr,
+                    X_batch.indices,
+                    X_batch.data,
+                    sums_genes=sums_genes,
+                    sums_cells=sums_cells,
+                    residuals=residual_gene_var,
+                    inv_sum_total=inv_sum_total,
+                    clip=clip_val,
+                    inv_theta=inv_theta,
+                    n_genes=n_genes,
+                    n_cells=n_cells,
+                    stream=stream,
+                )
         else:
             sums_genes = cp.sum(X_batch, axis=0, dtype=dtype).ravel()
             sums_cells = cp.sum(X_batch, axis=1, dtype=dtype).ravel()
             sum_total = float(sums_genes.sum())
-            inv_sum_total = 1.0 / sum_total
+            if sum_total > 0.0:
+                inv_sum_total = 1.0 / sum_total
+                _pr_cuda.dense_hvg_res(
+                    cp.asfortranarray(X_batch),
+                    sums_genes=sums_genes,
+                    sums_cells=sums_cells,
+                    residuals=residual_gene_var,
+                    inv_sum_total=inv_sum_total,
+                    clip=clip_val,
+                    inv_theta=inv_theta,
+                    n_genes=n_genes,
+                    n_cells=n_cells,
+                    stream=stream,
+                )
 
-            _pr_cuda.dense_hvg_res(
-                cp.asfortranarray(X_batch),
-                sums_genes=sums_genes,
-                sums_cells=sums_cells,
-                residuals=residual_gene_var,
-                inv_sum_total=inv_sum_total,
-                clip=clip_val,
-                inv_theta=inv_theta,
-                n_genes=n_genes,
-                n_cells=n_cells,
-                stream=stream,
-            )
+        residual_gene_vars.append(residual_gene_var.astype(cp.float64, copy=False).reshape(1, -1))
 
-        unmasked_residual_gene_var = cp.zeros(len(nonzero_genes))
-        unmasked_residual_gene_var[nonzero_genes] = residual_gene_var
-        residual_gene_vars.append(unmasked_residual_gene_var.reshape(1, -1))
-
-    residual_gene_vars = cp.concatenate(residual_gene_vars, axis=0)
+    residual_gene_vars_np = cp.concatenate(residual_gene_vars, axis=0).get()
     # Get rank per gene within each batch
     # argsort twice gives ranks, small rank means most variable
-    ranks_residual_var = cp.argsort(cp.argsort(-residual_gene_vars, axis=1), axis=1)
-    ranks_residual_var = ranks_residual_var.astype(X.dtype)
+    ranks_residual_var = np.argsort(np.argsort(-residual_gene_vars_np, axis=1), axis=1).astype(np.float64)
     # count in how many batches a genes was among the n_top_genes
-    highly_variable_nbatches = cp.sum((ranks_residual_var < n_top_genes).astype(int), axis=0).get()
+    highly_variable_nbatches = np.sum((ranks_residual_var < n_top_genes).astype(np.int64), axis=0)
     ranks_residual_var[ranks_residual_var >= n_top_genes] = np.nan
-    ranks_residual_var = ranks_residual_var.get()
     ranks_masked_array = np.ma.masked_invalid(ranks_residual_var)
     # Median rank across batches, ignoring batches in which gene was not selected
     medianrank_residual_var = np.ma.median(ranks_masked_array, axis=0).filled(np.nan)
@@ -159,9 +160,9 @@ def _highly_variable_pearson_residuals(
         {
             "means": means,
             "variances": variances,
-            "residual_variances": cp.mean(residual_gene_vars, axis=0).get(),
+            "residual_variances": np.mean(residual_gene_vars_np, axis=0),
             "highly_variable_rank": medianrank_residual_var,
-            "highly_variable_nbatches": highly_variable_nbatches.astype(np.int64),
+            "highly_variable_nbatches": highly_variable_nbatches,
             "highly_variable_intersection": highly_variable_nbatches == n_batches,
         }
     )

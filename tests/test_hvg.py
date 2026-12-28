@@ -525,3 +525,19 @@ def test_hvg_proxy_reuses_obs_names(monkeypatch):
         warnings.filterwarnings("error", "Observation names are not unique")
         rsc.pp.highly_variable_genes(adata)
     assert seen[0].equals(names)
+
+
+def test_hvg_pearson_residuals_csc_zero_first_cell_inf_clip():
+    rng = np.random.default_rng(0)
+    X_np = rng.poisson(2.0, size=(64, 16)).astype(np.float32)
+    X_np[0, :] = 0.0  # first cell has zero total counts
+    ad_csc = AnnData(cpx.scipy.sparse.csc_matrix(cp.asarray(X_np)))
+    ad_csr = AnnData(cpx.scipy.sparse.csr_matrix(cp.asarray(X_np)))
+    df_csc = rsc.pp.highly_variable_genes(ad_csc, flavor="pearson_residuals", n_top_genes=5, clip=np.inf, out=True)
+    df_csr = rsc.pp.highly_variable_genes(ad_csr, flavor="pearson_residuals", n_top_genes=5, clip=np.inf, out=True)
+    np.testing.assert_allclose(
+        df_csc["residual_variances"].to_numpy(),
+        df_csr["residual_variances"].to_numpy(),
+        rtol=1e-5,
+        atol=1e-5,
+    )

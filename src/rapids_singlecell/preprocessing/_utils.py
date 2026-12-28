@@ -32,7 +32,6 @@ def _sparse_to_dense(X: spmatrix, order: Literal["C", "F"] | None = None) -> cp.
     dense = cp.zeros(X.shape, order=order, dtype=X.dtype)
     if X.nnz == 0:
         return dense
-    max_nnz = int(cp.diff(X.indptr).max())
     _s2d.sparse2dense(
         X.indptr,
         X.indices,
@@ -41,7 +40,7 @@ def _sparse_to_dense(X: spmatrix, order: Literal["C", "F"] | None = None) -> cp.
         major=major,
         minor=minor,
         c_switch=switcher,
-        max_nnz=max_nnz,
+        canonical=bool(X.has_canonical_format),
         stream=cp.cuda.get_current_stream().ptr,
     )
     return dense
