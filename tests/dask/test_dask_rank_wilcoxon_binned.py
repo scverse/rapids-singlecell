@@ -274,7 +274,8 @@ def test_wilcoxon_binned_csc(client, reference, monkeypatch):
 
 
 @pytest.mark.parametrize("storage", ["csr", "csc", "mixed", "merged"])
-def test_wilcoxon_binned_dask_negative_sparse_raises(client, storage):
+@pytest.mark.parametrize("groups", ["all", []], ids=["all", "empty"])
+def test_wilcoxon_binned_dask_negative_sparse_raises(client, storage, groups):
     """Dask sparse input with a stored negative is refused."""
     rng = np.random.default_rng(0)
     X = np.abs(rng.standard_normal((60, 8))).astype(np.float32)
@@ -296,10 +297,34 @@ def test_wilcoxon_binned_dask_negative_sparse_raises(client, storage):
         rsc.tl.rank_genes_groups(
             adata,
             groupby="g",
+            groups=groups,
             method="wilcoxon_binned",
             bin_range="auto",
             use=A.X,
         )
+
+
+@pytest.mark.parametrize("storage", ["dense", "csr", "empty-mask"])
+def test_wilcoxon_binned_empty_groups(client, storage):
+    values = np.ones((60, 3), dtype=np.float32)
+    values[-1, -1] = -1
+    mask = np.ones(3, dtype=bool)
+    if storage == "dense":
+        x = as_dense_cupy_dask_array(values)
+    else:
+        x = as_sparse_cupy_dask_array(sp.csr_matrix(values))
+        mask[:] = [True, True, False] if storage == "csr" else False
+    x, reads = count_block_reads(x)
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 30)})
+    result = rsc.tl.rank_genes_groups(
+        adata, "group", groups=[], method="wilcoxon_binned", mask=mask, pts=True, out=True, use=A.X
+    )
+    assert set(result) == {"params", "pts", "pts_rest"}
+    assert result["pts"].shape == result["pts_rest"].shape == (mask.sum(), 0)
+    if storage == "empty-mask":
+        assert not reads
+    elif storage == "csr":
+        assert len(reads) == x.npartitions
 
 
 @pytest.mark.parametrize("storage", ["csr", "csc"])

@@ -398,6 +398,17 @@ def wilcoxon_binned(
     return group_results(all_z, all_p)
 
 
+def _validate_empty_groups(X: DaskArray) -> None:
+    # No histogram tasks will run to check sparse blocks hidden by dense metadata.
+    def negative(block):
+        with _data_device(block):
+            return np.array([[_sparse_has_negative(block)]])
+
+    flags = X.map_blocks(negative, chunks=(1, 1), meta=np.empty((0, 0), dtype=bool))
+    if flags.any().compute():
+        raise ValueError(_NEGATIVE_DASK)
+
+
 def _check_sparse_block(block, codes, n_hist_groups):
     # Mixed CSR/CSC arrays may have dense metadata and skip the initial
     # sign check. Omitted groups are excluded for a named reference.

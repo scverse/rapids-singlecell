@@ -344,6 +344,10 @@ class _RankGenes:
             )
             test_results = []
         elif empty:
+            if method == "wilcoxon_binned" and n_genes and isinstance(self.X, DaskArray):
+                from ._wilcoxon_binned import _validate_empty_groups
+
+                _validate_empty_groups(self.X)
             # Host t-tests and binned Wilcoxon normally validate devices
             # when they start streaming. No stream is needed here.
             if isinstance(self.X, np.ndarray) or sp.issparse(self.X):
