@@ -9,11 +9,11 @@ from anndata import AnnData
 from cupyx.scipy import sparse as cp_sparse
 
 from rapids_singlecell._utils import _create_category_index_mapping
-from rapids_singlecell.get import X_to_GPU, aggregate
+from rapids_singlecell.get import aggregate
 from rapids_singlecell.preprocessing._utils import _get_mean_var
 from rapids_singlecell.squidpy_gpu._utils import _assert_categorical_obs
 
-from ._base_metric import BaseMetric
+from ._base_metric import BaseMetric, _as_gpu_data, _subset_data
 from ._utils._pseudobulk import (
     paired_abs_mean,
     paired_squared,
@@ -24,28 +24,7 @@ from ._utils._pseudobulk import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from scipy.sparse import csc_matrix as csc_matrix_cpu
-    from scipy.sparse import csr_matrix as csr_matrix_cpu
-
-    type _MatrixLike = (
-        np.ndarray | cp.ndarray | csr_matrix_cpu | csc_matrix_cpu | cp_sparse.csr_matrix | cp_sparse.csc_matrix
-    )
-    type _GPUMatrixLike = cp.ndarray | cp_sparse.csr_matrix | cp_sparse.csc_matrix
-
-
-def _as_gpu_data(data: pd.DataFrame | _MatrixLike) -> _GPUMatrixLike:
-    """Unwrap pandas DataFrames before delegating to :func:`X_to_GPU`."""
-    if isinstance(data, pd.DataFrame):
-        data = data.to_numpy()
-    return X_to_GPU(data)
-
-
-def _subset_data(data, mask: np.ndarray):
-    if isinstance(data, pd.DataFrame):
-        return data.iloc[mask]
-    if isinstance(data, cp.ndarray) or cp_sparse.issparse(data):
-        return data[cp.asarray(mask)]
-    return data[mask]
+    from ._base_metric import _GPUMatrixLike
 
 
 def _check_n_bootstrap(n_bootstrap: int) -> None:
