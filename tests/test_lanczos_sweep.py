@@ -159,14 +159,17 @@ def test_constant_column_does_not_hide_trailing_components():
     np.testing.assert_allclose(variance.get(), 2 * d[:4] ** 2 / (len(x) - 1), rtol=1e-4)
 
 
-@pytest.mark.parametrize("leading", [1e6, 6e6])
-def test_float32_dominant_direction_does_not_hide_trailing_components(leading):
+@pytest.mark.parametrize(("leading", "offset"), [(1e6, 0), (6e6, 0), (8e6, 0), (3e6, 6e5)])
+def test_float32_dominant_direction_does_not_hide_trailing_components(leading, offset):
     # The smaller directions are close to the roundoff floor. At the
     # larger scale the recurrence residual can round to zero as well.
     d = cp.linspace(1, 0.01, 256, dtype=cp.float32)
     d[0] = leading
-    x = csr_matrix(cp.vstack((cp.diag(d), -cp.diag(d))))
-    _, components, _, variance = rsc.pp.pca(x, n_comps=5, svd_solver="lanczos", return_info=True, rng=0)
+    # A shift along the dominant direction must not hide smaller pairs
+    # once that direction has been removed.
+    x = cp.vstack((cp.diag(d), -cp.diag(d)))
+    x[:, 0] += offset
+    _, components, _, variance = rsc.pp.pca(csr_matrix(x), n_comps=5, svd_solver="lanczos", return_info=True, rng=0)
     # Near the roundoff floor the error depends on the rounding path.
     cp.testing.assert_allclose(variance, 2 * d[:5] ** 2 / (x.shape[0] - 1), rtol=5e-3)
     cp.testing.assert_allclose(cp.abs(components[:, :5].diagonal()), 1, atol=1e-3)
@@ -222,6 +225,21 @@ def test_lanczos_rejects_nonfinite_products(value, monkeypatch):
     with pytest.raises(ValueError, match="non-finite"):
         rsc.pp.pca(csr_matrix(x), n_comps=3, svd_solver="lanczos", rng=0)
     assert sweep.call_count == 1
+
+
+def test_repeated_probes_missing_last_direction():
+    # Rotate four features so the next three independent starts are
+    # orthogonal to PC5. They converge to PC6 despite an earlier, better pair.
+    n = 128
+    rng = cp.random.default_rng(lanczos._seed_from_rng(0))
+    starts = cp.stack([rng.standard_normal(n) for _ in range(4)])
+    rotation, _ = np.linalg.qr(starts[1:, 4:8].get().T, mode="complete")
+    spectrum = np.r_[4, 3.8, 3.6, 3.4, 1, 0.98, np.linspace(0.95, 0.01, n - 6)]
+    x = np.diag(spectrum)
+    x[4:8, 4:8] = spectrum[4:8, None] * rotation[:, [3, 0, 1, 2]].T
+    _, s, vt = lanczos.lanczos_svd(csr_matrix(cp.asarray(x)), k=5, rng=0)
+    np.testing.assert_allclose(s.get(), spectrum[:5], rtol=2e-6)
+    assert abs(vt[-1, 4:8].get() @ rotation[:, -1]) > 0.999
 
 
 def test_probe_cannot_replace_kth_value_with_smaller_pair(large_lanczos, monkeypatch):

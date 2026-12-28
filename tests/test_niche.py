@@ -144,6 +144,46 @@ def test_nhood_constant_profile_columns(groups):
     np.testing.assert_array_equal(labels == labels.iloc[0], np.arange(len(groups)) < 7)
 
 
+@pytest.mark.parametrize("abs_nhood", [False, True])
+def test_nhood_identical_unscaled_profiles(abs_nhood):
+    n = 31
+    a = AnnData(np.ones((n, 1), dtype="f"))
+    a.obs[GROUPS] = pd.Categorical(np.arange(n) % 3)
+    a.obsp[SPATIAL_CONNECTIVITIES_KEY] = sparse.csr_matrix(np.ones((n, n), dtype="f"))
+    calculate_niche_neighborhood(
+        a, groups=GROUPS, n_neighbors=3, scale=False, abs_nhood=abs_nhood, resolutions=[0.5, 2.5]
+    )
+    for res in [0.5, 2.5]:
+        assert (a.obs[f"nhood_niche_res={res}"] == "0").all()
+
+
+@pytest.mark.parametrize("as_sparse", [False, True])
+@pytest.mark.parametrize("graph_kind", ["proportional", "explicit_zero", "weighted"])
+def test_utag_equivalent_neighborhoods(as_sparse, graph_kind):
+    n = 31
+    x = np.random.default_rng(42).poisson(1.0, (n, 24)).astype("f")
+    a = AnnData(sparse.csr_matrix(x) if as_sparse else x)
+    weights = np.ones((n, n), dtype="f")
+    if graph_kind == "explicit_zero":
+        weights[:, ::2] = 0
+        weights[0, 0] = 1  # Reserve a slot for a single explicit zero.
+    else:
+        weights *= np.arange(1, n + 1)[:, None]
+        if graph_kind == "weighted":
+            weights *= np.arange(1, n + 1)
+    graph = sparse.csr_matrix(weights)
+    if graph_kind == "explicit_zero":
+        graph.data[0] = 0
+    a.obsp[SPATIAL_CONNECTIVITIES_KEY] = graph
+    calculate_niche_utag(a, n_neighbors=3, resolutions=[0.5, 2.0])
+    for res in [0.5, 2.0]:
+        assert (a.obs[f"utag_niche_res={res}"] == "0").all()
+
+    # A small weight change inside the matrix breaks proportionality.
+    graph[3, 1] += 1e-4
+    assert cp.any(_utag_embedding(a, key=SPATIAL_CONNECTIVITIES_KEY))
+
+
 @pytest.mark.parametrize("as_sparse", [False, True])
 def test_utag_identical_expression(as_sparse):
     # Different neighborhoods give the same weighted mean, even at the

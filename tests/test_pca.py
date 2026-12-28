@@ -556,6 +556,11 @@ def test_unknown_sparse_solver(matrix):
         rsc.pp.pca(matrix(sparse.eye(6, format="csr")), n_comps=2, svd_solver="lanzcos")
 
 
+def test_sparse_pca_requires_compressed_input():
+    with pytest.raises(TypeError, match="CSR or CSC"):
+        rsc.pp.pca(sparse.eye(6, format="dia"), n_comps=2)
+
+
 def test_wide_sparse_solver_dispatch():
     x = sparse.csr_matrix((4, 8_001), dtype=np.float32)
     scores = np.empty((x.shape[0], 1), dtype=x.dtype)
@@ -714,19 +719,6 @@ def test_sparse_solver_reproducibility(svd_solver, zero_center, dtype):
     np.testing.assert_allclose(variance_ratio, variance / total_variance, rtol=tol)
 
 
-@pytest.mark.parametrize("device", [False, True])
-@pytest.mark.parametrize("svd_solver", ["lanczos", "randomized"])
-def test_masked_coo_pca(device, svd_solver):
-    # Summing the duplicate at (2, 3) in float32 loses the 3 between the large values.
-    values = np.array([2**30, 7, 2, 3, 4, -(2**30)], dtype=np.float32)
-    x = sparse.coo_matrix((values, ([2, 0, 1, 2, 3, 2], [3, 0, 1, 3, 1, 3])), shape=(4, 5))
-    mask = np.array([False, True, False, True, False])
-    kwargs = {"n_comps": 2, "svd_solver": svd_solver, "rng": 42}
-    expected = rsc.pp.pca(x.astype(np.float64).tocsr()[:, mask].astype(np.float32), **kwargs)
-    actual = rsc.pp.pca(cusparse.coo_matrix(x) if device else x, mask=mask, **kwargs)
-    cp.testing.assert_array_equal(actual, expected)
-
-
 @pytest.mark.parametrize("svd_solver", ["lanczos", "randomized"])
 def test_sparse_pca_default_single_gene(svd_solver):
     x = sparse.csr_matrix(np.arange(6.0)[:, None])
@@ -746,7 +738,7 @@ def test_sparse_pca_explicit_none_dtype(svd_solver, dtype):
 
 @pytest.mark.two_gpus
 @pytest.mark.parametrize("svd_solver", ["lanczos", "randomized"])
-@pytest.mark.parametrize("fmt", ["csr", "csc", "coo"])
+@pytest.mark.parametrize("fmt", ["csr", "csc"])
 def test_sparse_pca_noncurrent_device(svd_solver, fmt):
     mask = np.array([True, False, True, True, True])
     kwargs = {"n_comps": 2, "svd_solver": svd_solver, "rng": 42, "mask": mask, "return_info": True}
@@ -1093,22 +1085,6 @@ def test_pca_chunked_integer_scores(use_sparse, zero_center):
     )
     assert scores.dtype == np.float32
     np.testing.assert_allclose(scores, (x - x.mean(axis=0)) @ components.T, rtol=1e-5, atol=1e-6)
-
-
-@pytest.mark.parametrize("device", [False, True])
-@pytest.mark.parametrize("zero_center", [False, True])
-def test_pca_chunked_coo(device, zero_center):
-    # Float32 summation loses the 7 at (0, 2). Reordering the triple
-    # at (2, 0) can lose the 6 even with double precision.
-    x = sparse.coo_matrix(A_list, dtype=np.float32)
-    values = np.r_[2**30, 2**60, -(2**60), x.data, -(2**30)]
-    coords = np.r_[0, 2, 2, x.row, 0], np.r_[2, 0, 0, x.col, 2]
-    coo = sparse.coo_matrix((values, coords), shape=x.shape, dtype=x.dtype)
-    mask = np.array([True, False, True, True, False])
-    kwargs = {"n_comps": 2, "chunked": True, "chunk_size": 3, "zero_center": zero_center}
-    expected = rsc.pp.pca(x.tocsr()[:, mask], **kwargs)
-    actual = rsc.pp.pca(cusparse.coo_matrix(coo) if device else coo, mask=mask, **kwargs)
-    np.testing.assert_allclose(actual, expected)
 
 
 def test_pca_chunked_sparse():

@@ -116,29 +116,6 @@ def test_covariance_checks_compressed_storage(zero_center, storage):
         np.testing.assert_array_equal(current.get(), values)
 
 
-@pytest.mark.parametrize("device", [False, True])
-@pytest.mark.parametrize("zero_center", [False, True])
-def test_covariance_coo_duplicates(device, zero_center):
-    # The repeated triples at (2, 1) span many warps. Summing them with
-    # float32 atomics loses the 3s and can vary from one fit to the next.
-    repeats = 2048
-    values = np.tile(np.array([2**30, 7, 2, 3, 4, -(2**30)], dtype=np.float32), repeats)
-    rows = np.tile([2, 0, 1, 2, 3, 2], repeats)
-    cols = np.tile([1, 0, 0, 1, 0, 1], repeats)
-    x = scipy_sparse.coo_matrix((values, (rows, cols)), shape=(4, 2), copy=True)
-    if device:
-        x = sparse.coo_matrix(x)
-    dense = np.array([[7, 0], [2, 0], [0, 3], [4, 0]], dtype=np.float32) * repeats
-    kwargs = {"n_comps": 2, "zero_center": zero_center, "return_info": True}
-    expected = rsc.pp.pca(scipy_sparse.csr_matrix(dense), **kwargs)
-    for _ in range(2):
-        actual = rsc.pp.pca(x, **kwargs)
-        for result, reference in zip(actual, expected, strict=True):
-            np.testing.assert_array_equal(result, reference)
-    for current, original in zip((x.data, x.row, x.col), (values, rows, cols), strict=True):
-        np.testing.assert_array_equal(cp.asnumpy(current), original)
-
-
 @pytest.mark.parametrize("dtype", [cp.int8, cp.uint8])
 def test_svd_byte_indices_are_plain_column_ids(dtype):
     dense = cp.arange(1, 21, dtype=cp.float64).reshape(5, 4)
@@ -540,29 +517,13 @@ def test_stable_csr_duplicates(width, offset, monkeypatch):
     np.testing.assert_array_equal(x.data.get(), np.tile(values.get(), 2))
 
 
-@pytest.mark.parametrize("fmt", ["coo", "csc"])
-def test_uncentered_non_csr(fmt):
+def test_uncentered_csc():
     dense = cp.arange(1, 21, dtype=cp.float64).reshape(5, 4)
-    if fmt == "coo":
-        rows, cols = cp.indices(dense.shape).reshape(2, -1)
-        x = sparse.coo_matrix((dense[:, ::-1].ravel(), (rows, 3 - cols)), shape=dense.shape)
-    else:
-        x = sparse.csc_matrix(dense)
-        x.indptr = x.indptr.astype(cp.int64)
+    x = sparse.csc_matrix(dense)
+    x.indptr = x.indptr.astype(cp.int64)
     model = PCA_sparse_svd(2, zero_center=False, rng=42)
     scores = model.fit_transform(x)
     cp.testing.assert_allclose(scores, dense @ model.components_.T, atol=1e-12)
-
-
-def test_stable_coo_duplicates():
-    rows = cp.array([2, 0, 2, 2])
-    cols = cp.array([1, 0, 1, 1])
-    data = cp.array([2**60, 3, -(2**60), 1], dtype=cp.float64)
-    x = sparse.coo_matrix((data, (rows, cols)), shape=(4, 3))
-    result, _ = _prepare_svd_csr(x)
-    np.testing.assert_array_equal(result.indptr.get(), [0, 1, 1, 2, 2])
-    np.testing.assert_array_equal(result.indices.get(), [0, 1])
-    np.testing.assert_array_equal(result.data.get(), [3, 1])
 
 
 @pytest.mark.parametrize("solver", ["lanczos", "randomized"])

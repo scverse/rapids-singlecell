@@ -4,7 +4,6 @@ from copy import copy
 from typing import TYPE_CHECKING
 
 import cupy as cp
-from cupyx.scipy.sparse import csr_matrix
 
 if TYPE_CHECKING:
     from cupyx.scipy.sparse import spmatrix
@@ -120,17 +119,13 @@ def _prepare_csr(X):
 
 
 def _to_csr(X):
-    """Convert CuPy sparse input without coalescing duplicates or reading unused slots."""
-    if X.format == "coo" and X.nnz:
-        # Keep equal coordinates in input order until the shared CSR sort.
-        # CuPy's direct conversion would already sum duplicates.
-        order = cp.argsort(X.row)
-        ptr = cp.searchsorted(X.row[order], cp.arange(X.shape[0] + 1))
-        return csr_matrix((X.data[order], X.col[order], ptr), shape=X.shape)
+    """Prepare compressed CuPy input for the CSR kernels."""
+    if X.format == "csr":
+        return X
+    if X.format != "csc":
+        raise TypeError("Sparse PCA requires CSR or CSC input.")
     # cuSPARSE reads the allocated length as nnz, including unused CSC slots.
-    if X.format == "csc":
-        X = _prepare_csr(_trim_capacity(X, int(X.indptr[-1])))
-    return X.tocsr()
+    return _prepare_csr(_trim_capacity(X, int(X.indptr[-1]))).tocsr()
 
 
 _row_order = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs

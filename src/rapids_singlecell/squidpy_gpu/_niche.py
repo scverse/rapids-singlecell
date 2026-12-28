@@ -648,9 +648,9 @@ def _leiden_cluster(
             library_id=library_id,
         )
 
-    # A zero embedding has no distances with which to distinguish niches.
+    # Identical embeddings have no distances with which to distinguish niches.
     # Breaking nearest-neighbor ties by row position can split identical cells.
-    if embedding is None or not cp.any(embedding):
+    if embedding is None or _identical_rows(embedding):
         for out_key in result_columns:
             adata.obs[out_key] = pd.Categorical(["0"] * adata.n_obs)
         return result_columns
@@ -747,20 +747,40 @@ def _nhood_embedding(
     return inner.X
 
 
-def _identical_rows(X: cp.ndarray | sparse_gpu.csr_matrix) -> bool:
-    """Compare UTAG operands exactly without a matrix-sized temporary."""
+# Float64 products of float32 weights are exact. Compare each row with
+# the first before normalization can introduce roundoff or hide small changes.
+_proportional_weights = cp.ReductionKernel(
+    "float32 x, float32 pivot, float32 ref, float32 ref_pivot",
+    "bool same",
+    "pivot > 0 && double(x) * ref_pivot == double(ref) * pivot",
+    "a && b",
+    "same = a",
+    "true",
+    "utag_proportional_weights",
+)
+
+
+def _identical_rows(X: cp.ndarray | sparse_gpu.csr_matrix, *, proportional: bool = False) -> bool:
+    """Compare rows exactly, optionally allowing positive rescaling of sparse weights."""
     if sparse_gpu.issparse(X):
         n = X.shape[0]
-        width, remainder = divmod(X.nnz, n)
+        nnz = int(cp.count_nonzero(X.data))
+        if not nnz:
+            return True
+        width, remainder = divmod(nnz, n)
         if remainder:
             return False
         X = X.tocsr()
+        if nnz != X.nnz:
+            X.eliminate_zeros()
         if not cp.all(cp.diff(X.indptr) == width):
             return False
         X.sort_indices()  # _utag_operands made private copies
         if cp.any(cp.ptp(X.indices.reshape(n, width), axis=0)):
             return False
         X = X.data.reshape(n, width)
+        if proportional:
+            return bool(_proportional_weights(X, X[:, :1], X[0], X[0, 0]))
     return bool(cp.array_equal(X[0], X[-1]) and not cp.any(cp.ptp(X, axis=0)))
 
 
@@ -771,8 +791,9 @@ def _utag_embedding(adata: AnnData, *, key: str) -> cp.ndarray:
     k = min(rsc.settings.N_PCS, max(1, min(X.shape) - 1))
     # Identical neighborhoods or identical expression give the same
     # weighted mean, except that isolated cells always have zero expression.
-    if _identical_rows(adj) or (_identical_rows(X) and cp.all(adj.sum(axis=1) > 0)):
+    if _identical_rows(adj, proportional=True) or (_identical_rows(X) and cp.all(adj.sum(axis=1) > 0)):
         return cp.zeros((n, k), dtype=X.dtype)
+    _normalize_utag_adjacency(adj)
     if not sparse_gpu.issparse(X):
         features = adj @ X
         if X.shape[1] == 1:  # cuML PCA requires at least two features
@@ -889,16 +910,20 @@ def _neighborhood_profile(
 def _utag_features(adata: AnnData, key: str) -> cp.ndarray | sparse_gpu.csr_matrix:
     """L1-row-normalize the spatial adjacency and propagate expression: D^-1 A @ X."""
     adj, X = _utag_operands(adata, key)
+    _normalize_utag_adjacency(adj)
     return adj @ X
 
 
 def _utag_operands(adata: AnnData, key: str) -> tuple[sparse_gpu.csr_matrix, cp.ndarray | sparse_gpu.csr_matrix]:
-    """L1-row-normalized spatial adjacency and float32 expression on the GPU."""
+    """Private float32 copies of the spatial adjacency and expression on the GPU."""
+    adj = rsc.get.X_to_GPU(adata.obsp[key]).tocsr().astype(cp.float32)
+    return adj, rsc.get.X_to_GPU(adata.X).astype(cp.float32)
+
+
+def _normalize_utag_adjacency(adj: sparse_gpu.csr_matrix) -> None:
+    """L1-normalize spatial adjacency rows in place."""
     from rapids_singlecell._cuda import _norm_cuda as _nc
 
-    adj = rsc.get.X_to_GPU(adata.obsp[key]).copy()
-    if adj.dtype != cp.float32:
-        adj = adj.astype(cp.float32)
     _nc.mul_csr(
         adj.indptr,
         adj.data,
@@ -906,8 +931,6 @@ def _utag_operands(adata: AnnData, key: str) -> tuple[sparse_gpu.csr_matrix, cp.
         target_sum=1.0,
         stream=cp.cuda.get_current_stream().ptr,
     )
-
-    return adj, rsc.get.X_to_GPU(adata.X).astype(cp.float32)
 
 
 def _cellcharter_features(

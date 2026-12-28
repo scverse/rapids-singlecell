@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 import cupy as cp
 import numpy as np
 from anndata import AnnData
-from cupyx.scipy.sparse import coo_matrix, isspmatrix_csc, isspmatrix_csr
 from cupyx.scipy.sparse import issparse as cpissparse
+from cupyx.scipy.sparse import isspmatrix_csc
 from scipy.sparse import issparse
 from scverse_misc import Deprecation, deprecated_arg
 
@@ -123,8 +123,8 @@ def pca(
         The (annotated) data matrix of shape `n_obs` × `n_vars`. Rows correspond
         to cells and columns to genes. If a matrix is passed instead of an
         :class:`~anndata.AnnData` object, the PCA representation is returned.
-        For SciPy and CuPy COO matrices, PCA sums duplicate entries in
-        input order with double precision, including in chunked mode.
+        In-memory sparse inputs must be in CSR or CSC format. Sparse
+        Dask arrays must use CSR chunks.
         Sparse Lanczos and randomized SVD leave the input unchanged.
         On large CuPy CSR matrices with long rows,
         block products can reuse the original column indices with a small
@@ -353,14 +353,6 @@ def pca(
     return None
 
 
-def _mask_coo(X, mask):
-    """Filter COO coordinates before conversion so duplicate entries retain their input order."""
-    mask = cp.get_array_module(X.data).asarray(mask)
-    keep = mask[X.col]
-    columns = mask.cumsum(dtype=X.col.dtype) - 1
-    return type(X)((X.data[keep], (X.row[keep], columns[X.col[keep]])), shape=(X.shape[0], int(mask.sum())))
-
-
 def _pca_compute(
     X,
     n_comps,
@@ -375,6 +367,10 @@ def _pca_compute(
     dtype: str | Default | None,
     kwargs: dict,
 ):
+    sparse_input = cpissparse(X) or issparse(X)
+    if sparse_input and X.format not in ("csr", "csc"):
+        raise TypeError("Sparse PCA requires CSR or CSC input.")
+
     # Sparse inputs also accept cuML solver names for compatibility.
     if not chunked and svd_solver not in (None, "auto", "full", "jacobi", "covariance_eigh", "lanczos", "randomized"):
         matrix = X._meta if isinstance(X, DaskArray) else X
@@ -414,14 +410,11 @@ def _pca_compute(
                 raise ValueError(msg)
         elif not (cpissparse(X) or isinstance(X, cp.ndarray)):
             mask = mask.get()
-        if (cpissparse(X) or issparse(X)) and X.format == "coo":
-            X = _mask_coo(X, mask)
-        elif isspmatrix_csr(X) or isspmatrix_csc(X):
+        if cpissparse(X):
             from ._sparse_pca._helper import _prepare_csr
 
-            X = _prepare_csr(X)[:, mask]
-        else:
-            X = X[:, mask]
+            X = _prepare_csr(X)
+        X = X[:, mask]
 
     if n_comps is None:
         n_comps = min(settings.N_PCS, max(1, min(X.shape) - 1))
@@ -429,7 +422,7 @@ def _pca_compute(
     # Auto-select sparse solver based on matrix dimensions
     # Lanczos is faster for large feature counts (>8000)
     # Covariance is faster for smaller matrices due to optimized kernels
-    if svd_solver is None and (cpissparse(X) or issparse(X)):
+    if svd_solver is None and sparse_input:
         n_vars = X.shape[1]
         if n_vars > 8000:
             svd_solver = "lanczos"
@@ -447,7 +440,7 @@ def _pca_compute(
     elif zero_center:
         if chunked:
             pca_func, X_pca = _run_chunked_pca(X, n_comps, chunk_size)
-        elif svd_solver == "covariance_eigh" or cpissparse(X) or issparse(X):
+        elif svd_solver == "covariance_eigh" or sparse_input:
             if svd_solver in ("lanczos", "randomized"):
                 pca_func, X_pca = _run_sparse_svd_pca(
                     X,
@@ -464,7 +457,7 @@ def _pca_compute(
             pca_func, X_pca = _run_cuml_pca(X, n_comps, svd_solver=svd_solver)
 
     else:  # not zero_center
-        if cpissparse(X) or issparse(X):
+        if sparse_input:
             if svd_solver in ("lanczos", "randomized"):
                 pca_func, X_pca = _run_sparse_svd_pca(
                     X,
@@ -510,8 +503,7 @@ def _run_covariance_pca(X, n_comps, zero_center):
     if isinstance(X, DaskArray):
         return model, model.fit_transform(X)
     if issparse(X):
-        # Keep COO duplicates separate until the stable, double-precision CSR sum.
-        X = coo_matrix(X) if X.format == "coo" else X_to_GPU(X.tocsr())
+        X = X_to_GPU(X.tocsr())
     elif not (cpissparse(X) or isinstance(X, cp.ndarray)):
         X = cp.asarray(X)
     with X.data.device:
@@ -535,8 +527,7 @@ def _run_sparse_svd_pca(
     if not 1 <= n_comps <= min(X.shape):
         raise ValueError(f"n_comps must be between 1 and the smaller matrix dimension ({min(X.shape)}), got {n_comps}.")
     if issparse(X):
-        # SciPy's COO-to-CSR conversion would sum duplicates in the input dtype.
-        X = coo_matrix(X) if X.format == "coo" else _upload_csr(X.tocsr())
+        X = _upload_csr(X.tocsr())
 
     # Build kwargs for PCA_sparse_svd
     kwargs = {
@@ -555,31 +546,11 @@ def _run_sparse_svd_pca(
     return pca_func, X_pca
 
 
-def _chunked_coo_to_csr(X):
-    if cpissparse(X):
-        from ._sparse_pca._helper import _canonical_csr, _to_csr
-
-        return _canonical_csr(_to_csr(X))
-    if X.has_canonical_format:
-        return X.tocsr()
-    # SciPy's COO astype can reduce duplicates before conversion. Sort
-    # stably and widen just the values so CSR sums them in input order.
-    order = np.lexsort((X.col, X.row))
-    entries = X.data[order], (X.row[order], X.col[order])
-    wide = type(X)(entries, shape=X.shape, dtype=np.result_type(X.dtype, np.float64))
-    return wide.tocsr().astype(X.dtype, copy=False)
-
-
 def _run_chunked_pca(X, n_comps, chunk_size):
     if not isinstance(chunk_size, (int, np.integer)) or chunk_size < 1:
         raise ValueError("chunk_size must be a positive integer when chunked=True.")
 
     from cuml.decomposition import IncrementalPCA
-
-    # COO does not support row slicing. Keep host inputs on the host
-    # and coalesce duplicates in double precision before fitting.
-    if (issparse(X) or cpissparse(X)) and X.format == "coo":
-        X = _chunked_coo_to_csr(X)
 
     pca_func = IncrementalPCA(n_components=n_comps, output_type="numpy", batch_size=chunk_size)
     pca_func.fit(X)

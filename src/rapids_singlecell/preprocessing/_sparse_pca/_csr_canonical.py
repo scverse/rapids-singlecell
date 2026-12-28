@@ -207,8 +207,7 @@ def _prepare_svd_csr(X):
     """Return canonical CSR and whether its physical rows are in reverse order."""
     if X.dtype.char not in "fdFD":
         raise ValueError("Sparse SVD requires float32, float64, complex64 or complex128 values.")
-    if X.format != "csr":
-        X = _helper._to_csr(X)
+    X = _helper._to_csr(X)
     # Byte-sized IDs are reserved for the tile encoding in the matvec kernel.
     if X.indices.itemsize == 1:
         X = copy(X)

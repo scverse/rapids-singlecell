@@ -445,7 +445,7 @@ def lanczos_svd(
     tie_tol = max(roundoff, min(tol**2, 1e-6))
     largest = 0.0
     probe_floor = 0.0
-    probe_rejections = 0
+    probe_vector = None
     n_locked = 0
     last_locked = np.inf
     v_start = rng.standard_normal(n).astype(dtype)
@@ -486,11 +486,17 @@ def lanczos_svd(
         # can hide unconverged components behind one dominant direction.
         alpha, beta = checks[-2:]
         tail = max(values[-1], alpha, beta)
-        exhausted = tail <= eps * largest
+        exhausted = tail <= 0.5 * eps * largest
         if _mean is not None and not exhausted and tail <= np.sqrt(eps) * largest:
-            # Subtracting the rank-one mean can leave a residual on the
-            # scale of eps * ||1 mean.T||. Only measure it near breakdown.
-            exhausted = tail <= eps * np.sqrt(m) * float(cp.linalg.norm(_mean))
+            # Bound cancellation along the last active direction. A large
+            # mean on a deflated feature contributes little to this product.
+            # After breakdown the last vector can lie in the null space,
+            # so use the worst-case bound for earlier Ritz values instead.
+            if alpha == 0:
+                offset = cp.linalg.norm(_mean)
+            else:
+                offset = cp.abs(_mean * right_basis[:, -1]).sum(dtype=cp.float64)
+            exhausted = tail <= eps * np.sqrt(m) * float(offset)
         full_basis = n_locked + steps == min(m, n)
         if full_basis:
             n_keep, fresh_start = remaining, False
@@ -511,15 +517,11 @@ def lanczos_svd(
             if not exhausted and null_tail and values[0] > roundoff * largest and alpha > 0.5 * eps * largest:
                 n_keep = min(n_keep, int(np.count_nonzero(values > roundoff * largest)))
 
-        # A probe can converge to component k+1 despite finding k in
-        # the previous sweep. Restart independently if it lost that value.
-        if remaining == 1 and n_keep and not (full_basis or exhausted) and values[0] < probe_floor:
-            n_keep, fresh_start = 0, True
-            # A floor taken from centering noise rejects every later probe.
-            # Allow one more independent start, then trust the probe.
-            probe_rejections += 1
-            if probe_rejections > 1:
-                probe_floor = 0.0
+        # A probe can converge to k+1. Restart from the better direction
+        # already found, so the next Krylov space contains it by construction.
+        retry = remaining == 1 and n_keep and not full_basis and values[0] < probe_floor
+        if retry:
+            n_keep = 0
         cutoff = values[0] * (1 - tie_tol)
         # Grow an inconclusive final probe gradually on clustered spectra.
         sweep_size = min(ncv, 2 * steps) if n_locked and remaining == 1 else ncv
@@ -527,10 +529,9 @@ def lanczos_svd(
         # slot for an independent start, including after a partial lock.
         verify = remaining > 1 and n_keep >= remaining - 1 and cutoff > values[-1]
         if verify and not (full_basis or exhausted):
-            # The k-th Ritz value is a lower bound up to roundoff. Keep
-            # just the scalar so the check needs no extra basis vectors.
+            # Keep only the right Ritz vector, never an extra tall left vector.
             probe_floor = values[-1] * (1 - tie_tol) - roundoff * largest
-            probe_rejections = 0
+            probe_vector = right_basis @ qt[remaining - 1] if probe_floor > 0 else None
             n_keep, fresh_start = remaining - 1, True
             if sweep + 1 < max_iter:
                 sweep_size = min(ncv, probe_size)
@@ -561,7 +562,11 @@ def lanczos_svd(
 
         if n_keep < remaining:
             # Compute the restart before overwriting any of the current basis.
-            if fresh_start:
+            if retry:
+                v_start = probe_vector
+                probe_vector = None
+                probe_floor = 0.0
+            elif fresh_start:
                 v_start = rng.standard_normal(n).astype(dtype)
             elif not n_keep or tol >= np.sqrt(np.finfo(float).eps):
                 # If no pair converged, mixing the same Ritz vectors again
