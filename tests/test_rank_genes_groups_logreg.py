@@ -10,6 +10,20 @@ import rapids_singlecell as rsc
 pytestmark = pytest.mark.filterwarnings("ignore:The function rank_genes_groups_logreg is deprecated:FutureWarning")
 
 
+@pytest.mark.parametrize(
+    ("selection", "match"),
+    [
+        ({"mask": np.zeros(5, dtype=bool)}, "at least one gene"),
+        ({"groups": []}, "at least two groups"),
+        ({"groups": ["0"]}, "at least two groups"),
+    ],
+)
+def test_logreg_requires_genes_and_groups(selection, match):
+    adata = sc.datasets.blobs(n_variables=5, n_centers=3, n_observations=80)
+    with pytest.raises(ValueError, match=match):
+        rsc.tl.rank_genes_groups(adata, "blobs", method="logreg", **selection)
+
+
 def test_rank_genes_groups_with_renamed_categories():
     adata = sc.datasets.blobs(n_variables=4, n_centers=3, n_observations=200)
     assert np.allclose(adata.X[1], [9.214668, -2.6487126, 4.2020774, 0.51076424])

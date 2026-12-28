@@ -12,7 +12,7 @@ from scipy.stats import mannwhitneyu
 
 import rapids_singlecell as rsc
 from rapids_singlecell._cuda import _wilcoxon_cuda as _wc
-from rapids_singlecell.tools._rank_genes_groups import _wilcoxon, _wilcoxon_host
+from rapids_singlecell.tools._rank_genes_groups import _core, _wilcoxon, _wilcoxon_host
 from testing.rapids_singlecell._helper import sc_use
 
 A = pytest.importorskip("anndata.acc").A
@@ -43,6 +43,16 @@ def _to_format(X_dense, fmt):
 def _make_nonnegative(adata):
     adata.X = np.abs(np.asarray(adata.X)).astype(np.float32)
     return adata
+
+
+def test_take_ranked_threaded():
+    # More than one million entries, including a partial final block of 64 groups.
+    rng = np.random.default_rng(42)
+    values = rng.random((129, 10_000), dtype=np.float32)
+    indices = rng.integers(values.shape[1], size=(129, 8192))[:, ::-1]
+    gathered = _core._take_ranked(values, indices)
+    assert gathered.flags.f_contiguous
+    np.testing.assert_array_equal(gathered, np.take_along_axis(values, indices, axis=1))
 
 
 # Signed sparse input ranks like the dense layout (zeros form one tie block).
@@ -806,23 +816,29 @@ def test_wilcoxon_bindings_reject_inconsistent_shapes():
 
 @pytest.mark.parametrize("reference", ["rest", "1"])
 @pytest.mark.parametrize(
-    "fmt",
+    ("fmt", "chunks"),
     [
-        "numpy_dense",
-        "scipy_csr",
-        "scipy_csc",
-        "cupy_dense",
-        "cupy_csr",
-        "cupy_csc",
+        ("numpy_dense", None),
+        ("scipy_csr", None),
+        ("scipy_csc", None),
+        ("cupy_dense", None),
+        ("cupy_csr", None),
+        ("cupy_csc", None),
+        ("cupy_dense", (31, -1)),
+        ("cupy_csr", (31, -1)),
+        ("cupy_csc", (-1, 2)),
     ],
 )
-def test_wilcoxon_all_public_formats_match_scanpy(reference, fmt):
+def test_wilcoxon_all_public_formats_match_scanpy(reference, fmt, chunks):
     np.random.seed(42)
     adata_gpu = sc.datasets.blobs(n_variables=5, n_centers=3, n_observations=120)
     _make_nonnegative(adata_gpu)
     adata_gpu.obs["blobs"] = adata_gpu.obs["blobs"].astype("category")
     adata_cpu = adata_gpu.copy()
     adata_gpu.X = _to_format(adata_gpu.X, fmt)
+    if chunks is not None:
+        da = pytest.importorskip("dask.array")
+        adata_gpu.X = da.from_array(adata_gpu.X, chunks=chunks, asarray=False)
 
     kw = {
         "groupby": "blobs",
@@ -1774,6 +1790,34 @@ def test_wilcoxon_host_csr_signed_ovr_matches_scanpy(monkeypatch):
                 rtol=1e-12,
                 atol=1e-13,
             )
+
+
+def test_wilcoxon_fdr_client_pool(monkeypatch):
+    pool = cp.cuda.MemoryPool()
+    monkeypatch.setattr(cp, "get_default_memory_pool", lambda: pool)
+    pvals = np.random.default_rng(42).random((16, 512))
+    fdr = _core._RankGenes._fdr_bh_matrix
+    with cp.cuda.using_allocator(pool.malloc):
+        np.testing.assert_allclose(fdr(pvals, gpu=True), fdr(pvals))
+    assert pool.total_bytes() == 0
+
+
+def test_wilcoxon_fdr_launch_oom(monkeypatch):
+    from rapids_singlecell._cuda import _rank_stats_cuda
+
+    pvals = np.array([[0.05, 0.1, 0.01, np.nan, 0.01]])
+    fdr = _core._RankGenes._fdr_bh_matrix
+    expected = fdr(pvals)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(f"fdr_bh_reverse_cummin_kernel launch failed: {reason}")
+
+    monkeypatch.setattr(_rank_stats_cuda, "fdr_bh_reverse_cummin", fail)
+    reason = "out of memory"
+    np.testing.assert_array_equal(fdr(pvals, gpu=True), expected)
+    reason = "invalid argument"
+    with pytest.raises(RuntimeError, match="invalid argument"):
+        fdr(pvals, gpu=True)
 
 
 @pytest.mark.filterwarnings("ignore:invalid value encountered in divide:RuntimeWarning")

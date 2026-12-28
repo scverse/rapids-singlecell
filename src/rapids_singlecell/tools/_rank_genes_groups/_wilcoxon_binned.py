@@ -14,7 +14,7 @@ from rapids_singlecell._cuda import _rank_stream_cuda as _rss
 from rapids_singlecell._cuda import _wilcoxon_binned_cuda as _wb
 from rapids_singlecell.get import X_to_GPU
 
-from ._utils import MIN_GROUP_SIZE_WARNING, _data_device, _get_column_block
+from ._utils import MIN_GROUP_SIZE_WARNING, _data_device, _get_column_block, _sparse_has_negative
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -27,6 +27,10 @@ _FLOAT_BYTES = np.dtype(np.float64).itemsize
 _LOG1P_RANGE = (0.0, 15.0)  # covers log1p(x) for raw counts up to ~3.3 million
 _DASK_N_BINS = 200
 _DEFAULT_N_BINS = 1000
+_NEGATIVE_DASK = (
+    "wilcoxon_binned does not support negative values in Dask sparse input; "
+    "the binned approximation mis-ranks implicit zeros. Densify the data or use a nonnegative representation."
+)
 
 
 def _auto_chunk_width(
@@ -188,11 +192,7 @@ def wilcoxon_binned(
     if isinstance(X, DaskArray) and cpsp.issparse(X._meta):
         data_range = _data_range(X, range_rows)
         if data_range[0] < 0:
-            raise ValueError(
-                "wilcoxon_binned does not support negative values in Dask "
-                "sparse input; the binned approximation mis-ranks implicit "
-                "zeros. Densify the data or use a nonnegative representation."
-            )
+            raise ValueError(_NEGATIVE_DASK)
 
     if has_unselected:
         n_dummy = n_cells - group_sizes.sum()
@@ -393,6 +393,17 @@ def wilcoxon_binned(
         _fill_binned_means(rg, group_sums_ext, group_nnz_ext, n_cells)
 
     return group_results(all_z, all_p)
+
+
+def _validate_empty_groups(X: DaskArray) -> None:
+    # Without groups, no histogram range is computed to check the sign.
+    def negative(block):
+        with _data_device(block):
+            return np.array([[_sparse_has_negative(block)]])
+
+    flags = X.map_blocks(negative, chunks=(1, 1), meta=np.empty((0, 0), dtype=bool))
+    if flags.any().compute():
+        raise ValueError(_NEGATIVE_DASK)
 
 
 def _score_gene_chunk(block, group_codes, **kwargs):

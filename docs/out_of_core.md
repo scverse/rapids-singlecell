@@ -170,7 +170,7 @@ The functions below support Dask-backed `AnnData` objects with GPU array chunks:
 - {func}`~rapids_singlecell.tl.score_genes_cell_cycle`
 - {func}`~rapids_singlecell.tl.leiden` (`use_dask=True` is deprecated; graphs larger than one GPU's memory can run in RMM managed memory)
 - `tl.louvain` (deprecated; set `use_dask=True` to distribute graph clustering)
-- {func}`~rapids_singlecell.tl.rank_genes_groups` (methods: `logreg`, `t-test`, `t-test_overestim_var`, `wilcoxon_binned`; exact `wilcoxon` is not supported)
+- {func}`~rapids_singlecell.tl.rank_genes_groups` (all methods, including exact `wilcoxon`)
 
 ### Utilities (`get`)
 
@@ -184,6 +184,29 @@ The functions below support Dask-backed `AnnData` objects with GPU array chunks:
 
 - Most functions above support row-chunked dense or CSR `X` as well as gene-chunked CuPy CSC `X`. {func}`~rapids_singlecell.pp.pca`, `logreg` in {func}`~rapids_singlecell.tl.rank_genes_groups`, and the listed decoupler methods require CSR or dense chunks along cells.
 - For row-chunked inputs, cuML logistic regression and dense PCA with `svd_solver="full"` require each worker’s input partitions to fit together in memory. Leiden and Louvain distribute an already constructed graph and require memory for its edge list.
+
+(out-of-core-wilcoxon)=
+## Exact Wilcoxon ranking
+
+This example uses raw dense or CSR counts in the Zarr store created under **Fast GPU I/O**. For log-normalized data, skip `normalize_total` and `log1p`.
+
+```python
+import zarr
+import rapids_singlecell as rsc
+
+with zarr.config.set({"kvikio.fetch": "kvikio"}):
+    client = rsc.dask.start_cluster(gpu_reads=True, max_pool_size="10 GB")
+    try:
+        adata = rsc.io.read_lazy("data_gpu.zarr", chunks=20_000)
+        rsc.pp.normalize_total(adata, target_sum=10_000)
+        rsc.pp.log1p(adata)
+        result = rsc.tl.rank_genes_groups(
+            adata, "cell_type", method="wilcoxon", use="X", tie_correct=True, pts=True, out=True
+        )
+    finally:
+        client.close()
+        client.cluster.close()
+```
 
 ## Troubleshooting
 
