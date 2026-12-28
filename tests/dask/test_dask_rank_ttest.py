@@ -53,7 +53,7 @@ def test_rank_empty_mask(client, method, reference, lazy):
 @pytest.mark.parametrize("masked", [False, True])
 def test_wilcoxon_empty_selection_vs_rest(client, lazy, masked):
     values = np.ones((80, 5), dtype=np.float32)
-    x = da.from_array(values, chunks=(40, -1)) if lazy else values
+    x = da.from_array(cp.asarray(values), chunks=(40, -1)) if lazy else values
     adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
     mask = np.zeros(5, bool) if masked else None
     result = rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", groups=[], mask=mask, pts=True, out=True)
@@ -82,7 +82,7 @@ def test_rank_empty_mask_reference_only(client, method, lazy):
 )
 def test_rank_empty_validates_devices(client, method, lazy):
     values = np.ones((80, 5), np.float32)
-    x = da.from_array(values, chunks=(40, -1)) if lazy else values
+    x = da.from_array(cp.asarray(values), chunks=(40, -1)) if lazy else values
     adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
     with pytest.raises(ValueError, match="Invalid GPU device"):
         rsc.tl.rank_genes_groups(adata, "group", method=method, mask=np.zeros(5, bool), multi_gpu=[-1])

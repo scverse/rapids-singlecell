@@ -112,21 +112,11 @@ def _rank_dask_batch(rows, template, fmt, options, *, rejected: bool = False):
     from dask.array.dispatch import concatenate_lookup
 
     rg = copy(template)
-    gpu = next((r for r in rows if isinstance(r, cp.ndarray) or cpsp.issparse(r)), None)
-    with _data_device(gpu):
-        if gpu is not None and any(isinstance(r, np.ndarray) or sp.issparse(r) for r in rows):
-            rows = [rsc.get.X_to_GPU(_sliceable_block(r, fmt)) for r in rows]
-        first = rows[0]
-        # A mixed array can have dense metadata even when later blocks are sparse.
-        fmt = fmt or next((r.format for r in rows if hasattr(r, "format")), None)
+    with _data_device(rows[0]):
         if fmt is not None:
             # Rechunking may produce COO, which the large-group path cannot slice.
-            if fmt == "coo":
-                fmt = "csr"
-            sparse = cpsp if gpu is not None else sp
-            matrix = sparse.csc_matrix if fmt == "csc" else sparse.csr_matrix
-            rows = [r.asformat(fmt) if hasattr(r, "asformat") else matrix(r) for r in rows]
-            first = rows[0]
+            rows = [r.asformat(fmt) for r in rows]
+        first = rows[0]
         large = len(rg.group_codes) * rg.group_sizes > _HALF_INTEGER_LIMIT
         if rg.ireference is not None:
             large[rg.ireference] = False
@@ -508,19 +498,15 @@ def _rank_dask_gene_chunks(X, template, fmt, options, *, client, workers, comput
         done.clear()
 
 
-def _compressed_format(meta):
-    fmt = getattr(meta, "format", None)
-    return fmt if fmt in ("csr", "csc") else None
-
-
 def _sliceable_block(block, fmt):
-    # Older rechunks can leave actual COO blocks under compressed metadata.
+    # Rechunking CSR or CSC on a worker that has not imported rapids_singlecell
+    # leaves COO blocks under compressed metadata.
     return block.asformat(fmt or "csr") if getattr(block, "format", None) == "coo" else block
 
 
 def _rank_dask_window(window, width, template, options, *, client, workers, compute_kw):
     parts = window.rechunk({1: width}, method="tasks").map_blocks(methodcaller("copy"), meta=window._meta)
-    fmt, tasks = _compressed_format(window._meta), parts.to_delayed()
+    fmt, tasks = getattr(window._meta, "format", None), parts.to_delayed()
     if not workers:
         return [_rank_dask_batch([t.compute(**compute_kw) for t in tasks[:, 0]], template, fmt, options)]
     from distributed import wait
@@ -584,15 +570,11 @@ def _receipt(res, *_drained):
 
 def _gene_bytes(x, labels):
     with _data_device(x):
-        if isinstance(x, np.ndarray) or sp.issparse(x):
-            x = rsc.get.X_to_GPU(_sliceable_block(x, None))
         if isinstance(x, cp.ndarray):
             return cp.count_nonzero(x, axis=0).get()[None, :] * 6
         if not x.nnz:
             return np.zeros((1, x.shape[1]), np.int64)
         rb = 4 if _records.range_base(x.data, max(1, int(labels.max(initial=0)).bit_length())) is not None else 6
-        if x.format == "csc":
-            return np.diff(x.indptr.get().astype(np.int64, copy=False))[None, :] * rb
         columns = x.col if x.format == "coo" else x.indices
         return cp.bincount(columns, minlength=x.shape[1]).get()[None, :] * rb
 
@@ -617,8 +599,9 @@ def _block_locations(client, X, workers):
     # Follow persisted bytes through transforms, masks and shuffles.
     sizes = client.nbytes(list(persisted), summary=False)
     held = {key: (sizes[key], dict.fromkeys(owners, sizes[key])) for key, owners in persisted.items()}
-    # A persisted key can alias itself in the graph.
-    graph = {k: () if k in held else deps for k, deps in X.dask.get_all_dependencies().items()}
+    # Persisted blocks and shared literals such as scaling factors alias
+    # their own key, which would otherwise look like a cycle.
+    graph = {k: () if k in held else set(deps) - {k} for k, deps in X.dask.get_all_dependencies().items()}
     for key in TopologicalSorter(graph).static_order():
         if key not in held and (inputs := [held[dep] for dep in graph.get(key, ()) if dep in held]):
             stored = Counter()
@@ -748,7 +731,7 @@ def _project_window(
             unread.append(r)
     busy = Counter()
     done, pending, prev = as_completed(loop=client.loop), {}, {w: [] for w in lanes}
-    is_hsp, st = on_host and getattr(X._meta, "format", None) in ("csr", "csc"), ({} if state is None else state)
+    is_hsp, st = on_host and cpsp.issparse(X._meta), ({} if state is None else state)
     wave_mode = drain_host = bool(st.get("wave")) and is_hsp
     pool_b = pool_bytes if is_hsp else 0
     ea_rows = max(4, 2 * len(lanes))
@@ -945,7 +928,7 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
     limits = {w: min(n, per_w) for w, n in workers.items()}
     conc = max_conc = min(sum(limits.values()), (X.numblocks[0] + 1) // 2)
     wlist, wave = list(workers), False
-    can_wave = bool(host_budget) and getattr(X._meta, "format", None) in ("csr", "csc")
+    can_wave = bool(host_budget) and cpsp.issparse(X._meta)
     locations = _block_locations(client, X, workers)
     labels = rg.group_codes
     if rg.ireference is not None and rg.group_sizes.sum() < len(labels):
@@ -1109,29 +1092,21 @@ def rank_record_windows(rg, options, client, workers, budget, *, host_budget, po
 
 
 def _sparse_batch_width(X, budget, entry_bytes, compute_kw, *, client, workers):
-    """Estimate the number of full-height sparse columns that fit on one worker."""
-    # Each row block has its own indptr. CSR needs one pointer per row,
-    # CSC one per gene, plus the final pointer in each block.
-    pointer_bytes = X._meta.indptr.itemsize
-    fixed = X.numblocks[0] * pointer_bytes
-    per_gene = fixed if X._meta.format == "csc" else 0
-    if X._meta.format == "csr":
-        fixed += X.shape[0] * pointer_bytes
+    """Estimate the number of full-height CSR columns that fit on one worker."""
+    # Each row block has its own indptr, with one pointer per row plus the final one.
+    fixed = (X.numblocks[0] + X.shape[0]) * X._meta.indptr.itemsize
     if budget <= fixed:
         return 1
 
     # Fetch only nnz scalars, one block at a time. Bound the expansion even
     # when all sampled blocks are empty or much sparser than the other rows.
-    rows, cols = (np.flatnonzero(axis) for axis in X.chunks)
+    rows = np.flatnonzero(X.chunks[0])
     blocks = X.to_delayed(optimize_graph=False)
     samples = min(3, len(rows))
     density = 1 / 64
     for i in range(samples):
         r = rows[(2 * i + 1) * len(rows) // (2 * samples)]
-        c = cols[(2 * i + 1) * len(cols) // (2 * samples)]
-        # A dense block in a mixed array has no nnz. Budget every entry.
-        size = X.chunks[0][r] * X.chunks[1][c]
-        probe = dask.optimize(dask.delayed(getattr)(blocks[r, c], "nnz", size))[0]
+        probe = dask.optimize(dask.delayed(getattr)(blocks[r, 0], "nnz"))[0]
         if workers:
             future = client.compute(probe)
             try:
@@ -1140,8 +1115,8 @@ def _sparse_batch_width(X, budget, entry_bytes, compute_kw, *, client, workers):
                 future.release()
         else:
             nnz = probe.compute(**compute_kw)
-        density = max(density, nnz / size)
-    per_gene += int(np.ceil(density * X.shape[0] * entry_bytes))
+        density = max(density, nnz / (X.chunks[0][r] * X.shape[1]))
+    per_gene = int(np.ceil(density * X.shape[0] * entry_bytes))
     return max(1, (budget - fixed) // per_gene)
 
 
@@ -1195,12 +1170,11 @@ def _run_dask_wilcoxon(rg, **options) -> _DaskWilcoxonResult | None:
     elif multi_gpu is not False:
         parse_device_ids(multi_gpu=multi_gpu)
     options["multi_gpu"] = multi_gpu
-    fmt = _compressed_format(X._meta)
+    # _check_gpu_X only admits GPU arrays: dense or CSR in row blocks, CSC in gene chunks.
+    fmt = getattr(X._meta, "format", None)
     eb = X.itemsize + (X._meta.indices.itemsize if fmt is not None else 0)
-    is_gpu = isinstance(X._meta, cp.ndarray) or (cpsp.issparse(X._meta) and fmt in ("csr", "csc"))
-    row_blk = is_gpu and X.numblocks[0] > 1 and X.numblocks[1] == 1
     fits = X.dtype == np.float32 and X.shape[0] < 2**31 and len(rg.group_sizes) <= _MAX_RECORD_GROUPS
-    use_rec = bool(workers) and row_blk and fits and options["multi_gpu"] is False
+    use_rec = bool(workers) and X.numblocks[0] > 1 and fits and options["multi_gpu"] is False
     if use_rec:
         cfg = dask.config.get("rapids-singlecell.wilcoxon.host-batch-size", default=None)
         if (host_b := host_b if cfg is None else parse_bytes(cfg)) < 0:

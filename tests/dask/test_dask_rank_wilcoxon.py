@@ -22,7 +22,7 @@ from anndata.utils import asarray
 from distributed import Client, as_completed, wait
 from distributed.client import FutureCancelledError
 from distributed.comm.inproc import global_manager, new_address
-from scipy.sparse import csc_array, csc_matrix, csr_array, csr_matrix, hstack, vstack
+from scipy.sparse import csc_matrix, csr_matrix, hstack, vstack
 from scipy.stats import mannwhitneyu
 
 import rapids_singlecell as rsc
@@ -91,11 +91,10 @@ def test_rank_budgets_and_worker_memory(monkeypatch):
         _wd._worker_rank_memory(w, multi_gpu=[0, 1], shared=True)
 
 
-@pytest.mark.parametrize("cls", [cpsp.csr_matrix, cpsp.csc_matrix], ids=["csr", "csc"])
-def test_range_packing_and_large_group_half_u(cls):
+def test_range_packing_and_large_group_half_u():
     low, grps = 0x3E000000, np.array([63, 17], np.uint16)
     pat = np.array([[low, low + 1], [low + 33, low + 2**26 - 1]], np.uint32)
-    parts = _wd._pack_row(cls(cp.asarray(pat).view(cp.float32)), grps[:, None], edges=[0, 1, 2]).item()
+    parts = _wd._pack_row(cpsp.csr_matrix(cp.asarray(pat).view(cp.float32)), grps[:, None], edges=[0, 1, 2]).item()
     assert isinstance(parts[0][2], cp.ndarray) and parts[0][2] is parts[1][2] and parts[0][2].item() == low
     assert all(b == 6 and w.nbytes == pat[:, 0].nbytes for _, w, _, b in parts)
     unp = np.concatenate([_wr._gather_keys([p], 0, 1, 64)[1].get() for p in parts])
@@ -110,12 +109,12 @@ def test_range_packing_and_large_group_half_u(cls):
 
 
 @pytest.mark.parametrize("ref", ["rest", "b"])
-@pytest.mark.parametrize("kind", ["dense", "csr", "csc", "csc-rows"])
-@pytest.mark.parametrize("mode", ["host", "host-mixed", "gpu-lognorm", "gpu", "gpu-mixed", "gpu-float64"])
+@pytest.mark.parametrize("kind", ["dense", "csr", "csc"])
+@pytest.mark.parametrize("mode", ["local", "local-mixed", "gpu-lognorm", "gpu", "gpu-mixed", "gpu-float64"])
 def test_dask_wilcoxon_zarr(request, monkeypatch, tmp_path, *, kind, mode, ref):
-    lognorm, host, gene_ch = mode == "gpu-lognorm", mode.startswith("host"), kind == "csc"
-    request.getfixturevalue("client" if host else "dist_client")
-    dt = {"gpu-float64": np.float64, "host": np.float16 if kind == "dense" else np.float32}.get(mode, np.float32)
+    lognorm, local, gene_ch = mode == "gpu-lognorm", mode.startswith("local"), kind == "csc"
+    request.getfixturevalue("client" if local else "dist_client")
+    dt = np.float64 if mode == "gpu-float64" else np.float32
     X = np.random.default_rng(42).choice([0, 0, 1, 2, 32, 67], size=(117, 13)).astype(dt)
     labels = pd.Categorical(["a", "b", "c"] * 20 + ["b", "c"] * 27 + [None] * 3)
     X[:, :2], X[0, :] = [0, 1], 0
@@ -127,41 +126,32 @@ def test_dask_wilcoxon_zarr(request, monkeypatch, tmp_path, *, kind, mode, ref):
         row = 3 if kind == "dense" else -1
         if mode == "gpu-mixed" and ref == "b" and kind != "dense":
             row = -4
-        X[row, -1] = np.nan if mode == "host-mixed" and ref == "rest" else np.inf
-    data = csc_matrix(X) if kind.startswith("csc") else csr_matrix(X) if kind == "csr" else X
+        X[row, -1] = np.nan if mode == "local-mixed" and ref == "rest" else np.inf
+    data = csc_matrix(X) if kind == "csc" else csr_matrix(X) if kind == "csr" else X
     eager, step = AnnData(data.copy()), (25 if mode == "gpu" else 23)
-    if kind == "csc-rows" and not lognorm:
-        mt = csc_matrix((0, 0), dtype=X.dtype)
-        mk = lambda s: _nc_csc(csc_matrix(X[s : s + step])) if s == 0 else csc_matrix(X[s : s + step])
-        blks = [da.from_delayed(dask.delayed(b := mk(s)), b.shape, X.dtype, meta=mt) for s in range(0, len(X), step)]
-        lazy = AnnData(da.concatenate(blks, axis=0))
-    else:
-        if kind == "csr" and not lognorm:
-            r0 = csr_matrix((np.array([1, -0.0, -1], X.dtype), [2, 0, 2], [0, 3]), shape=(1, X.shape[1]))
-            data = vstack([r0, data[1:]], format="csr")
-        elif kind == "csc" and not lognorm:
-            data = _nc_csc(data)
-        io.write_elem(st := zarr.open_group(tmp_path / "data.zarr", mode="w"), "X", data)
-        lazy = AnnData(read_elem_lazy(st["X"], chunks=(-1, 4) if kind.startswith("csc") else (step, -1)))
+    if kind == "csr" and not lognorm:
+        r0 = csr_matrix((np.array([1, -0.0, -1], X.dtype), [2, 0, 2], [0, 3]), shape=(1, X.shape[1]))
+        data = vstack([r0, data[1:]], format="csr")
+    elif kind == "csc" and not lognorm:
+        data = _nc_csc(data)
+    io.write_elem(st := zarr.open_group(tmp_path / "data.zarr", mode="w"), "X", data)
+    lazy = AnnData(read_elem_lazy(st["X"], chunks=(-1, 4) if kind == "csc" else (step, -1)))
     for ad in (eager, lazy):
-        ad.obs["group"], ad.X = labels, ad.X if host else rsc.get.X_to_GPU(ad.X)
+        ad.obs["group"], ad.X = labels, rsc.get.X_to_GPU(ad.X)
         if lognorm:
             rsc.pp.normalize_total(ad, target_sum=10_000)
             rsc.pp.log1p(ad)
-    if kind == "csc-rows" and lognorm:
-        # Normalize CSC along genes, then exercise the row-chunked ranker.
-        lazy.X = lazy.X.rechunk((step, -1))
     kw = U_OPTS | {"groups": ["c", "a"], "reference": ref, "mean_in_log_space": ref == "rest"}
     kw |= {"method": "wilcoxon", "use": "X", "pts": True, "out": True, "use_continuity": True}
     exp = rsc.tl.rank_genes_groups(eager, "group", multi_gpu=False, **kw)
     w, calls, projs = (3 if ref == "rest" else 100), [], []
-    if host:
-        monkeypatch.setattr(_wd, "_HALF_INTEGER_LIMIT", 30 * len(X) if mode == "host" else 10)
-        if mode == "host":
+    if local:
+        monkeypatch.setattr(_wd, "_HALF_INTEGER_LIMIT", 30 * len(X) if mode == "local" else 10)
+        if mode == "local":
             monkeypatch.setattr(_wd, "_MAX_RECORD_GROUPS", 1)
     fmap = {
-        "host": "_rank_dask_batch",
-        "host-mixed": "_run_sharded_wilcoxon",
+        "local": "_rank_dask_batch",
+        "local-mixed": "_run_sharded_wilcoxon",
         "gpu-mixed": "_rank_dask_window",
         "gpu-float64": "_rank_dask_window",
     }
@@ -171,7 +161,7 @@ def test_dask_wilcoxon_zarr(request, monkeypatch, tmp_path, *, kind, mode, ref):
         def traced(p, *a, **o):
             calls.append(p)
             res = rank(p, *a, **o)
-            if mode == "host-mixed" and ref == "b":
+            if mode == "local-mixed" and ref == "b":
                 res[1][0] += 0.5
             return res
 
@@ -206,16 +196,16 @@ def test_dask_wilcoxon_zarr(request, monkeypatch, tmp_path, *, kind, mode, ref):
     with dask.config.set(cfg), warn:
         act = rsc.tl.rank_genes_groups(lazy, "group", **kw)
     if mode.endswith("mixed") and not gene_ch:
-        assert len(calls) == 1 and (calls[0].pts if host else calls[0]).shape[1] == 1
+        assert len(calls) == 1 and (calls[0].pts if local else calls[0]).shape[1] == 1
     elif mode == "gpu-float64" and not gene_ch:
         assert calls and all(window.shape[1] <= w for window in calls)
-    elif host:
+    elif local:
         assert calls
         for rs in calls:
-            if not (gene_ch and mode == "host-mixed"):
+            if not (gene_ch and mode == "local-mixed"):
                 assert sum(r.shape[0] for r in rs) == len(X) and (kind != "dense" or all(r.base is None for r in rs))
                 assert gene_ch or all(r.shape[1] <= w for r in rs)
-        if mode == "host" and ref == "b" and not gene_ch:
+        if mode == "local" and ref == "b" and not gene_ch:
             assert len(calls) == 1
     assert not (hreuse and not gene_ch and kind != "dense") or len(projs) == 1
     _assert_eq(act, exp, lognorm=lognorm)
@@ -324,46 +314,13 @@ def test_split_host_window_gather_oom(dist_client, monkeypatch):
     _assert_eq(actual, rsc.tl.rank_genes_groups(eager, "group", **kwargs))
 
 
-@pytest.mark.parametrize("sparse_row", [0, 1])
-@pytest.mark.parametrize(
-    "cls", [csc_matrix, csr_array, csc_array, cpsp.csc_matrix], ids=["csc", "csr-array", "csc-array", "gpu-csc"]
-)
-def test_wilcoxon_mixed_dense_sparse_rows(client, sparse_row, cls):
-    values = np.random.default_rng(42).integers(0, 8, (80, 40)).astype(np.float32)
-    rows = list(np.split(values, 2))
-    if cls is cpsp.csc_matrix:
-        rows = [cp.asarray(row) for row in rows]
-    rows[sparse_row] = cls(rows[sparse_row])
-    x = da.concatenate([da.from_array(row, chunks=(-1, -1), asarray=False) for row in rows], axis=0)
-    obs = {"group": pd.Categorical(["a", "b"] * 40)}
-    kw = dict(method="wilcoxon", use="X", pts=True, out=True, **U_OPTS)
-    # Trigger density sampling when Dask reports sparse metadata.
-    with dask.config.set({"array.chunk-size": "2 kiB"}):
-        actual = rsc.tl.rank_genes_groups(AnnData(x, obs=obs), "group", **kw)
-    _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(values, obs=obs), "group", **kw))
-
-
-@pytest.mark.parametrize("first_gpu", [False, True])
-@pytest.mark.parametrize("sparse", [False, True])
-def test_wilcoxon_mixed_devices(client, first_gpu, sparse):
-    values = np.random.default_rng(42).integers(0, 5, (96, 12)).astype(np.float32)
-    obs = {"group": pd.Categorical(["a", "b", "c"] * 32)}
-    kw = dict(method="wilcoxon", use="X", pts=True, out=True, **U_OPTS)
-
-    def alternate(block, block_id):
-        x = csr_matrix(block) if sparse else block
-        return rsc.get.X_to_GPU(x) if (block_id[0] == 0) == first_gpu else x
-
-    x = da.from_array(values, chunks=(48, -1)).map_blocks(alternate, meta=alternate(values[:0], (0, 0)))
-    actual = rsc.tl.rank_genes_groups(AnnData(x, obs=obs), "group", **kw)
-    _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(values, obs=obs), "group", **kw))
-
-
 @pytest.mark.parametrize("lazy", [False, True])
 @pytest.mark.parametrize("mask", [None, np.zeros(5, bool)])
 def test_wilcoxon_reference_only(client, lazy, mask):
     x = np.ones((80, 5), np.float32)
-    adata = AnnData(da.from_array(x, chunks=(40, -1)) if lazy else x, obs={"group": pd.Categorical(["a", "b"] * 40)})
+    adata = AnnData(
+        da.from_array(cp.asarray(x), chunks=(40, -1)) if lazy else x, obs={"group": pd.Categorical(["a", "b"] * 40)}
+    )
     kw = {"method": "wilcoxon", "use": "X", "groups": ["a"], "reference": "a", "pts": True, "out": True}
     result = rsc.tl.rank_genes_groups(adata, "group", mask=mask, **kw)
     assert set(result) == {"params"}
@@ -380,11 +337,11 @@ def test_host_record_budget_before_copy():
 
 
 @pytest.mark.parametrize("on_host", [False, True])
-@pytest.mark.parametrize("kind", ["dense", "csr", "csc"])
+@pytest.mark.parametrize("kind", ["dense", "csr"])
 def test_project_window_retries_and_wave(dist_client, *, on_host, kind):
     rs, w, bud, m = (64, 65, 66, 67), 64, 32 * 1024, np.ones((262, 64), np.float32)
     m[:64], m[[63, 129]], m[::2, -2], m[:, -1] = np.arange(1, 4097).reshape(64, 64), -1, 0, 0
-    src = csr_matrix(m) if kind == "csr" else csc_matrix(m) if kind == "csc" else m
+    src = csr_matrix(m) if kind == "csr" else m
     X, codes = (
         rsc.get.X_to_GPU(da.from_array(src, chunks=(rs, -1))),
         da.zeros((262, 1), dtype=np.uint16, chunks=(rs, 1)),
@@ -403,16 +360,15 @@ def test_project_window_retries_and_wave(dist_client, *, on_host, kind):
     (parts,) = dist_client.gather(proj([0, rw], pool_bytes=1024 if on_host and kind != "dense" else 0, state=st)[0])
     assert sum(p.nbytes + wd.nbytes + a.nbytes for p, wd, a, _ in parts) <= bud
     assert sorted(int(p[-1]) for p, *_ in parts) == [n * rw for n in rs]
-    if kind in ("csr", "csc"):
-        cnd = (lambda a: a.size > 1) if kind == "csr" else (lambda a: a.size == 1)
-        assert any(b and cnd(a) for _, _, a, b in parts) and any(not b for *_, b in parts)
+    if kind == "csr":
+        assert any(b and a.size > 1 for _, _, a, b in parts) and any(not b for *_, b in parts)
     if on_host:
         assert all(isinstance(a, np.ndarray) for p in parts for a in p[:3]) and (kind == "dense" or st["wave"])
         assert proj([0, w // 2, w], workers=ws * 2, budget=56 * w * eb)[0] == []
 
 
 @pytest.mark.parametrize("ref", ["rest", "b"])
-@pytest.mark.parametrize("kind", ["dense", "csr", "csr_array", "csc", "csc_array", "csc_2d"])
+@pytest.mark.parametrize("kind", ["dense", "csr", "csr_array", "csc", "csc_array"])
 def test_dask_wilcoxon_defaults_empty_chunks_and_validation(dist_client, *, kind, ref):
     X = np.random.default_rng(7).choice([0, 0, 0, 1, 2, 5], size=(96, 140)).astype(np.float32)
     X[30:60], X[:, 0], labels = 0, 0, pd.Categorical(["a", "b", "c"] * 32)
@@ -420,8 +376,8 @@ def test_dask_wilcoxon_defaults_empty_chunks_and_validation(dist_client, *, kind
     eager = AnnData(mat.copy(), obs={"group": labels})
     rsc.get.anndata_to_GPU(eager)
     is_gc = kind in {"csc", "csc_array"}
-    ch = ((96,), (40, 0, 50, 50)) if is_gc else ((30, 0, 30, 36), (70, 70) if kind == "csc_2d" else (140,))
-    nm = "csc_matrix" if kind == "csc_2d" else f"{kind}_matrix" if "_" not in kind else kind
+    ch = ((96,), (40, 0, 50, 50)) if is_gc else ((30, 0, 30, 36), (140,))
+    nm = f"{kind}_matrix" if "_" not in kind else kind
     if kind.endswith("_array") and not hasattr(cpsp, nm):
         pytest.skip(f"CuPy {cp.__version__} does not provide {nm}")
     cls = cp.asarray if kind == "dense" else getattr(cpsp, nm)
@@ -433,8 +389,7 @@ def test_dask_wilcoxon_defaults_empty_chunks_and_validation(dist_client, *, kind
     _assert_eq(run(lazy), exp)
     if kind in {"csr", "csc", "csr_array", "csc_array"} and ref == "rest":
         mask = np.isin(np.arange(140), [0, 5, 130, 139])
-        masked = AnnData(dx.rechunk({1: 37}), obs={"group": labels}) if kind.startswith("csr") else lazy
-        _assert_eq(run(masked, mask=mask), run(eager, mask=mask, multi_gpu=False))
+        _assert_eq(run(lazy, mask=mask), run(eager, mask=mask, multi_gpu=False))
         assert len(run(lazy, mask=np.zeros(140, bool))["scores"]) == 0
     if kind == "csc" and ref == "rest":
         pers = dx.persist()
@@ -533,9 +488,9 @@ def test_rank_window_release(monkeypatch, failure):
 
 
 def test_wilcoxon_immediate_window_retry(dist_client, monkeypatch):
-    values = np.random.default_rng(42).integers(0, 5, (96, 12)).astype(np.float32)
+    values = np.random.default_rng(42).integers(0, 5, (96, 12)).astype(np.float64)
     obs = {"group": pd.Categorical(["a", "b"] * 48)}
-    adata = AnnData(da.from_array(values, chunks=(24, -1)), obs=obs)
+    adata = AnnData(da.from_array(cp.asarray(values), chunks=(24, -1)), obs=obs)
     kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
 
     def fail(*args):
@@ -550,9 +505,9 @@ def test_wilcoxon_immediate_window_retry(dist_client, monkeypatch):
 
 
 def test_wilcoxon_window_oom_cleanup(dist_client, monkeypatch):
-    values = np.random.default_rng(42).integers(0, 5, (96, 12)).astype(np.float32)
+    values = np.random.default_rng(42).integers(0, 5, (96, 12)).astype(np.float64)
     obs = {"group": pd.Categorical(["a", "b"] * 48)}
-    adata = AnnData(da.from_array(values, chunks=(24, -1)), obs=obs)
+    adata = AnnData(da.from_array(cp.asarray(values), chunks=(24, -1)), obs=obs)
     kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
     rank = _wd._rank_dask_batch
 
@@ -574,7 +529,8 @@ def test_wilcoxon_coo_blocks_under_compressed_meta(client, kind):
     values = np.random.default_rng(42).integers(0, 5, (80, 12)).astype(np.float64)
     obs = {"group": pd.Categorical(["a", "b"] * 40)}
     matrix = getattr(cpsp, f"{kind}_matrix")(cp.asarray(values))
-    x = da.from_array(matrix, chunks=(20, -1))
+    x = da.from_array(matrix, chunks=(20, -1) if kind == "csr" else (-1, 4))
+    # Dask leaves these when a worker rechunks before importing rapids_singlecell.
     x = x.map_blocks(lambda b: b.tocoo(), meta=x._meta)
     kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
     with dask.config.set({"array.chunk-size": 2 * len(values) * 12}):
@@ -582,36 +538,14 @@ def test_wilcoxon_coo_blocks_under_compressed_meta(client, kind):
     _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(matrix, obs=obs), "group", **kw))
 
 
-@pytest.mark.parametrize("budget", [256, 4096])
-def test_wilcoxon_sample_coo_block(dist_client, monkeypatch, budget):
-    # A small budget triggers sampling before packing reaches the COO block.
-    # With a larger budget, the COO block rejects every window at once.
-    values = np.random.default_rng(42).integers(1, 5, (96, 6)).astype(np.float32)
-    obs = {"group": pd.Categorical(["a", "b"] * 48)}
-    matrix = cpsp.csc_matrix(cp.asarray(values))
-    x = da.from_array(matrix, chunks=(32, -1))
-    x = x.map_blocks(lambda b, block_id=None: b.tocoo() if block_id[0] == 1 else b, meta=x._meta)
-    sample = Mock(wraps=_wd._sample_gene_sizes)
-    monkeypatch.setattr(_wd, "_sample_gene_sizes", sample)
-    project = Mock(wraps=_wd._project_window)
-    monkeypatch.setattr(_wd, "_project_window", project)
-    cfg = {"rapids-singlecell.wilcoxon.batch-size": budget, "rapids-singlecell.wilcoxon.host-batch-size": 0}
-    kw = dict(method="wilcoxon", use="X", out=True, pts=True, **U_OPTS)
-    with dask.config.set(cfg), pytest.warns(UserWarning, match="windowed"):
-        actual = rsc.tl.rank_genes_groups(AnnData(x, obs=obs), "group", **kw)
-    assert sample.call_count == int(budget == 256)
-    project.assert_called_once()
-    _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(matrix, obs=obs), "group", **kw))
-
-
 @pytest.mark.parametrize("kind", ["csr", "csc"])
 def test_wilcoxon_sparse_mask_large_groups(client, monkeypatch, kind):
-    """Force the half-integer repair on windows crossing a sparse chunk boundary."""
+    """Force the half-integer repair on masked sparse windows."""
     values = np.random.default_rng(42).integers(0, 5, (120, 21)).astype(np.float32)
     matrix = (csr_matrix if kind == "csr" else csc_matrix)(values)
     obs = {"group": pd.Categorical(["a", "b", "c"] * 40)}
     eager = AnnData(cp.asarray(values), obs=obs)
-    lazy = AnnData(rsc.get.X_to_GPU(da.from_array(matrix, chunks=(30, 7))), obs=obs)
+    lazy = AnnData(rsc.get.X_to_GPU(da.from_array(matrix, chunks=(30, -1) if kind == "csr" else (-1, 7))), obs=obs)
     monkeypatch.setattr(_wd, "_HALF_INTEGER_LIMIT", 10)
     with dask.config.set({"array.chunk-size": 6 * len(values) * 8}):
         for mask in (None, np.arange(21) % 3 != 0):
@@ -623,7 +557,7 @@ def test_wilcoxon_sparse_window_reads(client):
     """A sparse window should cover more genes than its dense equivalent."""
     rng = np.random.default_rng(0)
     values = ((rng.random((2000, 300)) < 0.05) * rng.integers(1, 5, (2000, 300))).astype(np.float32)
-    x, reads = count_block_reads(da.from_array(csr_matrix(values), chunks=(200, -1)))
+    x, reads = count_block_reads(rsc.get.X_to_GPU(da.from_array(csr_matrix(values), chunks=(200, -1))))
     obs = {"group": pd.Categorical(["a", "b"] * 1000)}
     kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
     with dask.config.set({"array.chunk-size": 16 * len(values) * 8}):
@@ -635,7 +569,7 @@ def test_wilcoxon_sparse_window_reads(client):
 def test_wilcoxon_local_sparse_probe_oom(client, monkeypatch):
     values = np.random.default_rng(42).integers(0, 5, (80, 20)).astype(np.float32)
     obs = {"group": pd.Categorical(["a", "b"] * 40)}
-    x = da.from_array(csr_matrix(values), chunks=(40, -1))
+    x = rsc.get.X_to_GPU(da.from_array(csr_matrix(values), chunks=(40, -1)))
     kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
     probe = Mock(side_effect=cp.cuda.runtime.CUDARuntimeError(2))
     monkeypatch.setattr(_wd, "_sparse_batch_width", probe)
@@ -646,7 +580,7 @@ def test_wilcoxon_local_sparse_probe_oom(client, monkeypatch):
 
 
 def test_wilcoxon_local_many_passes(client):
-    x = da.from_array(csr_matrix(np.ones((80, 100), np.float32)), chunks=(40, -1))
+    x = da.from_array(cpsp.csr_matrix(cp.ones((80, 100), cp.float32)), chunks=(40, -1))
     adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
     with dask.config.set({"array.chunk-size": 256}), pytest.warns(UserWarning, match="100 passes") as caught:
         rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", use="X", out=True)
@@ -909,7 +843,7 @@ def test_wilcoxon_releases_failed_reservation(dist_client, monkeypatch, tmp_path
         assert failure.value is not None
 
 
-@pytest.mark.parametrize(("kind", "width"), [("dense", 1), ("csr", 2), ("csc", 3)])
+@pytest.mark.parametrize(("kind", "width"), [("dense", 1), ("csr", 2)])
 def test_wilcoxon_rejected_ranges(dist_client, monkeypatch, kind, width):
     x = cp.asarray(np.random.default_rng(42).integers(0, 5, (96, 9)), dtype=cp.float32)
     x[0, [1, 5, 6]] = cp.inf
@@ -932,7 +866,7 @@ def test_wilcoxon_rejected_ranges(dist_client, monkeypatch, kind, width):
 
 @pytest.mark.parametrize(("budget", "advice"), [(GIB, "array.chunk-size.*above"), (640, "caps each batch at")])
 def test_wilcoxon_distributed_many_passes(dist_client, monkeypatch, budget, advice):
-    x = da.from_array(np.ones((80, 100), np.float64), chunks=(40, -1))
+    x = da.from_array(cp.ones((80, 100), cp.float64), chunks=(40, -1))
     adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 40)})
     # Specify the default in bytes. One eighth of the pool fits one gene.
     monkeypatch.setattr(_wd, "_rank_budgets", lambda *_: (budget, 0, 8 * len(x) * x.itemsize))
@@ -959,7 +893,8 @@ def test_wilcoxon_retiring_worker(monkeypatch, path):
             np.random.default_rng(42).integers(0, 5, (96, 16)), dtype=cp.float64 if path == "window" else cp.float32
         )
         obs = {"group": pd.Categorical(["a", "b", "c"] * 32)}
-        x = da.from_array(values, chunks=(-1, 4) if path == "genes" else (12, -1))
+        source = cpsp.csc_matrix(values) if path == "genes" else values
+        x = da.from_array(source, chunks=(-1, 4) if path == "genes" else (12, -1))
         target = "_project_window" if path == "rank" else "_share_array_data"
         original = getattr(_wd, target)
         worker = next(iter(client.nthreads()))
@@ -979,7 +914,7 @@ def test_wilcoxon_retiring_worker(monkeypatch, path):
         _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(values, obs=obs), "group", **kw))
 
 
-@pytest.mark.parametrize("cls", [cp.asarray, cpsp.csr_matrix, cpsp.csc_matrix], ids=["dense", "csr", "csc"])
+@pytest.mark.parametrize("cls", [cp.asarray, cpsp.csr_matrix], ids=["dense", "csr"])
 def test_wilcoxon_packs_only_selected_groups(dist_client, monkeypatch, cls):
     data = cp.asarray(np.random.default_rng(42).integers(0, 5, (96, 8)), dtype=cp.float32)
     data[0, 0] = cp.inf  # The omitted group should never trigger fallback.
@@ -1041,7 +976,7 @@ def test_wilcoxon_lost_template(monkeypatch):
 
     monkeypatch.setattr(_wd, "_rank_dask_window", lose_template)
     with Client(n_workers=2, threads_per_worker=1, processes=False, memory_limit=None, dashboard_address=None):
-        x = da.from_array(values, chunks=(24, -1))
+        x = da.from_array(cp.asarray(values), chunks=(24, -1))
         actual = rsc.tl.rank_genes_groups(AnnData(x, obs=obs), "group", **kw)
     _assert_eq(actual, rsc.tl.rank_genes_groups(AnnData(values, obs=obs), "group", **kw))
 
@@ -1073,7 +1008,7 @@ def test_wilcoxon_idle_worker_retirement(monkeypatch):
 
 def test_wilcoxon_in_distributed_task():
     def rank():
-        x = da.from_array(np.ones((8, 2), dtype=np.float32), chunks=(4, -1))
+        x = da.from_array(cp.ones((8, 2), dtype=cp.float32), chunks=(4, -1))
         adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 4)})
         return rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", use="X", out=True)
 
@@ -1236,7 +1171,8 @@ def test_wilcoxon_empty_rest_pts():
 
 @pytest.mark.parametrize("chunks", [(-1, 4), (24, -1)])
 def test_wilcoxon_result_fetch_failure(dist_client, monkeypatch, chunks):
-    x = da.from_array(cp.ones((96, 8), dtype=cp.float32), chunks=chunks)
+    values = cp.ones((96, 8), dtype=cp.float32)
+    x = da.from_array(cpsp.csc_matrix(values) if chunks[0] == -1 else values, chunks=chunks)
     adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 48)})
     monkeypatch.setattr(dist_client, "_gather_remote", AsyncMock(side_effect=OSError("fetch failed")))
     with pytest.raises(OSError, match="fetch failed"):
@@ -1253,7 +1189,7 @@ def test_wilcoxon_cancelled_future(dist_client):
 
 
 def test_wilcoxon_requires_running_gpu_worker(dist_client, monkeypatch):
-    x = da.from_array(np.ones((60, 8), np.float32), chunks=(20, -1))
+    x = da.from_array(cp.ones((60, 8), cp.float32), chunks=(20, -1))
     adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 30)})
     kw = {"method": "wilcoxon", "use": "X", "out": True}
     with pytest.raises(ValueError, match="Invalid GPU device"):
@@ -1272,10 +1208,10 @@ def test_wilcoxon_requires_running_gpu_worker(dist_client, monkeypatch):
 @pytest.mark.parametrize("path", ["packed", "window", "genes"])
 def test_wilcoxon_submits_source_once(dist_client, path):
     values = np.random.default_rng(42).integers(0, 5, (900, 90)).astype(np.float32)
-    matrix = csr_matrix(values)
-    x = da.from_array(matrix, chunks=(-1, 15) if path == "genes" else (150, -1))
-    if path != "window":
-        x = rsc.get.X_to_GPU(x)
+    if path == "window":
+        values = values.astype(np.float64)
+    matrix = csc_matrix(values) if path == "genes" else csr_matrix(values)
+    x = rsc.get.X_to_GPU(da.from_array(matrix, chunks=(-1, 15) if path == "genes" else (150, -1)))
     obs = {"group": pd.Categorical(["a", "b", "c"] * 300)}
     kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
     expected = rsc.tl.rank_genes_groups(AnnData(cp.asarray(values), obs=obs), "group", **kw)
@@ -1294,7 +1230,8 @@ def test_wilcoxon_retry_gpu_allocation(client, monkeypatch, chunks):
 
     values = np.random.default_rng(7).integers(0, 5, (96, 27)).astype(np.float64)
     obs = {"group": pd.Categorical(["a", "b", "c"] * 32)}
-    x = da.from_array(values, chunks=chunks)
+    source = cp.asarray(values)
+    x = da.from_array(cpsp.csc_matrix(source) if chunks[0] == -1 else source, chunks=chunks)
     kw = dict(method="wilcoxon", use="X", out=True, pts=True, **U_OPTS)
     rank, widths, scratch = _wd._rank_dask_batch, [], []
 
@@ -1372,9 +1309,9 @@ def test_wilcoxon_closes_batches_on_assembly_error(dist_client, monkeypatch):
 
 def test_wilcoxon_releases_rank_futures(dist_client, monkeypatch):
     values = np.ones((96, 8), np.float64)
-    source = dist_client.persist(da.from_array(values, chunks=(24, -1)))
+    source = dist_client.persist(da.from_array(cp.asarray(values), chunks=(24, -1)))
     caller_keys = set(dist_client.futures)
-    x = source + da.from_array(values * 2, chunks=source.chunks)
+    x = source + da.from_array(cp.asarray(values * 2), chunks=source.chunks)
     adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 48)})
     monkeypatch.setattr(_wd, "_rank_dask_window", Mock(side_effect=OSError("injected window failure")))
     with pytest.raises(OSError, match="injected window failure") as failure:
@@ -1383,7 +1320,7 @@ def test_wilcoxon_releases_rank_futures(dist_client, monkeypatch):
     dist_client.who_has([])
     assert failure.value is not None
     assert set(dist_client.futures) == caller_keys
-    np.testing.assert_array_equal(source.compute(), values)
+    np.testing.assert_array_equal(source.compute().get(), values)
 
 
 def test_wilcoxon_transformed_block_locations(dist_client):
@@ -1635,9 +1572,9 @@ def test_wilcoxon_gene_chunk_read_oom(tmp_path, permanent):
             (tmp_path / uuid4().hex).touch()
             if permanent or first:
                 raise MemoryError("injected read OOM")
-        return cp.asarray(block)
+        return cpsp.csc_matrix(cp.asarray(block))
 
-    x = da.from_array(values.get(), chunks=(-1, 2)).map_blocks(read, meta=cp.empty((0, 0), cp.float32))
+    x = da.from_array(values.get(), chunks=(-1, 2)).map_blocks(read, meta=cpsp.csc_matrix((0, 0), dtype=cp.float32))
     obs = {"group": pd.Categorical(["a", "b"] * 48)}
     kw = dict(method="wilcoxon", use="X", out=True, **U_OPTS)
     with Client(n_workers=2, threads_per_worker=1, processes=False, memory_limit=None, dashboard_address=None):
@@ -1681,7 +1618,7 @@ def test_wilcoxon_explicit_budget_keeps_full_window(dist_client, monkeypatch):
 
 def test_wilcoxon_template_size_warning(dist_client):
     # The template holds one code per cell, which can exceed Dask's graph limit.
-    x = da.from_array(np.ones((96, 4), dtype=np.float32), chunks=(24, -1))
+    x = da.from_array(cp.ones((96, 4), dtype=cp.float32), chunks=(24, -1))
     adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 48)})
     with (
         dask.config.set({"distributed.admin.large-graph-warning-threshold": "3kB"}),
@@ -1692,3 +1629,46 @@ def test_wilcoxon_template_size_warning(dist_client):
             dist_client.submit(len, bytes(10_000), pure=False).result()
         assert not [w for w in caught if "large graph" in str(w.message)]
         rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", use="X", out=True)
+
+
+@pytest.mark.parametrize(
+    ("source", "chunks"),
+    [
+        (np.asarray, (30, -1)),
+        (csr_matrix, (30, -1)),
+        (cp.asarray, (-1, 4)),
+        (cpsp.csr_matrix, (30, 4)),
+        (cpsp.csc_matrix, (30, -1)),
+    ],
+    ids=["host-dense", "host-csr", "dense-genes", "csr-2d", "csc-rows"],
+)
+def test_wilcoxon_rejects_unsupported_layout(client, source, chunks):
+    """Exact Wilcoxon accepts the same Dask layouts as the t-test, on the GPU only."""
+    on_host = source in (np.asarray, csr_matrix)
+    values = np.ones((60, 8), np.float32)
+    x = da.from_array(source(values if on_host else cp.asarray(values)), chunks=chunks, asarray=False)
+    adata = AnnData(x, obs={"group": pd.Categorical(["a", "b"] * 30)})
+    error, match = (TypeError, "not a CuPy") if on_host else (ValueError, "chunked only along")
+    with pytest.raises(error, match=match):
+        rsc.tl.rank_genes_groups(adata, "group", method="wilcoxon", use="X", out=True)
+
+
+@pytest.mark.parametrize("kind", ["scale", "csc-normalize"])
+def test_wilcoxon_persist_then_transform(dist_client, kind):
+    """GPU vectors embedded by preprocessing depend on their own key once shared."""
+    values = np.random.default_rng(42).integers(0, 5, (96, 12)).astype(np.float32)
+    matrix = csr_matrix(values) if kind == "scale" else csc_matrix(values)
+    obs = {"group": pd.Categorical(["a", "b", "c"] * 32)}
+    eager = AnnData(rsc.get.X_to_GPU(matrix), obs=obs)
+    chunks = (24, -1) if kind == "scale" else (-1, 4)
+    lazy = AnnData(rsc.get.X_to_GPU(da.from_array(matrix, chunks=chunks)).persist(), obs=obs)
+    for adata in (eager, lazy):
+        if kind == "scale":
+            rsc.pp.scale(adata, zero_center=False)
+        else:
+            rsc.pp.normalize_total(adata, target_sum=10_000)
+            rsc.pp.log1p(adata)
+    kw = dict(method="wilcoxon", use="X", out=True, pts=True, **U_OPTS)
+    _assert_eq(
+        rsc.tl.rank_genes_groups(lazy, "group", **kw), rsc.tl.rank_genes_groups(eager, "group", **kw), lognorm=True
+    )

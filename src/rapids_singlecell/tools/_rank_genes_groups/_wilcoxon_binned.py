@@ -107,19 +107,15 @@ def _data_range(X, rows=None) -> tuple[float, float]:
         import dask
         import dask.array as da
 
+        is_sparse = cpsp.issparse(X._meta)
+
         def block_range(block, mask=None):
             if mask is not None:
                 block = block[cp.asarray(mask.ravel())]
-            sparse = cpsp.issparse(block)
-            values = block.data if sparse else block
+            values = block.data if is_sparse else block
             if values.size == 0:
-                if sparse:
-                    return cp.zeros((2, 1, 1), dtype=cp.float64)
                 return cp.array([cp.inf, -cp.inf])[:, None, None]
-            lo, hi = values.min(), values.max()
-            if sparse:
-                lo, hi = cp.minimum(0, lo), cp.maximum(0, hi)
-            return cp.stack((lo, hi)).astype(cp.float64)[:, None, None]
+            return cp.stack((values.min(), values.max())).astype(cp.float64)[:, None, None]
 
         masks = () if rows is None else (da.from_array(rows[:, None], chunks=(X.chunks[0], 1)),)
         ranges = X.map_blocks(
@@ -130,6 +126,8 @@ def _data_range(X, rows=None) -> tuple[float, float]:
             meta=cp.empty((0, 0, 0), dtype=cp.float64),
         )
         lo, hi = dask.compute(ranges[0].min(), ranges[1].max())
+        if is_sparse:
+            return min(0.0, float(lo)), max(0.0, float(hi))
         return float(lo), float(hi)
     if cpsp.issparse(X) or sp.issparse(X):
         if X.nnz == 0:
@@ -287,7 +285,6 @@ def wilcoxon_binned(
             new_axis=0,
             chunks=((2,), (n_groups,), X.chunks[1]),
             meta=np.empty((0, 0, 0), dtype=np.float64),
-            checked_sparse=cpsp.issparse(X._meta),
             **batch_kwargs,
         )
         return group_results(*scores.compute())
@@ -399,7 +396,7 @@ def wilcoxon_binned(
 
 
 def _validate_empty_groups(X: DaskArray) -> None:
-    # No histogram tasks will run to check sparse blocks hidden by dense metadata.
+    # Without groups, no histogram range is computed to check the sign.
     def negative(block):
         with _data_device(block):
             return np.array([[_sparse_has_negative(block)]])
@@ -409,16 +406,7 @@ def _validate_empty_groups(X: DaskArray) -> None:
         raise ValueError(_NEGATIVE_DASK)
 
 
-def _check_sparse_block(block, codes, n_hist_groups):
-    # Mixed CSR/CSC arrays may have dense metadata and skip the initial
-    # sign check. Omitted groups are excluded for a named reference.
-    if _sparse_has_negative(block):
-        selected = codes < n_hist_groups
-        if selected.all() or _sparse_has_negative(block[selected]):
-            raise ValueError(_NEGATIVE_DASK)
-
-
-def _score_gene_chunk(block, group_codes, *, checked_sparse, **kwargs):
+def _score_gene_chunk(block, group_codes, **kwargs):
     """Score all histogram windows while the expression chunk is on its worker."""
     ncols = block.shape[1]
     scores = np.empty((2, kwargs["n_groups"], ncols), dtype=np.float64)
@@ -426,8 +414,6 @@ def _score_gene_chunk(block, group_codes, *, checked_sparse, **kwargs):
         return scores
     with _data_device(block):
         kwargs["group_codes"] = X_to_GPU(group_codes.ravel())
-        if not checked_sparse:
-            _check_sparse_block(block, kwargs["group_codes"], len(kwargs["n_cells_per_group_hist"]))
         for key in ("n_cells_per_group", "n_cells_per_group_hist"):
             kwargs[key] = X_to_GPU(kwargs[key])
         width = _auto_chunk_width(
@@ -531,7 +517,7 @@ def process_gene_batch(
         )
         is_sparse = True
     elif isinstance(X, DaskArray):
-        hist, is_sparse = _process_dask(
+        hist = _process_dask(
             X,
             start=start,
             stop=stop,
@@ -541,6 +527,7 @@ def process_gene_batch(
             bin_low=bin_low,
             inv_bin_width=inv_bin_width,
         )
+        is_sparse = cpsp.issparse(X._meta)
     elif isinstance(X, cpsp.csc_matrix):
         hist = _launch_csc(
             X,
@@ -975,23 +962,16 @@ def _process_dask(
     n_bins: int,
     bin_low: float,
     inv_bin_width: float,
-) -> tuple[cp.ndarray, bool]:
+) -> cp.ndarray:
     """Reduce row-block histograms for a window within one gene partition."""
     import dask.array as da
-
-    checked_sparse = cpsp.issparse(X._meta)
 
     def hist_block(block, codes, *, gene_start, gene_stop):
         codes = codes.ravel()
         kwargs = {"n_bins": n_bins, "bin_low": bin_low, "inv_bin_width": inv_bin_width}
         if cpsp.issparse(block):
-            if not checked_sparse:
-                _check_sparse_block(block, codes, n_hist_groups)
             launch = _launch_csc if cpsp.isspmatrix_csc(block) else _launch_csr
             hist = launch(block, codes, n_hist_groups, start=gene_start, stop=gene_stop, **kwargs)
-            # Both kernels leave bin zero empty. Count sparse rows there
-            # during the reduction, before filling implicit zeros.
-            hist[0, 0, 0] = block.shape[0]
         else:
             hist = _launch_dense(block[:, gene_start:gene_stop], codes, n_hist_groups, **kwargs)
         return hist[None, ...]
@@ -1006,9 +986,4 @@ def _process_dask(
         chunks=((1,) * X.numblocks[0], (stop - start,), (n_hist_groups,), (n_bins + 1,)),
         meta=cp.empty((0, 0, 0, 0), dtype=cp.uint32),
     )
-    hist = (partials.sum(axis=0) if X.numblocks[0] > 1 else partials[0]).compute()
-    sparse_rows = int(hist[0, 0, 0])
-    hist[0, 0, 0] = 0
-    if sparse_rows not in (0, X.shape[0]):
-        raise ValueError("wilcoxon_binned requires either all dense or all sparse Dask blocks.")
-    return hist, bool(sparse_rows)
+    return (partials.sum(axis=0) if X.numblocks[0] > 1 else partials[0]).compute()

@@ -123,7 +123,8 @@ def test_unsorted_records(cls, duplicates):
 
     def unpacked(a):
         yield records.csc_records(a, cp.asarray(labels))
-        for piece in records.pack_records(a, labels, [13, 30, 50]):
+        # Row blocks are only ever packed from CSR.
+        for piece in records.pack_records(a, labels, [13, 30, 50]) if a.format == "csr" else ():
             yield records._gather_keys([piece], 0, len(piece[0]) - 1, 3)
 
     for got, expected in zip(unpacked(x), unpacked(canonical), strict=True):

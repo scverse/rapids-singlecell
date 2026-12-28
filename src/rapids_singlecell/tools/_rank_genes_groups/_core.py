@@ -324,8 +324,8 @@ class _RankGenes:
             # Host input streams (no full copy); device / Dask move to the GPU.
             if not (isinstance(self.X, np.ndarray) or sp.issparse(self.X)):
                 self.X = X_to_GPU(self.X)
-            if isinstance(self.X, DaskArray):
-                _check_gpu_X(self.X, allow_dask=True)
+        if method != "logreg" and isinstance(self.X, DaskArray):
+            _check_gpu_X(self.X, allow_dask=True)
 
         if n_genes_user is None:
             n_genes_user = n_genes
@@ -344,7 +344,12 @@ class _RankGenes:
             )
             test_results = []
         elif empty:
-            if method == "wilcoxon_binned" and n_genes and isinstance(self.X, DaskArray):
+            if (
+                method == "wilcoxon_binned"
+                and n_genes
+                and isinstance(self.X, DaskArray)
+                and cpsp.issparse(self.X._meta)
+            ):
                 from ._wilcoxon_binned import _validate_empty_groups
 
                 _validate_empty_groups(self.X)

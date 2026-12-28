@@ -113,7 +113,7 @@ def test_wilcoxon(managed_memory, kind):
     if kind != "dense":
         np.testing.assert_array_equal(rank(matrix)["scores"], expected["scores"])
     with Client(processes=False, n_workers=1, threads_per_worker=1, memory_limit=None, dashboard_address=None):
-        lazy = da.from_array(matrix, chunks=(30, -1), asarray=False)
+        lazy = da.from_array(matrix, chunks=(-1, 3) if kind == "csc" else (30, -1), asarray=False)
         actual = rank(lazy)
         mask = np.zeros(values.shape[1], dtype=bool)
         for x in (matrix, lazy):

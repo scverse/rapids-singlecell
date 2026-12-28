@@ -98,13 +98,8 @@ def pack_records(x, labels, bounds):
     if _wc is None or x.dtype != cp.float32 or labels.dtype != np.uint16 or len(labels) != rows or rows >= 2**31:
         return None
     with _data_device(x):
-        fmt = getattr(x, "format", None)
         if not isinstance(x, cp.ndarray):
-            if (
-                not (cpsp.issparse(x) and fmt in ("csr", "csc"))
-                or x.nnz >= 2**31
-                or (fmt == "csr" and cols > 128 * 65535)
-            ):
+            if not (cpsp.issparse(x) and x.format == "csr") or x.nnz >= 2**31 or cols > 128 * 65535:
                 return None
             if not x.has_canonical_format:
                 # Limit sorting and duplicate reduction to the requested genes.
@@ -123,17 +118,6 @@ def pack_records(x, labels, bounds):
             return [(np.zeros(hi - lo + 1, np.int32), empty, empty.view(cp.uint16), 0) for lo, hi in shards]
         bits, vals = max(1, int(labels.max(initial=0)).bit_length()), cp.ascontiguousarray(x.data)
         ldev, st = cp.asarray(labels, order="C"), cp.cuda.get_current_stream()
-        if fmt == "csc":
-            off, idx = x.indptr[b0 : b1 + 1].get().astype(np.int32, copy=False), cp.ascontiguousarray(x.indices)
-            tbl, pieces = range_base(vals, bits), []
-            mode = bits if tbl is not None else 0
-            for lo, hi in shards:
-                sl = slice(int(off[lo - b0]), int(off[hi - b0]))
-                raw, g = vals[sl].view(cp.uint32), ldev[idx[sl]]
-                pk = ((raw - tbl[0]) << np.uint32(mode)) | g.astype(cp.uint32) if mode else raw.copy()
-                pieces.append((off[lo - b0 : hi - b0 + 1] - off[lo - b0], pk, tbl if mode else g, mode))
-            st.synchronize()
-            return pieces
         tiles = (rows + 31) // 32
         t_per = (tiles + (bud := max(1, min(2**25, x.nnz) // cols)) - 1) // bud
         prefix = cp.empty((b1 - b0, (tiles + t_per - 1) // t_per), cp.int32)
