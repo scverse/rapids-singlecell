@@ -147,7 +147,9 @@ def _lanczos_bidiag(
             raise ValueError("Lanczos encountered a non-finite norm. Check the input for NaN, infinity or overflow.")
         return target, norm
 
+    # Round-to-nearest incurs at most half an epsilon of relative error.
     # Scale breakdown checks to the largest bidiagonal entry seen so far.
+    unit_roundoff = 0.5 * eps
     scale = 0.0
 
     # Ortho against locked V vectors
@@ -177,7 +179,7 @@ def _lanczos_bidiag(
 
         # Ortho U against all valid U
         u, alpha_val = orthogonalize(u, U_full, idx_u)
-        if alpha_val < max(eps * float(scale), tiny):
+        if alpha_val < max(unit_roundoff * float(scale), tiny):
             u = rng.standard_normal(m).astype(dtype)
             u, alpha_val = orthogonalize(u, U_full, idx_u)
             alphas[i] = 0.0
@@ -196,7 +198,7 @@ def _lanczos_bidiag(
 
             # Ortho V against all valid V
             v, beta_val = orthogonalize(v, V_full, idx_v + 1)
-            if beta_val < max(eps * float(scale), tiny):
+            if beta_val < max(unit_roundoff * float(scale), tiny):
                 v = rng.standard_normal(n).astype(dtype)
                 v, beta_val = orthogonalize(v, V_full, idx_v + 1)
                 betas[i + 1] = 0.0
@@ -478,10 +480,12 @@ def lanczos_svd(
         values, residuals = checks[:remaining], checks[remaining:-2]
         largest = max(largest, float(values[0]))
         null_tail = values[-1] <= roundoff * largest
-        # A short basis may contain null directions while still finding
-        # repeated nonzero values. Check that both recurrences have stopped.
-        tail = max(values[-1], *checks[-2:])
-        exhausted = tail <= roundoff * largest
+        # Only skip residual checks when both recurrences have reached
+        # the bidiagonalization breakdown scale. The looser tie tolerance
+        # can hide unconverged components behind one dominant direction.
+        alpha, beta = checks[-2:]
+        tail = max(values[-1], alpha, beta)
+        exhausted = tail <= eps * largest
         if _mean is not None and not exhausted and tail <= np.sqrt(eps) * largest:
             # Subtracting the rank-one mean can leave a residual on the
             # scale of eps * ||1 mean.T||. Only measure it near breakdown.
@@ -499,6 +503,12 @@ def lanczos_svd(
             n_keep, fresh_start = _lock_count(
                 values, residuals, lock_tol, last_locked=last_locked, tie_tol=tie_tol, exhausted=exhausted
             )
+
+            # A dominant direction can zero the recurrence residual even
+            # while the last diagonal entry still carries signal. Deflate
+            # the resolved pairs and restart at the smaller scale.
+            if null_tail and values[0] > roundoff * largest and alpha > 0.5 * eps * largest:
+                n_keep = min(n_keep, int(np.count_nonzero(values > roundoff * largest)))
 
         # A probe can converge to component k+1 despite finding k in
         # the previous sweep. Restart independently if it lost that value.

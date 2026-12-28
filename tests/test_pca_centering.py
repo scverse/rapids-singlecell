@@ -26,27 +26,44 @@ def test_large_panel_vector_products(monkeypatch, dtype, base, step, width):
     adjoint = _CSRAdjoint(csr)
     mean, _ = adjoint.centered_stats()
     offset = mean.astype(dtype)
-    offset[adjoint.precise_center[0]] = 0
 
     def reject_panel(*args, **kwargs):
         pytest.fail("Lanczos vector products should center the stored entries directly")
 
     monkeypatch.setattr(_operators, "_PANEL_CAPACITY", 4)
-    monkeypatch.setattr(_operators, "_centered_tile", reject_panel)
-    op = _operators.mean_centered_operator(
-        csr,
-        offset,
-        adjoint=adjoint,
-        precise_center=adjoint.fit_center,
-        training_center=adjoint.precise_center,
-        rows_reversed=reverse,
-    )
     shifted = x.astype(cp.float64) - x[0]
     centered = shifted - shifted.mean(axis=0)
     v = cp.ones(width, dtype=dtype)
     u = cp.arange(len(x), dtype=dtype)
-    cp.testing.assert_array_equal(op @ v, (centered @ v).astype(dtype))
-    cp.testing.assert_array_equal(op.H @ u, (centered.T @ u).astype(dtype))
+    with monkeypatch.context() as patches:
+        patches.setattr(_operators, "_centered_tile", reject_panel)
+        op = _operators.mean_centered_operator(
+            csr,
+            offset,
+            adjoint=adjoint,
+            precise_center=adjoint.fit_center,
+            training_center=adjoint.precise_center,
+            rows_reversed=reverse,
+        )
+        forward, adjoint_product = op @ v, op.H @ u
+    cp.testing.assert_array_equal(forward, (centered @ v).astype(dtype))
+    cp.testing.assert_array_equal(adjoint_product, (centered.T @ u).astype(dtype))
+    cp.testing.assert_array_equal(forward, op.matmat(v[:, None])[:, 0])
+    cp.testing.assert_array_equal(adjoint_product, op.rmatmat(u[:, None])[:, 0])
+    cp.testing.assert_array_equal(offset, mean.astype(dtype))
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_operator_reversed_rows_without_adjoint(descending):
+    x = cp.arange(1.0, 13.0).reshape(4, 3)
+    csr = cusparse.csr_matrix(x[::-1, ::-1] if descending else x[::-1])
+    if descending:
+        # Sorting by reversing the flat buffers reverses the rows a second time.
+        csr.indices = x.shape[1] - 1 - csr.indices
+    mean = x.mean(axis=0)
+    op = _operators.mean_centered_operator(csr, mean, rows_reversed=True)
+    cp.testing.assert_array_equal(op @ cp.eye(x.shape[1]), x - mean)
+    cp.testing.assert_array_equal(op.H @ cp.eye(x.shape[0]), (x - mean).T)
 
 
 @pytest.mark.parametrize("solver", ["lanczos", "randomized"])
@@ -246,12 +263,18 @@ def test_transform_vector(zero_center):
 
 
 def test_failed_refit_preserves_model():
-    x = cusparse.csr_matrix(cp.eye(5, dtype=cp.float32))
-    model = PCA_sparse_svd(None, rng=42).fit(x)
+    x = cp.eye(5, dtype=cp.float32)
+    x[:, 0] = 1  # Include the arrays holding precise centers.
+    model = PCA_sparse_svd(None, rng=42).fit(cusparse.csr_matrix(x))
     before = vars(model).copy()
+    arrays = [(a, a.copy()) for a in (*before.values(), *model._precise_center) if isinstance(a, cp.ndarray)]
     with pytest.raises(ValueError, match="zero expression"):
         model.fit(cusparse.csr_matrix((4, 3), dtype=cp.float64))
-    assert vars(model) == before
+    assert vars(model).keys() == before.keys()
+    for name, value in before.items():
+        assert getattr(model, name) is value
+    for actual, expected in arrays:
+        cp.testing.assert_array_equal(actual, expected)
 
 
 @pytest.mark.parametrize("solver", ["lanczos", "randomized"])

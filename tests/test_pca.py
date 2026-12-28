@@ -549,6 +549,12 @@ def test_centered_csr_density_cutoff(dtype, tensor_gram, n_cols, direct_nnz):
             assert model._project_centered_tiles == bool(extra)
 
 
+@pytest.mark.parametrize("matrix", [sparse.csr_matrix, cusparse.csr_matrix], ids=["scipy", "cupy"])
+def test_unknown_sparse_solver(matrix):
+    with pytest.raises(ValueError, match="svd_solver.*lanzcos"):
+        rsc.pp.pca(matrix(sparse.eye(6, format="csr")), n_comps=2, svd_solver="lanzcos")
+
+
 def test_wide_sparse_solver_dispatch():
     x = sparse.csr_matrix((4, 8_001), dtype=np.float32)
     scores = np.empty((x.shape[0], 1), dtype=x.dtype)
@@ -753,6 +759,26 @@ def test_sparse_pca_noncurrent_device(svd_solver, fmt):
         for result, reference in zip(actual, expected, strict=True):
             assert result.device.id == 1
             cp.testing.assert_array_equal(result, reference)
+
+
+@pytest.mark.two_gpus
+def test_dense_pca_noncurrent_device(monkeypatch):
+    from rapids_singlecell.preprocessing import _pca
+
+    def fit(X, *args, **kwargs):
+        assert cp.cuda.Device().id == X.device.id == 1
+        return run(X, *args, **kwargs)
+
+    run = _pca._run_cuml_pca
+    monkeypatch.setattr(_pca, "_run_cuml_pca", fit)
+    mask = np.array([True, False, True, True, True])
+    with cp.cuda.Device(1):
+        x = cp.asarray(A_list, dtype=cp.float64)
+        expected = rsc.pp.pca(x[:, mask], n_comps=2)
+    with cp.cuda.Device(0):
+        actual = rsc.pp.pca(x, mask=mask, n_comps=2)
+        assert cp.cuda.Device().id == 0
+    np.testing.assert_allclose(actual, expected)
 
 
 @pytest.mark.parametrize("svd_solver", ["lanczos", "randomized"])
@@ -1068,6 +1094,22 @@ def test_pca_chunked_integer_scores(use_sparse, zero_center):
     np.testing.assert_allclose(scores, (x - x.mean(axis=0)) @ components.T, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize("device", [False, True])
+@pytest.mark.parametrize("zero_center", [False, True])
+def test_pca_chunked_coo(device, zero_center):
+    # Float32 summation loses the 7 at (0, 2). Reordering the triple
+    # at (2, 0) can lose the 6 even with double precision.
+    x = sparse.coo_matrix(A_list, dtype=np.float32)
+    values = np.r_[2**30, 2**60, -(2**60), x.data, -(2**30)]
+    coords = np.r_[0, 2, 2, x.row, 0], np.r_[2, 0, 0, x.col, 2]
+    coo = sparse.coo_matrix((values, coords), shape=x.shape, dtype=x.dtype)
+    mask = np.array([True, False, True, True, False])
+    kwargs = {"n_comps": 2, "chunked": True, "chunk_size": 3, "zero_center": zero_center}
+    expected = rsc.pp.pca(x.tocsr()[:, mask], **kwargs)
+    actual = rsc.pp.pca(cusparse.coo_matrix(coo) if device else coo, mask=mask, **kwargs)
+    np.testing.assert_allclose(actual, expected)
+
+
 def test_pca_chunked_sparse():
     """Test chunked PCA works with sparse input (densifies per chunk)."""
     adata = sc.datasets.blobs(n_variables=50, n_centers=3, n_observations=200)
@@ -1183,13 +1225,18 @@ def test_mask_var_argument_equivalence(float_dtype, array_type):
     )
 
 
-@pytest.mark.parametrize("matrix", [sparse.csr_matrix, cusparse.csr_matrix], ids=["scipy", "cupy"])
-def test_pca_cupy_mask(matrix):
+@pytest.mark.parametrize(
+    "matrix", [sparse.csr_matrix, sparse.csc_matrix, cusparse.csr_matrix], ids=["csr", "csc", "cupy"]
+)
+@pytest.mark.parametrize("kind", ["cupy", "bool", "boolean"])
+def test_pca_array_mask(matrix, kind):
     x = sparse.csr_matrix(A_list, dtype=np.float64)
     adata = AnnData(matrix(x))
     mask = np.array([True, False, True, False, True])
     scores, components, _, _ = rsc.pp.pca(x[:, mask], n_comps=2, return_info=True)
-    rsc.pp.pca(adata, mask=cp.asarray(mask), n_comps=2)
+    adata.var["selected"] = mask
+    selected = cp.asarray(mask) if kind == "cupy" else adata.var["selected"].astype(kind)
+    rsc.pp.pca(adata, mask=selected, n_comps=2)
 
     np.testing.assert_allclose(adata.obsm["X_pca"], scores)
     np.testing.assert_allclose(adata.varm["PCs"][mask], components.T)

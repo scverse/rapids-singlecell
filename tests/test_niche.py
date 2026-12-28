@@ -132,6 +132,38 @@ def test_niche_calc_utag(adata):
 # -- additional rsc-specific tests --
 
 
+@pytest.mark.parametrize("groups", ["abcabca", "aaabbbbaaacccc"])
+def test_nhood_constant_profile_columns(groups):
+    # Every cell sees 3/7 of group a. In the two-block case, only b and c vary.
+    a = AnnData(np.ones((len(groups), 1), dtype="f"))
+    a.obs[GROUPS] = pd.Categorical(list(groups))
+    block = sparse.csr_matrix(np.ones((7, 7), dtype="f"))
+    a.obsp[SPATIAL_CONNECTIVITIES_KEY] = sparse.block_diag([block] * (len(groups) // 7), format="csr")
+    calculate_niche_neighborhood(a, groups=GROUPS, n_neighbors=7, resolutions=0.5)
+    labels = a.obs["nhood_niche_res=0.5"]
+    np.testing.assert_array_equal(labels == labels.iloc[0], np.arange(len(groups)) < 7)
+
+
+@pytest.mark.parametrize("as_sparse", [False, True])
+def test_utag_identical_expression(as_sparse):
+    # Different neighborhoods give the same weighted mean, even at the
+    # ends of the line where cells have fewer neighbors.
+    n = 31
+    x = np.tile(np.linspace(0.5, 2.5, 60, dtype="f"), (n, 1))
+    graph = sparse.diags([1] * 4, [-2, -1, 1, 2], shape=(n, n), dtype="f", format="csr")
+    a = AnnData(sparse.csr_matrix(x) if as_sparse else x)
+    a.obsp[SPATIAL_CONNECTIVITIES_KEY] = graph
+    calculate_niche_utag(a, n_neighbors=3, resolutions=2.0)
+    assert a.obs["utag_niche_res=2.0"].nunique() == 1
+
+    # An isolated cell still differs, and small genuine differences must survive.
+    a.obsp[SPATIAL_CONNECTIVITIES_KEY] = sparse.block_diag([graph[:-1, :-1], sparse.csr_matrix((1, 1))], format="csr")
+    assert cp.any(_utag_embedding(a, key=SPATIAL_CONNECTIVITIES_KEY))
+    a.obsp[SPATIAL_CONNECTIVITIES_KEY] = graph
+    a.X[5, 0] += 1e-4
+    assert cp.any(_utag_embedding(a, key=SPATIAL_CONNECTIVITIES_KEY))
+
+
 def test_utag_identical_neighborhoods_per_library():
     sizes = [4, 16, 31]
     rng = np.random.default_rng(42)
@@ -172,11 +204,12 @@ def test_utag_large_mean_respects_rank():
     assert norms[-1] < 1e-3
 
 
+@pytest.mark.parametrize("as_sparse", [False, True])
 @pytest.mark.parametrize("n_genes", [1, 8])
-def test_utag_rank_one_scores(n_genes):
+def test_utag_rank_one_scores(n_genes, as_sparse):
     # The implicit operator has just one nonzero singular value.
     x = np.arange(16, dtype="f")[:, None] * np.arange(1, n_genes + 1, dtype="f")
-    a = AnnData(sparse.csr_matrix(x))
+    a = AnnData(sparse.csr_matrix(x) if as_sparse else x)
     # A complete graph still carries signal if its weights differ by row.
     graph = np.ones((len(x), len(x)), dtype="f") + len(x) * np.eye(len(x), dtype="f")
     a.obsp[SPATIAL_CONNECTIVITIES_KEY] = sparse.csr_matrix(graph)

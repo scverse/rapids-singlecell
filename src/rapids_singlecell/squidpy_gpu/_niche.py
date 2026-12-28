@@ -739,9 +739,29 @@ def _nhood_embedding(
     )
     if not scale:
         return profile
+    # A constant fraction such as 3/7 can have a negative variance from
+    # float32 roundoff. Its z-score is zero, even when other groups vary.
+    profile[:, cp.ptp(profile, axis=0) == 0] = 0
     inner = AnnData(X=profile, obs=pd.DataFrame(index=adata.obs_names.copy()))
     rsc.pp.scale(inner, zero_center=True)
     return inner.X
+
+
+def _identical_rows(X: cp.ndarray | sparse_gpu.csr_matrix) -> bool:
+    """Compare UTAG operands exactly without a matrix-sized temporary."""
+    if sparse_gpu.issparse(X):
+        n = X.shape[0]
+        width, remainder = divmod(X.nnz, n)
+        if remainder:
+            return False
+        X = X.tocsr()
+        if not cp.all(cp.diff(X.indptr) == width):
+            return False
+        X.sort_indices()  # _utag_operands made private copies
+        if cp.any(cp.ptp(X.indices.reshape(n, width), axis=0)):
+            return False
+        X = X.data.reshape(n, width)
+    return bool(cp.array_equal(X[0], X[-1]) and not cp.any(cp.ptp(X, axis=0)))
 
 
 def _utag_embedding(adata: AnnData, *, key: str) -> cp.ndarray:
@@ -749,17 +769,15 @@ def _utag_embedding(adata: AnnData, *, key: str) -> cp.ndarray:
     adj, X = _utag_operands(adata, key)
     n = X.shape[0]
     k = min(rsc.settings.N_PCS, max(1, min(X.shape) - 1))
-    # Identical normalized rows have exactly zero centered expression.
-    # Sparse reductions can otherwise introduce differences between cells.
-    degree, remainder = divmod(adj.nnz, n)
-    if not remainder and cp.all(cp.diff(adj.indptr) == degree):
-        adj.sort_indices()  # _utag_operands made a private copy
-        indices = adj.indices.reshape(n, degree)
-        weights = adj.data.reshape(n, degree)
-        if cp.all(indices == indices[0]) and cp.all(weights == weights[0]):
-            return cp.zeros((n, k), dtype=X.dtype)
+    # Identical neighborhoods or identical expression give the same
+    # weighted mean, except that isolated cells always have zero expression.
+    if _identical_rows(adj) or (_identical_rows(X) and cp.all(adj.sum(axis=1) > 0)):
+        return cp.zeros((n, k), dtype=X.dtype)
     if not sparse_gpu.issparse(X):
-        inner = AnnData(X=adj @ X, obs=pd.DataFrame(index=adata.obs_names.copy()))
+        features = adj @ X
+        if X.shape[1] == 1:  # cuML PCA requires at least two features
+            return features - features.mean(axis=0)
+        inner = AnnData(X=features, obs=pd.DataFrame(index=adata.obs_names.copy()))
         return cp.asarray(rsc.pp.pca(inner, out=True).embedding)
 
     # Sparse A @ X has ~mean-degree times the nnz of X (billions on large panels):

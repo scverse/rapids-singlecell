@@ -158,6 +158,18 @@ def test_constant_column_does_not_hide_trailing_components():
     np.testing.assert_allclose(variance.get(), 2 * d[:4] ** 2 / (len(x) - 1), rtol=1e-4)
 
 
+@pytest.mark.parametrize("leading", [1e6, 6e6])
+def test_float32_dominant_direction_does_not_hide_trailing_components(leading):
+    # The smaller directions are close to the roundoff floor. At the
+    # larger scale the recurrence residual can round to zero as well.
+    d = cp.linspace(1, 0.01, 256, dtype=cp.float32)
+    d[0] = leading
+    x = csr_matrix(cp.vstack((cp.diag(d), -cp.diag(d))))
+    _, components, _, variance = rsc.pp.pca(x, n_comps=5, svd_solver="lanczos", return_info=True, rng=0)
+    cp.testing.assert_allclose(variance, 2 * d[:5] ** 2 / (x.shape[0] - 1), rtol=5e-4)
+    cp.testing.assert_allclose(cp.abs(components[:, :5].diagonal()), 1, atol=1e-3)
+
+
 def test_dominant_singular_value_preserves_trailing_variance():
     spectrum = np.r_[1000.0, 300.0, 100.0, np.linspace(1, 0.5, 497)]
     x = csr_matrix(cp.diag(cp.asarray(spectrum)))

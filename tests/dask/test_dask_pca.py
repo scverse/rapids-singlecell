@@ -18,6 +18,15 @@ from testing.rapids_singlecell._helper import (
 )
 
 
+def test_unknown_sparse_dask_solver():
+    x = as_sparse_cupy_dask_array(np.eye(6))
+    with (
+        forbid_dask_compute("PCA read a chunk before validating the solver"),
+        pytest.raises(ValueError, match="svd_solver.*lanzcos"),
+    ):
+        rsc.pp.pca(x, svd_solver="lanzcos")
+
+
 @pytest.mark.parametrize("use_csc", [True, False], ids=["csc", "dense"])
 def test_pca_dask_gene_chunks_raise(client, use_csc):
     X = (
@@ -83,6 +92,23 @@ def test_pca_dask_unknown_genes(as_mask):
 
     expected = rsc.pp.pca(as_dense_cupy_dask_array(values[:, keep]))
     assert scores.shape == (len(values), keep.sum() - 1)
+    cp.testing.assert_allclose(cp.abs(scores.compute()), cp.abs(expected.compute()))
+
+
+@pytest.mark.usefixtures("client")
+@pytest.mark.parametrize("as_dask", [as_dense_cupy_dask_array, as_sparse_cupy_dask_array], ids=["dense", "csr"])
+def test_pca_dask_mask_after_lazy_gene_filter(as_dask):
+    values = np.random.default_rng(42).poisson(1.0, size=(24, 12)).astype(np.float64)
+    keep = np.arange(values.shape[1]) % 2 == 0
+    X = as_dask(values)
+    filtered = X[:, da.from_array(cp.asarray(keep), chunks=X.chunks[1])]
+    mask = np.arange(keep.sum()) % 3 != 0
+    with pytest.raises(ValueError, match="shape of the mask"):
+        rsc.pp.pca(filtered, mask=keep)
+    scores = rsc.pp.pca(filtered, mask=da.from_array(cp.asarray(mask)))
+    expected = rsc.pp.pca(as_dask(values[:, keep][:, mask]))
+    assert np.isnan(filtered.shape[1])
+    assert scores.shape == (len(values), mask.sum() - 1)
     cp.testing.assert_allclose(cp.abs(scores.compute()), cp.abs(expected.compute()))
 
 

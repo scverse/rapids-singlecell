@@ -321,13 +321,14 @@ def mean_centered_operator(
 ) -> LinearOperator:
     """Apply X and its adjoint from the same CSR data, optionally subtracting the column means.
 
-    Exclude both constants and precisely centered columns from the sparse
-    product. Only the latter need a separate panel to restore their values.
+    Pass ``rows_reversed=True`` when X stores observations in reverse order.
+    Columns in ``training_center`` are centered directly or constant and
+    therefore excluded from the rank-one mean correction.
     """
     if adjoint is None:
-        X, rows_reversed = _prepare_svd_csr(X)
+        X, reversed_by_sort = _prepare_svd_csr(X)
+        rows_reversed ^= reversed_by_sort
         adjoint = _CSRAdjoint(X)
-    adjoint_mean = mean.conj() if mean is not None else None
     excluded = training_center[0] if training_center is not None else None
     cached = shifts = None
     # Both directions reuse the same panel throughout the fit if it fits
@@ -348,6 +349,12 @@ def mean_centered_operator(
         shifts = cp.zeros((X.shape[1], 2), dtype=cp.float64)
         shifts[columns, 0] = hi
         shifts[columns, 1] = lo
+        # The fused vector products use the full RHS. Exclude columns
+        # already centered in the kernel from both mean corrections.
+        mean = mean.copy()
+        mean[columns] = 0
+
+    adjoint_mean = mean.conj() if mean is not None else None
 
     def matmat(V):
         if shifts is not None and V.ndim == 1 and V.dtype.kind != "c":
