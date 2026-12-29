@@ -756,7 +756,10 @@ def normalize_pearson_residuals(
     stream = cp.cuda.get_current_stream().ptr
 
     if sparse.issparse(X):
-        residuals = cp.zeros(X.shape, dtype=X.dtype)
+        if not X.has_canonical_format:
+            X = X.copy()
+            X.sum_duplicates()
+        residuals = cp.empty(X.shape, dtype=X.dtype, order="C")
         if sparse.isspmatrix_csc(X):
             sums_genes = cp.zeros(n_genes, dtype=X.dtype)
             sums_cells = cp.zeros(n_cells, dtype=X.dtype)
@@ -805,7 +808,8 @@ def normalize_pearson_residuals(
         else:
             raise ValueError("Please transform you sparse matrix into CSR or CSC format.")
     else:
-        residuals = cp.zeros(X.shape, dtype=X.dtype)
+        X = cp.ascontiguousarray(X)
+        residuals = cp.empty(X.shape, dtype=X.dtype, order="C")
         sums_cells = X.sum(axis=1).astype(X.dtype)
         sums_genes = X.sum(axis=0).astype(X.dtype)
         inv_sum_total = float(1.0 / sums_genes.sum())

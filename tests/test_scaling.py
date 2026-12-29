@@ -262,3 +262,12 @@ def test_scale_sparse(*, mask_obs, X, X_scaled, X_clipped):
     adata1 = rsc.get.anndata_to_GPU(adata, copy=True)
     rsc.pp.scale(adata1, zero_center=False, mask=mask_obs, max_value=1)
     cp.testing.assert_allclose(adata1.X.toarray(), X_clipped)
+
+
+@pytest.mark.parametrize("zero_center", [True, False])
+def test_scale_preserves_nan(zero_center):
+    X = cp.array([[1.0, 2.0], [3.0, np.nan], [5.0, 6.0]], dtype=cp.float32)
+    adata = AnnData(X)
+    rsc.pp.scale(adata, zero_center=zero_center)
+    assert bool(cp.isnan(adata.X[1, 1]))
+    assert bool(cp.all(cp.isfinite(adata.X[:, 0])))
