@@ -164,3 +164,85 @@ def test_regress_out_reproducible(dtype, batchsize):
         cp.testing.assert_allclose(adata.X, tester, atol=1e-5)
     else:
         cp.testing.assert_allclose(adata.X, tester, atol=1e-7)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("sparse_format", ["csr", "csc", "dense"])
+def test_regress_out_collinear_and_constant(dtype, sparse_format):
+    from scipy.sparse import random as sp_random
+
+    rng = np.random.default_rng(42)
+    X_sp = sp_random(300, 64, density=0.35, format="csr", random_state=rng).astype(dtype)
+    if sparse_format == "dense":
+        X_in = X_sp.toarray()
+    else:
+        X_in = X_sp.asformat(sparse_format)
+
+    adata = AnnData(X_in)
+    c1 = rng.normal(size=adata.n_obs)
+    adata.obs["c1"] = c1
+    adata.obs["c2_collinear"] = 2.5 * c1 - 1.0
+    adata.obs["c3_const"] = 7.0
+
+    # Exact OLS reference using lstsq on [1, c1]
+    design = np.column_stack([np.ones(adata.n_obs), c1])
+    X_dense64 = X_sp.toarray().astype(np.float64)
+    beta, *_ = np.linalg.lstsq(design, X_dense64, rcond=None)
+    expected = (X_dense64 - design @ beta).astype(dtype)
+
+    rsc.get.anndata_to_GPU(adata)
+    res = rsc.pp.regress_out(adata, ["c1", "c2_collinear", "c3_const"], out=True)
+    atol = 1e-5 if dtype == "float32" else 1e-10
+    cp.testing.assert_allclose(res, expected, atol=atol)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("sparse_format", ["csr", "csc"])
+def test_regress_out_sparse_non_canonical(dtype, sparse_format):
+    import pandas as pd
+    from cupyx.scipy import sparse as cupy_sparse
+
+    rng = np.random.default_rng(7)
+    n_obs, n_genes = 120, 40
+    rows = rng.integers(0, n_obs, size=800)
+    cols = rng.integers(0, n_genes, size=800)
+    vals = rng.normal(size=800).astype(dtype)
+    # Force duplicate entries so has_canonical_format is False
+    rows = np.concatenate([rows, rows[:50]])
+    cols = np.concatenate([cols, cols[:50]])
+    vals = np.concatenate([vals, vals[:50]])
+
+    X_coo = cupy_sparse.coo_matrix(
+        (cp.asarray(vals), (cp.asarray(rows), cp.asarray(cols))),
+        shape=(n_obs, n_genes),
+    )
+    X_sp = X_coo.tocsr() if sparse_format == "csr" else X_coo.tocsc()
+    X_sp.has_canonical_format = False
+    X_dense = X_sp.toarray()
+
+    cov = rng.normal(size=(n_obs, 2))
+    cats = pd.Categorical(rng.choice(["a", "b", "c"], size=n_obs))
+    ad_sp = AnnData(X_sp, obs={"a": cov[:, 0], "b": cov[:, 1], "cat": cats})
+    ad_dn = AnnData(X_dense, obs={"a": cov[:, 0], "b": cov[:, 1], "cat": cats})
+
+    atol = 1e-5 if dtype == "float32" else 1e-10
+    cp.testing.assert_allclose(
+        rsc.pp.regress_out(ad_sp, ["a", "b"], out=True),
+        rsc.pp.regress_out(ad_dn, ["a", "b"], out=True),
+        atol=atol,
+    )
+    cp.testing.assert_allclose(
+        rsc.pp.regress_out(ad_sp, ["cat"], out=True),
+        rsc.pp.regress_out(ad_dn, ["cat"], out=True),
+        atol=atol,
+    )
+
+
+@pytest.mark.parametrize("bad_batchsize", [0, -10])
+def test_regress_out_invalid_batchsize(bad_batchsize):
+    adata = AnnData(
+        cp.ones((10, 4), dtype=cp.float32),
+        obs={"c": np.arange(10, dtype=np.float32)},
+    )
+    with pytest.raises(ValueError, match="batchsize must be positive"):
+        rsc.pp.regress_out(adata, ["c"], batchsize=bad_batchsize, out=True)
