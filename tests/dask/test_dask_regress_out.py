@@ -32,6 +32,21 @@ def _make_adata(n_obs=1000, n_genes=100, density=0.6, dtype="float32"):
     return adata
 
 
+def _as_uneven_dask_array(X):
+    """CSR chunks of which one is empty, holding float64 whatever dtype Dask declares."""
+    x = da.from_array(cp.asarray(X.toarray()), chunks=((400, 600, 0), -1), asarray=False)
+    meta = cusparse.csr_matrix((0, 0), dtype=X.dtype)
+    return x.map_blocks(lambda block: cusparse.csr_matrix(block.astype(cp.float64)), dtype=X.dtype, meta=meta)
+
+
+TO_DASK = {
+    "sparse": as_sparse_cupy_dask_array,
+    "csc": as_csc_cupy_dask_array,
+    "dense": as_dense_cupy_dask_array,
+    "uneven": _as_uneven_dask_array,
+}
+
+
 @pytest.mark.parametrize(
     ("storage", "chunks"),
     [("csc", (-1, (2, 4, 1))), ("csr", (-1, -1)), ("dense", (-1, -1))],
@@ -73,7 +88,7 @@ def test_regress_scale_gene_chunks(client, use_csc):
     cp.testing.assert_allclose(adata.X.compute(), expected, atol=1e-10)
 
 
-@pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense"])
+@pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense", "uneven"])
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 @pytest.mark.flaky(reruns=2, reruns_delay=5)
 def test_regress_out_categorical_dask(client, data_kind, dtype):
@@ -86,8 +101,7 @@ def test_regress_out_categorical_dask(client, data_kind, dtype):
 
     # Dask version
     dask_data = adata.copy()
-    to_dask = {"sparse": as_sparse_cupy_dask_array, "csc": as_csc_cupy_dask_array, "dense": as_dense_cupy_dask_array}
-    dask_data.X = to_dask[data_kind](dask_data.X)
+    dask_data.X = TO_DASK[data_kind](dask_data.X)
 
     rsc.pp.regress_out(dask_data, ["batch"])
 
@@ -97,7 +111,7 @@ def test_regress_out_categorical_dask(client, data_kind, dtype):
     cp.testing.assert_allclose(dask_X, ref.X, atol=atol)
 
 
-@pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense"])
+@pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense", "uneven"])
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 @pytest.mark.flaky(reruns=2, reruns_delay=5)
 def test_regress_out_continuous_dask(client, data_kind, dtype):
@@ -110,8 +124,7 @@ def test_regress_out_continuous_dask(client, data_kind, dtype):
 
     # Dask version
     dask_data = adata.copy()
-    to_dask = {"sparse": as_sparse_cupy_dask_array, "csc": as_csc_cupy_dask_array, "dense": as_dense_cupy_dask_array}
-    dask_data.X = to_dask[data_kind](dask_data.X)
+    dask_data.X = TO_DASK[data_kind](dask_data.X)
 
     rsc.pp.regress_out(dask_data, ["n_counts", "percent_mito"])
 
@@ -172,27 +185,3 @@ def test_regress_out_inplace_false_dask(client, data_kind):
     from dask.array import Array as DaskArray
 
     assert isinstance(result, DaskArray)
-
-
-@pytest.mark.parametrize("data_kind", ["sparse", "dense"])
-@pytest.mark.parametrize("covariates", [["batch"], ["n_counts", "percent_mito"]])
-def test_regress_out_block_edge_cases_dask(client, data_kind, covariates):
-    """Row chunks may be empty, and may hold another dtype than Dask declares."""
-    adata = _make_adata(n_obs=60, n_genes=7)
-    x = cp.asarray(adata.X.toarray())
-    adata.X = x
-    expected = rsc.pp.regress_out(adata, covariates, out=True)
-
-    def to_block(block):
-        block = block.astype(cp.float64)
-        return cusparse.csr_matrix(block) if data_kind == "sparse" else block
-
-    meta = cp.empty((0, 0), dtype=cp.float32)
-    if data_kind == "sparse":
-        meta = cusparse.csr_matrix(meta)
-    adata.X = da.from_array(x, chunks=((25, 35, 0), -1), asarray=False).map_blocks(
-        to_block, dtype=cp.float32, meta=meta
-    )
-    result = rsc.pp.regress_out(adata, covariates, out=True).compute()
-    assert result.dtype == cp.float32
-    cp.testing.assert_allclose(result, expected, atol=1e-5)
