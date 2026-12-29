@@ -160,7 +160,7 @@ _csr_matvec = cp.ElementwiseKernel(
 @cache
 def _csr_matmat(columns_per_lane, *, shuffle):
     return cp.ElementwiseKernel(
-        "raw I indptr, raw J indices, raw X data, raw V rhs, int64 width, int64 tiles",
+        "raw I indptr, raw J indices, raw X data, raw V rhs, int64 width, int64 tiles, raw S shifts, raw O offset",
         "raw T out",
         """
         using Acc = typename SvdAccumulator<T>::type;
@@ -168,38 +168,66 @@ def _csr_matmat(columns_per_lane, *, shuffle):
         const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, warps = blockDim.x / 32;
         const ptrdiff_t col = (tile % tiles) * (32 * COLS) + lane;
         const ptrdiff_t stop = indptr[row + 1];
-        Acc sums[COLS] = {};
+        Acc sums[COLS] = {}, centered[COLS] = {};
         // Each of the four warps handles every fourth entry. Long real
         // rows use coalesced reads and broadcast each pair within the warp.
         for (ptrdiff_t base = indptr[row]; base < stop; base += 32) {
             #if SHUFFLE
             const ptrdiff_t pos = base + lane;
             const auto idx = pos < stop ? indices[pos] : J(0);
-            const X val = pos < stop ? data[pos] : X(0);
+            // Subtract the two-part mean once before broadcasting an entry to all RHS columns.
+            using Entry = cuda::std::conditional_t<shifts.ndim == 2, Acc, T>;
+            const Entry val = pos < stop ? shift_entry(Entry(data[pos]), idx, shifts) : Entry(0);
+            const unsigned direct_mask = shifts.ndim == 2 ? __ballot_sync(0xffffffff, shifts[2*idx] != 0) : 0;
+            if (direct_mask == 0xffffffffu && base + 32 <= stop) {
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const ptrdiff_t f = __shfl_sync(0xffffffff, idx, 4*k + warp);
+                    const Acc value = __shfl_sync(0xffffffff, val, 4*k + warp);
+                    #pragma unroll
+                    for (int c = 0; c < COLS; ++c)
+                        if (col + 32*c < width)
+                            centered[c] += value * Acc(rhs[f*width + col + 32*c]);
+                }
+                continue;
+            }
             #endif
             T group[COLS] = {};
+            Acc direct_group[COLS] = {};
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 const int src = k * 4 + warp;
                 #if SHUFFLE
-                const ptrdiff_t off = ptrdiff_t(__shfl_sync(0xffffffff, idx, src)) * width + col;
-                const T value = __shfl_sync(0xffffffff, val, src);
+                const ptrdiff_t feature = __shfl_sync(0xffffffff, idx, src);
+                const Entry value = __shfl_sync(0xffffffff, val, src);
+                const bool direct = direct_mask & (1u << src);
                 #else
                 if (base + src >= stop || col >= width) continue;
-                const ptrdiff_t off = ptrdiff_t(indices[base + src]) * width + col;
-                const T value = T(data[base + src]);
+                const ptrdiff_t feature = indices[base + src];
+                const Acc value = shift_entry(Acc(data[base + src]), feature, shifts);
+                const bool direct = shifts.ndim == 2 && shifts[2*feature] != 0;
                 #endif
+                const ptrdiff_t off = feature * width + col;
                 #pragma unroll
-                for (int c = 0; c < COLS; ++c)
-                    if (col + 32 * c < width && base + src < stop)
-                        group[c] += value * T(rhs[off + 32 * c]);
+                for (int c = 0; c < COLS; ++c) {
+                    if (col + 32 * c >= width || base + src >= stop) continue;
+                    const T weight = rhs[off + 32 * c];
+                    if (direct) direct_group[c] += value * Acc(weight);
+                    else group[c] += T(value) * weight;
+                }
             }
             #pragma unroll
-            for (int c = 0; c < COLS; ++c) sums[c] += group[c];
+            for (int c = 0; c < COLS; ++c) {
+                sums[c] += group[c];
+                if (shifts.ndim == 2) centered[c] += direct_group[c];
+            }
         }
-        __shared__ Acc partial[COLS][4][32];
+        __shared__ Acc partial[COLS][4][32], shifted[COLS][4][32];
         #pragma unroll
-        for (int c = 0; c < COLS; ++c) partial[c][warp][lane] = sums[c];
+        for (int c = 0; c < COLS; ++c) {
+            partial[c][warp][lane] = sums[c];
+            if (shifts.ndim == 2) shifted[c][warp][lane] = centered[c];
+        }
         __syncthreads();
         if (warp == 0) {
             #pragma unroll
@@ -207,12 +235,22 @@ def _csr_matmat(columns_per_lane, *, shuffle):
                 if (col + 32 * c < width) {
                     Acc total = 0;
                     for (int w = 0; w < warps; ++w) total += partial[c][w][lane];
+                    Acc delta = 0;
+                    if (shifts.ndim == 2)
+                        for (int w = 0; w < warps; ++w) delta += shifted[c][w][lane];
                     // A float32 group can overflow before opposite-signed terms cancel.
                     if (needs_wide_sum(T(total))) {
-                        total = 0;
-                        for (ptrdiff_t j = indptr[row]; j < stop; ++j)
-                            total += Acc(data[j]) * Acc(rhs[ptrdiff_t(indices[j]) * width + col + 32 * c]);
+                        total = delta = 0;
+                        for (ptrdiff_t j = indptr[row]; j < stop; ++j) {
+                            const ptrdiff_t f = indices[j];
+                            const Acc weight = rhs[f * width + col + 32 * c];
+                            if (shifts.ndim == 2 && shifts[2*f] != 0)
+                                delta += shift_entry(Acc(data[j]), f, shifts) * weight;
+                            else total += Acc(data[j]) * weight;
+                        }
                     }
+                    // As in matvec, cancel the ordinary mean before adding small centered terms.
+                    if (shifts.ndim == 2) total = Acc(T(total) - T(offset[col + 32 * c])) + delta;
                     out[row * width + col + 32 * c] = total;
                 }
             }
@@ -220,7 +258,10 @@ def _csr_matmat(columns_per_lane, *, shuffle):
         __syncthreads();
         """,
         f"svd_csr_matmat_{columns_per_lane}_{int(shuffle)}",
-        preamble=_accumulator + f"#define COLS {columns_per_lane}\n#define SHUFFLE {int(shuffle)}\n",
+        preamble="#include <cuda/std/type_traits>\n"
+        + _accumulator
+        + _shift_entry
+        + f"#define COLS {columns_per_lane}\n#define SHUFFLE {int(shuffle)}\n",
     )
 
 
@@ -237,12 +278,12 @@ def _csr_dot(X, V, *, reverse_output=False, shifts=None, offset=None):
     width = 1 if V.ndim == 1 else V.shape[1]
     V = cp.ascontiguousarray(V)
     long_rows = _long_rows(X)
+    if shifts is None:
+        shifts = offset = X.indptr
     if width == 1 and dtype in (cp.float32, cp.float64):
         threads = 256 if long_rows else (8 if X.nnz <= 16 * X.shape[0] else 32)
         # Full-width IDs need no lookup. Pass an existing array for the unused argument.
         cols, bounds = (X.low, X.bounds) if isinstance(X, _CompactCSR) and X.low is not None else (X.indices, X.indptr)
-        if shifts is None:
-            shifts = offset = X.indptr
         _csr_matvec(
             X.indptr, cols, bounds, X.data, V, threads, shifts, offset, out, size=X.shape[0] * threads, block_size=256
         )
@@ -252,7 +293,17 @@ def _csr_dot(X, V, *, reverse_output=False, shifts=None, offset=None):
         tiles = (width + tile_width - 1) // tile_width
         threads = 128
         _csr_matmat(columns_per_lane, shuffle=long_rows and dtype.kind == "f")(
-            X.indptr, X.indices, X.data, V, width, tiles, out, size=X.shape[0] * tiles * threads, block_size=threads
+            X.indptr,
+            X.indices,
+            X.data,
+            V,
+            width,
+            tiles,
+            shifts,
+            offset,
+            out,
+            size=X.shape[0] * tiles * threads,
+            block_size=threads,
         )
     return out
 
@@ -337,13 +388,13 @@ def mean_centered_operator(
         cached = _centered_tile(X, *precise_center, start=0, stop=X.shape[0])
     elif precise_center is not None and training_center is not None and mean is not None and X.shape[1] > 1:
         # Multi-feature training columns selected for precise centering
-        # are fully stored. Center each entry in the Lanczos vector kernels
+        # are fully stored. Center each entry in the sparse product kernels
         # instead of rebuilding a large panel on every iteration.
         columns, hi, lo = training_center
         shifts = cp.zeros((X.shape[1], 2), dtype=cp.float64)
         shifts[columns, 0] = hi
         shifts[columns, 1] = lo
-        # The fused vector products use the full RHS. Exclude columns
+        # The fused products use the full RHS. Exclude columns
         # already centered in the kernel from both mean corrections.
         mean = mean.copy()
         mean[columns] = 0
@@ -351,21 +402,20 @@ def mean_centered_operator(
     adjoint_mean = mean.conj() if mean is not None else None
 
     def matmat(V):
-        if shifts is not None and V.ndim == 1 and V.dtype.kind != "c":
+        if shifts is not None and V.dtype.kind != "c":
             out = _csr_dot(X, V, reverse_output=rows_reversed, shifts=shifts, offset=mean @ V)
             return out[::-1] if rows_reversed else out
         return _centered_dot(X, V, mean, precise_center, excluded=excluded, cached=cached, rows_reversed=rows_reversed)
 
     def rmatmat(V):
         physical = V[::-1] if rows_reversed else V
-        vector_shifts = shifts if V.ndim == 1 else None
-        result = adjoint.dot(physical, shifts=vector_shifts)
+        result = adjoint.dot(physical, shifts=shifts)
         if adjoint_mean is not None:
             offset = adjoint_mean[:, None] if V.ndim == 2 else adjoint_mean
             sum_dtype = cp.float64 if V.dtype == cp.float32 else None
             sums = V.sum(axis=0, dtype=sum_dtype).astype(result.dtype, copy=False)
             result = result - offset * sums
-        if vector_shifts is not None:
+        if shifts is not None:
             return result
         if excluded is not None:
             result[excluded] = 0

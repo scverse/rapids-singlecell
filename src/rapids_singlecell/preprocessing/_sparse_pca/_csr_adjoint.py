@@ -425,10 +425,19 @@ class _CSRAdjoint:
                 tile = min(self.interval, _LONG_TILE)
                 # A few thousand blocks saturate the device. Further row splits
                 # just add partial outputs and reduction traffic.
-                max_width = min(max_width, max(1, (32 << 20) // (ncols * acc_dtype.itemsize)))
+                max_width = min(max_width, max(1, (16 << 20) // (ncols * acc_dtype.itemsize)))
         groups = min((nrows + 63) // 64, max(1, max_width // width))
         ntiles = (ncols + tile - 1) // tile
-        shape = (groups, ncols, width)
+        if wide_block:
+            # Tall Lanczos panels need more row groups to distribute work
+            # evenly. Keep their partial sums within one panel and the
+            # input-based budget above. Use at least four groups if possible.
+            target = 16 << 20
+            if cols == 32:
+                target = max(target, rhs.nbytes)
+            group_bytes = ncols * min(width, cols) * acc_dtype.itemsize
+            groups = min(groups, max(4, target // group_bytes))
+        shape = (groups, ncols, min(width, cols))
         if rhs.ndim == 1 and not moments:
             columns, parts = self._vector_workspace(shape, acc_dtype)
         else:
@@ -464,7 +473,7 @@ class _CSRAdjoint:
             count = min(width, cols - start)
             if groups == 1:
                 out[:, start : start + count] = parts[0, :, :count]
-            elif cols == width:
+            elif cols <= width:
                 parts.sum(axis=0, dtype=acc_dtype, out=out)
             else:
                 out[:, start : start + count] = parts.sum(axis=0)[:, :count]

@@ -37,7 +37,8 @@ _valid_pivots = cp.ReductionKernel(
 )
 
 
-_QR_TILE_BYTES = 16 << 20
+# Householder QR needs several buffers per tile, in addition to the retained basis.
+_QR_TILE_BYTES = 8 << 20
 
 
 def _householder_qr(Q):

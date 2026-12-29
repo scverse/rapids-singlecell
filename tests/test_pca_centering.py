@@ -16,7 +16,7 @@ from rapids_singlecell.preprocessing._sparse_pca._sparse_svd_pca import PCA_spar
 @pytest.mark.parametrize(
     ("width", "index"), [(4, None), (520, None), (257, "sparse"), (257, "grouped"), (257, "compact")]
 )
-def test_large_panel_vector_products(monkeypatch, dtype, base, step, *, width, index):
+def test_large_panel_products(monkeypatch, dtype, base, step, *, width, index):
     # The last column's mean falls between representable values. Its
     # residual must survive cancellation of a much larger ordinary term.
     rows = 1024 if index in ("grouped", "compact") else 8
@@ -26,7 +26,13 @@ def test_large_panel_vector_products(monkeypatch, dtype, base, step, *, width, i
     x[:, 0] = cp.asarray([0, 2, 1, 1] * (rows // 4)) * 2.0**60
     x[::2, -1] += step
     x[::4, 1] -= step
-    csr, reverse = _prepare_svd_csr(cusparse.csr_matrix(x))
+    csr = cusparse.csr_matrix(x)
+    if width == 520 or index == "grouped":
+        # Descending columns reverse the physical rows in the prepared CSR.
+        csr.sort_indices()
+        csr.indices = width - 1 - csr.indices
+        x = cp.ascontiguousarray(x[:, ::-1])
+    csr, reverse = _prepare_svd_csr(csr)
     csr = _compact_csr(csr)  # Long rows use byte IDs and multiple feature tiles.
     if index == "grouped":
         monkeypatch.setattr(_csr_column_index, "_GROUP_BITS", 13)
@@ -43,7 +49,7 @@ def test_large_panel_vector_products(monkeypatch, dtype, base, step, *, width, i
     offset = mean.astype(dtype)
 
     def reject_panel(*args, **kwargs):
-        pytest.fail("Lanczos vector products should center the stored entries directly")
+        pytest.fail("Training products should center the stored entries directly")
 
     monkeypatch.setattr(_operators, "_PANEL_CAPACITY", rows)
     shifted = x.astype(cp.float64) - x[0]
@@ -62,11 +68,44 @@ def test_large_panel_vector_products(monkeypatch, dtype, base, step, *, width, i
         )
         forward, adjoint_product = op @ v, op.H @ u
         cp.testing.assert_array_equal(adjoint_product, op.H @ u)
+        # Exercise both narrow blocks and a partial second warp of RHS columns.
+        for product, matrix in ((op.matmat, centered), (op.rmatmat, centered.T)):
+            for n_rhs in (2, 33):
+                rhs = cp.arange(matrix.shape[1] * n_rhs).reshape(-1, n_rhs) % 7 - 3
+                rhs = rhs.astype(dtype, order="F")
+                actual = product(rhs)
+                cp.testing.assert_array_equal(actual, (matrix @ rhs).astype(dtype))
+                assert actual.get().tobytes() == product(rhs).get().tobytes()
     cp.testing.assert_array_equal(forward, (centered @ v).astype(dtype))
     cp.testing.assert_array_equal(adjoint_product, (centered.T @ u).astype(dtype))
     cp.testing.assert_array_equal(forward, op.matmat(v[:, None])[:, 0])
     cp.testing.assert_array_equal(adjoint_product, op.rmatmat(u[:, None])[:, 0])
     cp.testing.assert_array_equal(offset, mean.astype(dtype))
+
+
+def test_block_preserves_small_difference_between_shifted_columns():
+    # The first centered entries differ by 8 / rows. Rounding them to
+    # float32 before applying the weights would erase that difference.
+    rows = 4096
+    x = cp.full((rows, 512), 1e8, dtype=cp.float32)
+    x[0] += 2**17
+    x[1, 4] += 8
+    csr, reverse = _prepare_svd_csr(cusparse.csr_matrix(x))
+    adjoint = _CSRAdjoint(csr)
+    mean, _ = adjoint.centered_stats()
+    op = _operators.mean_centered_operator(
+        csr,
+        mean.astype(x.dtype),
+        adjoint=adjoint,
+        precise_center=adjoint.fit_center,
+        training_center=adjoint.precise_center,
+        rows_reversed=reverse,
+    )
+    rhs = cp.zeros((x.shape[1], 2), dtype=x.dtype)
+    rhs[0], rhs[4] = 1, -1
+    expected = cp.full((rows, 2), 8 / rows, dtype=x.dtype)
+    expected[1] -= 8
+    cp.testing.assert_array_equal(op.matmat(rhs), expected)
 
 
 @pytest.mark.parametrize("descending", [False, True])

@@ -566,6 +566,46 @@ def test_lanczos_last_sweep_replaces_locked_tail(monkeypatch, refine_results):
     cp.testing.assert_allclose(spectrum[:, None] * u, vt.T * s, atol=1e-12)
 
 
+def test_block_sweep_small_request_stops_on_convergence(monkeypatch):
+    d = cp.linspace(0.9, 0.01, 1024, dtype=cp.float32)
+    d[:32] = cp.linspace(12, 8, 32)
+    operator = lanczos.mean_centered_operator(csr_matrix(cp.diag(d)))
+    product = Mock(wraps=operator.rmatmat)
+    monkeypatch.setattr(operator, "rmatmat", product)
+    _, values, _ = lanczos.lanczos_svd(operator, 32, rng=42, _block=True)
+    assert product.call_count == 5
+    cp.testing.assert_allclose(values, d[:32], rtol=2e-5)
+
+
+def test_tall_block_sweep_workspace():
+    # The first nine blocks of a full left basis alone would use 72 MiB.
+    # Pad the diagonal with empty rows to keep the reference SVD exact.
+    m, n, k = 65_536, 1024, 50
+    d = cp.linspace(0.9, 0.01, n, dtype=cp.float32)
+    d[:k] = cp.linspace(4, 1.5, k)
+    idx = cp.arange(n, dtype=cp.int32)
+    ptr = cp.minimum(cp.arange(m + 1, dtype=cp.int32), n)
+    matrix = csr_matrix((d, idx, ptr), shape=(m, n))
+    pool = cp.cuda.MemoryPool()
+    peak = 0
+
+    def track(size):
+        nonlocal peak
+        allocation = pool.malloc(size)
+        peak = max(peak, pool.used_bytes())
+        return allocation
+
+    with cp.cuda.using_allocator(track):
+        scores, values, vt = lanczos.lanczos_svd(matrix, k, rng=42, _block=True, _return_scores=True)
+    assert peak < 64 << 20
+    cp.testing.assert_allclose(values, d[:k], rtol=2e-5)
+    cp.testing.assert_allclose(scores[:n], d[:, None] * vt.T, atol=1e-6)
+    assert not cp.any(scores[n:])
+    # Check every component against the original matrix, including the tail.
+    residual = cp.linalg.norm(d[:, None] * scores[:n] - vt.T * values**2, axis=0)
+    assert cp.all(residual < 1e-3 * values**2)
+
+
 def test_block_sweep_continues(monkeypatch):
     # Nine blocks are insufficient. Preserve the basis and extend to twelve.
     d = cp.linspace(0.9, 0.01, 1024, dtype=cp.float32)

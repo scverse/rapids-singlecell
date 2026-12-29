@@ -222,7 +222,7 @@ def _orthogonalize_block(panel, *bases):
     for _ in range(2):
         for basis in bases:
             if basis.shape[1]:
-                panel -= basis @ (basis.T @ panel)
+                cp.cublas.gemm("N", "N", basis, basis.T @ panel, alpha=-1, beta=1, out=panel)
     block = _cholesky_qr2(panel)
     # QR can complete a deficient panel with directions already in the
     # basis. A small adjoint residual alone would not reveal this.
@@ -254,45 +254,41 @@ def _block_lanczos(A, k, seed, tol):
 
 def _block_sweep(A, k, rng, width, tol, *, locked=None):
     m, n = A.shape
-    # Check after nine blocks. Keep the tall basis in segments so a slower
-    # spectrum can continue the same sweep without reallocating earlier panels.
-    left = []
+    # Reorthogonalize the complete right basis. On the tall side the
+    # Golub-Kahan recurrence needs only the previous block. Keep the
+    # first as well to suppress roundoff along dominant directions.
+    first = block = None
     storage = cp.empty((2, 0, n), dtype=A.dtype)
-    panel, block = locked, None
+    panel = locked
     start = 0
-    for blocks in (9, 12, 16):
+    checkpoints = (5, 9, 12, 16) if k <= width else (9, 12, 16)
+    for blocks in checkpoints:
         columns = blocks * width
         if columns > min(m, n):
             break
-        # Grow only the short right basis and adjoints. Hold the final
-        # left panel separately until we know another segment is needed.
         previous = storage
         storage = cp.empty((2, columns, n), dtype=A.dtype)
         storage[:, :start] = previous
         right, adjoints = storage.transpose(0, 2, 1)
         del previous
-        offset = max(0, start - width)
-        segment = cp.empty((m, columns - offset - width), dtype=A.dtype, order="F")
-        if block is not None:
-            segment[:, :width] = block
-            block = None
         for col in range(start, columns, width):
             if panel is None or (locked is not None and col == width):
                 panel = rng.standard_normal((n, width)).astype(A.dtype)
             stop = col + width
             right[:, col:stop] = _orthogonalize_block(panel, right[:, :col])
-            block = _orthogonalize_block(
-                _work_array(A.matmat(right[:, col:stop]), right), *left, segment[:, : col - offset]
-            )
+            product = _work_array(A.matmat(right[:, col:stop]), right)
+            if first is None:
+                first = block = _orthogonalize_block(product)
+            elif block is first:
+                block = _orthogonalize_block(product, first)
+            else:
+                block = _orthogonalize_block(product, first, block)
+            del product
             panel = _work_array(A.rmatmat(block), block)
             # Save the unmodified adjoint before reorthogonalizing the next panel.
             adjoints[:, col:stop] = panel
-            if stop < columns:
-                segment[:, col - offset : stop - offset] = block
-                block = None
-        left.append(segment)
         start = columns
-        vectors, s, residual = _block_projection(right, adjoints, k)
+        vectors, s, residual = _block_projection(right, adjoints, k, width)
         if cp.all(residual < cp.minimum(tol * s[0], 1e-3 * s[:k])):
             return vectors, s
         # If the uncertainty around the cutoff spans a whole block of
@@ -303,11 +299,23 @@ def _block_sweep(A, k, rng, width, tol, *, locked=None):
     raise _BlockNotConverged
 
 
-def _block_projection(right, adjoints, k):
+def _block_projection(right, adjoints, k, width):
     """Check the residual including the part outside the right Krylov space."""
     # Release the double-precision adjoints before allocating SVD workspace.
     widened = right.astype(cp.float64)
-    q, s, pt = cp.linalg.svd(widened.T @ adjoints.astype(cp.float64), full_matrices=False)
+    projection = widened.T @ adjoints.astype(cp.float64)
+    # Only the three blocks used in the left recurrence belong to its
+    # factor. Keep any leakage into earlier blocks in the residual below.
+    i = cp.arange(projection.shape[0]) // width
+    keep = (i == 0) | (i[:, None] == i) | (i[:, None] == i + 1)
+    factor = cp.where(keep, projection, 0)
+    # Once the range is exhausted, QR may fill the next block with
+    # directions already discarded on the left. Retry with full
+    # reorthogonalization if they leak back into the projection.
+    leakage = cp.linalg.norm(projection - factor, axis=0)
+    if not cp.all(leakage <= 1e-3 * cp.linalg.norm(projection, axis=0)):
+        raise _BlockNotConverged
+    q, s, pt = cp.linalg.svd(factor, full_matrices=False)
     vectors = widened @ q[:, :k]
     del widened
     residual = cp.linalg.norm(adjoints.astype(cp.float64) @ pt[:k].T - vectors * s[:k], axis=0)
@@ -421,7 +429,18 @@ def lanczos_svd(
             vectors = _block_lanczos(A, k, seed, tol)
         except cp.linalg.LinAlgError as error:
             raise _BlockNotConverged from error
-        return _refine(A, vectors, cp.empty(k, dtype=dtype), return_scores=_return_scores)
+        left, values, vt = _refine(A, vectors, cp.empty(k, dtype=dtype), return_scores=_return_scores)
+        # A rank-deficient sweep can repeat an older left direction.
+        # Check the final scores without storing another tall matrix.
+        gram = left.T @ left
+        if _return_scores:
+            if not cp.all(values > 0):
+                raise _BlockNotConverged
+            gram /= values[:, None]
+            gram /= values
+        if not cp.all(cp.abs(gram - cp.eye(k, dtype=dtype)) < 1e-4):
+            raise _BlockNotConverged
+        return left, values, vt
     rng = cp.random.default_rng(seed)
 
     def allocate_basis(columns):
@@ -667,9 +686,8 @@ def _refine(A, final_V, out, *, return_scores):
 def _sort_and_flip(final_U, final_S, final_V):
     # Sort by singular value
     sort_idx = cp.argsort(final_S)[::-1]
-    final_S = final_S[sort_idx]
-    final_U = final_U[:, sort_idx]
-    final_Vt = final_V.T[sort_idx, :].conj()
+    # Find the sign pivots before gathering the sorted scores so their
+    # absolute values and the sorted copy are never live together.
+    final_Vt = final_V.T.conj()
     _svd_flip(final_U, final_Vt)
-
-    return final_U, final_S, final_Vt
+    return final_U[:, sort_idx], final_S[sort_idx], final_Vt[sort_idx]

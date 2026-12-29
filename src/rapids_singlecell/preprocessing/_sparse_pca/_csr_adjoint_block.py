@@ -27,22 +27,41 @@ _block_adjoint = """
         for (ptrdiff_t j = ptrdiff_t(begin) + sublane; j < end; j += 4) {
             const ptrdiff_t f = cols[j] - J(col0);
             if (f >= col1 - col0) break;
-            values[f][local_row] = data[j];
+            values[f][local_row] = shift_entry(double(data[j]), col0 + f, shifts);
             atomicOr(&active[f], 1u << local_row);
         }
         __syncthreads();
+        // A warp can reuse each RHS load for all eight features in a full tile.
+        unsigned full = 0xffffffffu;
         #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int f = 4 * k + warp;
-            for (unsigned mask = active[f]; mask; mask &= mask - 1) {
-                const int r = __ffs(mask) - 1;
-                const double value = values[f][r];
+        for (int k = 0; k < 8; ++k) full &= active[4 * k + warp];
+        if (full == 0xffffffffu) {
+            #pragma unroll 4
+            for (int r = 0; r < 32; ++r) {
                 #pragma unroll
                 for (int q = 0; q < (WIDTH / 32); ++q) {
                     const ptrdiff_t col = rhs_start + 32 * q + lane;
-                    if (col < rhs_width) {
-                        const ptrdiff_t pos[2] = {row0 + r, col};
-                        sums[k][q] += value * double(rhs[pos]);
+                    if (col >= rhs_width) continue;
+                    const ptrdiff_t pos[2] = {row0 + r, col};
+                    const double weight = rhs[pos];
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) sums[k][q] += values[4 * k + warp][r] * weight;
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int f = 4 * k + warp;
+                for (unsigned mask = active[f]; mask; mask &= mask - 1) {
+                    const int r = __ffs(mask) - 1;
+                    const double value = values[f][r];
+                    #pragma unroll
+                    for (int q = 0; q < (WIDTH / 32); ++q) {
+                        const ptrdiff_t col = rhs_start + 32 * q + lane;
+                        if (col < rhs_width) {
+                            const ptrdiff_t pos[2] = {row0 + r, col};
+                            sums[k][q] += value * double(rhs[pos]);
+                        }
                     }
                 }
             }
@@ -54,8 +73,11 @@ _block_adjoint = """
         const ptrdiff_t f = col0 + 4 * k + warp;
         if (f < ncols) {
             #pragma unroll
-            for (int q = 0; q < (WIDTH / 32); ++q)
-                out[(group * ncols + f) * WIDTH + 32 * q + lane] = sums[k][q];
+            for (int q = 0; q < (WIDTH / 32); ++q) {
+                const ptrdiff_t stride = min(ptrdiff_t(WIDTH), ptrdiff_t(rhs_width));
+                if (32 * q + lane < stride)
+                    out[(group * ncols + f) * stride + 32 * q + lane] = sums[k][q];
+            }
         }
     }
     __syncthreads();

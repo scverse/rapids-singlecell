@@ -558,7 +558,8 @@ def test_large_block_pca_reuses_csr(monkeypatch, solver, descending, index_dtype
         patch.object(_sparse_svd_pca, "_prepare_svd_csr", wraps=_prepare_svd_csr) as prepare,
         patch.object(_sparse_svd_pca, "mean_centered_operator", wraps=mean_centered_operator) as operator,
     ):
-        patches.setattr(_sparse_svd_pca, "_LARGE_MATRIX_ROWS", 512)
+        if solver == "lanczos":
+            patches.setattr(_sparse_svd_pca, "_LARGE_MATRIX_ROWS", 512)
         patches.setattr(_sparse_svd_pca, "_compact_csr", reject)
         patches.setattr(_svd_lanczos, "_lanczos_bidiag", reject)
         actual = rsc.pp.pca(x, **kwargs)

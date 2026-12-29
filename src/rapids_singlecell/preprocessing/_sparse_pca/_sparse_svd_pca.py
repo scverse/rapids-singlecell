@@ -162,13 +162,16 @@ class PCA_sparse_svd:
 
     def _use_block_products(self, X, k):
         # Wide products share each existing CSR index across a warp. Keep
-        # only the adjoint's small table of row offsets on large matrices.
+        # only the adjoint's small table of row offsets for these products.
         nrows = X.shape[0]
-        if nrows < _LARGE_MATRIX_ROWS or not _use_tile_bounds(X):
+        if not _use_tile_bounds(X):
             return False
+        # Wide randomized products never use the scalar kernel's byte IDs.
         if self.svd_solver == "randomized":
             return X.dtype.kind == "f" and k + self.n_oversamples >= 24
-        # Amortize the eight initial 32-column panels over long rows,
+        if nrows < _LARGE_MATRIX_ROWS:
+            return False
+        # Amortize the initial basis allocation over long rows,
         # including SciPy inputs uploaded with compact feature IDs.
         return self.svd_solver == "lanczos" and X.dtype == cp.float32 and 32 <= k <= 64 and X.nnz >= 1024 * nrows
 
