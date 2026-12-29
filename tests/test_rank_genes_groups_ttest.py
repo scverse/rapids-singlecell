@@ -3,6 +3,7 @@ from __future__ import annotations
 import anndata as ad
 import cupy as cp
 import numpy as np
+import pandas as pd
 import pytest
 import scanpy as sc
 import scipy.sparse as sp
@@ -665,3 +666,24 @@ def test_rank_genes_groups_use_out():
     np.testing.assert_array_equal(res["scores"], adata.uns["old"]["scores"])
     with pytest.raises(TypeError, match="not both"), pytest.warns(FutureWarning, match="layer"):
         rsc.tl.rank_genes_groups(adata, "blobs", use="X", layer="x")
+
+
+@pytest.mark.parametrize("reference", [1, "1"])
+@pytest.mark.parametrize("method", ["t-test", "wilcoxon"])
+@pytest.mark.parametrize("groups", ["all", [0, 1]])
+def test_rank_genes_groups_integer_categories(reference, method, groups):
+    rng = np.random.default_rng(0)
+    codes = np.tile([0, 1, 2], 20)
+    X = rng.poisson(2, (60, 5)).astype(np.float32)
+    results = []
+    for labels, ref, sel in (
+        (codes, reference, groups),
+        (codes.astype(str), "1", groups if groups == "all" else ["0", "1"]),
+    ):
+        adata = sc.AnnData(X.copy(), obs={"group": pd.Categorical(labels)})
+        rsc.tl.rank_genes_groups(adata, "group", method=method, reference=ref, groups=sel)
+        results.append(adata.uns["rank_genes_groups"])
+    actual, expected = results
+    assert actual["names"].dtype.names == expected["names"].dtype.names
+    for name in expected["scores"].dtype.names:
+        np.testing.assert_array_equal(actual["scores"][name], expected["scores"][name])
