@@ -1,38 +1,17 @@
 #include <cuda_runtime.h>
-#include "../nb_types.h"
+#include <nanobind/stl/optional.h>
 
+#include <optional>
+
+#include "../nb_types.h"
+#include "../rmm_scratch.h"
+
+#include "../qc/kernels_qc.cuh"
 #include "kernels_qcd.cuh"
 
 using namespace nb::literals;
 
-constexpr int SPARSE_BLOCK_SIZE = 32;
-constexpr int GENES_BLOCK_SIZE = 256;
 constexpr int DENSE_BLOCK_DIM = 16;
-
-template <typename T, typename IdxT>
-static inline void launch_qc_csr_cells(const IdxT* indptr, const IdxT* index,
-                                       const T* data, T* sums_cells,
-                                       int* cell_ex, int n_cells,
-                                       bool positive_only,
-                                       cudaStream_t stream) {
-    dim3 block(SPARSE_BLOCK_SIZE);
-    dim3 grid((n_cells + SPARSE_BLOCK_SIZE - 1) / SPARSE_BLOCK_SIZE);
-    qc_csr_cells_kernel<T, IdxT><<<grid, block, 0, stream>>>(
-        indptr, index, data, sums_cells, cell_ex, n_cells, positive_only);
-    CUDA_CHECK_LAST_ERROR(qc_csr_cells_kernel);
-}
-
-template <typename T, typename IdxT>
-static inline void launch_qc_csr_genes(const IdxT* index, const T* data,
-                                       T* sums_genes, int* gene_ex,
-                                       long long nnz, bool positive_only,
-                                       cudaStream_t stream) {
-    int block = GENES_BLOCK_SIZE;
-    unsigned int grid = strided_grid(nnz, block);
-    qc_csr_genes_kernel<T, IdxT><<<grid, block, 0, stream>>>(
-        index, data, sums_genes, gene_ex, nnz, positive_only);
-    CUDA_CHECK_LAST_ERROR(qc_csr_genes_kernel);
-}
 
 template <typename T>
 static inline void launch_qc_dense_cells(const T* data, T* sums_cells,
@@ -61,7 +40,7 @@ static inline void launch_qc_dense_genes(const T* data, T* sums_genes,
 }
 
 template <typename T, typename IdxT, typename Device>
-void def_sparse_qc_csr_cells(nb::module_& m) {
+void def_sparse_qc_csr(nb::module_& m) {
     m.def(
         "sparse_qc_csr_cells",
         [](gpu_array_c<const IdxT, Device> indptr,
@@ -69,28 +48,42 @@ void def_sparse_qc_csr_cells(nb::module_& m) {
            gpu_array_c<const T, Device> data, gpu_array_c<T, Device> sums_cells,
            gpu_array_c<int, Device> cell_ex, int n_cells, bool positive_only,
            std::uintptr_t stream) {
-            launch_qc_csr_cells<T, IdxT>(
-                indptr.data(), index.data(), data.data(), sums_cells.data(),
-                cell_ex.data(), n_cells, positive_only, (cudaStream_t)stream);
+            require_csr_arrays("sparse_qc_csr_cells", indptr, index, data);
+            nb_require(
+                minor_length("sparse_qc", sums_cells, cell_ex) == n_cells &&
+                    indptr.shape(0) == (size_t)n_cells + 1,
+                "sparse_qc_csr_cells: inconsistent n_cells");
+            require_separate<2>(sums_cells, cell_ex, indptr, index, data);
+            row_reduce<T, IdxT>(indptr.data(), index.data(), data.data(),
+                                nullptr, sums_cells.data(), cell_ex.data(),
+                                n_cells, data.size(), (cudaStream_t)stream,
+                                positive_only);
         },
-        "indptr"_a, "index"_a, "data"_a, nb::kw_only(), "sums_cells"_a,
-        "cell_ex"_a, "n_cells"_a, "positive_only"_a = false, "stream"_a = 0);
-}
+        "indptr"_a, "index"_a, "data"_a, nb::kw_only(),
+        "sums_cells"_a.noconvert(), "cell_ex"_a.noconvert(), "n_cells"_a,
+        "positive_only"_a = false, "stream"_a = 0);
 
-template <typename T, typename IdxT, typename Device>
-void def_sparse_qc_csr_genes(nb::module_& m) {
     m.def(
         "sparse_qc_csr_genes",
         [](gpu_array_c<const IdxT, Device> index,
            gpu_array_c<const T, Device> data, gpu_array_c<T, Device> sums_genes,
            gpu_array_c<int, Device> gene_ex, long long nnz, bool positive_only,
+           std::optional<gpu_array_c<const IdxT, Device>> indptr,
            std::uintptr_t stream) {
-            launch_qc_csr_genes<T, IdxT>(index.data(), data.data(),
-                                         sums_genes.data(), gene_ex.data(), nnz,
-                                         positive_only, (cudaStream_t)stream);
+            const int rows =
+                minor_rows(indptr, index, data, nnz, sums_genes, gene_ex);
+            nb_require(index.size() == data.size(),
+                       "sparse_qc_csr_genes: invalid index or data length");
+            const int minor = minor_length("sparse_qc", sums_genes, gene_ex);
+            QcOp<T> op{data.data(), sums_genes.data(), gene_ex.data(),
+                       positive_only};
+            minor_reduce<IdxT>(indptr ? indptr->data() : nullptr, index.data(),
+                               op, rows, minor, nnz, (cudaStream_t)stream);
         },
-        "index"_a, "data"_a, nb::kw_only(), "sums_genes"_a, "gene_ex"_a,
-        "nnz"_a, "positive_only"_a = false, "stream"_a = 0);
+        "index"_a.noconvert(), "data"_a.noconvert(), nb::kw_only(),
+        "sums_genes"_a.noconvert(), "gene_ex"_a.noconvert(), "nnz"_a,
+        "positive_only"_a = false, "indptr"_a.noconvert() = nb::none(),
+        "stream"_a = 0);
 }
 
 template <typename T, typename Device>
@@ -125,15 +118,10 @@ void def_sparse_qc_dense_genes(nb::module_& m) {
 
 template <typename Device>
 void register_bindings(nb::module_& m) {
-    def_sparse_qc_csr_cells<float, int, Device>(m);
-    def_sparse_qc_csr_cells<float, long long, Device>(m);
-    def_sparse_qc_csr_cells<double, int, Device>(m);
-    def_sparse_qc_csr_cells<double, long long, Device>(m);
-
-    def_sparse_qc_csr_genes<float, int, Device>(m);
-    def_sparse_qc_csr_genes<float, long long, Device>(m);
-    def_sparse_qc_csr_genes<double, int, Device>(m);
-    def_sparse_qc_csr_genes<double, long long, Device>(m);
+    def_sparse_qc_csr<float, int, Device>(m);
+    def_sparse_qc_csr<float, long long, Device>(m);
+    def_sparse_qc_csr<double, int, Device>(m);
+    def_sparse_qc_csr<double, long long, Device>(m);
 
     def_sparse_qc_dense_cells<float, Device>(m);
     def_sparse_qc_dense_cells<double, Device>(m);
@@ -144,4 +132,5 @@ void register_bindings(nb::module_& m) {
 
 NB_MODULE(_qc_dask_cuda, m) {
     REGISTER_GPU_BINDINGS(register_bindings, m);
+    register_scratch_allocator(m);
 }

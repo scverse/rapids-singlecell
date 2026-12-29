@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from cupyx.scipy import sparse as cusparse
 from scanpy.datasets import pbmc3k, pbmc68k_reduced
+from scipy.sparse import csc_matrix
 
 import rapids_singlecell as rsc
 from rapids_singlecell.preprocessing._utils import _get_mean_var
@@ -51,7 +52,8 @@ def test_mean_var(client, data_kind, axis, dtype, correction):
 
 def test_mean_var_empty_chunk_and_bool(client):
     x_bool = np.array([[True, False], [True, True], [False, True]], dtype=bool)
-    X_bool = as_csc_cupy_dask_array(x_bool, chunks=(-1, 1))
+    # cuSPARSE denseToSparse cannot convert a dense boolean array.
+    X_bool = as_csc_cupy_dask_array(csc_matrix(x_bool), chunks=(-1, 1))
     mean, var = dask.compute(*_get_mean_var(X_bool, axis=0))
     cp.testing.assert_allclose(mean, x_bool.mean(axis=0, dtype=np.float64))
     cp.testing.assert_allclose(var, x_bool.var(axis=0, ddof=1, dtype=np.float64))

@@ -11,7 +11,7 @@ from rapids_singlecell._keys import _embedding_keys, _existing_preset_keys
 from rapids_singlecell._settings import settings
 from rapids_singlecell.get._out import _resolve_obs
 from rapids_singlecell.get._utils import GraphAcc, LayerAcc, _get_arr
-from rapids_singlecell.preprocessing._utils import _sum_dask_partials
+from rapids_singlecell.preprocessing._utils import _sparse_reduction_arrays, _sum_dask_partials
 
 from . import pca
 
@@ -135,15 +135,24 @@ def _sparse_nan_sums(X, axis, mask):
     if X.nnz:
         compressed_axis = 0 if isspmatrix_csr(X) else 1
         minor = X.shape[1 - compressed_axis]
-        if mask is None:
-            mask = cp.ones(minor, dtype=cp.bool_)
+        mask = cp.ones(minor, dtype=cp.bool_) if mask is None else cp.ascontiguousarray(mask, dtype=cp.bool_)
+        indptr, indices, data = _sparse_reduction_arrays(X)
         stream = cp.cuda.get_current_stream().ptr
         if axis != compressed_axis:
             _nm.nan_mean_major(
-                X.indptr, X.indices, X.data, means=sums, nans=nans, mask=mask, major=length, minor=minor, stream=stream
+                indptr, indices, data, means=sums, nans=nans, mask=mask, major=length, minor=minor, stream=stream
             )
         else:
-            _nm.nan_mean_minor(X.indices, X.data, means=sums, nans=nans, mask=mask, nnz=X.nnz, stream=stream)
+            _nm.nan_mean_minor(
+                indices,
+                data,
+                means=sums,
+                nans=nans,
+                mask=mask,
+                indptr=indptr,
+                nnz=X.nnz,
+                stream=stream,
+            )
     return cp.stack((sums, nans))
 
 

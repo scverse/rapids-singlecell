@@ -95,6 +95,32 @@ inline unsigned int strided_grid_y(long long nwork, int block_size) {
     return (unsigned int)(capped < 1 ? 1 : capped);
 }
 
+/// Per-device shared-memory limits and SM count, cached like `max_grid_dims()`.
+/// Kernels size dynamic smem from these instead of assuming the 48 KB default.
+struct DeviceSmemLimits {
+    size_t per_block_optin;     // cudaDevAttrMaxSharedMemoryPerBlockOptin
+    size_t per_sm;              // cudaDevAttrMaxSharedMemoryPerMultiprocessor
+    size_t reserved_per_block;  // cudaDevAttrReservedSharedMemoryPerBlock
+    int n_sms;
+};
+
+inline const DeviceSmemLimits& device_smem_limits() {
+    static thread_local int cached_dev = -1;
+    static thread_local DeviceSmemLimits cached;
+    int device;
+    cuda_check(cudaGetDevice(&device), "cudaGetDevice");
+    if (device != cached_dev) {
+        cached = {
+            (size_t)device_attribute(cudaDevAttrMaxSharedMemoryPerBlockOptin),
+            (size_t)device_attribute(
+                cudaDevAttrMaxSharedMemoryPerMultiprocessor),
+            (size_t)device_attribute(cudaDevAttrReservedSharedMemoryPerBlock),
+            device_attribute(cudaDevAttrMultiProcessorCount)};
+        cached_dev = device;
+    }
+    return cached;
+}
+
 // GPU array aliases for nanobind bindings, parameterized on device type.
 // CUDA and managed-memory variants both preserve CPU/GPU type safety.
 

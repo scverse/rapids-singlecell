@@ -13,7 +13,7 @@ from rapids_singlecell.get import _get_arr
 from rapids_singlecell.get._out import DEPR_USE, _out_dests, _use_args, _write_dests
 from rapids_singlecell.get._utils import LayerAcc
 
-from ._utils import _as_float_counts, _check_gpu_X, _sum_dask_partials
+from ._utils import _as_float_counts, _check_gpu_X, _sparse_reduction_arrays, _sum_dask_partials
 
 if TYPE_CHECKING:
     from anndata import AnnData
@@ -115,8 +115,10 @@ def calculate_qc_metrics(
     _check_gpu_X(X, allow_dask=True)
 
     sums_cells, sums_genes, genes_per_cell, cells_per_gene = _basic_qc(X)
-    var = pd.DataFrame(index=adata.var_names)
-    obs = pd.DataFrame(index=adata.obs_names)
+    # Build each frame once. The arrays returned by asnumpy already
+    # own their host storage, so pandas can use them without copying.
+    var = {}
+    obs = {}
     var[f"n_cells_by_{expr_type}"] = cp.asnumpy(cells_per_gene)
     var[f"total_{expr_type}"] = cp.asnumpy(sums_genes)
     mean_array = sums_genes / adata.n_obs
@@ -143,13 +145,16 @@ def calculate_qc_metrics(
             if log1p:
                 obs[f"log1p_total_{expr_type}_{qc_var}"] = cp.asnumpy(cp.log1p(sums_cells_sub))
 
-    vals = QcMetricsResult(obs, var)
+    vals = QcMetricsResult(
+        pd.DataFrame(obs, index=adata.obs_names, copy=False),
+        pd.DataFrame(var, index=adata.var_names, copy=False),
+    )
     out = resolve_default(out)
     if out is True:
         return vals
     if out is False:
-        adata.obs[obs.columns] = obs
-        adata.var[var.columns] = var
+        adata.obs[vals.obs.columns] = vals.obs
+        adata.var[vals.var.columns] = vals.var
         return None
     _, dests = _out_dests(
         out,
@@ -187,9 +192,7 @@ def _basic_qc(
             raise ValueError("Please use a csr or csc matrix")
 
         sparse_qc(
-            X.indptr,
-            X.indices,
-            X.data,
+            *_sparse_reduction_arrays(X),
             sums_cells=sums_cells,
             sums_genes=sums_genes,
             cell_ex=genes_per_cell,
@@ -241,12 +244,14 @@ def _qc_block(X, axis, *, positive_only=False):
                 stream=stream,
             )
         else:
+            indptr, indices, data = _sparse_reduction_arrays(X)
             _qcd.sparse_qc_csr_genes(
-                X.indices,
-                X.data,
+                indices,
+                data,
                 sums_genes=sums,
                 gene_ex=detected,
                 nnz=X.nnz,
+                indptr=indptr,
                 positive_only=positive_only,
                 stream=stream,
             )
@@ -328,11 +333,9 @@ def _geneset_qc(X: ArrayTypesDask, mask: cp.ndarray) -> cp.ndarray:
             )
         elif sparse.isspmatrix_csc(X):
             _qc.sparse_qc_csc_sub(
-                X.indptr,
-                X.indices,
-                X.data,
+                *_sparse_reduction_arrays(X),
                 sums_cells=sums_cells_sub,
-                mask=mask,
+                mask=cp.ascontiguousarray(mask, dtype=cp.bool_),
                 n_genes=X.shape[1],
                 stream=cp.cuda.get_current_stream().ptr,
             )

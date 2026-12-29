@@ -1,8 +1,11 @@
 #pragma once
 
+#include <cuda_runtime_api.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -11,9 +14,9 @@
 // at import via _set_scratch_allocator (see register_scratch_allocator). Keeps
 // temporaries on the caller's current device resource (RMM pool / UVM aware)
 // without linking librmm's per-release-versioned C++ ABI.
-void* rmm_allocate(size_t bytes);
+void* rmm_allocate(size_t bytes, std::optional<cudaStream_t> stream = {});
 // rmm_allocate, but nullptr where the allocator raises MemoryError.
-void* rmm_try_allocate(size_t bytes);
+void* rmm_try_allocate(size_t bytes, std::optional<cudaStream_t> stream = {});
 void rmm_deallocate(void* ptr, size_t bytes);
 
 // Register the _set_scratch_allocator binding on a module (call from
@@ -29,6 +32,12 @@ size_t rmm_available_device_bytes(double fraction);
 
 // Allocation pool for temporary CUDA buffers; frees everything on scope exit.
 struct RmmScratchPool {
+    // Omit the stream for CuPy's current stream. A null CUDA stream is an
+    // explicit request for the legacy default, which may be different.
+    RmmScratchPool() = default;
+    explicit RmmScratchPool(cudaStream_t stream) : stream(stream) {
+    }
+
     struct Allocation {
         void* ptr = nullptr;
         size_t bytes = 0;
@@ -58,7 +67,7 @@ struct RmmScratchPool {
     bool try_reserve(size_t bytes) {
         arena_left = 0;
         bytes += ARENA_SLACK;
-        void* ptr = rmm_try_allocate(bytes);
+        void* ptr = rmm_try_allocate(bytes, stream);
         if (!ptr) return false;
         bufs.push_back({ptr, bytes});
         arena = static_cast<char*>(ptr);
@@ -76,7 +85,7 @@ struct RmmScratchPool {
             arena_left -= step;
             return ptr;
         }
-        void* ptr = rmm_allocate(bytes);
+        void* ptr = rmm_allocate(bytes, stream);
         bufs.push_back({ptr, bytes});
         return static_cast<T*>(ptr);
     }
@@ -91,6 +100,7 @@ struct RmmScratchPool {
     }
 
    private:
+    std::optional<cudaStream_t> stream;
     static constexpr size_t ARENA_SLACK =
         64 * 1024;  // carved arrays' alignment
     char* arena = nullptr;
