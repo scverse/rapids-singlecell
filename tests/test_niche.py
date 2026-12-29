@@ -168,6 +168,15 @@ def _split_entry(x):
     return sparse.csr_matrix((data, indices, indptr), shape=x.shape)
 
 
+@pytest.mark.parametrize("csc", [sparse.csc_matrix, sparse.csc_array, sparse_gpu.csc_matrix])
+def test_utag_boolean_csc_graph(csc):
+    a = AnnData(np.array([[1, 2], [3, 4], [7, 8]], dtype="f"))
+    graph = sparse.csc_matrix([[0, 1, 1], [1, 0, 0], [1, 0, 0]], dtype=bool)
+    a.obsp[SPATIAL_CONNECTIVITIES_KEY] = csc(graph)
+    features = _utag_features(a, SPATIAL_CONNECTIVITIES_KEY)
+    np.testing.assert_array_equal(features.get(), [[5, 6], [1, 2], [1, 2]])
+
+
 @pytest.mark.parametrize("as_sparse", [False, True])
 @pytest.mark.parametrize("graph_kind", ["proportional", "explicit_zero", "weighted", "duplicate"])
 def test_utag_equivalent_neighborhoods(as_sparse, graph_kind):

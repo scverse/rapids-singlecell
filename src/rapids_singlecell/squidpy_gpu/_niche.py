@@ -923,7 +923,7 @@ def _utag_operands(
     adata: AnnData, key: str
 ) -> tuple[sparse_gpu.csr_matrix, cp.ndarray | sparse_gpu.csr_matrix | sparse_gpu.csc_matrix]:
     """Private float32 copies of the spatial adjacency and expression on the GPU."""
-    adj = rsc.get.X_to_GPU(adata.obsp[key]).tocsr().astype(cp.float32)
+    adj = rsc.get.X_to_GPU(adata.obsp[key]).astype(cp.float32).tocsr()
     return adj, rsc.get.X_to_GPU(adata.X).astype(cp.float32)
 
 
