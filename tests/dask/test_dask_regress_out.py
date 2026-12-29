@@ -106,7 +106,7 @@ def test_regress_out_continuous_dask(client, data_kind, dtype):
     # Non-dask reference
     ref = adata.copy()
     rsc.get.anndata_to_GPU(ref)
-    rsc.pp.regress_out(ref, ["n_counts", "percent_mito"], batchsize="all")
+    rsc.pp.regress_out(ref, ["n_counts", "percent_mito"])
 
     # Dask version
     dask_data = adata.copy()
@@ -172,3 +172,27 @@ def test_regress_out_inplace_false_dask(client, data_kind):
     from dask.array import Array as DaskArray
 
     assert isinstance(result, DaskArray)
+
+
+@pytest.mark.parametrize("data_kind", ["sparse", "dense"])
+@pytest.mark.parametrize("covariates", [["batch"], ["n_counts", "percent_mito"]])
+def test_regress_out_block_edge_cases_dask(client, data_kind, covariates):
+    """Row chunks may be empty, and may hold another dtype than Dask declares."""
+    adata = _make_adata(n_obs=60, n_genes=7)
+    x = cp.asarray(adata.X.toarray())
+    adata.X = x
+    expected = rsc.pp.regress_out(adata, covariates, out=True)
+
+    def to_block(block):
+        block = block.astype(cp.float64)
+        return cusparse.csr_matrix(block) if data_kind == "sparse" else block
+
+    meta = cp.empty((0, 0), dtype=cp.float32)
+    if data_kind == "sparse":
+        meta = cusparse.csr_matrix(meta)
+    adata.X = da.from_array(x, chunks=((25, 35, 0), -1), asarray=False).map_blocks(
+        to_block, dtype=cp.float32, meta=meta
+    )
+    result = rsc.pp.regress_out(adata, covariates, out=True).compute()
+    assert result.dtype == cp.float32
+    cp.testing.assert_allclose(result, expected, atol=1e-5)
