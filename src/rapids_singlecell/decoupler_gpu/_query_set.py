@@ -95,7 +95,7 @@ def query_set(  # noqa: PLR0917 - Preserve decoupler's positional API.
     b, c = sizes - a, count - a
     d = background_size - sizes - c
     if np.any(d < 0):
-        source = sources[np.flatnonzero(d < 0)[0]]
+        source = sources[int(np.flatnonzero(d < 0)[0])]
         raise ValueError(
             f"n_bg={n_bg} is too small for the union of the query and source={source}; increase n_bg or use n_bg=None"
         )
