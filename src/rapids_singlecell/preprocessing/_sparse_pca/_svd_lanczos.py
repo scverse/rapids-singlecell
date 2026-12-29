@@ -336,15 +336,14 @@ def _lock_count(values, residuals, tol, *, last_locked, tie_tol, exhausted):
     converged = residuals <= np.minimum(tol * values[0], 1e-3 * values)
     count = values.size if converged.all() else int(converged.argmin())
 
-    # A single start can miss copies of a repeated singular value. Lock
-    # through the first tie and probe its complement independently before
-    # accepting smaller values.
+    # Keep ties found together. One independent probe at the cutoff checks
+    # the whole prefix for missing copies, even across several tied groups.
     prefix = values[:count]
-    # Copies may emerge one at a time across consecutive sweeps.
     tied = np.abs(np.diff(prefix, prepend=last_locked)) <= tie_tol * prefix
-    ends = np.flatnonzero(tied[:-1] & ~tied[1:])
-    if ends.size:
-        count = int(ends[0]) + 1
+    # A tie with a previous sweep means copies are still emerging. Finish
+    # that group before locking any smaller values.
+    if tied.size and tied[0] and not tied.all():
+        count = int(tied.argmin())
     return count, tied.any()
 
 

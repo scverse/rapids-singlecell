@@ -450,6 +450,45 @@ def test_doubled_spectrum(dtype):
     cp.testing.assert_allclose(values, spectrum[:16], rtol=2e-5)
 
 
+def test_paired_spectrum_shares_one_probe(monkeypatch):
+    # All 25 pairs converge together. Rechecking each pair separately
+    # used to require 25 full sweeps of 150 steps each.
+    d = np.r_[np.repeat(np.linspace(200, 100, 25), 2), np.linspace(1, 0.01, 350)].astype(np.float32)
+    matrix = csr_matrix(sparse.diags(d, format="csr"))
+    bidiag = Mock(wraps=lanczos._lanczos_bidiag)
+    monkeypatch.setattr(lanczos, "_lanczos_bidiag", bidiag)
+    first = lanczos.lanczos_svd(matrix, 50, rng=42)
+    assert bidiag.call_count == 2
+    assert sum(call.kwargs["ncv"] for call in bidiag.call_args_list) <= 170
+    u, values, vt = first
+    np.testing.assert_allclose(values.get(), d[:50], rtol=2e-5)
+    cp.testing.assert_allclose(u.T @ u, cp.eye(50), atol=2e-5)
+    cp.testing.assert_allclose(vt @ vt.T, cp.eye(50), atol=2e-5)
+    repeated = lanczos.lanczos_svd(matrix, 50, rng=42)
+    for a, b in zip(first, repeated, strict=True):
+        assert a.get().tobytes() == b.get().tobytes()
+
+
+def test_probe_recovers_hidden_copy_above_converged_pairs(monkeypatch):
+    # The first start can see two 10s and both 8s, but never the third 10.
+    d = np.r_[10, 10, 10, 8, 8, 7, np.linspace(1, 0.01, 194)]
+    matrix = csr_matrix(sparse.diags(d, format="csr"))
+    bidiag = lanczos._lanczos_bidiag
+    starts = []
+
+    def hide_copy(*args, **kwargs):
+        if not starts:
+            kwargs["v_start"][2] = 0
+        starts.append(kwargs["n_locked"])
+        return bidiag(*args, **kwargs)
+
+    monkeypatch.setattr(lanczos, "_lanczos_bidiag", hide_copy)
+    _, values, vt = lanczos.lanczos_svd(matrix, 5, ncv=50, rng=42)
+    assert starts[:2] == [0, 4]
+    np.testing.assert_allclose(values.get(), d[:5], rtol=1e-10)
+    cp.testing.assert_allclose(vt @ vt.T, cp.eye(5), atol=1e-10)
+
+
 def test_tied_singular_values_across_sweeps():
     # A sweep can find just one more copy of the largest value before a
     # lower pair also meets tolerance. Keep probing the tied subspace.
