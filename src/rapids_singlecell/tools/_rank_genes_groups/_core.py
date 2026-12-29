@@ -77,7 +77,7 @@ class _RankGenes:
             selected = list(groups)
             if len(selected) > 0 and isinstance(selected[0], int):
                 selected = [str(n) for n in selected]
-            if reference != "rest" and reference not in set(selected):
+            if reference != "rest" and str(reference) not in {str(g) for g in selected}:
                 selected.append(reference)
 
         self.labels = pd.Series(adata.obs[groupby]).reset_index(drop=True)
@@ -122,7 +122,7 @@ class _RankGenes:
 
         self.ireference = None
         if reference != "rest":
-            self.ireference = int(np.where(self.groups_order == str(reference))[0][0])
+            self.ireference = [str(g) for g in self.groups_order].index(str(reference))
 
         # expm1 function depends on the log base used by log1p
         self.is_log1p = "log1p" in adata.uns
