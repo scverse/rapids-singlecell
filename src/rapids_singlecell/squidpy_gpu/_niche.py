@@ -760,9 +760,14 @@ _proportional_weights = cp.ReductionKernel(
 )
 
 
-def _identical_rows(X: cp.ndarray | sparse_gpu.csr_matrix, *, proportional: bool = False) -> bool:
+def _identical_rows(
+    X: cp.ndarray | sparse_gpu.csr_matrix | sparse_gpu.csc_matrix, *, proportional: bool = False
+) -> bool:
     """Compare rows exactly, optionally allowing positive rescaling of sparse weights."""
     if sparse_gpu.issparse(X):
+        # Count distinct nonzero coordinates, including when duplicates cancel.
+        # _utag_operands made private copies, so coalescing in place is safe.
+        X.sum_duplicates()
         n = X.shape[0]
         nnz = int(cp.count_nonzero(X.data))
         if not nnz:
@@ -775,7 +780,7 @@ def _identical_rows(X: cp.ndarray | sparse_gpu.csr_matrix, *, proportional: bool
             X.eliminate_zeros()
         if not cp.all(cp.diff(X.indptr) == width):
             return False
-        X.sort_indices()  # _utag_operands made private copies
+        X.sort_indices()
         if cp.any(cp.ptp(X.indices.reshape(n, width), axis=0)):
             return False
         X = X.data.reshape(n, width)
@@ -914,7 +919,9 @@ def _utag_features(adata: AnnData, key: str) -> cp.ndarray | sparse_gpu.csr_matr
     return adj @ X
 
 
-def _utag_operands(adata: AnnData, key: str) -> tuple[sparse_gpu.csr_matrix, cp.ndarray | sparse_gpu.csr_matrix]:
+def _utag_operands(
+    adata: AnnData, key: str
+) -> tuple[sparse_gpu.csr_matrix, cp.ndarray | sparse_gpu.csr_matrix | sparse_gpu.csc_matrix]:
     """Private float32 copies of the spatial adjacency and expression on the GPU."""
     adj = rsc.get.X_to_GPU(adata.obsp[key]).tocsr().astype(cp.float32)
     return adj, rsc.get.X_to_GPU(adata.X).astype(cp.float32)

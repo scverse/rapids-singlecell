@@ -29,7 +29,7 @@ _pack = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
 # lanes handle adjacent right-hand sides.
 _product = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
     "raw K keys, raw int32 starts, raw I rows, raw X data, raw V rhs, int32 row_bits, int32 pos_bits, bool sparse, "
-    "int64 width, int32 tile, int32 lanes, bool moments, int64 ncols, int32 groups",
+    "int64 width, int32 tile, int32 lanes, bool moments, int64 ncols, int32 groups, raw S shifts",
     "raw T out",
     """
     const ptrdiff_t tiles = (width + tile - 1) / tile;
@@ -40,6 +40,14 @@ _product = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
     const ptrdiff_t row0 = (col / ncols) << row_bits;
     const auto row_mask = (1ULL << row_bits) - 1, pos_mask = (1ULL << pos_bits) - 1;
     using Acc = typename Wide<T>::type;
+    Acc hi = 0, lo = 0;
+    if (shifts.ndim == 2) {
+        // Split vector products write a separate copy of each column per
+        // row group. All groups use the same two-part column mean.
+        const ptrdiff_t offset = 2 * (col % ncols);
+        hi = Acc(shifts[offset]);
+        lo = Acc(shifts[offset + 1]);
+    }
     Acc sum = 0;
     double magnitude = 0;
     ptrdiff_t count = 0;
@@ -53,11 +61,12 @@ _product = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
                 const auto key = keys[j];
                 const auto r = base + ((key >> pos_bits) & row_mask);
                 const auto pos = (key & pos_mask) + (sizeof(K) == 4 ? rows[r] : 0);
-                const Acc x = data[pos];
+                Acc x = data[pos];
                 if (moments) {
                     sum += x - Acc(rhs[col]);
                     magnitude += abs(x);
                 } else {
+                    if (shifts.ndim == 2) x = (x - hi) - lo;
                     sum += x * Acc(rhs[r * width + k]);
                 }
             }
@@ -151,7 +160,7 @@ class _ColumnIndex:
                 del edges
                 self.keys = self.keys.astype(cp.uint32)
 
-    def product(self, X, rhs, out, *, moments):
+    def product(self, X, rhs, out, *, moments, shifts=None):
         width = 1 if moments else out.shape[1]
         # On smaller feature panels, use more warps to split long columns.
         ncols = out.shape[0]
@@ -186,6 +195,7 @@ class _ColumnIndex:
             moments,
             ncols,
             1 if split else self.groups,
+            X.indptr if shifts is None else shifts,
             parts,
             size=(self.groups if split else 1) * slots * ((width + tile - 1) // tile) * lanes,
         )

@@ -335,13 +335,7 @@ def mean_centered_operator(
     # in the existing tile budget. Held-out rows are never cached.
     if precise_center is not None and X.shape[0] * precise_center[0].size <= _PANEL_CAPACITY:
         cached = _centered_tile(X, *precise_center, start=0, stop=X.shape[0])
-    elif (
-        precise_center is not None
-        and training_center is not None
-        and mean is not None
-        and X.shape[1] > 1
-        and adjoint.index is None
-    ):
+    elif precise_center is not None and training_center is not None and mean is not None and X.shape[1] > 1:
         # Multi-feature training columns selected for precise centering
         # are fully stored. Center each entry in the Lanczos vector kernels
         # instead of rebuilding a large panel on every iteration.

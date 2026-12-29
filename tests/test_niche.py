@@ -157,8 +157,19 @@ def test_nhood_identical_unscaled_profiles(abs_nhood):
         assert (a.obs[f"nhood_niche_res={res}"] == "0").all()
 
 
+def _split_entry(x):
+    """Store the value at (0, 1) as two equal entries in a fully populated CSR."""
+    rows, cols = x.shape
+    data = np.insert(x.ravel(), 1, x[0, 1])
+    data[1:3] /= 2
+    indices = np.insert(np.tile(np.arange(cols), rows), 1, 1)
+    indptr = np.arange(rows + 1) * cols
+    indptr[1:] += 1
+    return sparse.csr_matrix((data, indices, indptr), shape=x.shape)
+
+
 @pytest.mark.parametrize("as_sparse", [False, True])
-@pytest.mark.parametrize("graph_kind", ["proportional", "explicit_zero", "weighted"])
+@pytest.mark.parametrize("graph_kind", ["proportional", "explicit_zero", "weighted", "duplicate"])
 def test_utag_equivalent_neighborhoods(as_sparse, graph_kind):
     n = 31
     x = np.random.default_rng(42).poisson(1.0, (n, 24)).astype("f")
@@ -171,30 +182,38 @@ def test_utag_equivalent_neighborhoods(as_sparse, graph_kind):
         weights *= np.arange(1, n + 1)[:, None]
         if graph_kind == "weighted":
             weights *= np.arange(1, n + 1)
-    graph = sparse.csr_matrix(weights)
+    graph = _split_entry(weights) if graph_kind == "duplicate" else sparse.csr_matrix(weights)
     if graph_kind == "explicit_zero":
         graph.data[0] = 0
     a.obsp[SPATIAL_CONNECTIVITIES_KEY] = graph
     calculate_niche_utag(a, n_neighbors=3, resolutions=[0.5, 2.0])
     for res in [0.5, 2.0]:
         assert (a.obs[f"utag_niche_res={res}"] == "0").all()
+    if graph_kind == "duplicate":
+        assert graph.nnz == n * n + 1
 
     # A small weight change inside the matrix breaks proportionality.
     graph[3, 1] += 1e-4
     assert cp.any(_utag_embedding(a, key=SPATIAL_CONNECTIVITIES_KEY))
 
 
-@pytest.mark.parametrize("as_sparse", [False, True])
-def test_utag_identical_expression(as_sparse):
+@pytest.mark.parametrize("layout", ["dense", "csr", "duplicate_csc"])
+def test_utag_identical_expression(layout):
     # Different neighborhoods give the same weighted mean, even at the
     # ends of the line where cells have fewer neighbors.
     n = 31
     x = np.tile(np.linspace(0.5, 2.5, 60, dtype="f"), (n, 1))
     graph = sparse.diags([1] * 4, [-2, -1, 1, 2], shape=(n, n), dtype="f", format="csr")
-    a = AnnData(sparse.csr_matrix(x) if as_sparse else x)
+    if layout == "csr":
+        x = sparse.csr_matrix(x)
+    elif layout == "duplicate_csc":
+        x = sparse_gpu.csc_matrix(_split_entry(x).tocsc())
+    a = AnnData(x)
     a.obsp[SPATIAL_CONNECTIVITIES_KEY] = graph
     calculate_niche_utag(a, n_neighbors=3, resolutions=2.0)
     assert a.obs["utag_niche_res=2.0"].nunique() == 1
+    if layout == "duplicate_csc":
+        assert a.X.nnz == n * a.n_vars + 1
 
     # An isolated cell still differs, and small genuine differences must survive.
     a.obsp[SPATIAL_CONNECTIVITIES_KEY] = sparse.block_diag([graph[:-1, :-1], sparse.csr_matrix((1, 1))], format="csr")

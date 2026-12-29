@@ -179,7 +179,14 @@ def _lanczos_bidiag(
 
         # Ortho U against all valid U
         u, alpha_val = orthogonalize(u, U_full, idx_u)
-        if alpha_val < max(unit_roundoff * float(scale), tiny):
+        threshold = unit_roundoff * float(scale)
+        if i and betas[i] == 0:
+            # After breakdown v is random in the remaining right subspace.
+            # Its RMS projection onto a single direction is 1/sqrt(dim).
+            # Give the adjoint a chance to resolve that direction before
+            # discarding it at the scale of an earlier, dominant component.
+            threshold /= (n - idx_v) ** 0.5
+        if alpha_val < max(threshold, tiny):
             u = rng.standard_normal(m).astype(dtype)
             u, alpha_val = orthogonalize(u, U_full, idx_u)
             alphas[i] = 0.0
@@ -444,8 +451,10 @@ def lanczos_svd(
     roundoff = 32 * eps
     tie_tol = max(roundoff, min(tol**2, 1e-6))
     largest = 0.0
-    probe_floor = 0.0
+    probe_value = 0.0
+    pending_probe = False
     probe_vector = None
+    probe_left = None
     n_locked = 0
     last_locked = np.inf
     v_start = rng.standard_normal(n).astype(dtype)
@@ -475,10 +484,13 @@ def lanczos_svd(
         left_basis = U_full[:, n_locked : n_locked + steps]
         right_basis = V_full[:, n_locked : n_locked + qt.shape[1]]
         remaining = k - n_locked
-        # Check both convergence and multiplicity with one host transfer.
+        # A short single-component sweep needs a second Ritz value to
+        # distinguish an isolated leading direction from a close pair.
+        short_single = k == 1 and sweep == 1 and steps < ncv
+        count = remaining + int(short_single)
         resid = betas[-1] * cp.abs(p[-1, :remaining])
-        checks = cp.concatenate((s[:remaining], resid, alphas[-1:], betas[-1:])).get()
-        values, residuals = checks[:remaining], checks[remaining:-2]
+        checks = cp.concatenate((s[:count], resid, alphas[-1:], betas[-1:])).get()
+        values, residuals = checks[:remaining], checks[count:-2]
         largest = max(largest, float(values[0]))
         null_tail = values[-1] <= roundoff * largest
         # Only skip residual checks when both recurrences have reached
@@ -501,9 +513,7 @@ def lanczos_svd(
         if full_basis:
             n_keep, fresh_start = remaining, False
         else:
-            # A short sweep can find PC2 first. For k=1 there is no
-            # independent probe, so require a tighter residual here or
-            # restart from the leading Ritz vector for a full sweep.
+            # Use a tighter residual before accepting a shortened sweep.
             lock_tol = tol
             if sweep == 1 and steps < ncv:
                 lock_tol = min(tol, tie_tol if k == 1 else np.sqrt(eps))
@@ -517,24 +527,36 @@ def lanczos_svd(
             if not exhausted and null_tail and values[0] > roundoff * largest and alpha > 0.5 * eps * largest:
                 n_keep = min(n_keep, int(np.count_nonzero(values > roundoff * largest)))
 
-        # A probe can converge to k+1. Restart from the better direction
-        # already found, so the next Krylov space contains it by construction.
-        retry = remaining == 1 and n_keep and not full_basis and values[0] < probe_floor
-        if retry:
-            n_keep = 0
         cutoff = values[0] * (1 - tie_tol)
         # Grow an inconclusive final probe gradually on clustered spectra.
         sweep_size = min(ncv, 2 * steps) if n_locked and remaining == 1 else ncv
-        # Even tiny residuals can hide a repeated value. Reserve the final
-        # slot for an independent start, including after a partial lock.
-        verify = remaining > 1 and n_keep >= remaining - 1 and cutoff > values[-1]
-        if verify and not (full_basis or exhausted):
-            # Keep only the right Ritz vector, never an extra tall left vector.
-            probe_floor = values[-1] * (1 - tie_tol) - roundoff * largest
-            probe_vector = right_basis @ qt[remaining - 1] if probe_floor > 0 else None
-            n_keep, fresh_start = remaining - 1, True
-            if sweep + 1 < max_iter:
+        if k == 1 and sweep == 2 and probe_vector is not None:
+            # Refine the independent direction once in the existing basis
+            # before allocating a full basis for a difficult spectrum.
+            sweep_size = steps
+        # A short sweep can find PC2 first. Check the leading direction
+        # independently unless it is converged and dominates by at least 2x.
+        if short_single and (not n_keep or 2 * checks[1] > values[0]):
+            pending_probe = True
+        # A converged prefix can also miss copies of a repeated value.
+        if remaining > 1 and n_keep >= remaining - 1 and cutoff > values[-1]:
+            pending_probe = True
+
+        if pending_probe and not (full_basis or exhausted) and cutoff <= last_locked:
+            # Until the last pair converges, its Ritz value can underestimate
+            # even the next smaller singular value. Restart from its vector
+            # before comparing it with an independent start.
+            if sweep + 1 < max_iter and (remaining > 1 or n_keep):
                 sweep_size = min(ncv, probe_size)
+            fresh_start = n_keep == remaining
+            if fresh_start:
+                pending_probe = False
+                probe_value = values[-1]
+                probe_vector = right_basis @ qt[remaining - 1]
+                # Only unrefined results and left null vectors require a tall copy.
+                save_left = not refine_results or (null_tail and not _return_scores)
+                probe_left = left_basis @ p[:, remaining - 1] if save_left else None
+                n_keep -= 1
 
         if sweep == max_iter:
             # Small residuals alone do not rule out a missing repeated value.
@@ -555,18 +577,28 @@ def lanczos_svd(
         elif n_keep and cutoff > last_locked:
             # The complement exposed a hidden copy above the locked
             # tail. Replace that tail and check for more copies.
+            probe_value = 0.0
+            pending_probe = False
+            probe_vector = probe_left = None
             n_locked = int(cp.count_nonzero(locked_S[:n_locked] >= cutoff))
             remaining = k - n_locked
             n_keep, fresh_start = 1, True
             sweep_size = ncv
 
+        # Compare at the cutoff scale so a dominant PC1 cannot hide a
+        # worse replacement. Restore the better pair without an extra sweep.
+        if n_keep and remaining == 1 and not full_basis and values[0] < probe_value * (1 - tie_tol):
+            del left_basis, right_basis
+            V_full[:, n_locked] = probe_vector
+            if probe_left is not None:
+                U_full[:, n_locked] = probe_left
+                locked_S[n_locked] = probe_value
+                refine_results = False
+            break
+
         if n_keep < remaining:
             # Compute the restart before overwriting any of the current basis.
-            if retry:
-                v_start = probe_vector
-                probe_vector = None
-                probe_floor = 0.0
-            elif fresh_start:
+            if fresh_start:
                 v_start = rng.standard_normal(n).astype(dtype)
             elif not n_keep or tol >= np.sqrt(np.finfo(float).eps):
                 # If no pair converged, mixing the same Ritz vectors again
@@ -605,7 +637,7 @@ def lanczos_svd(
             if n_locked >= k:
                 break
             last_locked = values[n_keep - 1]
-        elif U_full.shape[1] < ncv:
+        elif U_full.shape[1] < sweep_size:
             del left_basis, right_basis, U_full, V_full
             U_full, V_full = allocate_basis(ncv)
 

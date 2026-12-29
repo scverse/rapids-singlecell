@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from cupyx.scipy.sparse import csr_matrix
 from cupyx.scipy.sparse.linalg import LinearOperator
+from scipy import sparse
 
 import rapids_singlecell as rsc
 from rapids_singlecell.preprocessing._sparse_pca import _sparse_svd_pca as pca
@@ -196,6 +197,19 @@ def test_centered_rank_deficient_request_stops_early(dtype, n_comps, monkeypatch
     assert projected.call_count <= 3
 
 
+@pytest.mark.parametrize("leading", [269_000, 1_000_000])
+def test_short_sweep_recovers_direction_after_breakdown(leading):
+    # A random restart has only a small projection on the one remaining
+    # signal direction. Its norm can be below half an ulp of PC1.
+    d = np.full(8192, 1e-5, dtype=np.float32)
+    d[2640], d[3886] = leading, 1
+    x = sparse.diags(d, format="csr")
+    scores, components, _, variance = rsc.pp.pca(x, n_comps=2, zero_center=False, rng=0, return_info=True)
+    assert abs(components[1, 3886]) > 0.999
+    cp.testing.assert_allclose(cp.linalg.norm(scores[:, 1]), 1, rtol=2e-6)
+    cp.testing.assert_allclose(variance[1], 1 / (x.shape[0] - 1), rtol=4e-6)
+
+
 def test_dominant_singular_value_preserves_trailing_variance():
     spectrum = np.r_[1000.0, 300.0, 100.0, np.linspace(1, 0.5, 497)]
     x = csr_matrix(cp.diag(cp.asarray(spectrum)))
@@ -214,6 +228,45 @@ def test_single_component_keeps_leading_direction(second, bulk):
     _, s, vt = lanczos.lanczos_svd(matrix, 1, rng=937)
     cp.testing.assert_allclose(s, spectrum[:1], rtol=2e-6)
     assert abs(vt[0, 0]) > 0.999
+
+
+@pytest.mark.parametrize(
+    ("k", "bulk", "wanted", "runner_up", "gap"),
+    [(1, 0.916, 2095, 7412, 0.005), (50, 0.92, 5486, 683, 0.02)],
+)
+def test_centered_pca_keeps_cutoff_direction(k, bulk, wanted, runner_up, gap):
+    # The default seed has little overlap with the wanted direction on
+    # the first start for k=1 and on the independent probe for k=50.
+    d = np.linspace(bulk, 0.01, 8192, dtype=np.float32)
+    d[wanted], d[runner_up] = 1, 1 - gap
+    if k > 1:
+        d[0] = 1e4
+        d[1 : k - 1] = np.linspace(4, 2, k - 2)
+    diagonal = sparse.diags(d, format="csr")
+    # Pairing opposite rows preserves the diagonal spectrum after centering.
+    x = sparse.vstack([diagonal, -diagonal], format="csr")
+    scores, components, _, variance = rsc.pp.pca(x, n_comps=k, return_info=True)
+    assert abs(components[-1, wanted]) > 0.999
+    cp.testing.assert_allclose(cp.linalg.norm(scores[:, -1]), np.sqrt(2), rtol=2e-6)
+    cp.testing.assert_allclose(variance[-1], 2 / (x.shape[0] - 1), rtol=4e-6)
+
+
+@pytest.mark.parametrize("zero_center", [False, True])
+@pytest.mark.parametrize(("k", "bulk", "second"), [(1, 0.987, 0.998), (2, 0.992, 0.999), (4, 0.992, 0.999)])
+def test_unconverged_cutoff_survives_independent_start(k, bulk, second, zero_center):
+    # With rng=0 the short sweep sees feature 942 but underestimates its
+    # value. The next independent start converges to feature 23 instead.
+    d = np.linspace(bulk, 0.01, 8192, dtype=np.float32)
+    d[: k - 1] = np.linspace(4, 2, k - 1)
+    d[942], d[23] = 1, second
+    x = sparse.diags(d, format="csr")
+    if zero_center:
+        x = sparse.vstack([x, -x], format="csr")
+    scores, components, _, variance = rsc.pp.pca(x, n_comps=k, zero_center=zero_center, rng=0, return_info=True)
+    assert abs(components[-1, 942]) > 0.999
+    energy = 2 if zero_center else 1
+    cp.testing.assert_allclose(cp.linalg.norm(scores[:, -1]), np.sqrt(energy), rtol=2e-6)
+    cp.testing.assert_allclose(variance[-1], energy / (x.shape[0] - 1), rtol=4e-6)
 
 
 @pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
@@ -242,9 +295,13 @@ def test_repeated_probes_missing_last_direction():
     assert abs(vt[-1, 4:8].get() @ rotation[:, -1]) > 0.999
 
 
-def test_probe_cannot_replace_kth_value_with_smaller_pair(large_lanczos, monkeypatch):
+@pytest.mark.parametrize("refine_results", [False, True])
+@pytest.mark.parametrize("max_iter", [2, 100])
+def test_probe_cannot_replace_kth_value_with_smaller_pair(large_lanczos, monkeypatch, *, refine_results, max_iter):
     k = 30
     spectrum = np.r_[np.linspace(4, 2, k - 1), 1, 0.999, np.linspace(0.8, 0.01, 512 - k - 1)]
+    # A tolerance based on PC1 would swallow the entire gap at PC30.
+    spectrum[0] = 300
     matrix = cp.diag(cp.asarray(spectrum, dtype=cp.float32))
     bidiag = lanczos._lanczos_bidiag
     starts = []
@@ -257,10 +314,33 @@ def test_probe_cannot_replace_kth_value_with_smaller_pair(large_lanczos, monkeyp
         return bidiag(A, **kwargs)
 
     monkeypatch.setattr(lanczos, "_lanczos_bidiag", omit_last_wanted)
-    _, s, vt = large_lanczos(matrix, k=k, rng=2)
-    assert starts[:3] == [0, k - 1, k - 1]
+    u, s, vt = large_lanczos(matrix, k=k, rng=2, max_iter=max_iter, refine_results=refine_results)
+    # Reuse the converged pair even when another sweep is available.
+    assert starts == [0, k - 1]
     np.testing.assert_allclose(s.get(), spectrum[:k], rtol=2e-5)
+    assert abs(u[k - 1, -1]) > 0.999
     assert abs(vt[-1, k - 1]) > 0.999
+
+
+@pytest.mark.parametrize("miss", [1, 2])
+def test_short_single_component_checks_independent_direction(monkeypatch, miss):
+    d = cp.linspace(0.8, 0.01, 200, dtype=cp.float32)
+    d[:2] = cp.asarray([1.0, 0.98])
+    matrix = csr_matrix(cp.diag(d))
+    bidiag = lanczos._lanczos_bidiag
+    widths = []
+
+    def omit_leading_direction(A, **kwargs):
+        widths.append(kwargs["U_full"].shape[1])
+        if len(widths) == miss:
+            kwargs["v_start"][0] = 0
+        return bidiag(A, **kwargs)
+
+    monkeypatch.setattr(lanczos, "_lanczos_bidiag", omit_leading_direction)
+    _, s, vt = lanczos.lanczos_svd(matrix, 1, rng=0)
+    assert widths == [20, 20]
+    cp.testing.assert_allclose(s, d[:1], rtol=2e-6)
+    assert abs(vt[0, 0]) > 0.999
 
 
 @pytest.mark.parametrize("clustered", [False, True])

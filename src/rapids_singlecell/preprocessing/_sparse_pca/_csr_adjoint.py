@@ -396,7 +396,7 @@ class _CSRAdjoint:
             out.fill(0)
             return out
         if self.index is not None:
-            return self.index.product(X, rhs, out, moments=moments)
+            return self.index.product(X, rhs, out, moments=moments, shifts=shifts)
         # Limit partial sums to half the size of the values buffer (1 MiB
         # minimum budget) or a single group. Choose both block width and row
         # splits from the input to keep the tiled reduction independent of

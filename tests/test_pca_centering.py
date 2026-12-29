@@ -13,24 +13,39 @@ from rapids_singlecell.preprocessing._sparse_pca._sparse_svd_pca import PCA_spar
 
 
 @pytest.mark.parametrize(("dtype", "base", "step"), [(cp.float32, 1e8, 8), (cp.float64, 1e16, 2)])
-@pytest.mark.parametrize("width", [4, 520])
-def test_large_panel_vector_products(monkeypatch, dtype, base, step, width):
+@pytest.mark.parametrize(
+    ("width", "index"), [(4, None), (520, None), (257, "sparse"), (257, "grouped"), (257, "compact")]
+)
+def test_large_panel_vector_products(monkeypatch, dtype, base, step, *, width, index):
     # The last column's mean falls between representable values. Its
     # residual must survive cancellation of a much larger ordinary term.
-    x = cp.full((8, width), base, dtype=dtype)
-    x[:, 0] = cp.asarray([0, 2, 1, 1] * 2) * 2.0**60
+    rows = 1024 if index in ("grouped", "compact") else 8
+    x = cp.full((rows, width), base, dtype=dtype)
+    if index is not None:
+        x[:, 2:-16] = 0  # Leave gaps between indexed columns.
+    x[:, 0] = cp.asarray([0, 2, 1, 1] * (rows // 4)) * 2.0**60
     x[::2, -1] += step
     x[::4, 1] -= step
     csr, reverse = _prepare_svd_csr(cusparse.csr_matrix(x))
     csr = _compact_csr(csr)  # Long rows use byte IDs and multiple feature tiles.
+    if index == "grouped":
+        monkeypatch.setattr(_csr_column_index, "_GROUP_BITS", 13)
+    elif index == "compact":
+        monkeypatch.setattr(_csr_column_index, "_INDEX_BYTES", 4 * (csr.nnz + width + 1))
     adjoint = _CSRAdjoint(csr)
+    if index == "sparse":
+        assert adjoint.index.sparse
+    elif index == "grouped":
+        assert adjoint.index.groups > 1
+    elif index == "compact":
+        assert adjoint.index.keys.dtype == cp.uint32
     mean, _ = adjoint.centered_stats()
     offset = mean.astype(dtype)
 
     def reject_panel(*args, **kwargs):
         pytest.fail("Lanczos vector products should center the stored entries directly")
 
-    monkeypatch.setattr(_operators, "_PANEL_CAPACITY", 4)
+    monkeypatch.setattr(_operators, "_PANEL_CAPACITY", rows)
     shifted = x.astype(cp.float64) - x[0]
     centered = shifted - shifted.mean(axis=0)
     v = cp.ones(width, dtype=dtype)
@@ -46,6 +61,7 @@ def test_large_panel_vector_products(monkeypatch, dtype, base, step, width):
             rows_reversed=reverse,
         )
         forward, adjoint_product = op @ v, op.H @ u
+        cp.testing.assert_array_equal(adjoint_product, op.H @ u)
     cp.testing.assert_array_equal(forward, (centered @ v).astype(dtype))
     cp.testing.assert_array_equal(adjoint_product, (centered.T @ u).astype(dtype))
     cp.testing.assert_array_equal(forward, op.matmat(v[:, None])[:, 0])
