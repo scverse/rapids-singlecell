@@ -134,6 +134,29 @@ def test_regress_out_continuous_dask(client, data_kind, dtype):
     cp.testing.assert_allclose(dask_X, ref.X, atol=atol)
 
 
+@pytest.mark.parametrize("covariate", ["batch", "x"])
+@pytest.mark.parametrize("storage", ["dense", "csr"])
+def test_regress_out_wider_blocks(client, covariate, storage):
+    from anndata import AnnData
+
+    # The residuals fit in float32, but rounding the input to float32 loses them.
+    residuals = cp.array([[-0.02], [0.02], [-0.02], [0.02]])
+    source = da.from_array(1e6 + residuals, chunks=(2, -1), asarray=False)
+    if storage == "csr":
+        meta = cusparse.csr_matrix((0, 0), dtype=cp.float32)
+        X = source.map_blocks(cusparse.csr_matrix, dtype=cp.float32, meta=meta)
+    else:
+        X = source.map_blocks(lambda block: block, dtype=cp.float32)
+    adata = AnnData(X)
+    adata.obs["batch"] = pd.Categorical(["a", "a", "b", "b"])
+    adata.obs["x"] = [1, 1, -1, -1]
+
+    result = rsc.pp.regress_out(adata, covariate, out=True).compute()
+
+    assert result.dtype == cp.float32
+    cp.testing.assert_allclose(result, residuals, atol=1e-7)
+
+
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 @pytest.mark.parametrize("data_kind", ["sparse", "dense"])
 def test_regress_out_reproducible_dask(client, data_kind, dtype):

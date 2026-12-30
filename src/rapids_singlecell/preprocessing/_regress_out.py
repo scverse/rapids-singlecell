@@ -74,7 +74,8 @@ def regress_out(
             Where to write the result, e.g. `A.layers['k']` (or `'layers.k'`).
             If `True`, the result is returned instead of written.
             If `False`, it is written to the place `use` reads from.
-            A dense in-memory matrix is then overwritten, including any other reference to it.
+            A C- or Fortran-contiguous dense matrix in memory is then overwritten,
+            including any other reference to it. Noncontiguous matrices are copied.
 
         verbose
             Print debugging information
@@ -198,14 +199,21 @@ def _subtract_means(X, means, codes):
     return X
 
 
+def _gram_matrix(regressors):
+    # k gemv calls: cuBLAS is ~20x slower on the (k, n_obs) @ (n_obs, k) gemm
+    return cp.stack([regressors.T @ col for col in regressors.T], axis=1)
+
+
 def _prepare_regressors(cov, *, n_obs, dtype, order):
-    """Build the design matrix ``[1, *keys]`` and its Gram matrix.
+    """Build a well-conditioned design and its Gram matrix.
 
     Centring the columns and scaling them to unit length leaves the column
-    space -- and so the result -- unchanged, but keeps ``cond(R.T @ R)`` at
-    O(1) rather than the ~1e11 that covariates on very different scales give,
-    which float32 cannot carry. The Gram matrix is accumulated in float64 too.
+    space unchanged and avoids ill-conditioning due to different scales.
+    Nearly collinear columns still need a decomposition of the design itself.
     """
+    if n_obs == 0:
+        raise ValueError("Continuous regression requires at least one observation.")
+
     dim_regressor = cov.shape[1] + 1
     regressors = cp.ones((n_obs, dim_regressor), dtype=cp.float64, order=order)
     for i, (_, col) in enumerate(cov.items()):
@@ -214,11 +222,26 @@ def _prepare_regressors(cov, *, n_obs, dtype, order):
     norms = cp.linalg.norm(regressors, axis=0)
     regressors /= cp.where(norms > 0, norms, 1.0)  # a constant covariate stays 0
 
-    # k gemv calls: cuBLAS is ~20x slower on the (k, n_obs) @ (n_obs, k) gemm
-    cols = [regressors.T @ regressors[:, j] for j in range(dim_regressor)]
-    gram = cp.stack(cols, axis=1)
-    if not cp.isfinite(gram).all():
+    gram = _gram_matrix(regressors)
+    host = cp.asnumpy(gram)
+    if not np.isfinite(host).all():
         raise ValueError("The covariates must not contain NaN or infinite values.")
+
+    # Forming the Gram matrix squares the condition number. Use its spectrum
+    # only to select the solver, never to decide which directions to discard.
+    eigenvalues = np.linalg.eigvalsh(host)
+    if eigenvalues[0] <= np.sqrt(np.finfo(dtype).eps) * eigenvalues[-1]:
+        # The small triangular factor has the design's singular values and
+        # right singular vectors. Use lstsq's rank cutoff in float64.
+        r = cp.linalg.qr(regressors, mode="r")
+        _, s, vh = np.linalg.svd(cp.asnumpy(r), full_matrices=False)
+        tol = max(regressors.shape) * np.finfo(np.float64).eps * s[0]
+        rank = np.count_nonzero(s > tol)
+        # Rotate the original columns to avoid amplifying row-wise errors in
+        # the left singular vectors, then account for roundoff in the new Gram.
+        regressors = regressors @ cp.asarray(vh[:rank].T)
+        regressors /= cp.asarray(s[:rank])
+        gram = _gram_matrix(regressors)
     return regressors.astype(dtype, order=order, copy=False), gram
 
 
@@ -230,22 +253,15 @@ def _regress_out_continuous(X, cov):
         X = _sparse_to_dense(X, order="C")
     elif not (X.flags.c_contiguous or X.flags.f_contiguous):
         X = cp.ascontiguousarray(X)
-    coeff = _solve_gram(gram, regressors.T @ X).astype(X.dtype, copy=False)
+    coeff = cp.linalg.solve(gram, regressors.T @ X).astype(X.dtype, copy=False)
     # In place: regressors @ coeff would be a second dense X
     cp.cublas.gemm("N", "N", regressors, coeff, alpha=-1, beta=1, out=X)
     return X
 
 
-def _solve_gram(gram, rtx):
-    """Least-squares coefficients; dependent covariates get the minimum-norm solution."""
-    host = cp.asnumpy(gram)
-    if np.linalg.matrix_rank(host, tol=1e-13, hermitian=True) < host.shape[0]:
-        return cp.asarray(np.linalg.pinv(host, rcond=1e-13, hermitian=True)) @ rtx
-    return cp.linalg.solve(gram, rtx)
-
-
 def _dense_block(X_part, dtype):
-    """Return a new dense C-ordered block of the declared dtype."""
+    """Keep wider input blocks at their original precision until after subtraction."""
+    dtype = np.promote_types(X_part.dtype, dtype)
     if sparse.issparse(X_part):
         return _sparse_to_dense(X_part, order="C").astype(dtype, copy=False)
     return cp.array(X_part, dtype=dtype, order="C")
@@ -271,14 +287,16 @@ def _regress_out_categorical_dask(X, categorical_series):
 
     sums = _sum_dask_partials(X, 0, _partial_sums, codes_dask[..., None], n_sums=n_cats)
     if X.numblocks[0] == 1:
-        means = (sums / counts).astype(dtype)
+        means = sums / counts
     else:
         # Finish the row reduction before revisiting its input chunks.
-        means = da.from_array((sums.compute() / counts).astype(dtype), chunks=(-1, X.chunks[1]))
+        means = da.from_array(sums.compute() / counts, chunks=(-1, X.chunks[1]))
 
     # Phase 2: Subtract group means per chunk
     def _subtract_block(X_part, codes_part, means_part):
-        return _subtract_means(_dense_block(X_part, dtype), means_part, codes_part.ravel())
+        res = _dense_block(X_part, dtype)
+        _subtract_means(res, means_part.astype(res.dtype, copy=False), codes_part.ravel())
+        return res.astype(dtype, copy=False)
 
     return da.map_blocks(
         _subtract_block,
@@ -299,8 +317,7 @@ def _regress_out_continuous_dask(X, cov):
     # Build full regressors array on GPU (matching the non-dask path)
     regressors, gram = _prepare_regressors(cov, n_obs=X.shape[0], dtype=X.dtype, order="C")
 
-    # Check Gram matrix is invertible
-    if np.linalg.det(cp.asnumpy(gram)) == 0:
+    if regressors.shape[1] < dim_regressor:
         raise ValueError("The Gram matrix (R^T R) is singular. The regressor variables are linearly dependent.")
 
     # Build a dask array of regressors aligned with X's row chunks
@@ -316,20 +333,22 @@ def _regress_out_continuous_dask(X, cov):
     rtx = _sum_dask_partials(X, 0, _partial_rtx, regressors_dask, n_sums=dim_regressor)
 
     def solve(part):
-        return cp.linalg.solve(gram, part).astype(dtype, copy=False)
+        return cp.linalg.solve(gram, part)
 
     if X.numblocks[0] == 1:
-        coeff = rtx.map_blocks(solve, meta=_meta_dense(X.dtype))
+        coeff = rtx.map_blocks(solve, meta=_meta_dense(cp.float64))
     else:
         coeff = da.from_array(solve(rtx.compute()), chunks=(-1, X.chunks[1]))
 
     # Phase 2: Subtract R @ coeff per chunk
     def _subtract_fit(X_part, R_part, coeff_part):
-        # The output is the only dense block: the fit is subtracted inside it
+        # Subtract the fit directly in the working block before rounding the result.
         res = _dense_block(X_part, dtype)
         if res.size:
+            R_part = R_part.astype(res.dtype, copy=False)
+            coeff_part = coeff_part.astype(res.dtype, copy=False)
             cp.cublas.gemm("N", "N", R_part, coeff_part, alpha=-1, beta=1, out=res)
-        return res
+        return res.astype(dtype, copy=False)
 
     return da.map_blocks(
         _subtract_fit,

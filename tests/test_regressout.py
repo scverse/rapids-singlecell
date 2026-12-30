@@ -152,6 +152,21 @@ def test_regress_out_covariate_scale(dtype):
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_regress_out_nearly_collinear(dtype):
+    # The difference of the covariates explains z, even though its contribution
+    # to the Gram matrix is close to float64 roundoff.
+    x = np.tile([1.0, 1.0, -1.0, -1.0], 25_001)
+    z = np.tile([1.0, -1.0, 1.0, -1.0], 25_001)
+    adata = AnnData(cp.asarray(np.column_stack([1 + z, 2 + x]), dtype=dtype))
+    adata.obs["x"] = x
+    adata.obs["y"] = x + 2e-7 * z
+
+    rsc.pp.regress_out(adata, ["x", "y"])
+
+    cp.testing.assert_allclose(adata.X, 0, atol=1e-5 if dtype == "float32" else 1e-7)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
 @pytest.mark.parametrize("order", ["C", "F"])
 def test_regress_out_reproducible(dtype, order):
     adata = sc.datasets.pbmc68k_reduced()
