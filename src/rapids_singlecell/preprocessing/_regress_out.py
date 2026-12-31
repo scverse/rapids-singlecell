@@ -172,14 +172,16 @@ def _regress_out_categorical(X, categorical_series):
     counts = cp.bincount(codes, minlength=n_cats).reshape(-1, 1)
     means = (_group_sums(X, codes, n_cats) / counts).astype(X.dtype)
 
-    if sparse.issparse(X):
-        X = _sparse_to_dense(X, order="C")
-
     return _subtract_means(X, means, codes)
 
 
 def _subtract_means(X, means, codes):
-    """Subtract ``means[codes]`` from a contiguous X in place, in blocks along its major axis."""
+    """Subtract group means in place for dense X or into a new dense result for sparse X."""
+    if sparse.issparse(X):
+        # Implicit zeros become -mean. Scatter only the nonzeros into that
+        # result, avoiding a second pass over the entire dense matrix.
+        return _sparse_to_dense(X, add_to=(-means)[codes])
+
     c_order = X.flags.c_contiguous
     major = X if c_order else X.T
     if not c_order:
@@ -294,8 +296,12 @@ def _regress_out_categorical_dask(X, categorical_series):
 
     # Phase 2: Subtract group means per chunk
     def _subtract_block(X_part, codes_part, means_part):
-        res = _dense_block(X_part, dtype)
-        _subtract_means(res, means_part.astype(res.dtype, copy=False), codes_part.ravel())
+        work_dtype = np.promote_types(X_part.dtype, dtype)
+        if sparse.issparse(X_part):
+            X_part = X_part.astype(work_dtype, copy=False)
+        else:
+            X_part = cp.array(X_part, dtype=work_dtype, order="C")
+        res = _subtract_means(X_part, means_part.astype(work_dtype, copy=False), codes_part.ravel())
         return res.astype(dtype, copy=False)
 
     return da.map_blocks(

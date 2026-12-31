@@ -134,6 +134,18 @@ def test_regress_out_continuous_dask(client, data_kind, dtype):
     cp.testing.assert_allclose(dask_X, ref.X, atol=atol)
 
 
+def test_regress_out_zero_sparse_block(client):
+    from anndata import AnnData
+
+    # The first chunk has no stored entries, but its groups span both chunks.
+    x = cp.array([[0.0, 0.0], [0.0, 0.0], [2.0, 4.0], [6.0, 0.0]])
+    adata = AnnData(da.from_array(cusparse.csr_matrix(x), chunks=(2, -1), asarray=False))
+    adata.obs["batch"] = pd.Categorical(["a", "b", "a", "b"])
+    result = rsc.pp.regress_out(adata, "batch", out=True).compute()
+
+    cp.testing.assert_array_equal(result, cp.array([[-1.0, -2.0], [-3.0, 0.0], [1.0, 2.0], [3.0, 0.0]]))
+
+
 @pytest.mark.parametrize("covariate", ["batch", "x"])
 @pytest.mark.parametrize("storage", ["dense", "csr"])
 def test_regress_out_wider_blocks(client, covariate, storage):
