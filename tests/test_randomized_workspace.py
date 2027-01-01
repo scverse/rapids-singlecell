@@ -18,7 +18,8 @@ def test_randomized_integer_dtype():
         _block_lanczos.randomized_svd(cp.eye(6, dtype=cp.int32), k=3)
 
 
-def test_randomized_sparse_workspace():
+@pytest.mark.parametrize("k", [10, 20])
+def test_randomized_sparse_workspace(k):
     # 2% density puts this matrix just above the column-index cutoff.
     # A full set of 32-wide partial sums used to require 127 MiB by itself.
     rows, cols, per_row = 15_000, 10_000, 200
@@ -29,7 +30,7 @@ def test_randomized_sparse_workspace():
     X = csr_matrix((data, indices.ravel(), ptr), shape=(rows, cols))
 
     def run():
-        model = PCA_sparse_svd(20, svd_solver="randomized", rng=42)
+        model = PCA_sparse_svd(k, svd_solver="randomized", rng=42)
         # A retry on uncompressed indices would hide an oversized allocation.
         with patch.object(model, "_fit_prepared", wraps=model._fit_prepared) as fit:
             scores = model.fit_transform(X)
@@ -87,21 +88,25 @@ def test_wide_column_index_row_offset_limit(monkeypatch):
             cp.testing.assert_array_equal(_CSRAdjoint(x).dot(rhs), x.T @ rhs)
 
 
-def test_single_group_wide_adjoint_workspace():
-    # Each row contains every fourth feature. A single 32-wide partial
-    # would take 8 MiB on top of the 4 MiB output, even with no row splits.
-    rows, cols = 32, 32768
-    indices = cp.arange(0, cols, 4, dtype=cp.int32) + cp.arange(rows, dtype=cp.int32)[:, None] % 4
-    ptr = cp.arange(rows + 1, dtype=cp.int32) * (cols // 4)
+@pytest.mark.parametrize(("rows", "step", "width"), [(32, 4, 32), (2048, 60, 60), (71, 4, 71)])
+def test_single_group_wide_adjoint_workspace(rows, step, width):
+    # The 60-vector randomized PCA product sits just above the column-index
+    # density cutoff. Also cover a full warp and a partial second panel.
+    cols = 32768
+    per_row = cols // step
+    indices = cp.arange(per_row, dtype=cp.int32) * step + cp.arange(rows, dtype=cp.int32)[:, None] % step
+    ptr = cp.arange(rows + 1, dtype=cp.int32) * per_row
     X = csr_matrix((cp.ones(indices.size, dtype=cp.float32), indices.ravel(), ptr), shape=(rows, cols))
-    op = _CSRAdjoint(X)
-    rhs = cp.eye(rows, dtype=cp.float32)
+    op = _CSRAdjoint(_compact_csr(X))
+    assert op.index is None
+    rhs = cp.arange(rows * width, dtype=cp.float32).reshape(rows, width) % 17
+    # Only the output should be allocated. Even a narrow partial would
+    # force repeated scans of the same CSR rows.
     pool = cp.cuda.MemoryPool()
-    pool.set_limit(size=6 << 20)
+    pool.set_limit(size=cols * width * rhs.itemsize)
     with cp.cuda.using_allocator(pool.malloc):
         result = op.dot(rhs)
-    expected = cp.arange(cols)[:, None] % 4 == cp.arange(rows) % 4
-    cp.testing.assert_array_equal(result, expected)
+    cp.testing.assert_array_equal(result, X.T @ rhs)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.complex128])

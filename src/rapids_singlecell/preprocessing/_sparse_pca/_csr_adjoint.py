@@ -407,11 +407,9 @@ class _CSRAdjoint:
         sparse_tiles = X.nnz < 8 * row_tiles
         # Stage the tile when at least three quarters of a warp has work.
         # Dense feature panels amortize staging with as few as 16 columns.
-        wide_block = (
-            dtype.kind == "f" and max_width >= 32 and (cols >= 24 or (cols >= 16 and 8 * X.nnz >= nrows * ncols))
-        )
+        wide_block = dtype.kind == "f" and (cols >= 24 or (cols >= 16 and 8 * X.nnz >= nrows * ncols))
         if wide_block:
-            width = 64 if cols > 32 and max_width >= 64 else 32
+            width = 64 if cols > 32 else 32
             tile, threads = 32, 128
         else:
             width = 3 if moments else min(4, cols, max(1, max_width))
@@ -438,17 +436,22 @@ class _CSRAdjoint:
             group_bytes = ncols * min(width, cols) * acc_dtype.itemsize
             groups = min(groups, max(4, target // group_bytes))
         shape = (groups, ncols, min(width, cols))
-        if rhs.ndim == 1 and not moments:
+        if wide_block and groups == 1:
+            # One group accumulates in double on chip. Write the final values
+            # directly, even when a panel of partial sums would exceed the budget.
+            columns, parts = self.columns, out
+        elif rhs.ndim == 1 and not moments:
             columns, parts = self._vector_workspace(shape, acc_dtype)
         else:
             columns, parts = self.columns, cp.empty(shape, dtype=acc_dtype)
         if rhs.ndim == 2 and rhs.strides[1] != rhs.itemsize:
             rhs = cp.ascontiguousarray(rhs)
         # Share a warp across rows when a tile has few entries per row.
+        # Narrow blocks that revisit each tile benefit up to eight entries.
         lanes = 32
         if sparse_tiles and width == 1:
             lanes = 8
-        elif X.nnz <= 4 * row_tiles:
+        elif X.nnz <= 4 * row_tiles or (sparse_tiles and cols > width):
             lanes = 1
         kernel = _adjoint_kernel(width, lanes, moments=moments, wide_block=wide_block, tile=tile)
         for start in range(0, cols, width):
@@ -470,6 +473,8 @@ class _CSRAdjoint:
                 size=groups * ntiles * threads,
                 block_size=threads,
             )
+            if parts is out:
+                continue
             count = min(width, cols - start)
             if groups == 1:
                 out[:, start : start + count] = parts[0, :, :count]

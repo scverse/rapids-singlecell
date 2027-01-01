@@ -74,9 +74,9 @@ _block_adjoint = """
         if (f < ncols) {
             #pragma unroll
             for (int q = 0; q < (WIDTH / 32); ++q) {
-                const ptrdiff_t stride = min(ptrdiff_t(WIDTH), ptrdiff_t(rhs_width));
-                if (32 * q + lane < stride)
-                    out[(group * ncols + f) * stride + 32 * q + lane] = sums[k][q];
+                const ptrdiff_t stride = groups == 1 ? rhs_width : min(ptrdiff_t(WIDTH), ptrdiff_t(rhs_width));
+                const ptrdiff_t col = (groups == 1 ? rhs_start : 0) + 32 * q + lane;
+                if (col < stride) out[(group * ncols + f) * stride + col] = sums[k][q];
             }
         }
     }
