@@ -467,3 +467,6 @@ date,project,total,last_30_days
 2026-12-30,rapids-singlecell,319502,6489
 2026-12-30,rapids-singlecell-cu12,21883,2191
 2026-12-30,rapids-singlecell-cu13,19213,1983
+2026-12-31,rapids-singlecell,319750,6546
+2026-12-31,rapids-singlecell-cu12,21924,2191
+2026-12-31,rapids-singlecell-cu13,19254,1998
