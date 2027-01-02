@@ -1,22 +1,22 @@
 {
-  "data_date": "2026-12-31",
+  "data_date": "2027-01-01",
   "source": "https://clickpy.clickhouse.com",
   "packages": {
     "rapids-singlecell": {
-      "total": 319750,
-      "last_30_days": 6546
+      "total": 319923,
+      "last_30_days": 6371
     },
     "rapids-singlecell-cu12": {
-      "total": 21924,
-      "last_30_days": 2191
+      "total": 22029,
+      "last_30_days": 2214
     },
     "rapids-singlecell-cu13": {
-      "total": 19254,
-      "last_30_days": 1998
+      "total": 19348,
+      "last_30_days": 2032
     }
   },
   "combined": {
-    "total": 360928,
-    "last_30_days": 10735
+    "total": 361300,
+    "last_30_days": 10617
   }
 }
