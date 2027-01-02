@@ -172,6 +172,10 @@ def _regress_out_categorical(X, categorical_series):
     counts = cp.bincount(codes, minlength=n_cats).reshape(-1, 1)
     means = (_group_sums(X, codes, n_cats) / counts).astype(X.dtype)
 
+    if sparse.isspmatrix_csc(X):
+        # Gather by gene so the scatter follows contiguous columns of the result.
+        fitted = cp.ascontiguousarray(-means.T)[:, codes].T
+        return _sparse_to_dense(X, add_to=fitted)
     return _subtract_means(X, means, codes)
 
 
@@ -247,9 +251,28 @@ def _prepare_regressors(cov, *, n_obs, dtype, order):
     return regressors.astype(dtype, order=order, copy=False), gram
 
 
+def _can_project_csc(X):
+    """Keep the sparse float64 product within the memory budget of one dense result."""
+    if not sparse.isspmatrix_csc(X) or not X.has_canonical_format:
+        return False
+    if X.dtype == cp.float64:
+        return True
+    # CuPy copies the indices as well as the values when promoting X for the product.
+    sparse_bytes = X.nnz * np.dtype(np.float64).itemsize + X.indices.nbytes + X.indptr.nbytes
+    return sparse_bytes <= X.shape[0] * X.shape[1] * X.dtype.itemsize
+
+
 def _regress_out_continuous(X, cov):
     """Regress out continuous variables using linear regression."""
     regressors, gram = _prepare_regressors(cov, n_obs=X.shape[0], dtype=X.dtype, order="F")
+
+    if _can_project_csc(X):
+        # X.T is a CSR view. Accumulate in float64 before allocating the dense result.
+        rhs = (X.T @ regressors.astype(cp.float64, copy=False)).T
+        coeff = cp.linalg.solve(gram, rhs).astype(X.dtype, copy=False)
+        # cuBLAS writes the negative fit in column-major order, matching CSC.
+        fitted = cp.cublas.gemm("N", "N", regressors, coeff, alpha=-1)
+        return _sparse_to_dense(X, add_to=fitted)
 
     if sparse.issparse(X):
         X = _sparse_to_dense(X, order="C")

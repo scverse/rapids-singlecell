@@ -14,17 +14,22 @@ HERE = Path(__file__).parent
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
-def test_regress_out_ordinal(dtype):
+@pytest.mark.parametrize(("sparse_format", "density"), [("csr", 0.6), ("csc", 0.05), ("csc", 0.6)])
+def test_regress_out_ordinal(dtype, sparse_format, density):
     from scipy.sparse import random
 
-    adata = AnnData(random(1000, 100, density=0.6, format="csr"))
+    adata = AnnData(random(1000, 100, density=density, format=sparse_format))
     rsc.get.anndata_to_GPU(adata)
     adata.X = adata.X.astype(dtype)
     adata.obs["percent_mito"] = np.random.rand(adata.X.shape[0])
     adata.obs["n_counts"] = adata.X.sum(axis=1).get()
 
-    result = rsc.pp.regress_out(adata, ["n_counts", "percent_mito"], out=True)
     X = adata.X.toarray().get()
+    result = rsc.pp.regress_out(adata, ["n_counts", "percent_mito"], out=True)
+    if sparse_format == "csc" and density == 0.05:
+        assert result.flags.f_contiguous
+    assert result.dtype == adata.X.dtype
+    cp.testing.assert_array_equal(adata.X.toarray(), X)
     design = np.c_[np.ones(adata.n_obs), adata.obs[["n_counts", "percent_mito"]]]
     expected = X - design @ np.linalg.lstsq(design, X, rcond=None)[0]
     cp.testing.assert_allclose(result, expected, atol=1e-5 if dtype == "float32" else 1e-7)
@@ -127,6 +132,8 @@ def test_regress_out_categorical(dtype, sparse_format, monkeypatch):
     if sparse_format == "dense_F":
         adata.X = cp.asfortranarray(adata.X)
     rsc.pp.regress_out(adata, ["batch"])
+    if sparse_format == "csc":
+        assert adata.X.flags.f_contiguous
 
     if dtype == "float32":
         cp.testing.assert_allclose(adata.X, cp.array(adata_sc.X), atol=1e-5)
