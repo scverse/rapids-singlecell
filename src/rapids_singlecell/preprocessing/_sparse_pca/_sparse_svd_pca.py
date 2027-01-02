@@ -117,7 +117,7 @@ class PCA_sparse_svd:
         rng = np.random.default_rng(self.rng)
         block = self._use_block_products(prepared, k)
         if block and self.svd_solver == "randomized":
-            # Wide randomized products already run without an optional index.
+            # Tiled randomized products already run without an optional index.
             return self._fit_prepared(_CSRAdjoint(prepared), rows_reversed, rng, k, return_scores=return_scores)
 
         state = rng.state.get_state(legacy=False) if isinstance(rng, _LegacyRng) else rng.bit_generator.state
@@ -161,14 +161,13 @@ class PCA_sparse_svd:
         return self._fit_prepared(adjoint, rows_reversed, rng, k, return_scores=return_scores)
 
     def _use_block_products(self, X, k):
-        # Wide products share each existing CSR index across a warp. Keep
-        # only the adjoint's small table of row offsets for these products.
-        nrows = X.shape[0]
         if not _use_tile_bounds(X):
             return False
-        # Wide randomized products never use the scalar kernel's byte IDs.
+        # Randomized products can reuse the existing column IDs at any
+        # block width. The adjoint needs only the table of row offsets.
         if self.svd_solver == "randomized":
-            return X.dtype.kind == "f" and k + self.n_oversamples >= 24
+            return X.dtype.kind == "f"
+        nrows = X.shape[0]
         if nrows < _LARGE_MATRIX_ROWS:
             return False
         # Amortize the initial basis allocation over long rows,

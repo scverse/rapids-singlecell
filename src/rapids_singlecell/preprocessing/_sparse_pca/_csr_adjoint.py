@@ -14,6 +14,7 @@ _TILE = 256
 _LONG_TILE = 1024
 _THREADS = 64
 _PARTIAL_BYTES = 128 << 20
+_BLOCK_ROWS = 2048
 
 _lower_bound = """
 template <typename Columns, typename I>
@@ -28,10 +29,10 @@ __device__ I gene_lower_bound(const Columns& cols, I lo, I hi, ptrdiff_t key) {
 
 # The search table contains row-relative positions, never matrix values.
 _bounds_kernel = cp.ElementwiseKernel(  # type: ignore[attr-defined]  # cupy-stubs
-    "raw I rows, raw J cols, int64 nrows, int64 interval",
+    "raw I rows, raw J cols, int64 n_bounds, int64 interval",
     "B bound",
     """
-    const ptrdiff_t row = i % nrows, col = (i / nrows) * interval;
+    const ptrdiff_t row = i / n_bounds, col = (i % n_bounds) * interval;
     const I start = rows[row], stop = rows[row + 1];
     bound = gene_lower_bound(cols, start, stop, col + interval) - start;
     """,
@@ -226,7 +227,8 @@ __device__ Acc shift_entry(Acc x, ptrdiff_t col, const Shifts& shifts) {
 def _adjoint_kernel(width, lanes, *, moments, wide_block, tile):
     return cp.ElementwiseKernel(
         "raw I rows, raw J cols, raw X data, raw B bounds, raw V rhs, int64 nrows, int64 ncols, "
-        "int64 ntiles, int64 interval, int64 groups, int64 rhs_width, int64 rhs_start, raw S shifts",
+        "int64 ntiles, int64 interval, int64 groups, int64 rhs_width, int64 rhs_start, "
+        "int64 row_start, int64 row_stop, raw S shifts",
         "raw A out",
         _block_adjoint
         if wide_block
@@ -358,7 +360,9 @@ class _CSRAdjoint:
         n_bounds = max(0, (ncols - 1) // self.interval)
         self.bounds = cp.empty((n_bounds, nrows), dtype=offset_dtype)
         if self.bounds.size:
-            _bounds_kernel(X.indptr, X.indices, nrows, self.interval, self.bounds)
+            # Search adjacent boundaries of the same CSR row together.
+            # Keep the table contiguous by row for the product kernels.
+            _bounds_kernel(X.indptr, X.indices, n_bounds, self.interval, self.bounds.T)
 
     @property
     def has_optional_index(self):
@@ -405,11 +409,13 @@ class _CSRAdjoint:
         max_width = budget // (ncols * acc_dtype.itemsize)
         row_tiles = nrows * ((ncols + _TILE - 1) // _TILE)
         sparse_tiles = X.nnz < 8 * row_tiles
-        # Stage the tile when at least three quarters of a warp has work.
-        # Dense feature panels amortize staging with as few as 16 columns.
-        wide_block = dtype.kind == "f" and (cols >= 24 or (cols >= 16 and 8 * X.nnz >= nrows * ncols))
+        # On long rows, stage even narrow randomized panels to avoid
+        # rescanning the original column IDs for every four vectors.
+        wide_block = dtype.kind == "f" and (
+            cols >= 24 or (cols >= 16 and 8 * X.nnz >= nrows * ncols) or (cols >= 10 and _use_tile_bounds(X))
+        )
         if wide_block:
-            width = 64 if cols > 32 else 32
+            width = 16 if cols <= 16 else 32 if cols <= 32 else 64
             tile, threads = 32, 128
         else:
             width = 3 if moments else min(4, cols, max(1, max_width))
@@ -420,7 +426,10 @@ class _CSRAdjoint:
                 tile = min(self.interval, 512)
                 max_width = min(max_width, max(1, 4096 * tile // ncols))
             elif (width == 1 or moments) and _long_rows(X) and ncols > _LONG_TILE:
-                tile = min(self.interval, _LONG_TILE)
+                # Three double accumulators per feature would consume
+                # 48 KiB of shared memory per block on a 1024-feature tile.
+                if not moments:
+                    tile = min(self.interval, _LONG_TILE)
                 # A few thousand blocks saturate the device. Further row splits
                 # just add partial outputs and reduction traffic.
                 max_width = min(max_width, max(1, (16 << 20) // (ncols * acc_dtype.itemsize)))
@@ -454,25 +463,33 @@ class _CSRAdjoint:
         elif X.nnz <= 4 * row_tiles or (sparse_tiles and cols > width):
             lanes = 1
         kernel = _adjoint_kernel(width, lanes, moments=moments, wide_block=wide_block, tile=tile)
+        # Keep feature tiles on nearby rows so they reuse the same RHS
+        # and CSR cache lines. Multiple groups already have double partial
+        # sums to carry across launches without changing the reduction.
+        rows = (nrows + groups - 1) // groups
+        step = _BLOCK_ROWS if wide_block and groups > 1 and _long_rows(X) else rows
         for start in range(0, cols, width):
-            kernel(
-                X.indptr,
-                columns,
-                X.data,
-                self.bounds,
-                rhs,
-                nrows,
-                ncols,
-                ntiles,
-                self.interval,
-                groups,
-                cols,
-                start,
-                X.indptr if shifts is None else shifts,
-                parts,
-                size=groups * ntiles * threads,
-                block_size=threads,
-            )
+            for row in range(0, rows, step):
+                kernel(
+                    X.indptr,
+                    columns,
+                    X.data,
+                    self.bounds,
+                    rhs,
+                    nrows,
+                    ncols,
+                    ntiles,
+                    self.interval,
+                    groups,
+                    cols,
+                    start,
+                    row,
+                    row + step,
+                    X.indptr if shifts is None else shifts,
+                    parts,
+                    size=groups * ntiles * threads,
+                    block_size=threads,
+                )
             if parts is out:
                 continue
             count = min(width, cols - start)

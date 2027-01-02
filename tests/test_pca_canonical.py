@@ -10,7 +10,13 @@ from cupyx.scipy import sparse
 from scipy import sparse as scipy_sparse
 
 import rapids_singlecell as rsc
-from rapids_singlecell.preprocessing._sparse_pca import _csr_canonical, _csr_column_index, _helper, _sparse_svd_pca
+from rapids_singlecell.preprocessing._sparse_pca import (
+    _csr_adjoint,
+    _csr_canonical,
+    _csr_column_index,
+    _helper,
+    _sparse_svd_pca,
+)
 from rapids_singlecell.preprocessing._sparse_pca._csr_adjoint import _CSRAdjoint
 from rapids_singlecell.preprocessing._sparse_pca._csr_canonical import _prepare_svd_csr
 from rapids_singlecell.preprocessing._sparse_pca._operators import mean_centered_operator
@@ -227,7 +233,9 @@ def test_compact_retry_after_solver_allocation_failure(
     monkeypatch, *, solver, zero_center, keyword, error_type, status
 ):
     # Fail after the solver has consumed its seed, independently of GPU workspace sizes.
-    x = sparse.csr_matrix(cp.random.default_rng(42).standard_normal((73, 769), dtype=cp.float32))
+    # Randomized fits only have optional column IDs on short rows here.
+    width = 511 if solver == "randomized" else 769
+    x = sparse.csr_matrix(cp.random.default_rng(42).standard_normal((73, width), dtype=cp.float32))
     make_rng = np.random.RandomState if keyword == "random_state" else np.random.default_rng
     rng, reference_rng = make_rng(42), make_rng(42)
     kwargs = {"n_comps": 4, "svd_solver": solver, "zero_center": zero_center, "return_info": True}
@@ -294,10 +302,10 @@ def test_retry_without_column_index(monkeypatch, solver):
     np.testing.assert_array_equal(rng.random(8), reference.random(8))
 
 
-def test_large_randomized_oom_does_not_repeat_fit(monkeypatch):
+@pytest.mark.parametrize("k", [10, 14])
+def test_large_randomized_oom_does_not_repeat_fit(k):
     x = sparse.csr_matrix(cp.ones((64, 512), dtype=cp.float32))
-    monkeypatch.setattr(_sparse_svd_pca, "_LARGE_MATRIX_ROWS", x.shape[0])
-    model = PCA_sparse_svd(16, svd_solver="randomized", rng=42)
+    model = PCA_sparse_svd(k, svd_solver="randomized", rng=42)
     with patch.object(model, "_fit_prepared", side_effect=MemoryError) as fit, pytest.raises(MemoryError):
         model.fit(x)
     fit.assert_called_once()
@@ -351,17 +359,26 @@ def test_non_allocation_cuda_error_propagates(error_type, status):
 @pytest.mark.parametrize("solver", ["lanczos", "randomized"])
 @pytest.mark.parametrize("width", [16, 769, 8192])
 def test_compact_device_pca(solver, width, monkeypatch):
-    # Include a long sparse row that also qualifies for the column index.
+    # Include long sparse rows with fewer than 24 vectors in the randomized basis.
     density = 0.08 if width == 8192 else 1.0
     x = sparse.csr_matrix(scipy_sparse.random(257, width, density=density, format="csr", random_state=42))
     if width == 16:
         x.indices = width - 1 - x.indices
         x.has_sorted_indices = False
+    elif width == 8192 and solver == "randomized":
+        x.data = x.data.astype(cp.float32)
+        x.indices = x.indices.astype(cp.int64)
+        x.indptr = x.indptr.astype(cp.int64)
     original = x.data, x.indices, x.indptr
     before = [a.get() for a in original]
     kwargs = {"n_comps": 8, "svd_solver": solver, "rng": 42, "return_info": True}
-    compact = rsc.pp.pca(x, **kwargs)
-    monkeypatch.setattr(_sparse_svd_pca, "_compact_csr", lambda x: x)
+    # Compare against byte IDs even when narrow randomized products skip them.
+    with patch.object(PCA_sparse_svd, "_use_block_products", return_value=False):
+        compact = rsc.pp.pca(x, **kwargs)
+    if solver == "randomized" and _csr_canonical._use_tile_bounds(x):
+        monkeypatch.setattr(_sparse_svd_pca, "_compact_csr", Mock(side_effect=AssertionError))
+    else:
+        monkeypatch.setattr(_sparse_svd_pca, "_compact_csr", lambda x: x)
     expected = rsc.pp.pca(x, **kwargs)
     for result, reference in zip(compact, expected, strict=True):
         assert result.get().tobytes() == reference.get().tobytes()
@@ -426,6 +443,18 @@ def test_descending_csr_views(index_dtype, width):
     _check_products(mean_centered_operator(x, cp.asarray(mean)), dense - mean, (1, 24))
 
 
+@pytest.mark.parametrize("width", [11, 20, 60, 67])
+def test_block_adjoint_preserves_sums_across_launches(monkeypatch, width):
+    # 513 rows give unequal groups. The last RHS tile can also be partial.
+    rng = cp.random.default_rng(42)
+    x = sparse.csr_matrix(scipy_sparse.random(513, 769, density=0.8, format="csr", random_state=42, dtype=np.float32))
+    rhs = rng.standard_normal((513, width), dtype=cp.float32)
+    adjoint = _CSRAdjoint(x)
+    expected = adjoint.dot(rhs)
+    monkeypatch.setattr(_csr_adjoint, "_BLOCK_ROWS", 32)
+    cp.testing.assert_array_equal(adjoint.dot(rhs), expected)
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("compact", [False, True])
 def test_descending_long_csr_products(dtype, compact):
@@ -441,7 +470,7 @@ def test_descending_long_csr_products(dtype, compact):
         view = _csr_canonical._compact_csr(view)
     adjoint = _CSRAdjoint(view)
     op = mean_centered_operator(view, adjoint=adjoint, rows_reversed=reversed_rows)
-    _check_products(op, reference, (1, 60))
+    _check_products(op, reference, (1, 11, 16, 17, 60))
 
     mean, energy = adjoint.centered_stats(reference_row=view.shape[0] - 1)
     expected_mean = np.asarray(reference.mean(axis=0)).ravel()

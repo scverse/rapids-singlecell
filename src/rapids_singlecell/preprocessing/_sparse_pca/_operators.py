@@ -158,23 +158,28 @@ _csr_matvec = cp.ElementwiseKernel(
 # Lanes read adjacent RHS columns. With two columns per lane, a single CSR
 # index and value serve up to 64 RHS columns.
 @cache
-def _csr_matmat(columns_per_lane, *, shuffle):
+def _csr_matmat(columns_per_lane, *, shuffle, lanes):
     return cp.ElementwiseKernel(
         "raw I indptr, raw J indices, raw X data, raw V rhs, int64 width, int64 tiles, raw S shifts, raw O offset",
         "raw T out",
         """
         using Acc = typename SvdAccumulator<T>::type;
         const ptrdiff_t tile = i / blockDim.x, row = tile / tiles;
-        const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, warps = blockDim.x / 32;
+        const int lane = threadIdx.x % LANES, group_id = threadIdx.x / LANES;
         const ptrdiff_t col = (tile % tiles) * (32 * COLS) + lane;
         const ptrdiff_t stop = indptr[row + 1];
         Acc sums[COLS] = {}, centered[COLS] = {};
-        // Each of the four warps handles every fourth entry. Long real
+        // Each of the four groups handles every fourth entry. Long real
         // rows use coalesced reads and broadcast each pair within the warp.
         for (ptrdiff_t base = indptr[row]; base < stop; base += 32) {
             #if SHUFFLE
-            const ptrdiff_t pos = base + lane;
+            // Half warps still cooperate on the same 32-entry load.
+            const ptrdiff_t pos = base + threadIdx.x % 32;
             const auto idx = pos < stop ? indices[pos] : J(0);
+            // The dense RHS often fits 32-bit indexing even when the CSR has
+            // billions of entries. Broadcast its row offset once per entry.
+            using Index = typename decltype(rhs)::index_t;
+            const Index rhs_row = Index(idx) * Index(width);
             // Subtract the two-part mean once before broadcasting an entry to all RHS columns.
             using Entry = cuda::std::conditional_t<shifts.ndim == 2, Acc, T>;
             const Entry val = pos < stop ? shift_entry(Entry(data[pos]), idx, shifts) : Entry(0);
@@ -182,12 +187,12 @@ def _csr_matmat(columns_per_lane, *, shuffle):
             if (direct_mask == 0xffffffffu && base + 32 <= stop) {
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    const ptrdiff_t f = __shfl_sync(0xffffffff, idx, 4*k + warp);
-                    const Acc value = __shfl_sync(0xffffffff, val, 4*k + warp);
+                    const ptrdiff_t off = __shfl_sync(0xffffffff, rhs_row, 4*k + group_id);
+                    const Acc value = __shfl_sync(0xffffffff, val, 4*k + group_id);
                     #pragma unroll
                     for (int c = 0; c < COLS; ++c)
                         if (col + 32*c < width)
-                            centered[c] += value * Acc(rhs[f*width + col + 32*c]);
+                            centered[c] += value * Acc(rhs[off + col + 32*c]);
                 }
                 continue;
             }
@@ -196,9 +201,9 @@ def _csr_matmat(columns_per_lane, *, shuffle):
             Acc direct_group[COLS] = {};
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                const int src = k * 4 + warp;
+                const int src = k * 4 + group_id;
                 #if SHUFFLE
-                const ptrdiff_t feature = __shfl_sync(0xffffffff, idx, src);
+                const ptrdiff_t off = __shfl_sync(0xffffffff, rhs_row, src) + col;
                 const Entry value = __shfl_sync(0xffffffff, val, src);
                 const bool direct = direct_mask & (1u << src);
                 #else
@@ -206,8 +211,8 @@ def _csr_matmat(columns_per_lane, *, shuffle):
                 const ptrdiff_t feature = indices[base + src];
                 const Acc value = shift_entry(Acc(data[base + src]), feature, shifts);
                 const bool direct = shifts.ndim == 2 && shifts[2*feature] != 0;
-                #endif
                 const ptrdiff_t off = feature * width + col;
+                #endif
                 #pragma unroll
                 for (int c = 0; c < COLS; ++c) {
                     if (col + 32 * c >= width || base + src >= stop) continue;
@@ -222,22 +227,22 @@ def _csr_matmat(columns_per_lane, *, shuffle):
                 if (shifts.ndim == 2) centered[c] += direct_group[c];
             }
         }
-        __shared__ Acc partial[COLS][4][32], shifted[COLS][4][32];
+        __shared__ Acc partial[COLS][4][LANES], shifted[COLS][4][LANES];
         #pragma unroll
         for (int c = 0; c < COLS; ++c) {
-            partial[c][warp][lane] = sums[c];
-            if (shifts.ndim == 2) shifted[c][warp][lane] = centered[c];
+            partial[c][group_id][lane] = sums[c];
+            if (shifts.ndim == 2) shifted[c][group_id][lane] = centered[c];
         }
         __syncthreads();
-        if (warp == 0) {
+        if (group_id == 0) {
             #pragma unroll
             for (int c = 0; c < COLS; ++c) {
                 if (col + 32 * c < width) {
                     Acc total = 0;
-                    for (int w = 0; w < warps; ++w) total += partial[c][w][lane];
+                    for (int w = 0; w < 4; ++w) total += partial[c][w][lane];
                     Acc delta = 0;
                     if (shifts.ndim == 2)
-                        for (int w = 0; w < warps; ++w) delta += shifted[c][w][lane];
+                        for (int w = 0; w < 4; ++w) delta += shifted[c][w][lane];
                     // A float32 group can overflow before opposite-signed terms cancel.
                     if (needs_wide_sum(T(total))) {
                         total = delta = 0;
@@ -261,7 +266,7 @@ def _csr_matmat(columns_per_lane, *, shuffle):
         preamble="#include <cuda/std/type_traits>\n"
         + _accumulator
         + _shift_entry
-        + f"#define COLS {columns_per_lane}\n#define SHUFFLE {int(shuffle)}\n",
+        + f"#define COLS {columns_per_lane}\n#define LANES {lanes}\n#define SHUFFLE {int(shuffle)}\n",
     )
 
 
@@ -291,8 +296,10 @@ def _csr_dot(X, V, *, reverse_output=False, shifts=None, offset=None):
         columns_per_lane = 2 if width > 32 else 1
         tile_width = 32 * columns_per_lane
         tiles = (width + tile_width - 1) // tile_width
-        threads = 128
-        _csr_matmat(columns_per_lane, shuffle=long_rows and dtype.kind == "f")(
+        shuffle = long_rows and dtype.kind == "f"
+        lanes = 16 if shuffle and width <= 16 else 32
+        threads = 4 * lanes
+        _csr_matmat(columns_per_lane, shuffle=shuffle, lanes=lanes)(
             X.indptr,
             X.indices,
             X.data,
