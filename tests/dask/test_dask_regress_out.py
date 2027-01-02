@@ -32,6 +32,21 @@ def _make_adata(n_obs=1000, n_genes=100, density=0.6, dtype="float32"):
     return adata
 
 
+def _as_uneven_dask_array(X):
+    """CSR chunks of which one is empty, holding float64 whatever dtype Dask declares."""
+    x = da.from_array(cp.asarray(X.toarray()), chunks=((400, 600, 0), -1), asarray=False)
+    meta = cusparse.csr_matrix((0, 0), dtype=X.dtype)
+    return x.map_blocks(lambda block: cusparse.csr_matrix(block.astype(cp.float64)), dtype=X.dtype, meta=meta)
+
+
+TO_DASK = {
+    "sparse": as_sparse_cupy_dask_array,
+    "csc": as_csc_cupy_dask_array,
+    "dense": as_dense_cupy_dask_array,
+    "uneven": _as_uneven_dask_array,
+}
+
+
 @pytest.mark.parametrize(
     ("storage", "chunks"),
     [("csc", (-1, (2, 4, 1))), ("csr", (-1, -1)), ("dense", (-1, -1))],
@@ -73,7 +88,7 @@ def test_regress_scale_gene_chunks(client, use_csc):
     cp.testing.assert_allclose(adata.X.compute(), expected, atol=1e-10)
 
 
-@pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense"])
+@pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense", "uneven"])
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 @pytest.mark.flaky(reruns=2, reruns_delay=5)
 def test_regress_out_categorical_dask(client, data_kind, dtype):
@@ -86,8 +101,7 @@ def test_regress_out_categorical_dask(client, data_kind, dtype):
 
     # Dask version
     dask_data = adata.copy()
-    to_dask = {"sparse": as_sparse_cupy_dask_array, "csc": as_csc_cupy_dask_array, "dense": as_dense_cupy_dask_array}
-    dask_data.X = to_dask[data_kind](dask_data.X)
+    dask_data.X = TO_DASK[data_kind](dask_data.X)
 
     rsc.pp.regress_out(dask_data, ["batch"])
 
@@ -97,7 +111,7 @@ def test_regress_out_categorical_dask(client, data_kind, dtype):
     cp.testing.assert_allclose(dask_X, ref.X, atol=atol)
 
 
-@pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense"])
+@pytest.mark.parametrize("data_kind", ["sparse", "csc", "dense", "uneven"])
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 @pytest.mark.flaky(reruns=2, reruns_delay=5)
 def test_regress_out_continuous_dask(client, data_kind, dtype):
@@ -106,12 +120,11 @@ def test_regress_out_continuous_dask(client, data_kind, dtype):
     # Non-dask reference
     ref = adata.copy()
     rsc.get.anndata_to_GPU(ref)
-    rsc.pp.regress_out(ref, ["n_counts", "percent_mito"], batchsize="all")
+    rsc.pp.regress_out(ref, ["n_counts", "percent_mito"])
 
     # Dask version
     dask_data = adata.copy()
-    to_dask = {"sparse": as_sparse_cupy_dask_array, "csc": as_csc_cupy_dask_array, "dense": as_dense_cupy_dask_array}
-    dask_data.X = to_dask[data_kind](dask_data.X)
+    dask_data.X = TO_DASK[data_kind](dask_data.X)
 
     rsc.pp.regress_out(dask_data, ["n_counts", "percent_mito"])
 
@@ -119,6 +132,41 @@ def test_regress_out_continuous_dask(client, data_kind, dtype):
 
     atol = 5e-5 if dtype == "float32" else 1e-7
     cp.testing.assert_allclose(dask_X, ref.X, atol=atol)
+
+
+def test_regress_out_zero_sparse_block(client):
+    from anndata import AnnData
+
+    # The first chunk has no stored entries, but its groups span both chunks.
+    x = cp.array([[0.0, 0.0], [0.0, 0.0], [2.0, 4.0], [6.0, 0.0]])
+    adata = AnnData(da.from_array(cusparse.csr_matrix(x), chunks=(2, -1), asarray=False))
+    adata.obs["batch"] = pd.Categorical(["a", "b", "a", "b"])
+    result = rsc.pp.regress_out(adata, "batch", out=True).compute()
+
+    cp.testing.assert_array_equal(result, cp.array([[-1.0, -2.0], [-3.0, 0.0], [1.0, 2.0], [3.0, 0.0]]))
+
+
+@pytest.mark.parametrize("covariate", ["batch", "x"])
+@pytest.mark.parametrize("storage", ["dense", "csr"])
+def test_regress_out_wider_blocks(client, covariate, storage):
+    from anndata import AnnData
+
+    # The residuals fit in float32, but rounding the input to float32 loses them.
+    residuals = cp.array([[-0.02], [0.02], [-0.02], [0.02]])
+    source = da.from_array(1e6 + residuals, chunks=(2, -1), asarray=False)
+    if storage == "csr":
+        meta = cusparse.csr_matrix((0, 0), dtype=cp.float32)
+        X = source.map_blocks(cusparse.csr_matrix, dtype=cp.float32, meta=meta)
+    else:
+        X = source.map_blocks(lambda block: block, dtype=cp.float32)
+    adata = AnnData(X)
+    adata.obs["batch"] = pd.Categorical(["a", "a", "b", "b"])
+    adata.obs["x"] = [1, 1, -1, -1]
+
+    result = rsc.pp.regress_out(adata, covariate, out=True).compute()
+
+    assert result.dtype == cp.float32
+    cp.testing.assert_allclose(result, residuals, atol=1e-7)
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])

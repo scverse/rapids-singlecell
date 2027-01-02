@@ -15,9 +15,12 @@ if TYPE_CHECKING:
     from anndata import AnnData
 
 
-def _sparse_to_dense(X: spmatrix, order: Literal["C", "F"] | None = None) -> cp.ndarray:
+def _sparse_to_dense(
+    X: spmatrix, order: Literal["C", "F"] | None = None, *, add_to: cp.ndarray | None = None
+) -> cp.ndarray:
+    """Scatter X into a new zero matrix or add its entries to an initialized dense buffer in place."""
     if order is None:
-        order = "C"
+        order = "C" if add_to is None or add_to.flags.c_contiguous else "F"
     from rapids_singlecell._cuda import _sparse2dense_cuda as _s2d
 
     if isspmatrix_csr(X):
@@ -29,7 +32,14 @@ def _sparse_to_dense(X: spmatrix, order: Literal["C", "F"] | None = None) -> cp.
     else:
         raise ValueError("Input matrix must be a sparse `csc` or `csr` matrix")
 
-    dense = cp.zeros(X.shape, order=order, dtype=X.dtype)
+    if add_to is None:
+        dense = cp.zeros(X.shape, order=order, dtype=X.dtype)
+    else:
+        if add_to.shape != X.shape or add_to.dtype != X.dtype:
+            raise ValueError("add_to must have the same shape and dtype as X.")
+        if not (add_to.flags.c_contiguous if order == "C" else add_to.flags.f_contiguous):
+            raise ValueError(f"add_to must be {order}-contiguous.")
+        dense = add_to
     if X.nnz == 0:
         return dense
     max_nnz = int(cp.diff(X.indptr).max())

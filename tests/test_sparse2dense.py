@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import cupy as cp
+import pytest
 from cupyx.scipy.sparse import csc_matrix, csr_matrix
 
 from rapids_singlecell.preprocessing._utils import _sparse_to_dense
@@ -48,6 +49,31 @@ def test_sparse2dense_csc_f_order():
     got = _sparse_to_dense(X, order="F")
     exp = X.toarray()
     cp.testing.assert_array_equal(got, exp)
+
+
+@pytest.mark.parametrize("order", ["C", "F"])
+@pytest.mark.parametrize("transpose", [False, True], ids=["csr", "csc"])
+def test_sparse2dense_add_to(order, transpose):
+    # Two entries at (0, 1) must both add to the existing value.
+    X = csr_matrix((cp.array([2.0, 3.0]), cp.array([1, 1]), cp.array([0, 2, 2])), shape=(2, 3))
+    expected = cp.array([[0.0, 5.0, 0.0], [0.0, 0.0, 0.0]])
+    if transpose:
+        X, expected = X.T, expected.T
+    buf = cp.full(X.shape, -1.0, dtype=X.dtype, order=order)
+    result = _sparse_to_dense(X, add_to=buf)
+
+    assert result is buf
+    cp.testing.assert_array_equal(result, expected - 1)
+
+
+def test_sparse2dense_rejects_incompatible_buffer():
+    X = _make_small_csr()
+    with pytest.raises(ValueError, match="shape"):
+        _sparse_to_dense(X, add_to=cp.zeros((1, 1), dtype=X.dtype))
+    with pytest.raises(ValueError, match="dtype"):
+        _sparse_to_dense(X, add_to=cp.zeros(X.shape, dtype=cp.float64))
+    with pytest.raises(ValueError, match="contiguous"):
+        _sparse_to_dense(X, add_to=cp.zeros((3, 8), dtype=X.dtype)[:, ::2])
 
 
 def test_sparse2dense_uses_current_stream(monkeypatch):
